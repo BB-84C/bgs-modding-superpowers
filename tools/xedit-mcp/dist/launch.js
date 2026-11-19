@@ -69,7 +69,7 @@ async function stopLaunchedPidBestEffort(pwsh, clientScript, pid) {
 export async function launchDaemon(opts) {
     const pwsh = opts.pwshExe ?? "pwsh";
     const profile = opts.moProfile ?? "Default";
-    const deadline = Date.now() + (opts.readyTimeoutMs ?? 180_000);
+    const readyTimeoutMs = opts.readyTimeoutMs ?? 180_000;
     let pid;
     try {
         const launchArgs = [
@@ -110,6 +110,9 @@ export async function launchDaemon(opts) {
             throw new Error(`xedit-client process launch returned no pid: ${launchOut.slice(0, 600)}`);
         }
         const launchedPid = pid;
+        // process launch has already consumed its own PowerShell readiness budget.
+        // Start the independent verification budget only after launch returns a PID.
+        const deadline = Date.now() + readyTimeoutMs;
         // Phase A: process wait until the daemon answers (or refuses with exited).
         let dwReady = false;
         let lastWaitErr;
@@ -139,7 +142,7 @@ export async function launchDaemon(opts) {
         }
         if (!dwReady) {
             const detail = lastWaitErr instanceof Error ? ` Last error: ${lastWaitErr.message}` : "";
-            throw new Error(`Daemon not ready within ${opts.readyTimeoutMs ?? 180_000} ms (pid=${launchedPid}).${detail}`);
+            throw new Error(`Daemon not ready within ${readyTimeoutMs} ms (pid=${launchedPid}).${detail}`);
         }
         const adapter = createPowershellAdapter({
             clientScript: opts.clientScript,
