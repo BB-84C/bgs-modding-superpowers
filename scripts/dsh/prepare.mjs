@@ -73,7 +73,8 @@ export function plan(input, outputDir) {
   const runtime = win.join(output, 'runtime');
   const bind = { BGS_MO2_ROOT: c.mo2Root, BGS_MO2_PROFILE: c.mo2Profile };
   const xedit = { ...bind, BGS_XEDIT_CLIENT_SCRIPT: product.client, BGS_XEDIT_LAUNCHER_PATH: c.xeditExe,
-    BGS_XEDIT_GAME_MODE: c.gameMode, BGS_XEDIT_DATA_PATH: c.xeditDataPath, BGS_XEDIT_READY_TIMEOUT_SECONDS: '900' };
+    BGS_XEDIT_GAME_MODE: c.gameMode, BGS_XEDIT_DATA_PATH: c.xeditDataPath, BGS_XEDIT_READY_TIMEOUT_SECONDS: '900',
+    BGS_XEDIT_MO2_NATIVE: '1' };
   const extra = {
     xedit,
     mo2: { ...bind, BGS_MO2_PERMISSION_CEILING: 'read-only', PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1' },
@@ -105,7 +106,7 @@ export function checkRuntimePaths({ c }) {
   assert(statSync(c.xeditDataPath).isDirectory(), 'selected xEdit Data path is not a directory');
 }
 
-const manifest = { name: '@local/bgs-modding-superpowers-dsh', version: '0.1.1',
+const manifest = { name: '@local/bgs-modding-superpowers-dsh', version: '0.1.2',
   description: 'Local, default-disabled BGS configuration for DeepSeek Harness', files: ['cordis.patch.yml'],
   engines: { dsh: '>=0.2.2-rc.2 <0.3.0' }, dsh: { bundle: { patch: './cordis.patch.yml' } } };
 
