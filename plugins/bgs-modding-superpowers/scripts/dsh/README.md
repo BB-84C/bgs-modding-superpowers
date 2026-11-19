@@ -25,6 +25,8 @@ npm pack (Join-Path $output 'local-bundle') --offline --ignore-scripts --cache (
 
 The generator writes only in the new output directory, creates private runtime scratch directories, and launches nothing. Package only `local-bundle`, never the whole output directory. Keep the generated `scope-candidates.json`, private configuration and tarball out of version control and releases. Leave the materialized product at its configured path for the life of the local bundle.
 
+Use an output directory whose full path contains no spaces: the current Windows xEdit RPC helper does not quote request and response paths. If a native launch reports `failed`, the editor may already be running. Check the broker receipt and the process identity before retrying; do not force-stop a process based only on its PID.
+
 ## Set Scope before enabling the bundle
 
 1. Inspect Scope's existing rules and exposed names. Its rule editor can add a rule for each `scope-candidates.json` entry; do not replace the existing rules document. For the documented Scope API, create with `upsert` using `rule: { kind, name, workspaces }` **without** `id`; edit only with the actual ID returned by Scope. A `check-rule` success does not prove an edit exists. Use the current rules revision, re-read after each change, and stop on conflicts rather than replacing or expanding existing rules. One rule per server covers current and future namespaced tools and their MCP instruction/resource entries; one rule per skill covers the actual skill name. There is no separate `tool` rule because this adapter adds no standalone tools. If a skill name is already used by another workspace, resolve that collision before enabling; Scope rules operate on names.
