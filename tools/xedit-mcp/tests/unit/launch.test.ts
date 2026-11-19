@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 
 const spawnCalls: Array<{ command: string; args: string[] }> = [];
 let processWaitStatus = "running";
+let clock: { now: number; launchMs: number } | undefined;
 
 class FakeChild extends EventEmitter {
   stdout = new EventEmitter();
@@ -10,7 +11,7 @@ class FakeChild extends EventEmitter {
 }
 
 vi.mock("node:timers/promises", () => ({
-  setTimeout: vi.fn(async () => undefined),
+  setTimeout: vi.fn(async (ms: number) => { if (clock) clock.now += ms; }),
 }));
 
 vi.mock("../../src/daemon-adapter.js", () => ({
@@ -33,6 +34,7 @@ vi.mock("node:child_process", () => ({
           : "other";
 
       if (mode === "launch") {
+        if (clock) clock.now += clock.launchMs;
         child.stdout.emit("data", Buffer.from("process launch\nstatus: ok\nxedit-pid: 4242\n"));
       } else if (mode === "stop") {
         child.stdout.emit("data", Buffer.from("process stop\nstatus: stopped\nxedit-pid: 4242\n"));
@@ -51,6 +53,46 @@ describe("launchDaemon readiness-timeout cleanup", () => {
     spawnCalls.length = 0;
     processWaitStatus = "running";
     vi.resetModules();
+  });
+
+  afterEach(() => {
+    clock = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it("does not charge a 200-second successful PowerShell launch to post-launch verification", async () => {
+    clock = { now: 0, launchMs: 200_000 };
+    vi.spyOn(Date, "now").mockImplementation(() => clock!.now);
+    const { launchDaemon } = await import("../../src/launch.js");
+    const { createPowershellAdapter } = await import("../../src/daemon-adapter.js");
+
+    const daemon = await launchDaemon({
+      clientScript: "test-client.ps1",
+      launcherPath: "test-xedit.exe",
+      gameMode: "Starfield",
+    });
+
+    expect(daemon.pid).toBe(4242);
+    expect(spawnCalls.map(({ args }) => args[4])).toEqual(["launch", "wait"]);
+    expect(createPowershellAdapter).toHaveBeenCalledOnce();
+    expect(daemon.adapter.call).toHaveBeenCalledWith({ command: "files.list", args: {} });
+  });
+
+  it("still stops the launched pid if it never answers the post-launch wait", async () => {
+    clock = { now: 0, launchMs: 200_000 };
+    vi.spyOn(Date, "now").mockImplementation(() => clock!.now);
+    processWaitStatus = "exited";
+    const { launchDaemon } = await import("../../src/launch.js");
+
+    await expect(launchDaemon({
+      clientScript: "test-client.ps1",
+      launcherPath: "test-xedit.exe",
+      gameMode: "Starfield",
+      readyTimeoutMs: 1_500,
+    })).rejects.toThrow(/Daemon not ready within 1500 ms \(pid=4242\).*Daemon exited/);
+
+    expect(spawnCalls.map(({ args }) => args[4])).toEqual(["launch", "wait", "wait", "stop"]);
+    expect(spawnCalls.at(-1)?.args.slice(-2)).toEqual(["--xedit-pid", "4242"]);
   });
 
   it("stops the launched pid before surfacing a readiness timeout", async () => {
