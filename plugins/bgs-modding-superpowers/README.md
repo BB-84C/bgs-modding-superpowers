@@ -1,6 +1,6 @@
 # bgs-modding-superpowers
 
-An agent plugin for Bethesda Game Studio modpack curation. Installs on OpenCode, Claude Code, and Codex. Ships xEdit and knowledge-base MCP servers, an MO2 control-plane installer, and skills that walk the agent through first-run setup, conflict audit, and project documentation.
+An agent plugin for Bethesda Game Studio modpack curation. Installs on OpenCode, Claude Code, and Codex, with a configuration adapter for DeepSeek Harness. Ships xEdit and knowledge-base MCP servers, an MO2 control-plane installer, and skills that walk the agent through first-run setup, conflict audit, and project documentation.
 
 ## What's in v0.2
 
@@ -68,6 +68,10 @@ codex plugin marketplace upgrade bgs-modding-superpowers
 ```
 
 The repo carries the materialized plugin tree at `plugins/bgs-modding-superpowers/` (Codex's marketplace schema requires the subdirectory layout). Source-of-truth files at the repo root are mirrored there by `scripts/build-portable-plugin.ps1` on every release.
+
+### DeepSeek Harness
+
+Use the [Windows DSH adapter](scripts/dsh/README.md) to generate a local Cordis bundle for the three portable MCP servers and domain skills. Apply the BBFF Scope rules before enabling the bundle.
 
 ## First run
 
