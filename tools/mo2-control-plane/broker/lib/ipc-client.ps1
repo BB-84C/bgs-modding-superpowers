@@ -96,6 +96,15 @@ function Invoke-Mo2ControlPlaneNamedPipeRequest {
         }
 
         $response = $rawResponse | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        if ($Request.command -ceq 'launch.start' -and $Request.payload.transport.required_backend -ceq 'organizer') {
+            # Preserve the actual wire correlation, before the legacy bridge
+            # adapter projects the response onto the request's identifiers.
+            if ($response.ok -isnot [bool] -or $response.protocol_version -cne $Request.protocol_version -or
+                $response.request_id -cne $Request.request_id -or $response.session_id -cne $Request.session_id) {
+                throw 'Native organizer broker reply does not match this launch request'
+            }
+            return $response
+        }
         return New-Mo2ControlPlaneResponse -Request $Request -Ok ([bool]$response.ok) -Result $response.result -Error $response.error
     }
     catch {
