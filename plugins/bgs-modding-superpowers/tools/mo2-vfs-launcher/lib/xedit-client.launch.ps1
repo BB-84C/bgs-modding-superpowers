@@ -401,7 +401,7 @@ function Invoke-XeditClientProcessLaunch {
     param([string[]]$Arguments)
 
     $processId = $null
-    $nativeMode = $env:BGS_XEDIT_MO2_NATIVE -ceq '1'
+    $nativeMode = $false
     try {
         $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames @('--launcher-path', '--game-mode', '--plugins-file', '--mo-profile', '--load-mode', '--plugin', '--data-path', '--mo2-root', '--i-know-what-im-doing', '--no-starfield-redpill')
         if ($null -eq (Get-XeditClientRequiredOptionValues -Options $options -Names @('--launcher-path', '--game-mode'))) { return 1 }
@@ -424,11 +424,11 @@ function Invoke-XeditClientProcessLaunch {
             Write-Host "MO2 sandbox root is not configured. Pass --mo2-root <path>, set `$env:BGS_MO2_ROOT, or run from a dev checkout that has .artifacts\mo2\."
             return 1
         }
-        if ($nativeMode -and ([string]::IsNullOrWhiteSpace($moProfile) -or $moProfile -cne $env:BGS_MO2_PROFILE -or
-            [string]::IsNullOrWhiteSpace($env:BGS_MO2_ROOT) -or $resolvedSandboxRoot -ine $env:BGS_MO2_ROOT -or
-            [IO.Path]::GetExtension($launcherPath) -ine '.exe' -or $launcherPath -ine $env:BGS_XEDIT_LAUNCHER_PATH -or
-            $options['--game-mode'] -cne $env:BGS_XEDIT_GAME_MODE)) {
-            throw 'Native organizer launch requires the configured MO2 instance, active test profile, game mode and xEdit executable. Overrides are not allowed for these values.'
+        # The selected MO2 profile routes through the paired native Organizer.
+        # Do not match it to stale profile-wide server defaults.
+        $nativeMode = $null -ne $moProfile
+        if ($nativeMode -and [IO.Path]::GetExtension($launcherPath) -ine '.exe') {
+            throw 'Native Organizer requires an xEdit executable, not a shell wrapper.'
         }
         $pluginSource = Get-XeditClientResolvedPluginSource -Options $options -GameMode $options['--game-mode'] -MoProfile $moProfile -SandboxRoot $resolvedSandboxRoot
         if ($null -eq $pluginSource) { return 1 }

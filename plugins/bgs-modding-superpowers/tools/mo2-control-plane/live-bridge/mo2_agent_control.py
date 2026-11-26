@@ -2948,6 +2948,10 @@ def start_organizer_launch(
     start_application = getattr(organizer, "startApplication")
     target_path = str(payload["target_path"])
     args = list(payload.get("args", []))
+    if required_organizer and os.name == "nt":
+        # MO2 joins the list at the Windows command-line boundary. Quote the
+        # original argv only here, not in the request or Popen fallback.
+        args = [subprocess.list2cmdline([arg]) for arg in args]
     cwd = str(payload.get("cwd") or "")
 
     for call_args in (

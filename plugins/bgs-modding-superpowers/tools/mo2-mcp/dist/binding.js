@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { loadConfig } from "./config.js";
 import { readMoIni, resolveGameKey } from "./mo-ini.js";
 import { detectMo2Running } from "./detection.js";
@@ -96,7 +96,11 @@ export class BindingManager {
         this.snapshot = opts.initialSnapshot ?? snapshotForInitialContext(opts.initialContext);
     }
     getSnapshot() {
-        return cloneSnapshot(this.snapshot);
+        const snapshot = cloneSnapshot(this.snapshot);
+        if (this.context && snapshot.state === "bound") {
+            snapshot.pipeConnected = this.context.pipeClient?.isConnected() ?? false;
+        }
+        return snapshot;
     }
     bind(args) {
         const run = this.bindQueue.then(() => this.bindNow(args));
@@ -139,17 +143,16 @@ export class BindingManager {
         let pipe;
         try {
             const loadedConfig = await this.loadConfigFn({ mo2Root: args.mo2Root });
-            const effectiveProfile = args.profile ?? loadedConfig.allowedProfiles[0] ?? "Default";
-            const config = promoteBoundProfile(loadedConfig, effectiveProfile);
             const ini = await this.readMoIniFn(join(args.mo2Root, "ModOrganizer.ini"));
-            const profileDir = join(args.mo2Root, "profiles", effectiveProfile);
-            // Resolve internal game KEY from either `game=` (older MO2) or `gameName=`
-            // (newer MO2 — what real installs actually write). Without this fallback,
-            // every modern MO2 instance reports `fallout4` (the legacy default),
-            // which silently mis-routes a Starfield instance to the FO4 sidecar
-            // game enum. See `resolveGameKey` in mo-ini.ts.
+            const explicitProfile = args.profile?.trim();
+            const effectiveProfile = explicitProfile || ini.general.selectedProfile || loadedConfig.allowedProfiles[0] || "Default";
+            // Discovering a disk profile must not silently extend the mutation allowlist.
+            const config = explicitProfile ? promoteBoundProfile(loadedConfig, explicitProfile) : loadedConfig;
+            const profileDir = diskProfileDir(args.mo2Root, ini, effectiveProfile);
             const game = resolveGameKey(ini.general);
-            sidecar = await this.tryStartSidecar(args.mo2Root, ini, profileDir, game);
+            const sidecarGame = game && Object.hasOwn(GAME_MAP, game) ? GAME_MAP[game] : undefined;
+            if (sidecarGame)
+                sidecar = await this.tryStartSidecar(args.mo2Root, ini, profileDir, sidecarGame);
             const detection = await this.detectMo2RunningFn({ mo2Root: args.mo2Root, profileDir });
             pipe = await this.tryConnectPipe(args.mo2Root, detection);
             this.context = {
@@ -162,7 +165,9 @@ export class BindingManager {
                 state: "bound",
                 mo2Root: args.mo2Root,
                 game,
+                gamePath: ini.general.gamePath,
                 profile: effectiveProfile,
+                profileDir,
                 pipeConnected: !!this.context.pipeClient,
                 sidecarReady: !!this.context.sidecar,
             };
@@ -186,9 +191,9 @@ export class BindingManager {
         const sidecar = this.createSidecarClient();
         try {
             await sidecar.start({
-                modsRoot: ini.settings.modDirectory ?? join(mo2Root, "mods"),
+                modsRoot: instanceDirectory(mo2Root, ini, ini.settings.modDirectory, "mods"),
                 profileDir,
-                game: GAME_MAP[game] ?? "FALLOUT4",
+                game,
             });
             return sidecar;
         }
@@ -219,6 +224,19 @@ export class BindingManager {
         await cleanupPartial(current.sidecar, current.pipeClient);
         this.context = undefined;
     }
+}
+function instanceDirectory(root, ini, configured, fallback) {
+    const base = resolve(root, ini.settings.baseDirectory || ".");
+    const value = configured || fallback;
+    if (!ini.settings.baseDirectory && !configured)
+        return join(root, fallback);
+    return resolve(base, value.replace(/%BASE_DIR%/gi, () => base));
+}
+export function diskProfileDir(root, ini, profile) {
+    if (!profile.trim() || profile === "." || profile === ".." || /[\\/:\0]/.test(profile)) {
+        throw new Error("invalid_profile_name: expected a directory name");
+    }
+    return join(instanceDirectory(root, ini, ini.settings.profilesDirectory, "profiles"), profile);
 }
 function promoteBoundProfile(config, profile) {
     return {

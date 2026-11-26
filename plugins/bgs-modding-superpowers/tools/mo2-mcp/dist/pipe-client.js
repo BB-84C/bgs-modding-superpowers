@@ -28,39 +28,32 @@ export class PipeClient {
      * Discover the broker pipe via endpoint.json, then smoke-test with
      * system.ping. Throws if discovery or ping fails.
      */
-    async discoverAndConnect(mo2Root, timeoutMs = 5000, _options = {}) {
+    async discoverAndConnect(mo2Root, timeoutMs = 5000, options = {}) {
+        this.close();
         this.mo2Root = mo2Root;
         const endpointPath = join(mo2Root, "plugins", "Mo2AgentControl", "bootstrap", "runtime", "endpoint.json");
         const errors = [];
         const endpoint = await readEndpoint(endpointPath, mo2Root);
         const endpointPid = endpointPidFrom(endpoint);
-        if (endpointPid === undefined || isPidAlive(endpointPid)) {
-            if (await this.tryConnect(endpoint.endpoint, timeoutMs, errors))
-                return;
-            this.pipeName = undefined;
-            throw new Error(`broker pipe discovery failed; tried ${errors.join("; ")}`);
+        if (endpointPid === undefined || (options.expectedPid !== undefined && endpointPid !== options.expectedPid)) {
+            throw new Error(`broker_endpoint_identity_mismatch: ${mo2Root}`);
         }
         const matchingProcesses = await listMo2ProcessesAtRoot(mo2Root);
-        if (matchingProcesses.length === 0) {
-            this.pipeName = undefined;
+        if (!matchingProcesses.some((process) => process.pid === endpointPid)) {
             throw new Error(`endpoint_stale_no_matching_mo2_at_root: ${mo2Root}`);
         }
-        const refreshed = await readEndpoint(endpointPath, mo2Root);
-        const refreshedPid = endpointPidFrom(refreshed);
-        if (refreshedPid !== undefined && !matchingProcesses.some((process) => process.pid === refreshedPid)) {
-            this.pipeName = undefined;
-            throw new Error(`endpoint_stale_no_matching_mo2_at_root: ${mo2Root}`);
-        }
-        if (await this.tryConnect(refreshed.endpoint, timeoutMs, errors))
+        if (await this.tryConnect(endpoint.endpoint, timeoutMs, errors))
             return;
-        this.pipeName = undefined;
         throw new Error(`broker pipe discovery failed; tried ${errors.join("; ")}`);
     }
     async tryConnect(endpoint, timeoutMs, errors) {
         const candidate = pipeNameOnly(endpoint);
         this.pipeName = candidate;
         try {
-            await this.call("system.ping", {}, timeoutMs);
+            const reply = await this._rawCall("system.ping", {}, timeoutMs);
+            if (!reply.ok || reply.result?.status !== "ok") {
+                throw new Error("broker ping did not report ok status");
+            }
             this.connectedOnce = true;
             return true;
         }
@@ -96,11 +89,10 @@ export class PipeClient {
         // the cached pipeName, transparently auto-rebind. Without this,
         // mo2_session reports `pipeConnected: true` (cached), but every
         // mutating call silently routes to the dead pipe.
-        if (this.mo2Root) {
-            await this._maybeRefreshStaleEndpoint();
-        }
         const startedAt = Date.now();
         try {
+            if (this.mo2Root)
+                await this._maybeRefreshStaleEndpoint();
             return await this._rawCall(method, payload, timeoutMs);
         }
         catch (err) {
@@ -131,15 +123,16 @@ export class PipeClient {
         if (!this.mo2Root || !this.pipeName)
             return;
         const endpointPath = join(this.mo2Root, "plugins", "Mo2AgentControl", "bootstrap", "runtime", "endpoint.json");
-        let endpoint;
-        try {
-            endpoint = await readEndpoint(endpointPath, this.mo2Root);
-        }
-        catch {
-            return;
+        const endpoint = await readEndpoint(endpointPath, this.mo2Root);
+        const pid = endpointPidFrom(endpoint);
+        // A successful ping or a live PID alone says nothing about its instance.
+        // Recheck root ownership before every newly opened broker socket.
+        if (pid === undefined || !(await listMo2ProcessesAtRoot(this.mo2Root)).some(p => p.pid === pid)) {
+            this.close();
+            throw new Error("broker_endpoint_identity_mismatch");
         }
         const currentPipeName = pipeNameOnly(endpoint.endpoint);
-        if (currentPipeName && currentPipeName !== this.pipeName) {
+        if (currentPipeName !== this.pipeName) {
             process.stderr.write(`[mo2-mcp] pipe endpoint changed (${this.pipeName} -> ${currentPipeName}); auto-rebinding\n`);
             this.pipeName = currentPipeName;
         }
@@ -214,6 +207,7 @@ export class PipeClient {
     }
     close() {
         this.connectedOnce = false;
+        this.pipeName = undefined;
     }
 }
 function toPipePath(name) {
@@ -241,21 +235,9 @@ async function readEndpoint(endpointPath, mo2Root) {
     return { endpoint: endpoint.endpoint, pid: endpoint.pid };
 }
 function endpointPidFrom(endpoint) {
-    if (Number.isInteger(endpoint.pid) && endpoint.pid > 0)
-        return endpoint.pid;
-    const match = pipeNameOnly(endpoint.endpoint).match(/(\d+)$/);
+    const match = /^(?:mo2-control-plane-|mo2_agent_control_)([1-9]\d*)$/i.exec(pipeNameOnly(endpoint.endpoint));
     if (!match)
         return undefined;
-    const pid = Number.parseInt(match[1], 10);
-    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
-}
-function isPidAlive(pid) {
-    try {
-        process.kill(pid, 0);
-        return true;
-    }
-    catch (error) {
-        const code = error.code;
-        return code !== "ESRCH";
-    }
+    const pid = Number(match[1]);
+    return Number.isSafeInteger(pid) && (endpoint.pid === undefined || endpoint.pid === pid) ? pid : undefined;
 }

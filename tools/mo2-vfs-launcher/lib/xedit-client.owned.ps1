@@ -1,0 +1,335 @@
+# Owner-attested Stock read-only lifecycle. Never use the legacy PID-only close helpers.
+
+function Initialize-XeditClientOwnedNative {
+    if (-not $IsWindows) { throw 'Owned lifecycle requires Windows' }
+    if (-not ('XeditOwnedNative' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class XeditOwnedNative {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+}
+'@
+    }
+}
+
+function Get-XeditClientOwnedFullPath([string]$Path) {
+    if (-not [IO.Path]::IsPathFullyQualified($Path) -or $Path -match '[\x00-\x1f]') { throw 'Invalid owned lifecycle path' }
+    return [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
+}
+
+function Assert-XeditClientOwnedNoFixtures {
+    if (Get-ChildItem Env: | Where-Object Name -like 'MO2_CONTROL_PLANE_FAKE*') { throw 'Owned lifecycle does not accept broker fixtures' }
+}
+
+function Assert-XeditClientOwnerToken([string]$Token) {
+    if ($Token -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') { throw 'Invalid owner token' }
+}
+
+function Get-XeditClientOwnedSessionPath([string]$SessionId) {
+    if ($SessionId -cnotmatch '^xedit-client-([0-9a-f]{32})$') { throw 'Invalid owned session id' }
+    $sessionName = $Matches[1]
+    $basePath = Get-XeditClientOwnedFullPath (Get-XeditClientSessionBasePath -TempPath $env:TEMP)
+    if ($basePath -eq [IO.Path]::GetPathRoot($basePath)) { throw 'Unsafe owned session base' }
+    return Join-Path $basePath $sessionName
+}
+
+function Get-XeditClientOwnedPluginLines([string]$Path, [string]$ExpectedHash) {
+    if ($ExpectedHash -notmatch '^[0-9a-f]{64}$') { throw 'Invalid plugins SHA-256' }
+    $bytes = [IO.File]::ReadAllBytes((Get-XeditClientOwnedFullPath $Path))
+    $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+    if ($actual -ine $ExpectedHash) { throw 'Owned launch plugin-list SHA-256 mismatch' }
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xfeff)
+    return Resolve-XeditClientPluginLinesFromValues -PluginLines ($text -split '\r?\n')
+}
+
+function Open-XeditClientOwnedProcess([int]$ProcessId, [string]$Image, [string]$CreatedTicks) {
+    try { $process = [Diagnostics.Process]::GetProcessById($ProcessId) }
+    catch [ArgumentException] { return $null }
+    try {
+        # Retain the original OS handle until the caller has finished inspecting
+        # / waiting on it. Do not reacquire a process for the close or the wait.
+        $null = $process.SafeHandle
+        if ($process.HasExited) { throw 'Cannot pin live process identity' }
+        $observedImage = Get-XeditClientOwnedFullPath $process.MainModule.FileName
+        $observedTicks = $process.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)
+        if ($observedImage -ine $Image -or ($CreatedTicks -and $observedTicks -cne $CreatedTicks) -or $process.HasExited) {
+            throw 'Owned process image/creation identity does not match'
+        }
+        return [pscustomobject]@{ Process = $process; CreatedTicks = $observedTicks }
+    }
+    catch { $process.Dispose(); throw }
+}
+
+function Invoke-XeditClientOwnedPipe {
+    param([Diagnostics.Process]$Owner, [string]$PipeName, [string]$Json, [int]$TimeoutMs, [switch]$Line, [switch]$AsText)
+    Initialize-XeditClientOwnedNative
+    if ($TimeoutMs -le 0 -or $Owner.HasExited) { throw 'No remaining verified pipe budget' }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $client = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut,
+        [IO.Pipes.PipeOptions]::Asynchronous, [Security.Principal.TokenImpersonationLevel]::Identification)
+    try {
+        $client.Connect($TimeoutMs)
+        [uint32]$serverPid = 0
+        if (-not [XeditOwnedNative]::GetNamedPipeServerProcessId($client.SafePipeHandle, [ref]$serverPid) -or
+            $serverPid -ne $Owner.Id -or $Owner.HasExited) { throw 'Named pipe is not owned by the pinned process' }
+        if (-not $Line) { $client.ReadMode = [IO.Pipes.PipeTransmissionMode]::Message }
+        else { $Json += "`n" }
+        $remaining = $TimeoutMs - $watch.ElapsedMilliseconds
+        if ($remaining -le 0) { throw 'Pipe identity verification used all remaining budget' }
+        $deadline = [Threading.CancellationTokenSource]::new([int]$remaining)
+        $output = [IO.MemoryStream]::new()
+        try {
+            $utf8 = [Text.UTF8Encoding]::new($false, $true)
+            $bytes = $utf8.GetBytes($Json)
+            $null = $client.WriteAsync($bytes, 0, $bytes.Length, $deadline.Token).GetAwaiter().GetResult()
+            $buffer = [byte[]]::new(4096)
+            while ($true) {
+                $count = $client.ReadAsync($buffer, 0, $buffer.Length, $deadline.Token).GetAwaiter().GetResult()
+                if ($count -le 0 -or $output.Length + $count -gt 4MB) { throw 'Incomplete or oversized verified pipe reply' }
+                if ($Line) {
+                    $newline = [Array]::IndexOf($buffer, [byte]10, 0, [int]$count)
+                    if ($newline -ge 0) { $output.Write($buffer, 0, $newline); break }
+                }
+                $output.Write($buffer, 0, $count)
+                if (-not $Line -and $client.IsMessageComplete) { break }
+            }
+            if ($Owner.HasExited) { throw 'Verified pipe owner exited before reply' }
+            $replyText = $utf8.GetString($output.ToArray())
+            if ($AsText) { return $replyText }
+            return $replyText | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        }
+        finally { $output.Dispose(); $deadline.Dispose() }
+    }
+    finally { $client.Dispose() }
+}
+
+function Invoke-XeditClientOwnedDaemonCall([Diagnostics.Process]$Process, [string]$Command, [int]$TimeoutMs) {
+    $request = @{ command = $Command; args = @{} } | ConvertTo-Json -Compress
+    $reply = Invoke-XeditClientOwnedPipe -Owner $Process -PipeName "xedit-$($Process.Id)" -Json $request -TimeoutMs $TimeoutMs
+    if ($reply.command -cne $Command -or $reply.ok -isnot [bool] -or -not $reply.ok -or $reply.result -isnot [Collections.IDictionary]) {
+        throw 'Verified xEdit pipe did not confirm this read-only probe'
+    }
+    return $reply.result
+}
+
+function Assert-XeditClientOwnedDaemon([Diagnostics.Process]$Process, [string]$DataPath, [string]$Mode, [int]$TimeoutMs, [switch]$RequireClean) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $describe = Invoke-XeditClientOwnedDaemonCall $Process 'system.describe' $TimeoutMs
+    if ($describe.gameMode -cne $Mode -or (Get-XeditClientOwnedFullPath $describe.dataPath) -ine $DataPath) { throw 'Native game mode/Data identity not confirmed' }
+    $caps = Invoke-XeditClientOwnedDaemonCall $Process 'system.capabilities' ($TimeoutMs - $watch.ElapsedMilliseconds)
+    foreach ($consent in @($caps.supports.elementsMutation.iKnowWhatImDoing, $caps.supports.scripts.execution.iKnowWhatImDoing)) {
+        if ($consent -isnot [bool] -or $consent) { throw 'Native mutation consent is enabled or unknown' }
+    }
+    if ($RequireClean) {
+        $dirty = Invoke-XeditClientOwnedDaemonCall $Process 'session.get_dirty_state' ($TimeoutMs - $watch.ElapsedMilliseconds)
+        if ($dirty.dirty -isnot [bool] -or $dirty.dirty -or
+            ($dirty.unsavedChangeCount -isnot [int] -and $dirty.unsavedChangeCount -isnot [long]) -or $dirty.unsavedChangeCount -ne 0 -or
+            ($dirty.pendingShutdownCount -isnot [int] -and $dirty.pendingShutdownCount -isnot [long]) -or $dirty.pendingShutdownCount -ne 0 -or
+            $dirty.dirtyFiles -isnot [array] -or $dirty.dirtyFiles.Count -ne 0 -or
+            $dirty.pendingShutdownFiles -isnot [array] -or $dirty.pendingShutdownFiles.Count -ne 0) {
+            throw 'Native dirty/pending state is not explicitly clean with zero pending saves'
+        }
+    }
+}
+
+function Write-XeditClientOwnerFields($Receipt, [string]$ReceiptPath) {
+    Write-Host "owner-token: $($Receipt.ownerToken)"
+    Write-Host "owner-receipt: $ReceiptPath"
+    Write-Host "session-id: $($Receipt.sessionId)"
+    Write-Host "owner-created-utc-ticks: $($Receipt.createdUtcTicks)"
+    Write-Host "xedit-executable-path: $($Receipt.executablePath)"
+    Write-Host "mo2-launch-id: $($Receipt.launchId)"
+    Write-Host "xedit-pid: $($Receipt.pid)"
+}
+
+function Assert-XeditClientOwnedRegularPath([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    while ($null -ne $item) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Owned Stock does not follow reparse points' }
+        if ($item -is [IO.FileInfo]) { $item = $item.Directory } else { $item = $item.Parent }
+    }
+}
+
+function Invoke-XeditClientProcessLaunchOwned([string[]]$Arguments) {
+    $process = $null; $receipt = $null; $session = $null; $residual = 'none'
+    try {
+        Assert-XeditClientOwnedNoFixtures
+        $names = @('--launcher-path','--executable-sha256','--game-mode','--native-mode','--plugins-file','--plugins-sha256','--data-path','--owner-token')
+        $o = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames $names
+        if ($o.Count -ne $names.Count -or $Arguments.Count -ne $names.Count*2) { throw 'Requires explicit Stock target pins and no other flags' }
+        Assert-XeditClientOwnerToken $o['--owner-token']
+        $img = Get-XeditClientOwnedFullPath $o['--launcher-path']; $data = Get-XeditClientOwnedFullPath $o['--data-path']
+        $pluginList = Get-XeditClientOwnedFullPath $o['--plugins-file']
+        foreach ($f in @($img,$data,$pluginList,$env:TEMP)) { Assert-XeditClientOwnedRegularPath $f }
+        if ([IO.Path]::GetExtension($img) -ine '.exe' -or -not (Test-XeditClientExecutablePathLooksLikeXedit $img) -or -not [IO.Directory]::Exists($data) -or [IO.Path]::GetFileName($data) -ine 'Data') { throw 'Owned Stock requires a native xEdit executable and explicit Data' }
+        if ($o['--executable-sha256'] -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $img).Hash -ine $o['--executable-sha256']) { throw 'Owned Stock executable differs from host pin' }
+        if ($o['--native-mode'] -cnotmatch '^gm[A-Za-z0-9]+$') { throw 'Expected exact native game mode' }
+        $mode = Get-XeditClientValidatedGameModeArgument -GameMode $o['--game-mode']; if (-not $mode) { throw 'Unsupported xEdit game mode' }
+        $seconds = 900
+        if ($env:BGS_XEDIT_READY_TIMEOUT_SECONDS -and (-not [int]::TryParse($env:BGS_XEDIT_READY_TIMEOUT_SECONDS,[ref]$seconds) -or $seconds -lt 1 -or $seconds -gt 900)) { throw 'Readiness timeout must be 1–900 seconds' }
+        $null = Get-XeditClientOwnedSessionPath ('xedit-client-' + '0' * 32)
+        $lines = @(Get-XeditClientOwnedPluginLines $pluginList $o['--plugins-sha256'])
+        $others = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.Name -match '^(?:[a-z0-9]*edit(?:64|-x64)?|creationkit(?:64)?|fallout4|starfield|skyrimse|skyrimvr)\.exe$' })
+        if ($others.Count) { throw 'Another editor/game is present; no Stock process was started' }
+        $session = New-XeditClientSessionContext -PluginLines $lines; $sp = $session.SessionPath
+        foreach ($k in @('output','backup','scripts','profile','saves')) { $null = [IO.Directory]::CreateDirectory((Join-Path $sp $k)) }
+        foreach ($name in @('local.ini','local-custom.ini')) { [IO.File]::WriteAllText((Join-Path $sp $name),"[General]`r`nsLanguage=ENGLISH`r`n") }
+        $settings = if ($o['--game-mode'] -ieq 'SkyrimSE') { '.sseviewsettings' } elseif ($o['--game-mode'] -ieq 'Fallout4') { '.fo4viewsettings' } else { $null }
+        if ($settings) { [IO.File]::WriteAllText([IO.Path]::ChangeExtension($session.SessionPluginsFilePath,$settings),"[Options]`r`nSimpleRecords=0`r`n") }
+        $receiptPath = Join-Path $sp 'owner-lifecycle.json';$psi = [Diagnostics.ProcessStartInfo]::new($img)
+        $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sp; $psi.CreateNoWindow = $true
+        foreach ($arg in @($mode,'-automation-serve','-View','-DontCache',('-D:'+$data+'\'),('-P:'+$session.SessionPluginsFilePath),"-T:$sp","-B:$sp\backup","-O:$sp\output","-S:$sp\scripts","-M:$sp\profile","-G:$sp\saves","-I:$sp\local.ini","-CustomIni:$sp\local-custom.ini","-R:$sp\xedit.log")) { $psi.ArgumentList.Add($arg) }
+        $residual = 'unknown'; $process = [Diagnostics.Process]::Start($psi)
+        if ($null -eq $process) { throw 'No owned process handle' }
+        $pin = Open-XeditClientOwnedProcess -ProcessId $process.Id -Image $img
+        if ($null -eq $pin) { throw 'No original process identity' }; $pin.Process.Dispose(); $residual = 'owned-running'
+        $receipt = [ordered]@{schema='xedit-stock-owned-v1';sessionId=$session.SessionId;ownerToken=$o['--owner-token'];executablePath=$img;dataPath=$data;nativeMode=$o['--native-mode'];pid=$process.Id;createdUtcTicks=$pin.CreatedTicks;ready=$false;launchId=('launch-'+[guid]::NewGuid().ToString('N'))}
+        [IO.File]::WriteAllText($receiptPath,($receipt | ConvertTo-Json -Compress))
+        $watch = [Diagnostics.Stopwatch]::StartNew();$last = ''
+        while (-not $process.HasExited -and $watch.ElapsedMilliseconds -lt $seconds*1000L) {
+            try { Assert-XeditClientOwnedDaemon $process $data $receipt.nativeMode ([int][Math]::Min(5000,$seconds*1000L-$watch.ElapsedMilliseconds)); $receipt.ready = $true; break }
+            catch { $last=$_.Exception.Message; Start-Sleep -Milliseconds 150 }
+        }
+        if (-not $receipt.ready -or $process.HasExited) { throw "Owned Stock readiness failed: $last" }
+        $next = "$receiptPath.ready"; [IO.File]::WriteAllText($next,($receipt|ConvertTo-Json -Compress)); [IO.File]::Move($next,$receiptPath,$true)
+        Write-Host 'status: ok'; Write-Host 'owned-launch-mode: stock-read-only'; Write-XeditClientOwnerFields $receipt $receiptPath;return 0
+    } catch {
+        if ($null -ne $process -and $process.HasExited) { $residual='none' }
+        if ($null -ne $receipt -and [IO.File]::Exists($receiptPath)) { Write-XeditClientOwnerFields $receipt $receiptPath }
+        Write-Host 'status: refused';Write-Host "residual: $residual";Write-Host $_.Exception.Message;return 1
+    } finally { if ($null -ne $process) { $process.Dispose() } }
+}
+
+function Read-XeditClientOwnerReceipt([string]$SessionId, [string]$Token, [string]$Path) {
+    Assert-XeditClientOwnerToken $Token
+    $receipt = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    if ($receipt.schema -cne 'xedit-stock-owned-v1' -or $receipt.sessionId -cne $SessionId -or $receipt.ownerToken -cne $Token -or
+        $receipt.launchId -cnotmatch '^launch-[0-9a-f]{32}$' -or $receipt.createdUtcTicks -isnot [string] -or $receipt.createdUtcTicks -notmatch '^\d{18}$' -or
+        ($receipt.pid -isnot [int] -and $receipt.pid -isnot [long]) -or $receipt.pid -le 0 -or $receipt.pid -gt [int]::MaxValue -or
+        $receipt.ready -isnot [bool] -or (Get-XeditClientOwnedFullPath $receipt.executablePath) -ine $receipt.executablePath -or
+        -not (Test-XeditClientExecutablePathLooksLikeXedit $receipt.executablePath)) { throw 'Owned lifecycle receipt is invalid or does not match' }
+    return $receipt
+}
+
+function Assert-XeditClientOwnedReadRequest($Request) {
+    if ($Request -isnot [Collections.IDictionary] -or $Request.command -isnot [string] -or
+        $Request.args -isnot [Collections.IDictionary] -or $Request.requestId -isnot [string] -or
+        $Request.requestId -notmatch '^[^\x00-\x1f]{1,256}$' -or
+        @($Request.Keys | Where-Object { $_ -cnotin @('requestId', 'command', 'args') }).Count -ne 0) {
+        throw 'Invalid owned read envelope'
+    }
+    $allowed = @('system.ping','system.describe','system.capabilities','session.get_dirty_state','files.list','files.get','files.get_header','files.get_masters','records.find_by_editor_id','records.find_by_form_id','records.get','records.list','records.base_record','records.winning_override','records.conflict_status','records.referenced_by','records.references','records.children','records.master_or_self','records.apply_filter','elements.get','elements.children')
+    if ($Request.command -cnotin $allowed) { throw 'Not an allowed owned Stock read command' }
+
+}
+
+function Invoke-XeditClientAutomationReadOwned([string[]]$Arguments) {
+    $owner = $null
+    try {
+        Assert-XeditClientOwnedNoFixtures
+        $names = @('--owner-token', '--session-id', '--request-file', '--response-file', '--timeout-seconds')
+        $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames $names
+        if ($options.Count -ne $names.Count -or $Arguments.Count -ne $names.Count * 2) { throw 'Owned read requires exactly its declared options' }
+        $timeout = 0
+        if (-not [int]::TryParse($options['--timeout-seconds'], [ref]$timeout) -or $timeout -lt 1 -or $timeout -gt 60) { throw 'Owned read timeout must be 1–60 seconds' }
+        $requestPath = Get-XeditClientOwnedFullPath $options['--request-file']
+        $responsePath = Get-XeditClientOwnedFullPath $options['--response-file']
+        $scratchParent = [IO.Path]::GetDirectoryName($requestPath)
+        $tempRoot = Get-XeditClientOwnedFullPath ([IO.Path]::GetTempPath())
+        $relative = [IO.Path]::GetRelativePath($tempRoot, $scratchParent)
+        if ([IO.Path]::IsPathRooted($relative) -or $relative -eq '..' -or $relative.StartsWith('..\') -or
+            $requestPath -notmatch '^[a-z]:\\[^:]+$' -or $responsePath -notmatch '^[a-z]:\\[^:]+$' -or
+            $requestPath -ieq $responsePath -or $scratchParent -ine [IO.Path]::GetDirectoryName($responsePath) -or [IO.File]::Exists($responsePath)) {
+            throw 'Owned read requires a new response file beside the request under the service temp root'
+        }
+        $requestInfo = [IO.FileInfo]::new($requestPath)
+        if ($requestInfo.Length -gt 64KB) { throw 'Owned read request is too large' }
+        $request = [IO.File]::ReadAllText($requestPath) | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        Assert-XeditClientOwnedReadRequest $request
+        # Serialize the checked object, not untrusted file bytes (including duplicate keys).
+        $wire = $request | ConvertTo-Json -Compress -Depth 8
+        $sessionId = $options['--session-id']
+        $receiptPath = Join-Path (Get-XeditClientOwnedSessionPath $sessionId) 'owner-lifecycle.json'
+        $receipt = Read-XeditClientOwnerReceipt $sessionId $options['--owner-token'] $receiptPath
+        if (-not $receipt.ready) { throw 'Owned read requires verified daemon readiness' }
+        $owner = Open-XeditClientOwnedProcess $receipt.pid $receipt.executablePath $receipt.createdUtcTicks
+        if ($null -eq $owner) { throw 'Original owned daemon is absent' }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        # Keep the original process pinned. The actual request is sent on the
+        # connection whose Windows pipe peer was verified, not via a PID CLI.
+        $raw = Invoke-XeditClientOwnedPipe -Owner $owner.Process -PipeName "xedit-$($owner.Process.Id)" -Json $wire -TimeoutMs ($timeout * 1000 - $watch.ElapsedMilliseconds) -AsText
+        $reply = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        if ($reply -isnot [Collections.IDictionary] -or $reply.command -isnot [string] -or $reply.command -cne $request.command -or
+            $reply.requestId -isnot [string] -or $reply.requestId -cne $request.requestId -or $reply.ok -isnot [bool] -or
+            ($reply.ok -and $reply.result -isnot [Collections.IDictionary]) -or
+            (-not $reply.ok -and $reply.error -isnot [Collections.IDictionary]) -or $owner.Process.HasExited) {
+            throw 'Verified pipe reply does not match the owned read'
+        }
+        $stream = [IO.File]::Open($responsePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $replyBytes = [Text.Encoding]::UTF8.GetBytes($raw); $stream.Write($replyBytes, 0, $replyBytes.Length) }
+        finally { $stream.Dispose() }
+        Write-Host 'automation read-owned'; Write-Host 'status: ok'
+        Write-XeditClientOwnerFields $receipt $receiptPath
+        return 0
+    }
+    catch { Write-Host 'status: refused'; Write-Host $_.Exception.Message; return 1 }
+    finally {
+        if ($null -ne $owner) { $owner.Process.Dispose() }
+    }
+}
+
+function Invoke-XeditClientOwnedCloseWindow([Diagnostics.Process]$Process, [int]$TimeoutMs) {
+    if ($Process.HasExited) { return 'exited' }
+    if ($TimeoutMs -le 0) { return 'timeout' }
+    # .NET uses normal WM_CLOSE for the main window, not process termination.
+    # It also declines absent/disabled main windows. Check the original handle.
+    if (-not $Process.CloseMainWindow()) { if ($Process.HasExited) { return 'exited' }; return 'no-window' }
+    if ($Process.WaitForExit($TimeoutMs)) { return 'exited' }
+    return 'timeout'
+}
+
+function Invoke-XeditClientProcessOwnedLifecycle([string[]]$Arguments, [switch]$Close) {
+    $process = $null
+    $residual = 'unknown'
+    try {
+        Assert-XeditClientOwnedNoFixtures
+        $names = @('--owner-token', '--session-id')
+        if ($Close) { $names += '--timeout-seconds' }
+        $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames $names
+        if ($options.Count -ne $names.Count -or $Arguments.Count -ne $names.Count * 2) { throw 'Owned lifecycle requires exactly its declared options' }
+        $timeout = 0
+        if ($Close -and (-not [int]::TryParse($options['--timeout-seconds'], [ref]$timeout) -or $timeout -lt 1 -or $timeout -gt 60)) { throw 'Owned close timeout must be 1–60 seconds' }
+        $sessionId = $options['--session-id']
+        $receiptPath = Join-Path (Get-XeditClientOwnedSessionPath $sessionId) 'owner-lifecycle.json'
+        $receipt = Read-XeditClientOwnerReceipt $sessionId $options['--owner-token'] $receiptPath
+        $pin = Open-XeditClientOwnedProcess -ProcessId $receipt.pid -Image $receipt.executablePath -CreatedTicks $receipt.createdUtcTicks
+        Write-XeditClientOwnerFields $receipt $receiptPath
+        if ($null -eq $pin) {
+            Write-Host 'status: exited'; Write-Host 'residual: none'; return 0
+        }
+        $process = $pin.Process
+        $residual = 'owned-running'
+        if (-not $Close) { Write-Host "status: $residual"; Write-Host "residual: $residual"; return 0 }
+        if (-not $receipt.ready) { throw 'Owned launch did not reach verified readiness; no close was sent' }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        # Fresh owner-matched native dirty and pending evidence is required before normal close.
+        Assert-XeditClientOwnedDaemon $process $receipt.dataPath $receipt.nativeMode ([int][Math]::Min(5000, $timeout * 1000 - $watch.ElapsedMilliseconds)) -RequireClean
+        $outcome = Invoke-XeditClientOwnedCloseWindow $process ($timeout * 1000 - $watch.ElapsedMilliseconds)
+        if ($outcome -ceq 'exited') { Write-Host 'status: exited'; Write-Host 'residual: none'; return 0 }
+        if ($outcome -ceq 'timeout') {
+            Write-Host 'status: timeout'; Write-Host 'residual: owned-running'; Write-Host 'recovery: manual-inspect-owned-daemon'; return 1
+        }
+        throw 'Owned daemon has no normally closeable main window; preserved'
+    }
+    catch {
+        if ($null -ne $process -and $process.HasExited) { Write-Host 'status: exited'; Write-Host 'residual: none'; return 0 }
+        Write-Host 'status: refused'; Write-Host "residual: $residual"; Write-Host 'recovery: manual-inspect-no-force'
+        Write-Host $_.Exception.Message
+        return 1
+    }
+    finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
+}

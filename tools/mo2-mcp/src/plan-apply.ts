@@ -17,7 +17,7 @@ import {
 } from "./lease.js";
 import type { SnapshotManager } from "./snapshot.js";
 import type { ToolContext } from "./types.js";
-import { requireBoundContext, bindingSnapshot } from "./binding.js";
+import { requireBoundContext, bindingSnapshot, type BoundContext } from "./binding.js";
 import {
   acquireLeasesForTargets,
   LEASE_LOCK_TTL_MS,
@@ -32,6 +32,8 @@ export interface PlanRecord {
   affectedFiles: string[];
   lease: Lease;
   leaseLockTargetHashes: string[];
+  binding?: BoundContext;
+  leaseRoot?: string;
   snapshotId?: string;
   /** ms epoch */
   expiresAt: number;
@@ -158,8 +160,9 @@ async function releasePlanLockBestEffort(
   ctx: ToolContext,
   rec: PlanRecord,
 ): Promise<void> {
+  if (rec.leaseLockTargetHashes.length === 0) return;
   try {
-    await releaseLeaseLocks(requireBoundContext(ctx).config.mo2Root, rec.leaseLockTargetHashes, rec.planId);
+    await releaseLeaseLocks(rec.leaseRoot ?? requireBoundContext(ctx).config.mo2Root, rec.leaseLockTargetHashes, rec.planId);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`[lease-lock] failed to release ${rec.planId}: ${message}\n`);
@@ -173,6 +176,7 @@ export async function runPlanMode(
   cache: PlanCache,
   _snapshots: SnapshotManager,
 ): Promise<PlanModeResult> {
+  const bound = requireBoundContext(ctx);
   const built = await handler.buildPlan(args, ctx);
   const lease = await computeLease(built.targets);
   const planId = randomUUID();
@@ -188,7 +192,7 @@ export async function runPlanMode(
   let leaseLockTargetHashes: string[] = [];
   if (lockAtPlan) {
     const lock = await acquireLeasesForTargets(
-      requireBoundContext(ctx).config.mo2Root,
+      bound.config.mo2Root,
       built.targets,
       {
         plan_id: planId,
@@ -232,11 +236,13 @@ export async function runPlanMode(
       affectedFiles: built.affectedFiles,
       lease,
       leaseLockTargetHashes,
+      binding: ctx.binding ? bound : undefined,
+      leaseRoot: bound.config.mo2Root,
     });
   } catch (error) {
     if (lockAtPlan) {
       await releaseLeaseLocks(
-        requireBoundContext(ctx).config.mo2Root,
+        bound.config.mo2Root,
         leaseLockTargetHashes,
         planId,
       );
@@ -283,6 +289,10 @@ export async function runApplyMode(
         message: `plan ${args.plan_id} not found or expired`,
       },
     };
+  }
+  if (rec.binding && (bindingSnapshot(ctx).state !== "bound" || rec.binding !== requireBoundContext(ctx))) {
+    await releasePlanLockBestEffort(ctx, rec);
+    return { ok: false, error: { code: "plan_binding_changed", message: "MO2 binding changed; create a new plan" } };
   }
   if (rec.lease.token !== args.lease_token) {
     await releasePlanLockBestEffort(ctx, rec);

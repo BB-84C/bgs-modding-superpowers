@@ -4,12 +4,12 @@
  * max_results default 10000; sidecar returns truncated flag.
  */
 import { z } from "zod";
-import { join } from "node:path";
+import { resolveReadProfile } from "../path-helpers.js";
 import { registerTool } from "../tool-registry.js";
 import { requireBoundContext, bindingSnapshot } from "../binding.js";
 
 const inputSchema = z.object({
-  profile: z.string().default("Default"),
+  profile: z.string().optional(),
   max_results: z.number().int().min(1).max(50000).default(10000),
   path_prefix: z.string().optional(),
 });
@@ -28,8 +28,7 @@ registerTool({
         error: { code: "sidecar_not_ready", message: "Python sidecar not available" },
       };
     }
-    const profile = (args.profile as string) ?? "Default";
-    const profileDir = join(bound.config.mo2Root, "profiles", profile);
+    const { profileDir } = await resolveReadProfile(ctx, args.profile);
     const result = await bound.sidecar.call("assets.conflicts", {
       profile_dir: profileDir,
       max_results: args.max_results,
