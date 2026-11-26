@@ -18,7 +18,7 @@ import { makeNavigateAncestryHandler } from "./tools/navigate-ancestry.js";
 import { makeCallHandler } from "./tools/call.js";
 import { refuse } from "./envelope.js";
 import { MCP_ERROR_CODES } from "./types.js";
-import { launchDaemon } from "./launch.js";
+import { launchDaemon, RetainedLaunchError } from "./launch.js";
 import { PendingSaveTracker, dirtyFileNames, pendingSaveLifecycleRisk, refreshPendingSaveAuthority, withPendingShutdownSave, } from "./pending-save.js";
 import { hashArgs } from "./audit-line.js";
 import { makeFlushHandler, retryFailedFlushExit } from "./flush.js";
@@ -548,7 +548,8 @@ export async function main() {
     let toolset = null;
     let daemonRef = null;
     let launchGeneration = 0;
-    let stockClosing = false;
+    let closing = false;
+    let ordinaryCloseUnconfirmed;
     let stockResidual;
     const pendingSaveTracker = new PendingSaveTracker();
     let lastFlush;
@@ -559,6 +560,7 @@ export async function main() {
         state = next;
         toolset = null;
         daemonRef = null;
+        ordinaryCloseUnconfirmed = undefined;
         pendingSaveTracker.clearForSessionTransition();
     }
     async function getDirtyState() {
@@ -699,6 +701,8 @@ export async function main() {
                     return;
                 }
                 state = { status: "failed", error: msg, at: Date.now() };
+                if (err instanceof RetainedLaunchError)
+                    ordinaryCloseUnconfirmed = err;
                 daemonRef = null;
                 toolset = null;
             }
@@ -709,433 +713,433 @@ export async function main() {
     server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const name = req.params.name;
         const args = (req.params.arguments ?? {});
-        if (stockClosing)
+        if (closing)
             return jsonResult({ ok: false, tool: name, code: "lifecycle_busy", summary: "Waiting for owned daemon exit." }, true);
-        if (stockResidual)
-            return jsonResult({ ok: false, tool: name, code: "retained_owned_process", data: { ...statusFields(state, daemonRef, lastFlush), residual: stockResidual }, summary: "An owned read-only attempt remains unresolved; inspect the occupancy evidence. No new process was started." }, true);
-        // ---- LIFECYCLE / HEALTH tools (always non-blocking) ----
-        if (name === "xedit_status") {
-            return jsonResult({ ok: true, tool: name, data: statusFields(state, daemonRef, lastFlush) });
-        }
-        if (name === "xedit_start") {
-            // Extract override args (all optional). Unknown extra keys ignored.
-            const overrides = {
-                launchMode: args.launchMode,
-                moRoot: typeof args.moRoot === "string" ? args.moRoot : undefined,
-                launcherPath: typeof args.launcherPath === "string" ? args.launcherPath : undefined,
-                gameMode: typeof args.gameMode === "string" ? args.gameMode : undefined,
-                dataPath: typeof args.dataPath === "string" ? args.dataPath : undefined,
-                pluginsFile: typeof args.pluginsFile === "string" ? args.pluginsFile : undefined,
-                iKnowWhatImDoing: args.iKnowWhatImDoing === true ? true : undefined,
-                starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
-                moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
-            };
-            const kick = kickoffLaunch(overrides);
-            const body = {
-                ok: true,
-                tool: name,
-                data: statusFields(state, daemonRef, lastFlush),
-                kicked: kick.kicked,
-                message: kick.kicked
-                    ? "Daemon launch initiated in the background. Poll xedit_status until status='ready'."
-                    : kick.reason === "already_ready"
-                        ? "Daemon is already ready."
-                        : kick.reason === "already_starting"
-                            ? "Daemon launch already in progress. Poll xedit_status until status='ready'."
-                            : kick.reason === "retained_managed_process"
-                                ? lifecycleNotReadyHint(state.status, daemonRef !== null, lastFlush)
-                                : (kick.reason ?? "Launch could not be initiated."),
-            };
-            return jsonResult(body);
-        }
-        if (name === "xedit_health") {
-            if (state.status === "failed" && daemonRef && lastFlush?.daemonExited === false) {
-                const current = daemonRef;
-                const updated = await retryFailedFlushExit({
-                    waitForExit: current.waitForExit,
-                    tracker: pendingSaveTracker,
-                    lastFlush,
-                    timeoutMs: 1_000,
-                    onConfirmedExit: (summary) => {
-                        lastFlush = summary;
+        const closeRequest = name === "xedit_stop" || name === "xedit_restart";
+        if (closeRequest)
+            closing = true;
+        try {
+            if (ordinaryCloseUnconfirmed) {
+                // Retain the original launcher identity until a later probe proves exit.
+                // Do not ask a recycled PID for dirty state or issue a second close after exit.
+                if (closeRequest || name === "xedit_health") {
+                    if (await ordinaryCloseUnconfirmed.waitForExit(1_000))
                         clearRuntimeState();
-                    },
-                });
-                if (updated) {
+                }
+                if (ordinaryCloseUnconfirmed && (name === "xedit_start" || !daemonRef && closeRequest)) {
+                    return jsonResult({ ok: false, tool: name, code: "close_unconfirmed", summary: "Waiting for confirmed original xEdit exit.", data: statusFields(state, daemonRef, lastFlush) }, true);
+                }
+            }
+            if (stockResidual)
+                return jsonResult({ ok: false, tool: name, code: "retained_owned_process", data: { ...statusFields(state, daemonRef, lastFlush), residual: stockResidual }, summary: "An owned read-only attempt remains unresolved; inspect the occupancy evidence. No new process was started." }, true);
+            // ---- LIFECYCLE / HEALTH tools (always non-blocking) ----
+            if (name === "xedit_status") {
+                return jsonResult({ ok: true, tool: name, data: statusFields(state, daemonRef, lastFlush) });
+            }
+            if (name === "xedit_start") {
+                // Extract override args (all optional). Unknown extra keys ignored.
+                const overrides = {
+                    launchMode: args.launchMode,
+                    moRoot: typeof args.moRoot === "string" ? args.moRoot : undefined,
+                    launcherPath: typeof args.launcherPath === "string" ? args.launcherPath : undefined,
+                    gameMode: typeof args.gameMode === "string" ? args.gameMode : undefined,
+                    dataPath: typeof args.dataPath === "string" ? args.dataPath : undefined,
+                    pluginsFile: typeof args.pluginsFile === "string" ? args.pluginsFile : undefined,
+                    iKnowWhatImDoing: args.iKnowWhatImDoing === true ? true : undefined,
+                    starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
+                    moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
+                };
+                const kick = kickoffLaunch(overrides);
+                const body = {
+                    ok: true,
+                    tool: name,
+                    data: statusFields(state, daemonRef, lastFlush),
+                    kicked: kick.kicked,
+                    message: kick.kicked
+                        ? "Daemon launch initiated in the background. Poll xedit_status until status='ready'."
+                        : kick.reason === "already_ready"
+                            ? "Daemon is already ready."
+                            : kick.reason === "already_starting"
+                                ? "Daemon launch already in progress. Poll xedit_status until status='ready'."
+                                : kick.reason === "retained_managed_process"
+                                    ? lifecycleNotReadyHint(state.status, daemonRef !== null, lastFlush)
+                                    : (kick.reason ?? "Launch could not be initiated."),
+                };
+                return jsonResult(body);
+            }
+            if (name === "xedit_health") {
+                if (state.status === "failed" && daemonRef && lastFlush?.daemonExited === false) {
+                    const current = daemonRef;
+                    const updated = await retryFailedFlushExit({
+                        waitForExit: current.waitForExit,
+                        tracker: pendingSaveTracker,
+                        lastFlush,
+                        timeoutMs: 1_000,
+                        onConfirmedExit: (summary) => {
+                            lastFlush = summary;
+                            clearRuntimeState();
+                        },
+                    });
+                    if (updated) {
+                        return jsonResult({
+                            ok: true,
+                            tool: name,
+                            data: { ...statusFields(state, daemonRef, lastFlush), responsive: false },
+                            message: "Delayed xEdit exit confirmed; lifecycle state cleared.",
+                        });
+                    }
+                }
+                if (state.status !== "ready" || !daemonRef) {
                     return jsonResult({
                         ok: true,
                         tool: name,
                         data: { ...statusFields(state, daemonRef, lastFlush), responsive: false },
-                        message: "Delayed xEdit exit confirmed; lifecycle state cleared.",
+                        hint: notReadyHint(),
+                    });
+                }
+                try {
+                    const ping = await daemonRef.adapter.call({ command: "system.ping", args: {} });
+                    return jsonResult({
+                        ok: true,
+                        tool: name,
+                        data: {
+                            ...statusFields(state, daemonRef, lastFlush),
+                            responsive: ping.ok === true,
+                            pingEnvelope: ping,
+                        },
+                    });
+                }
+                catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    return jsonResult({
+                        ok: true,
+                        tool: name,
+                        data: {
+                            ...statusFields(state, daemonRef, lastFlush),
+                            responsive: false,
+                            pingError: msg,
+                        },
+                        hint: "Daemon claimed ready but did not respond to system.ping. It may be a zombie; consider restarting MO2.",
                     });
                 }
             }
-            if (state.status !== "ready" || !daemonRef) {
-                return jsonResult({
-                    ok: true,
-                    tool: name,
-                    data: { ...statusFields(state, daemonRef, lastFlush), responsive: false },
-                    hint: notReadyHint(),
-                });
+            if (name === "xedit_dirty") {
+                const dirty = await getDirtyState();
+                return jsonResult(dirty.body, !dirty.body.ok);
             }
-            try {
-                const ping = await daemonRef.adapter.call({ command: "system.ping", args: {} });
-                return jsonResult({
-                    ok: true,
-                    tool: name,
-                    data: {
-                        ...statusFields(state, daemonRef, lastFlush),
-                        responsive: ping.ok === true,
-                        pingEnvelope: ping,
-                    },
-                });
+            if (daemonRef?.readOnly && ((name === "xedit_stop" || name === "xedit_restart") && args.force === true || name === "xedit_flush")) {
+                return jsonResult({ ok: false, tool: name, code: "readonly_policy_denied", summary: "Owned Stock sessions never force-close, flush or save." }, true);
             }
-            catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                return jsonResult({
-                    ok: true,
-                    tool: name,
-                    data: {
-                        ...statusFields(state, daemonRef, lastFlush),
-                        responsive: false,
-                        pingError: msg,
-                    },
-                    hint: "Daemon claimed ready but did not respond to system.ping. It may be a zombie; consider restarting MO2.",
-                });
-            }
-        }
-        if (name === "xedit_dirty") {
-            const dirty = await getDirtyState();
-            return jsonResult(dirty.body, !dirty.body.ok);
-        }
-        if (daemonRef?.readOnly && ((name === "xedit_stop" || name === "xedit_restart") && args.force === true || name === "xedit_flush")) {
-            return jsonResult({ ok: false, tool: name, code: "readonly_policy_denied", summary: "Owned Stock sessions never force-close, flush or save." }, true);
-        }
-        if (name === "xedit_flush") {
-            if (state.status !== "ready" || !daemonRef) {
-                return jsonResult({
-                    ok: false,
-                    tool: name,
-                    code: "not_ready",
-                    summary: `Daemon is not ready (status='${state.status}').`,
-                    data: statusFields(state, daemonRef, lastFlush),
-                    hint: "Call xedit_start, then poll xedit_status until status='ready'.",
-                }, true);
-            }
-            const current = daemonRef;
-            const flush = makeFlushHandler({
-                adapter: current.adapter,
-                tracker: pendingSaveTracker,
-                waitForExit: current.waitForExit,
-                getContext: () => ({ sessionId: `mcp-${process.pid}`, daemonPid: current.pid }),
-                audit,
-                onConfirmedExit: (summary) => {
-                    lastFlush = summary;
-                    clearRuntimeState();
-                },
-                onExitFailure: (message, summary) => {
-                    if (summary)
+            if (name === "xedit_flush") {
+                if (state.status !== "ready" || !daemonRef) {
+                    return jsonResult({
+                        ok: false,
+                        tool: name,
+                        code: "not_ready",
+                        summary: `Daemon is not ready (status='${state.status}').`,
+                        data: statusFields(state, daemonRef, lastFlush),
+                        hint: "Call xedit_start, then poll xedit_status until status='ready'.",
+                    }, true);
+                }
+                const current = daemonRef;
+                const flush = makeFlushHandler({
+                    adapter: current.adapter,
+                    tracker: pendingSaveTracker,
+                    waitForExit: current.waitForExit,
+                    getContext: () => ({ sessionId: `mcp-${process.pid}`, daemonPid: current.pid }),
+                    audit,
+                    onConfirmedExit: (summary) => {
                         lastFlush = summary;
-                    state = { status: "failed", error: message, at: Date.now() };
-                    toolset = null;
-                },
-            });
-            const env = await flush(args);
-            return jsonResult(env, !env.ok);
-        }
-        if (name === "xedit_stop") {
-            const force = args.force === true;
-            const dirty = state.status === "ready" ? await getDirtyState() : undefined;
-            const dirtyDecision = state.status === "ready"
-                ? dirtyProbeLifecycleDecision("stop", dirty?.ok === true, force)
-                : { allowed: true, operation: "stop" };
-            if (!dirtyDecision.allowed) {
-                await audit.append({
-                    tool: name,
-                    argsHash: hashArgs(args),
-                    decision: "refused",
-                    ok: false,
-                    code: dirtyDecision.code,
-                    daemonPid: daemonRef?.pid,
-                    force,
-                    risk: "dirty_state_probe_unavailable",
-                    dirtyStateProbeUnavailable: true,
+                        clearRuntimeState();
+                    },
+                    onExitFailure: (message, summary) => {
+                        if (summary)
+                            lastFlush = summary;
+                        state = { status: "failed", error: message, at: Date.now() };
+                        toolset = null;
+                    },
                 });
-                return jsonResult({
-                    ok: false,
-                    tool: name,
-                    code: dirtyDecision.code,
-                    summary: "Could not verify xEdit dirty state. Refusing to stop without force=true.",
-                    data: dirty?.body.data,
-                    hint: "Retry xedit_dirty, or use force=true to explicitly accept the unavailable dirty-state readback risk.",
-                }, true);
+                const env = await flush(args);
+                return jsonResult(env, !env.ok);
             }
-            const dirtyStateProbeRisk = dirtyDecision.risk
-                ? { risk: dirtyDecision.risk, force: true }
-                : undefined;
-            const pendingRisk = pendingSaveLifecycleRisk("stop", pendingSaveTracker.snapshot(), force);
-            if (pendingRisk && "code" in pendingRisk) {
-                return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
-            }
-            if (state.status === "not_started") {
+            if (name === "xedit_stop") {
+                const force = args.force === true;
+                const dirty = state.status === "ready" ? await getDirtyState() : undefined;
+                const dirtyDecision = state.status === "ready"
+                    ? dirtyProbeLifecycleDecision("stop", dirty?.ok === true, force)
+                    : { allowed: true, operation: "stop" };
+                if (!dirtyDecision.allowed) {
+                    await audit.append({
+                        tool: name,
+                        argsHash: hashArgs(args),
+                        decision: "refused",
+                        ok: false,
+                        code: dirtyDecision.code,
+                        daemonPid: daemonRef?.pid,
+                        force,
+                        risk: "dirty_state_probe_unavailable",
+                        dirtyStateProbeUnavailable: true,
+                    });
+                    return jsonResult({
+                        ok: false,
+                        tool: name,
+                        code: dirtyDecision.code,
+                        summary: "Could not verify xEdit dirty state. Refusing to stop without force=true.",
+                        data: dirty?.body.data,
+                        hint: "Retry xedit_dirty, or use force=true to explicitly accept the unavailable dirty-state readback risk.",
+                    }, true);
+                }
+                const dirtyStateProbeRisk = dirtyDecision.risk
+                    ? { risk: dirtyDecision.risk, force: true }
+                    : undefined;
+                const pendingRisk = pendingSaveLifecycleRisk("stop", pendingSaveTracker.snapshot(), force);
+                if (pendingRisk && "code" in pendingRisk) {
+                    return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
+                }
+                if (state.status === "not_started") {
+                    if (pendingRisk && "abandonment" in pendingRisk) {
+                        await audit.append({
+                            tool: name,
+                            argsHash: hashArgs(args),
+                            decision: "warned",
+                            ok: true,
+                            risk: pendingRisk.risk,
+                            pendingShutdownSave: pendingRisk.pendingShutdownSave,
+                            force,
+                            dirtyStateProbeUnavailable: dirtyStateProbeRisk !== undefined,
+                        });
+                        clearRuntimeState();
+                    }
+                    return jsonResult({
+                        ok: true,
+                        tool: name,
+                        data: statusFields(state, daemonRef, lastFlush),
+                        message: "Daemon already stopped.",
+                        ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
+                        ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
+                    });
+                }
+                if (state.status === "ready") {
+                    if (dirty?.ok) {
+                        const data = dirty.body.data;
+                        if (data.dirty && !force) {
+                            return jsonResult({
+                                ok: false,
+                                tool: name,
+                                code: "dirty_state",
+                                summary: "xEdit has unsaved changes. Refusing to stop without force=true.",
+                                data,
+                                hint: "Either save the dirty files first, or call xedit_stop({ force: true }) to abandon the in-memory edits.",
+                            }, true);
+                        }
+                    }
+                }
+                if (state.status === "starting")
+                    return jsonResult({ ok: false, tool: name, code: "lifecycle_busy", summary: "Launch in progress; no second launch was started." }, true);
+                const current = daemonRef;
                 if (pendingRisk && "abandonment" in pendingRisk) {
                     await audit.append({
                         tool: name,
                         argsHash: hashArgs(args),
                         decision: "warned",
                         ok: true,
+                        daemonPid: state.status === "ready" ? state.pid : undefined,
                         risk: pendingRisk.risk,
                         pendingShutdownSave: pendingRisk.pendingShutdownSave,
                         force,
                         dirtyStateProbeUnavailable: dirtyStateProbeRisk !== undefined,
                     });
-                    clearRuntimeState();
+                }
+                else if (dirtyStateProbeRisk) {
+                    await audit.append({
+                        tool: name,
+                        argsHash: hashArgs(args),
+                        decision: "warned",
+                        ok: true,
+                        daemonPid: state.status === "ready" ? state.pid : undefined,
+                        risk: dirtyStateProbeRisk.risk,
+                        force,
+                        dirtyStateProbeUnavailable: true,
+                    });
+                }
+                if (current) {
+                    try {
+                        await current.stop(force);
+                    }
+                    catch (e) {
+                        if (!current.readOnly)
+                            ordinaryCloseUnconfirmed = current;
+                        return jsonResult({ ok: false, tool: name, code: current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed", summary: String(e), data: statusFields(state, daemonRef, lastFlush) }, true);
+                    }
+                }
+                clearRuntimeState();
+                return jsonResult({
+                    ok: true,
+                    tool: name,
+                    data: { status: "not_started" },
+                    message: "Daemon stopped and MCP runtime state cleared.",
+                    ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
+                    ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
+                });
+            }
+            if (name === "xedit_restart") {
+                const force = args.force === true;
+                const dirty = state.status === "ready" ? await getDirtyState() : undefined;
+                const dirtyDecision = state.status === "ready"
+                    ? dirtyProbeLifecycleDecision("restart", dirty?.ok === true, force)
+                    : { allowed: true, operation: "restart" };
+                if (!dirtyDecision.allowed) {
+                    await audit.append({
+                        tool: name,
+                        argsHash: hashArgs(args),
+                        decision: "refused",
+                        ok: false,
+                        code: dirtyDecision.code,
+                        daemonPid: daemonRef?.pid,
+                        force,
+                        risk: "dirty_state_probe_unavailable",
+                        dirtyStateProbeUnavailable: true,
+                    });
+                    return jsonResult({
+                        ok: false,
+                        tool: name,
+                        code: dirtyDecision.code,
+                        summary: "Could not verify xEdit dirty state. Refusing to restart without force=true.",
+                        data: dirty?.body.data,
+                        hint: "Retry xedit_dirty, or use force=true to explicitly accept the unavailable dirty-state readback risk.",
+                    }, true);
+                }
+                const dirtyStateProbeRisk = dirtyDecision.risk
+                    ? { risk: dirtyDecision.risk, force: true }
+                    : undefined;
+                const pendingRisk = pendingSaveLifecycleRisk("restart", pendingSaveTracker.snapshot(), force);
+                if (pendingRisk && "code" in pendingRisk) {
+                    return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
+                }
+                const overrides = {
+                    launchMode: args.launchMode,
+                    moRoot: typeof args.moRoot === "string" ? args.moRoot : undefined,
+                    launcherPath: typeof args.launcherPath === "string" ? args.launcherPath : undefined,
+                    gameMode: typeof args.gameMode === "string" ? args.gameMode : undefined,
+                    dataPath: typeof args.dataPath === "string" ? args.dataPath : undefined,
+                    pluginsFile: typeof args.pluginsFile === "string" ? args.pluginsFile : undefined,
+                    iKnowWhatImDoing: args.iKnowWhatImDoing === true ? true : undefined,
+                    starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
+                    moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
+                };
+                if (state.status === "ready") {
+                    if (dirty?.ok) {
+                        const data = dirty.body.data;
+                        if (data.dirty && !force) {
+                            return jsonResult({
+                                ok: false,
+                                tool: name,
+                                code: "dirty_state",
+                                summary: "xEdit has unsaved changes. Refusing to restart without force=true.",
+                                data,
+                                hint: "Either save the dirty files first, or call xedit_restart({ force: true, ... }) to abandon the in-memory edits and relaunch with the new overrides.",
+                            }, true);
+                        }
+                    }
+                }
+                if (state.status === "starting")
+                    return jsonResult({ ok: false, tool: name, code: "lifecycle_busy", summary: "Launch in progress; no second launch was started." }, true);
+                const current = daemonRef;
+                if (pendingRisk && "abandonment" in pendingRisk) {
+                    await audit.append({
+                        tool: name,
+                        argsHash: hashArgs(args),
+                        decision: "warned",
+                        ok: true,
+                        daemonPid: state.status === "ready" ? state.pid : undefined,
+                        risk: pendingRisk.risk,
+                        pendingShutdownSave: pendingRisk.pendingShutdownSave,
+                        force,
+                        dirtyStateProbeUnavailable: dirtyStateProbeRisk !== undefined,
+                    });
+                }
+                else if (dirtyStateProbeRisk) {
+                    await audit.append({
+                        tool: name,
+                        argsHash: hashArgs(args),
+                        decision: "warned",
+                        ok: true,
+                        daemonPid: state.status === "ready" ? state.pid : undefined,
+                        risk: dirtyStateProbeRisk.risk,
+                        force,
+                        dirtyStateProbeUnavailable: true,
+                    });
+                }
+                if (current) {
+                    try {
+                        await current.stop(force);
+                    }
+                    catch (e) {
+                        if (!current.readOnly)
+                            ordinaryCloseUnconfirmed = current;
+                        return jsonResult({ ok: false, tool: name, code: current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed", summary: String(e), data: statusFields(state, daemonRef, lastFlush) }, true);
+                    }
+                }
+                clearRuntimeState();
+                const kick = kickoffLaunch(overrides);
+                return jsonResult({
+                    ok: true,
+                    tool: name,
+                    data: statusFields(state, daemonRef, lastFlush),
+                    kicked: kick.kicked,
+                    message: kick.kicked
+                        ? "Daemon restart initiated in the background. Poll xedit_status until status='ready'."
+                        : (kick.reason ?? "Restart could not be initiated."),
+                    ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
+                    ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
+                });
+            }
+            // ---- DOMAIN tools ----
+            if (name === "xedit_session") {
+                if (state.status === "ready" && toolset) {
+                    try {
+                        const env = await toolset.invoke("xedit_session", args);
+                        return jsonResult(env, !env.ok);
+                    }
+                    catch (err) {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        return jsonResult({ ok: false, tool: name, code: "internal_error", summary: msg, hint: msg }, true);
+                    }
+                }
+                // Not ready: auto-kick the launch if not yet started, then surface status.
+                if (state.status === "not_started") {
+                    kickoffLaunch();
                 }
                 return jsonResult({
                     ok: true,
                     tool: name,
                     data: statusFields(state, daemonRef, lastFlush),
-                    message: "Daemon already stopped.",
-                    ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
-                    ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
+                    hint: notReadyHint(),
                 });
             }
-            if (state.status === "ready") {
-                if (dirty?.ok) {
-                    const data = dirty.body.data;
-                    if (data.dirty && !force) {
-                        return jsonResult({
-                            ok: false,
-                            tool: name,
-                            code: "dirty_state",
-                            summary: "xEdit has unsaved changes. Refusing to stop without force=true.",
-                            data,
-                            hint: "Either save the dirty files first, or call xedit_stop({ force: true }) to abandon the in-memory edits.",
-                        }, true);
-                    }
-                }
-            }
-            if (state.status === "starting")
-                return jsonResult({ ok: false, tool: name, code: "lifecycle_busy", summary: "Launch in progress; no second launch was started." }, true);
-            const current = daemonRef;
-            if (pendingRisk && "abandonment" in pendingRisk) {
-                await audit.append({
-                    tool: name,
-                    argsHash: hashArgs(args),
-                    decision: "warned",
-                    ok: true,
-                    daemonPid: state.status === "ready" ? state.pid : undefined,
-                    risk: pendingRisk.risk,
-                    pendingShutdownSave: pendingRisk.pendingShutdownSave,
-                    force,
-                    dirtyStateProbeUnavailable: dirtyStateProbeRisk !== undefined,
-                });
-            }
-            else if (dirtyStateProbeRisk) {
-                await audit.append({
-                    tool: name,
-                    argsHash: hashArgs(args),
-                    decision: "warned",
-                    ok: true,
-                    daemonPid: state.status === "ready" ? state.pid : undefined,
-                    risk: dirtyStateProbeRisk.risk,
-                    force,
-                    dirtyStateProbeUnavailable: true,
-                });
-            }
-            if (current?.readOnly) {
-                stockClosing = true;
-                try {
-                    await current.stop();
-                }
-                catch (e) {
-                    return jsonResult({ ok: false, tool: name, code: "owned_close_unconfirmed", summary: String(e), data: statusFields(state, daemonRef, lastFlush) }, true);
-                }
-                finally {
-                    stockClosing = false;
-                }
-            }
-            else if (current) {
-                try {
-                    await current.stop();
-                }
-                catch (e) {
-                    return jsonResult({ ok: false, tool: name, code: "close_unconfirmed", summary: String(e), data: statusFields(state, daemonRef, lastFlush) }, true);
-                }
-            }
-            clearRuntimeState();
-            return jsonResult({
-                ok: true,
-                tool: name,
-                data: { status: "not_started" },
-                message: "Daemon stopped and MCP runtime state cleared.",
-                ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
-                ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
-            });
-        }
-        if (name === "xedit_restart") {
-            const force = args.force === true;
-            const dirty = state.status === "ready" ? await getDirtyState() : undefined;
-            const dirtyDecision = state.status === "ready"
-                ? dirtyProbeLifecycleDecision("restart", dirty?.ok === true, force)
-                : { allowed: true, operation: "restart" };
-            if (!dirtyDecision.allowed) {
-                await audit.append({
-                    tool: name,
-                    argsHash: hashArgs(args),
-                    decision: "refused",
-                    ok: false,
-                    code: dirtyDecision.code,
-                    daemonPid: daemonRef?.pid,
-                    force,
-                    risk: "dirty_state_probe_unavailable",
-                    dirtyStateProbeUnavailable: true,
-                });
+            // Other domain tools require ready
+            if (state.status !== "ready" || !toolset) {
                 return jsonResult({
                     ok: false,
                     tool: name,
-                    code: dirtyDecision.code,
-                    summary: "Could not verify xEdit dirty state. Refusing to restart without force=true.",
-                    data: dirty?.body.data,
-                    hint: "Retry xedit_dirty, or use force=true to explicitly accept the unavailable dirty-state readback risk.",
+                    code: "not_ready",
+                    summary: `Daemon is not ready (status='${state.status}').`,
+                    data: statusFields(state, daemonRef, lastFlush),
+                    hint: notReadyHint(),
                 }, true);
             }
-            const dirtyStateProbeRisk = dirtyDecision.risk
-                ? { risk: dirtyDecision.risk, force: true }
-                : undefined;
-            const pendingRisk = pendingSaveLifecycleRisk("restart", pendingSaveTracker.snapshot(), force);
-            if (pendingRisk && "code" in pendingRisk) {
-                return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
+            try {
+                const env = await toolset.invoke(name, args);
+                return jsonResult(env, !env.ok);
             }
-            const overrides = {
-                launchMode: args.launchMode,
-                moRoot: typeof args.moRoot === "string" ? args.moRoot : undefined,
-                launcherPath: typeof args.launcherPath === "string" ? args.launcherPath : undefined,
-                gameMode: typeof args.gameMode === "string" ? args.gameMode : undefined,
-                dataPath: typeof args.dataPath === "string" ? args.dataPath : undefined,
-                pluginsFile: typeof args.pluginsFile === "string" ? args.pluginsFile : undefined,
-                iKnowWhatImDoing: args.iKnowWhatImDoing === true ? true : undefined,
-                starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
-                moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
-            };
-            if (state.status === "ready") {
-                if (dirty?.ok) {
-                    const data = dirty.body.data;
-                    if (data.dirty && !force) {
-                        return jsonResult({
-                            ok: false,
-                            tool: name,
-                            code: "dirty_state",
-                            summary: "xEdit has unsaved changes. Refusing to restart without force=true.",
-                            data,
-                            hint: "Either save the dirty files first, or call xedit_restart({ force: true, ... }) to abandon the in-memory edits and relaunch with the new overrides.",
-                        }, true);
-                    }
-                }
+            catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                return jsonResult({ ok: false, tool: name, code: "internal_error", summary: msg, hint: msg }, true);
             }
-            if (state.status === "starting")
-                return jsonResult({ ok: false, tool: name, code: "lifecycle_busy", summary: "Launch in progress; no second launch was started." }, true);
-            const current = daemonRef;
-            if (pendingRisk && "abandonment" in pendingRisk) {
-                await audit.append({
-                    tool: name,
-                    argsHash: hashArgs(args),
-                    decision: "warned",
-                    ok: true,
-                    daemonPid: state.status === "ready" ? state.pid : undefined,
-                    risk: pendingRisk.risk,
-                    pendingShutdownSave: pendingRisk.pendingShutdownSave,
-                    force,
-                    dirtyStateProbeUnavailable: dirtyStateProbeRisk !== undefined,
-                });
-            }
-            else if (dirtyStateProbeRisk) {
-                await audit.append({
-                    tool: name,
-                    argsHash: hashArgs(args),
-                    decision: "warned",
-                    ok: true,
-                    daemonPid: state.status === "ready" ? state.pid : undefined,
-                    risk: dirtyStateProbeRisk.risk,
-                    force,
-                    dirtyStateProbeUnavailable: true,
-                });
-            }
-            if (current?.readOnly) {
-                stockClosing = true;
-                try {
-                    await current.stop();
-                }
-                catch (e) {
-                    return jsonResult({ ok: false, tool: name, code: "owned_close_unconfirmed", summary: String(e), data: statusFields(state, daemonRef, lastFlush) }, true);
-                }
-                finally {
-                    stockClosing = false;
-                }
-            }
-            else if (current) {
-                try {
-                    await current.stop();
-                }
-                catch (e) {
-                    return jsonResult({ ok: false, tool: name, code: "close_unconfirmed", summary: String(e), data: statusFields(state, daemonRef, lastFlush) }, true);
-                }
-            }
-            clearRuntimeState();
-            const kick = kickoffLaunch(overrides);
-            return jsonResult({
-                ok: true,
-                tool: name,
-                data: statusFields(state, daemonRef, lastFlush),
-                kicked: kick.kicked,
-                message: kick.kicked
-                    ? "Daemon restart initiated in the background. Poll xedit_status until status='ready'."
-                    : (kick.reason ?? "Restart could not be initiated."),
-                ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
-                ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
-            });
         }
-        // ---- DOMAIN tools ----
-        if (name === "xedit_session") {
-            if (state.status === "ready" && toolset) {
-                try {
-                    const env = await toolset.invoke("xedit_session", args);
-                    return jsonResult(env, !env.ok);
-                }
-                catch (err) {
-                    const msg = err instanceof Error ? err.message : String(err);
-                    return jsonResult({ ok: false, tool: name, code: "internal_error", summary: msg, hint: msg }, true);
-                }
-            }
-            // Not ready: auto-kick the launch if not yet started, then surface status.
-            if (state.status === "not_started") {
-                kickoffLaunch();
-            }
-            return jsonResult({
-                ok: true,
-                tool: name,
-                data: statusFields(state, daemonRef, lastFlush),
-                hint: notReadyHint(),
-            });
-        }
-        // Other domain tools require ready
-        if (state.status !== "ready" || !toolset) {
-            return jsonResult({
-                ok: false,
-                tool: name,
-                code: "not_ready",
-                summary: `Daemon is not ready (status='${state.status}').`,
-                data: statusFields(state, daemonRef, lastFlush),
-                hint: notReadyHint(),
-            }, true);
-        }
-        try {
-            const env = await toolset.invoke(name, args);
-            return jsonResult(env, !env.ok);
-        }
-        catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            return jsonResult({ ok: false, tool: name, code: "internal_error", summary: msg, hint: msg }, true);
+        finally {
+            if (closeRequest)
+                closing = false;
         }
     });
     const shutdown = async (signal) => {

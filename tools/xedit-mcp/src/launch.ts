@@ -80,7 +80,7 @@ export interface LaunchedDaemon {
   readOnly?: boolean;
   owner?: Record<string, unknown>;
   adapter: DaemonAdapter;
-  stop: () => Promise<void>;
+  stop: (force?: boolean) => Promise<void>;
   waitForExit: (timeoutMs: number) => Promise<boolean>;
 }
 
@@ -95,6 +95,7 @@ export interface WaitForManagedProcessExitOptions {
   clientScript: string;
   pid: number;
   launcherPath: string;
+  createdUtcTicks?: string;
   timeoutMs: number;
   run?: ProcessCommandRunner;
 }
@@ -116,17 +117,23 @@ export async function waitForManagedProcessExit(
       "--timeout-seconds",
       String(timeoutSeconds),
     ], opts.timeoutMs + 5_000);
-    return /^status:\s*exited\s*$/im.test(waitOut);
+    if (/^status:\s*exited\s*$/im.test(waitOut) && !opts.createdUtcTicks) return true;
+    if (!opts.createdUtcTicks) return false;
   } catch {
     // A fast self-exit makes xedit-client's validated-live-process precheck
     // return nonzero. Distinguish that expected race from a real tool failure
     // by probing the managed PID identity read-only.
   }
 
+  return probeManagedProcessExit(opts);
+}
+
+async function probeManagedProcessExit(opts: WaitForManagedProcessExitOptions): Promise<boolean> {
+  const run = opts.run ?? runPwshCapture;
   try {
     const probeOut = await run(
       opts.pwsh,
-      managedProcessIdentityProbeArgs(opts.pid, opts.launcherPath),
+      managedProcessIdentityProbeArgs(opts.pid, opts.launcherPath, opts.createdUtcTicks),
       Math.min(5_000, Math.max(1_000, opts.timeoutMs)),
     );
     const probe = JSON.parse(probeOut.trim()) as { status?: unknown };
@@ -137,20 +144,31 @@ export async function waitForManagedProcessExit(
   }
 }
 
-async function stopLaunchedPidBestEffort(pwsh: string, clientScript: string, pid: number): Promise<void> {
-  try {
-    await runPwshCapture(pwsh, [
-      "-NoProfile",
-      "-File",
-      clientScript,
-      "process",
-      "stop",
-      "--xedit-pid",
-      String(pid),
-    ]);
-  } catch {
-    /* best effort */
+export class RetainedLaunchError extends Error {
+  constructor(cause: unknown, closeError: unknown, readonly identity: WaitForManagedProcessExitOptions) {
+    super(`${String(cause)}; ${String(closeError)}`);
   }
+
+  waitForExit(timeoutMs: number): Promise<boolean> {
+    return probeManagedProcessExit({ ...this.identity, timeoutMs });
+  }
+}
+
+async function stopManagedProcess(opts: WaitForManagedProcessExitOptions, force = false): Promise<void> {
+  if (!opts.createdUtcTicks) throw new Error("Cannot stop xEdit without its original launch identity.");
+  // A previous normal close may have completed after its deadline. Do not signal
+  // a reused PID or send a second close to an already-exited process.
+  if (await probeManagedProcessExit(opts)) return;
+  let detail: unknown;
+  try {
+    const out = await runPwshCapture(opts.pwsh, ["-NoProfile", "-File", opts.clientScript,
+      "process", "stop", "--xedit-pid", String(opts.pid), "--expected-image", opts.launcherPath,
+      "--expected-created-utc-ticks", opts.createdUtcTicks, ...(force ? ["--force", "1"] : []),
+    ], opts.timeoutMs);
+    if (/^status: stopped\r?$/m.test(out) && parseLaunchPid(out) === opts.pid) return;
+    detail = out.trim().slice(-300);
+  } catch (error) { detail = error; }
+  if (!await probeManagedProcessExit(opts)) throw new Error(`Original xEdit exit not confirmed (PID ${opts.pid}). ${String(detail)}`);
 }
 
 /**
@@ -172,7 +190,7 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
   const pwsh = opts.pwshExe ?? "pwsh";
   const profile = opts.moProfile ?? "Default";
   const readyTimeoutMs = opts.readyTimeoutMs ?? 180_000;
-  let pid: number | undefined;
+  let identity: WaitForManagedProcessExitOptions | undefined;
 
   try {
     const launchArgs: string[] = [
@@ -207,13 +225,19 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
     if (opts.starfieldRedPill === false) {
       launchArgs.push("--no-starfield-redpill", "1");
     }
-    const launchOut = await runPwshCapture(pwsh, launchArgs);
+    let launchError: PwshExitError | undefined;
+    const launchOut = await runPwshCapture(pwsh, launchArgs).catch(error => {
+      if (!(error instanceof PwshExitError)) throw error;
+      launchError = error;
+      return error.stdout;
+    });
 
-    pid = parseLaunchPid(launchOut);
-    if (!pid) {
-      throw new Error(`xedit-client process launch returned no pid: ${launchOut.slice(0, 600)}`);
-    }
-    const launchedPid = pid;
+    const launchedPid = parseLaunchPid(launchOut);
+    const image = /^xedit-executable-path: (.+)\r?$/m.exec(launchOut)?.[1]?.trim();
+    const ticks = /^xedit-created-utc-ticks: (\d{18})\r?$/m.exec(launchOut)?.[1];
+    if (!launchedPid || !image || !ticks) throw launchError ?? new Error("xedit-client launch did not supply its process identity");
+    const original = identity = { pwsh, clientScript: opts.clientScript, pid: launchedPid, launcherPath: image, createdUtcTicks: ticks, timeoutMs: 10_000 };
+    if (launchError) throw new RetainedLaunchError(launchError, "failed launch retained without closing", original);
 
     // process launch has already consumed its own PowerShell readiness budget.
     // Start the independent verification budget only after launch returns a PID.
@@ -282,20 +306,13 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
     return {
       pid: launchedPid,
       adapter,
-      waitForExit: (timeoutMs: number) => waitForManagedProcessExit({
-        pwsh,
-        clientScript: opts.clientScript,
-        pid: launchedPid,
-        launcherPath: opts.launcherPath,
-        timeoutMs,
-      }),
-      stop: async () => {
-        await stopLaunchedPidBestEffort(pwsh, opts.clientScript, launchedPid);
-      },
+      waitForExit: (timeoutMs: number) => waitForManagedProcessExit({ ...original, timeoutMs }),
+      stop: (force) => stopManagedProcess(original, force),
     };
   } catch (err) {
-    if (pid) {
-      await stopLaunchedPidBestEffort(pwsh, opts.clientScript, pid);
+    if (identity && !(err instanceof RetainedLaunchError)) {
+      try { await stopManagedProcess(identity); }
+      catch (error) { throw new RetainedLaunchError(err, error, identity); }
     }
     throw err;
   }
@@ -328,12 +345,17 @@ function normalizePid(value: unknown): number | undefined {
   return undefined;
 }
 
-function managedProcessIdentityProbeArgs(pid: number, launcherPath: string): string[] {
+function managedProcessIdentityProbeArgs(pid: number, launcherPath: string, ticks?: string): string[] {
   const quotedPath = launcherPath.replace(/'/g, "''");
   const script = [
     "$ErrorActionPreference = 'Stop'",
     `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue`,
     "if ($null -eq $p) { [pscustomobject]@{ status = 'absent' } | ConvertTo-Json -Compress; exit 0 }",
+    ...(ticks && /^\d{18}$/.test(ticks) ? [
+      "$null = $p.SafeHandle",
+      `if ([string]$p.StartTime.ToUniversalTime().Ticks -cne '${ticks}') { [pscustomobject]@{ status = 'reused' } | ConvertTo-Json -Compress; exit 0 }`,
+      "if ($p.HasExited) { [pscustomobject]@{ status = 'absent' } | ConvertTo-Json -Compress; exit 0 }",
+    ] : []),
     "$actual = $p.Path",
     "if ([string]::IsNullOrWhiteSpace($actual)) { throw 'Managed process path unavailable' }",
     `$expected = [System.IO.Path]::GetFullPath('${quotedPath}')`,
@@ -343,6 +365,10 @@ function managedProcessIdentityProbeArgs(pid: number, launcherPath: string): str
   ].join("; ");
   const encoded = Buffer.from(script, "utf16le").toString("base64");
   return ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded];
+}
+
+class PwshExitError extends Error {
+  constructor(message: string, readonly stdout: string) { super(message); }
 }
 
 function runPwshCapture(pwsh: string, args: string[], timeoutMs?: number): Promise<string> {
@@ -376,10 +402,10 @@ function runPwshCapture(pwsh: string, args: string[], timeoutMs?: number): Promi
       const tail = (s: string) => s.trim().slice(-500);
       finish(
         reject,
-        new Error(
+        new PwshExitError(
           `xedit-client exited ${code}.\n` +
             (stderr ? `[stderr] ${tail(stderr)}\n` : "") +
-            (stdout ? `[stdout] ${tail(stdout)}\n` : ""),
+            (stdout ? `[stdout] ${tail(stdout)}\n` : ""), stdout,
         ),
       );
     });

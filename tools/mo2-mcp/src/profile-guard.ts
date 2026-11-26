@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
+import type { BrokerResponse, PipeClient } from "./pipe-client.js";
 import type { ToolContext } from "./types.js";
 import { requireBoundContext } from "./binding.js";
 import { readMoIni } from "./mo-ini.js";
@@ -6,6 +7,35 @@ import { readMoIni } from "./mo-ini.js";
 interface ActiveProfileResult {
   name?: unknown;
   path?: unknown;
+}
+
+/** Keep enrichment disk-only unless the broker confirms the requested profile. */
+export async function readActiveProfileList(
+  pipe: PipeClient,
+  profile: string,
+  profileDir: string,
+  method: "plugins.list" | "mods.list",
+): Promise<BrokerResponse | undefined> {
+  const normalizePath = (path: string): string => {
+    const absolute = resolve(path);
+    return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+  };
+  const matches = async (): Promise<boolean> => {
+    const response = await pipe.call("profile.active", {});
+    const active = response.result as ActiveProfileResult | undefined;
+    return response.ok && active?.name === profile && typeof active.path === "string" &&
+      isAbsolute(active.path) && normalizePath(active.path) === normalizePath(profileDir);
+  };
+  try {
+    // The INI/profile binding may not reflect the running process. Recheck
+    // after the separate list RPC so a switch observed during the read cannot
+    // attach live fields to the wrong disk profile.
+    if (!await matches()) return undefined;
+    const reply = await pipe.call(method, {});
+    return reply.ok && await matches() ? reply : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const METHOD_NOT_FOUND_CODE = "method_not_found";

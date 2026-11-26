@@ -1,4 +1,7 @@
+import type { BrokerResponse, PipeClient } from "./pipe-client.js";
 import type { ToolContext } from "./types.js";
+/** Keep enrichment disk-only unless the broker confirms the requested profile. */
+export declare function readActiveProfileList(pipe: PipeClient, profile: string, profileDir: string, method: "plugins.list" | "mods.list"): Promise<BrokerResponse | undefined>;
 /** @internal test-only reset for the dedup'd warning state. */
 export declare function _resetStaleBrokerWarnedForTests(): void;
 /**
