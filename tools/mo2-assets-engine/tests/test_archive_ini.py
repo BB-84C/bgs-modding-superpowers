@@ -1,4 +1,7 @@
+from configparser import ParsingError
 from pathlib import Path
+
+import pytest
 
 from mo2_assets_engine.archive_ini import read_archive_lists
 
@@ -45,6 +48,26 @@ def test_skips_comments_and_unions_multiple_keys_and_files(tmp_path: Path) -> No
         "Base - Textures.ba2",
         "Other.ba2",
     ]
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-8-sig"])
+def test_reads_bom_and_ignores_unrelated_malformed_section(tmp_path: Path, encoding: str) -> None:
+    ini = tmp_path / "profile.ini"
+    ini.write_text(
+        "[Display]\nbroken_unrelated_setting\n"
+        "[Archive]\nsResourceArchiveList=First.ba2\n"
+        "[Audio]\nother_unrelated_line\n"
+        "[archive]\nsResourceArchiveList2=First.ba2, Second.ba2\n",
+        encoding=encoding,
+    )
+    assert read_archive_lists([ini]).explicit_archives == ["First.ba2", "Second.ba2"]
+
+
+def test_refuses_malformed_archive_key(tmp_path: Path) -> None:
+    ini = tmp_path / "profile.ini"
+    ini.write_text("[Archive]\nsResourceArchiveList Archive.ba2\n", encoding="utf-8")
+    with pytest.raises(ParsingError):
+        read_archive_lists([ini])
 
 
 def test_missing_or_archive_less_ini_returns_empty(tmp_path: Path) -> None:
