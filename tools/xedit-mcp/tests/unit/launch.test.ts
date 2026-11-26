@@ -35,11 +35,13 @@ vi.mock("node:child_process", () => ({
 
       if (mode === "launch") {
         if (clock) clock.now += clock.launchMs;
-        child.stdout.emit("data", Buffer.from("process launch\nstatus: ok\nxedit-pid: 4242\n"));
+        child.stdout.emit("data", Buffer.from("process launch\nstatus: ok\nxedit-pid: 4242\nxedit-executable-path: D:\\Tools\\xEdit.exe\nxedit-created-utc-ticks: 639312606743336008\n"));
       } else if (mode === "stop") {
         child.stdout.emit("data", Buffer.from("process stop\nstatus: stopped\nxedit-pid: 4242\n"));
       } else if (mode === "wait") {
         child.stdout.emit("data", Buffer.from(`process wait\nstatus: ${processWaitStatus}\nxedit-pid: 4242\n`));
+      } else if (args.includes("-EncodedCommand")) {
+        child.stdout.emit("data", Buffer.from(JSON.stringify({ status: processWaitStatus === "exited" ? "absent" : "same" })));
       }
 
       child.emit("close", 0);
@@ -91,8 +93,8 @@ describe("launchDaemon readiness-timeout cleanup", () => {
       readyTimeoutMs: 1_500,
     })).rejects.toThrow(/Daemon not ready within 1500 ms \(pid=4242\).*Daemon exited/);
 
-    expect(spawnCalls.map(({ args }) => args[4])).toEqual(["launch", "wait", "wait", "stop"]);
-    expect(spawnCalls.at(-1)?.args.slice(-2)).toEqual(["--xedit-pid", "4242"]);
+    expect(spawnCalls.map(({ args }) => args[4]).filter(Boolean)).toEqual(["launch", "wait", "wait"]);
+    expect(spawnCalls.at(-1)?.args).toContain("-EncodedCommand");
   });
 
   it("stops the launched pid before surfacing a readiness timeout", async () => {
@@ -108,11 +110,12 @@ describe("launchDaemon readiness-timeout cleanup", () => {
       }),
     ).rejects.toThrow(/Daemon not ready within 0 ms \(pid=4242\)/);
 
-    expect(spawnCalls).toHaveLength(2);
-    expect(spawnCalls[0]?.args).toContain("launch");
-    expect(spawnCalls[1]?.args).toContain("stop");
-    expect(spawnCalls[1]?.args).toContain("--xedit-pid");
-    expect(spawnCalls[1]?.args).toContain("4242");
+    const commands = spawnCalls.filter(({ args }) => args[3] === "process");
+    expect(commands).toHaveLength(2);
+    expect(commands[0]?.args).toContain("launch");
+    expect(commands[1]?.args).toContain("stop");
+    expect(commands[1]?.args).toContain("--xedit-pid");
+    expect(commands[1]?.args).toContain("4242");
   });
 
   it("forwards iKnowWhatImDoing as --i-know-what-im-doing 1 to xedit-client.ps1 when set", async () => {
@@ -213,7 +216,8 @@ describe("launchDaemon readiness-timeout cleanup", () => {
     processWaitStatus = "exited";
     await expect(daemon.waitForExit(30_000)).resolves.toBe(true);
 
-    const waitSpawn = spawnCalls.at(-1)!;
+    const waitSpawn = spawnCalls.at(-2)!;
+    expect(spawnCalls.at(-1)?.args).toContain("-EncodedCommand");
     expect(waitSpawn.args).toContain("wait");
     expect(waitSpawn.args).toContain("--timeout-seconds");
     expect(waitSpawn.args).toContain("30");

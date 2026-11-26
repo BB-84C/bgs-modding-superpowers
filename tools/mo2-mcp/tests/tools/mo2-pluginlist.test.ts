@@ -83,6 +83,9 @@ describe("mo2_pluginlist", () => {
     const ctx = (await _buildCtx()) as ToolContext & { pipeClient: { call: (method: string) => Promise<unknown> } };
     ctx.pipeClient = {
       call: async (method: string) => {
+        if (method === "profile.active") {
+          return { ok: true, result: { name: "Default", path: join(ctx.config.mo2Root, "profiles", "Default") } };
+        }
         expect(method).toBe("plugins.list");
         return {
           ok: true,

@@ -2,6 +2,7 @@
   "productRoot": null,
   "workspaceRoot": null,
   "nodeExe": null,
+  "pythonExe": null,
   "runtimeRoot": null,
   "stockExecutable": null,
   "allowedStockRoots": []

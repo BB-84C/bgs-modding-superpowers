@@ -22,7 +22,7 @@ import { makeNavigateAncestryHandler } from "./tools/navigate-ancestry.js";
 import { makeCallHandler } from "./tools/call.js";
 import { refuse } from "./envelope.js";
 import { MCP_ERROR_CODES } from "./types.js";
-import { launchDaemon, type LaunchOptions, type LaunchedDaemon } from "./launch.js";
+import { launchDaemon, RetainedLaunchError, type LaunchOptions, type LaunchedDaemon } from "./launch.js";
 import {
   PendingSaveTracker,
   dirtyFileNames,
@@ -708,7 +708,8 @@ export async function main(): Promise<void> {
   let toolset: ServerToolset | null = null;
   let daemonRef: LaunchedDaemon | null = null;
   let launchGeneration = 0;
-  let stockClosing = false;
+  let closing = false;
+  let ordinaryCloseUnconfirmed: LaunchedDaemon | RetainedLaunchError | undefined;
   let stockResidual: object | undefined;
   const pendingSaveTracker = new PendingSaveTracker();
   let lastFlush: FlushSummary | undefined;
@@ -720,6 +721,7 @@ export async function main(): Promise<void> {
     state = next;
     toolset = null;
     daemonRef = null;
+    ordinaryCloseUnconfirmed = undefined;
     pendingSaveTracker.clearForSessionTransition();
   }
 
@@ -870,6 +872,7 @@ export async function main(): Promise<void> {
           return;
         }
         state = { status: "failed", error: msg, at: Date.now() };
+        if (err instanceof RetainedLaunchError) ordinaryCloseUnconfirmed = err;
         daemonRef = null;
         toolset = null;
       }
@@ -882,7 +885,20 @@ export async function main(): Promise<void> {
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const name = req.params.name;
     const args = (req.params.arguments ?? {}) as Record<string, unknown>;
-    if (stockClosing) return jsonResult({ ok:false, tool:name, code:"lifecycle_busy", summary:"Waiting for owned daemon exit." }, true);
+    if (closing) return jsonResult({ ok:false, tool:name, code:"lifecycle_busy", summary:"Waiting for owned daemon exit." }, true);
+    const closeRequest = name === "xedit_stop" || name === "xedit_restart";
+    if (closeRequest) closing = true;
+    try {
+    if (ordinaryCloseUnconfirmed) {
+      // Retain the original launcher identity until a later probe proves exit.
+      // Do not ask a recycled PID for dirty state or issue a second close after exit.
+      if (closeRequest || name === "xedit_health") {
+        if (await ordinaryCloseUnconfirmed.waitForExit(1_000)) clearRuntimeState();
+      }
+      if (ordinaryCloseUnconfirmed && (name === "xedit_start" || !daemonRef && closeRequest)) {
+        return jsonResult({ok:false, tool:name, code:"close_unconfirmed", summary:"Waiting for confirmed original xEdit exit.", data:statusFields(state,daemonRef,lastFlush)},true);
+      }
+    }
     if (stockResidual) return jsonResult({ ok:false, tool:name, code:"retained_owned_process", data:{...statusFields(state,daemonRef,lastFlush), residual:stockResidual}, summary:"An owned read-only attempt remains unresolved; inspect the occupancy evidence. No new process was started." }, true);
     // ---- LIFECYCLE / HEALTH tools (always non-blocking) ----
 
@@ -1119,14 +1135,12 @@ export async function main(): Promise<void> {
           dirtyStateProbeUnavailable: true,
         });
       }
-      if (current?.readOnly) {
-        stockClosing = true;
-        try { await current.stop(); }
-        catch (e) { return jsonResult({ ok:false, tool:name, code:"owned_close_unconfirmed", summary:String(e), data:statusFields(state,daemonRef,lastFlush) },true); }
-        finally { stockClosing = false; }
-      } else if (current) {
-        try { await current.stop(); }
-        catch (e) { return jsonResult({ok:false,tool:name,code:"close_unconfirmed",summary:String(e),data:statusFields(state,daemonRef,lastFlush)},true); }
+      if (current) {
+        try { await current.stop(force); }
+        catch (e) {
+          if (!current.readOnly) ordinaryCloseUnconfirmed = current;
+          return jsonResult({ok:false,tool:name,code:current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed",summary:String(e),data:statusFields(state,daemonRef,lastFlush)},true);
+        }
       }
       clearRuntimeState();
       return jsonResult({
@@ -1227,14 +1241,12 @@ export async function main(): Promise<void> {
           dirtyStateProbeUnavailable: true,
         });
       }
-      if (current?.readOnly) {
-        stockClosing = true;
-        try { await current.stop(); }
-        catch (e) { return jsonResult({ ok:false, tool:name, code:"owned_close_unconfirmed", summary:String(e), data:statusFields(state,daemonRef,lastFlush) },true); }
-        finally { stockClosing = false; }
-      } else if (current) {
-        try { await current.stop(); }
-        catch (e) { return jsonResult({ok:false,tool:name,code:"close_unconfirmed",summary:String(e),data:statusFields(state,daemonRef,lastFlush)},true); }
+      if (current) {
+        try { await current.stop(force); }
+        catch (e) {
+          if (!current.readOnly) ordinaryCloseUnconfirmed = current;
+          return jsonResult({ok:false,tool:name,code:current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed",summary:String(e),data:statusFields(state,daemonRef,lastFlush)},true);
+        }
       }
       clearRuntimeState();
       const kick = kickoffLaunch(overrides);
@@ -1293,6 +1305,9 @@ export async function main(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return jsonResult({ ok: false, tool: name, code: "internal_error", summary: msg, hint: msg }, true);
+    }
+    } finally {
+      if (closeRequest) closing = false;
     }
   });
 

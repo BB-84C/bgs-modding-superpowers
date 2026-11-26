@@ -10,6 +10,7 @@ import { resolveReadProfile } from "../path-helpers.js";
 import { registerTool } from "../tool-registry.js";
 import { readProfile } from "../profile-reader.js";
 import { requireBoundContext } from "../binding.js";
+import { readActiveProfileList } from "../profile-guard.js";
 const inputSchema = z.object({
     profile: z.string().optional(),
     enrich: z.boolean().default(false),
@@ -51,19 +52,14 @@ registerTool({
             is_separator: m.isSeparator,
         }));
         if (args.enrich && bound.pipeClient) {
-            try {
-                const resp = await bound.pipeClient.call("mods.list", {});
-                if (resp.ok && resp.result && typeof resp.result === "object") {
-                    const liveMods = resp.result.mods ?? [];
-                    const liveMap = new Map(liveMods.map((m) => [m.name, m]));
-                    mods = mods.map((m) => ({
-                        ...m,
-                        live_priority: liveMap.get(m.name)?.priority ?? null,
-                    }));
-                }
-            }
-            catch {
-                // Pipe failure → skip enrich silently
+            const resp = await readActiveProfileList(bound.pipeClient, profile, profileDir, "mods.list");
+            const liveMods = resp?.result?.mods;
+            if (Array.isArray(liveMods)) {
+                const liveMap = new Map(liveMods.map((m) => [m.name, m]));
+                mods = mods.map((m) => ({
+                    ...m,
+                    live_priority: liveMap.get(m.name)?.priority ?? null,
+                }));
             }
         }
         const guiMods = enrichGuiFields(mods);
