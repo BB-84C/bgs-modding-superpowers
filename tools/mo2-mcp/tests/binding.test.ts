@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { join } from "node:path";
+import { writeFile } from "node:fs/promises";
 import type { Config } from "../src/config.js";
 import { BindingManager, type BindingManagerOptions } from "../src/binding.js";
 
@@ -107,6 +108,26 @@ function makeDeps(overrides: Partial<BindingManagerOptions> = {}) {
 }
 
 describe("BindingManager", () => {
+  it("selects a real lowercase QSettings instance and its profile without a game/profile override", async () => {
+    const root = await createTrackedTempDir("mo2-instance-discovery-");
+    await writeFile(join(root, "ModOrganizer.ini"), "[General]\ngamename=Skyrim Special Edition\ngamepath=@ByteArray(C:\\\\Games\\\\Skyrim Special Edition)\nselected_profile=@ByteArray(Classic Profile)\n");
+    const { opts, sidecars } = makeDeps();
+    const { readMoIni: _mock, ...realIni } = opts;
+    const manager = new BindingManager(realIni);
+    expect(await manager.bind({ mo2Root: root })).toMatchObject({
+      game: "skyrimSE", profile: "Classic Profile", gamePath: "C:\\Games\\Skyrim Special Edition", sidecarReady: true,
+    });
+    expect(sidecars[0].starts).toEqual([{ game: "SKYRIM_SE", modsRoot: join(root, "mods"), profileDir: join(root, "profiles", "Classic Profile") }]);
+    expect(manager.requireBound().config.allowedProfiles).toEqual(["Default"]);
+  });
+
+  it("returns known identity but does not start a Fallout sidecar for an unsupported game", async () => {
+    const { opts, sidecars } = makeDeps({ readMoIni: async () => ({ ...moIni(), general: { gameName: "Oblivion Remastered", selectedProfile: "Default" } }) as never });
+    const manager = new BindingManager(opts);
+    expect(await manager.bind({ mo2Root: "C:/MO2" })).toMatchObject({ game: "oblivionremastered", sidecarReady: false });
+    expect(sidecars).toHaveLength(0);
+  });
+
   it("starts unbound", () => {
     const manager = new BindingManager(makeDeps().opts);
     expect(manager.getSnapshot()).toEqual({ state: "unbound" });

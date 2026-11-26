@@ -37,6 +37,8 @@ async function _resolveIniPath(args, ctx) {
     // "starfield.ini"). resolveGameName prefers `gameName=` from MO2's
     // `[General]` section and falls back to mapping `game=` (older MO2).
     const game = resolveGameName(ini.general);
+    if (!game)
+        throw new Error("game_not_identified: cannot select the game's INI");
     const fileMap = {
         game: `${game}.ini`,
         prefs: `${game}Prefs.ini`,

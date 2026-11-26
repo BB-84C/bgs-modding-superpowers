@@ -1,5 +1,6 @@
 export const MCP_ERROR_CODES = {
   INVALID_REQUEST: "invalid_request",
+  READONLY_POLICY_DENIED: "readonly_policy_denied",
   INVALID_ARGUMENTS: "invalid_arguments",
   STATE_VIOLATION: "state_violation",
   DAEMON_ERROR: "daemon_error",

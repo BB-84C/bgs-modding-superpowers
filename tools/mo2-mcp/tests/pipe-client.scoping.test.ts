@@ -28,6 +28,26 @@ describe("PipeClient MO2 root scoping", () => {
     execFileMock.mockReset();
   });
 
+  it("refuses a live foreign endpoint before opening a socket, even if it would answer ping", async () => {
+    const { PipeClient } = await import("../src/pipe-client.js");
+    readFileMock.mockResolvedValue(JSON.stringify({ endpoint: `mo2-control-plane-${process.pid}` }));
+    connectMock.mockImplementation(() => {
+      const socket = Object.assign(new EventEmitter(), {
+        write() {
+          socket.emit("data", Buffer.from('{"ok":true,"result":{"status":"ok"}}\n'));
+          socket.emit("close");
+        },
+        destroy() {},
+      });
+      queueMicrotask(() => socket.emit("connect"));
+      return socket;
+    });
+    await expect(new PipeClient().discoverAndConnect(String.raw`C:\TargetMO2`, 100, {
+      expectedPid: process.pid + 1,
+    })).rejects.toThrow(/broker_endpoint_identity_mismatch/);
+    expect(connectMock).not.toHaveBeenCalled();
+  });
+
   it("rejects stale endpoint fallback when the only live MO2 process is outside the configured root", async () => {
     readFileMock.mockResolvedValue(JSON.stringify({ endpoint: String.raw`\\.\pipe\mo2_agent_control_999999` }));
     readdirMock.mockResolvedValue(["mo2_agent_control_222222"]);

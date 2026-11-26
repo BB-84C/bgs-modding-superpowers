@@ -4,12 +4,12 @@
  * Returns winner mod + provider chain for one virtual path.
  */
 import { z } from "zod";
-import { join } from "node:path";
+import { resolveReadProfile } from "../path-helpers.js";
 import { registerTool } from "../tool-registry.js";
 import { requireBoundContext } from "../binding.js";
 // BUG-10 fix (2026-06-17): virtual_path gains .min(1).
 const inputSchema = z.object({
-    profile: z.string().default("Default"),
+    profile: z.string().optional(),
     virtual_path: z.string().min(1),
 });
 registerTool({
@@ -25,8 +25,7 @@ registerTool({
                 error: { code: "sidecar_not_ready", message: "Python sidecar not available" },
             };
         }
-        const profile = args.profile ?? "Default";
-        const profileDir = join(bound.config.mo2Root, "profiles", profile);
+        const { profileDir } = await resolveReadProfile(ctx, args.profile);
         const result = await bound.sidecar.call("assets.resolve_file", {
             profile_dir: profileDir,
             virtual_path: args.virtual_path,

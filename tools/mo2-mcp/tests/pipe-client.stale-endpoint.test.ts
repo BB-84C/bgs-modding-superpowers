@@ -23,6 +23,10 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PipeClient } from "../src/pipe-client.js";
+import { listMo2ProcessesAtRoot } from "../src/detection.js";
+import { vi } from "vitest";
+
+vi.mock("../src/detection.js", () => ({ listMo2ProcessesAtRoot: vi.fn() }));
 
 async function _writeEndpointJson(
   mo2Root: string,
@@ -43,6 +47,7 @@ describe("PipeClient._maybeRefreshStaleEndpoint (BUG-14 BUG-A)", () => {
 
   beforeEach(async () => {
     mo2Root = await createTrackedTempDir("mo2-stale-pipe-");
+    vi.mocked(listMo2ProcessesAtRoot).mockResolvedValue([89072, 44592].map(pid => ({ pid, path: join(mo2Root, "ModOrganizer.exe") })));
   });
 
   afterEach(async () => {
@@ -58,15 +63,11 @@ describe("PipeClient._maybeRefreshStaleEndpoint (BUG-14 BUG-A)", () => {
     expect((client as unknown as { pipeName: string }).pipeName).toBe("some-pipe-name");
   });
 
-  it("no-op when endpoint.json is absent (MO2 closed mid-call)", async () => {
+  it("refuses fresh broker calls when endpoint.json is absent", async () => {
     const client = new PipeClient();
     (client as unknown as { pipeName: string; mo2Root: string }).pipeName = "mo2-control-plane-89072";
     (client as unknown as { pipeName: string; mo2Root: string }).mo2Root = mo2Root;
-    // No endpoint.json written.
-    await (client as unknown as { _maybeRefreshStaleEndpoint(): Promise<void> })._maybeRefreshStaleEndpoint();
-    // pipeName should remain unchanged; the next _rawCall will fail and
-    // L1/L2 enrichment will report the absent endpoint.
-    expect((client as unknown as { pipeName: string }).pipeName).toBe("mo2-control-plane-89072");
+    await expect(client._maybeRefreshStaleEndpoint()).rejects.toThrow("no_endpoint_found_at_root");
   });
 
   it("no-op when endpoint.json reports the SAME pipeName (MO2 still on original PID)", async () => {

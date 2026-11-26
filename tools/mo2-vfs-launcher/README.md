@@ -56,4 +56,6 @@ pwsh -NoProfile -File .\tools\mo2-vfs-launcher\mo2-vfs-probe.ps1 --path .\tools\
 
 ## xEdit outer client
 
-`xedit-client.ps1` lives beside the generic launcher and provides the MO2-facing client for native xEdit automation. The generic launcher remains tool-agnostic; xEdit-specific process and request logic belongs in the neighboring outer-client layer.
+`xedit-client.ps1` lives beside the generic launcher and provides the client for native xEdit automation. Requests for an MO2 profile use the paired native Organizer path. The broker must confirm the expected active profile and backend, and the receipt must identify a fresh process from that request. Update the paired Python bridge in the normal maintenance window before using a new launcher revision.
+
+The separate `stock-read-only` MCP route uses the same outer client and requires an explicit target. The client confines its private session outputs to the configured scratch area, launches xEdit with `-View` and `-DontCache`, and verifies owned process and pipe identities before sending read commands. It does not project MO2 overlays and does not accept save consent or forced stop.

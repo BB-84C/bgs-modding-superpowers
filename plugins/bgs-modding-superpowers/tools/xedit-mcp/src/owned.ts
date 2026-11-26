@@ -1,0 +1,245 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtemp, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, win32 } from "node:path";
+import type { DaemonAdapter, NativeEnvelope } from "./daemon-adapter.js";
+import type { StockApproval } from "./targets.js";
+
+const STOCK_READ = new Set(["system.ping","system.describe","system.capabilities","session.get_dirty_state","files.list","files.get","files.get_header","files.get_masters","records.find_by_editor_id","records.find_by_form_id","records.get","records.list","records.base_record","records.winning_override","records.conflict_status","records.referenced_by","records.references","records.children","records.master_or_self","records.apply_filter","elements.get","elements.children"]);
+
+export type Residual = "none" | "owned-running" | "unknown";
+interface Owner {
+  token: string; sessionId: string; pid: number; ticks: string;
+  image: string; receipt: string; launchId: string;
+}
+
+export class OwnedFailure extends Error {
+  constructor(message: string, readonly residual: Residual, readonly owner?: Owner) { super(message); }
+}
+
+export async function runOwnedCommand(executable: string, args: string[], timeout: number, env?: NodeJS.ProcessEnv): Promise<{ success: boolean; stdout: string }> {
+  const dir = await mkdtemp(join(tmpdir(), "xedit-owned-result-"));
+  const result = join(dir, "stdout.txt");
+  let fd: number | undefined;
+  try {
+    fd = openSync(result, "wx", 0o600);
+    // On Windows the editor may retain a standard handle after PowerShell exits.
+    // Read the bounded result already published by the parent, not a descendant's EOF.
+    const child = spawn(executable, args, { env, windowsHide:true, stdio:["ignore",fd,"ignore"] });
+    closeSync(fd); fd = undefined;
+    const success = await new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => { child.kill(); resolve(false); }, timeout);
+      const finish = (v: boolean) => { clearTimeout(timer); resolve(v); };
+      child.once("error", () => finish(false));
+      child.once("exit", (code) => finish(code===0));
+    });
+    const length = (await stat(result)).size;
+    if (length>1024*1024) throw new Error("Owned launcher result exceeds 1 MiB");
+    return { success, stdout:(await readFile(result,"utf8")).replace(/^\uFEFF/,"") };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    // A descendant can temporarily retain the result file. Leave it in private
+    // scratch if Windows refuses deletion; this never blocks the lifecycle ack.
+    await unlink(result).catch(() => {});
+    await rmdir(dir).catch(() => {});
+  }
+}
+
+function run(script: string, args: string[], timeout: number, env?: NodeJS.ProcessEnv) {
+  return runOwnedCommand("pwsh", ["-NoProfile", "-NonInteractive", "-File", script, ...args], timeout, env);
+}
+
+function fields(stdout: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = /^([a-z][a-z0-9-]*): (.+)$/.exec(line);
+    if (!match) continue;
+    if (out.has(match[1])) throw new OwnedFailure("Duplicate owned launcher receipt field", "unknown");
+    out.set(match[1], match[2]);
+  }
+  return out;
+}
+
+function sameWindowsPath(expected: string, observed: unknown): boolean {
+  return typeof observed === "string" && /^[a-z]:[\\/]/i.test(observed)
+    && win32.normalize(observed).replace(/[\\/]$/, "").toLowerCase() === expected.toLowerCase();
+}
+
+function ownerFrom(f: Map<string, string>, token: string, image: string): Owner | undefined {
+  const sessionId = f.get("session-id");
+  const pid = f.get("xedit-pid");
+  const ticks = f.get("owner-created-utc-ticks");
+  const launchId = f.get("mo2-launch-id");
+  const receipt = f.get("owner-receipt");
+  if (f.get("owner-token") !== token || !sessionId || !/^xedit-client-[0-9a-f]{32}$/.test(sessionId)
+      || !pid || !/^[1-9][0-9]{0,9}$/.test(pid) || Number(pid) > 0x7fffffff
+      || !ticks || !/^\d{18}$/.test(ticks) || !launchId || !/^launch-[0-9a-f]{32}$/.test(launchId)
+      || !receipt || !/^[a-z]:[\\/]/i.test(receipt)
+      || !sameWindowsPath(image, f.get("xedit-executable-path"))) return undefined;
+  return { token, sessionId, pid: Number(pid), ticks, image, receipt, launchId };
+}
+
+function sameOwner(expected: Owner, actual?: Owner): boolean {
+  return actual !== undefined && expected.sessionId === actual.sessionId && expected.pid === actual.pid
+    && expected.ticks === actual.ticks && expected.launchId === actual.launchId
+    && sameWindowsPath(expected.receipt, actual.receipt);
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+export function explicitClean(value: unknown): boolean {
+  const result = record(value);
+  return result?.dirty === false && result.unsavedChangeCount === 0 && result.pendingShutdownCount === 0
+    && Array.isArray(result.dirtyFiles) && result.dirtyFiles.length === 0
+    && Array.isArray(result.pendingShutdownFiles) && result.pendingShutdownFiles.length === 0;
+}
+
+export function ownerEvidence(owner: Owner) {
+  const { pid, sessionId, ticks, receipt, launchId } = owner;
+  return { pid, sessionId, createdUtcTicks: ticks, ownerReceipt: receipt, mo2LaunchId: launchId };
+}
+
+/** Cross-stdio occupancy latch. Never overwritten on acquisition and never
+ * released merely because the MCP process, launcher or pipe disappeared. */
+export function stockOccupancy(dir: string) {
+  const file = join(dir, "xedit-stock-owner-occupancy.json");
+  let held = false;
+  return {
+    file,
+    retained() {
+      try { readFileSync(file); return true; }
+      catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+    },
+    acquire() {
+      const fd = openSync(file, "wx", 0o600);
+      held = true;
+      try { writeFileSync(fd, JSON.stringify({ status: "starting", residual: "unknown", at: new Date().toISOString() })); }
+      finally { closeSync(fd); }
+    },
+    update(data: object) {
+      if (held) writeFileSync(file, JSON.stringify(data));
+    },
+    release() {
+      if (!held) throw new OwnedFailure("Stock occupancy was not acquired by this MCP", "unknown");
+      unlinkSync(file);
+      held = false;
+    },
+  };
+}
+
+export async function openStockOwned(binding: StockApproval) {
+  const token = randomUUID();
+  const launched = await run(binding.client, ["process", "launch-owned",
+    "--launcher-path", binding.executable, "--game-mode", binding.game,
+    "--executable-sha256",binding.executableSha256, "--native-mode",binding.nativeMode, "--data-path", binding.data, "--plugins-file", binding.plugins,
+    "--plugins-sha256", binding.pluginsSha256, "--owner-token", token,
+  ], (binding.readyTimeoutSeconds + 30) * 1000,
+  { ...process.env, BGS_XEDIT_READY_TIMEOUT_SECONDS: String(binding.readyTimeoutSeconds) });
+  const answer = fields(launched.stdout);
+  const owner = ownerFrom(answer, token, binding.executable);
+  if (!launched.success || answer.get("status") !== "ok" || !owner
+      || answer.get("owned-launch-mode") !== "stock-read-only") {
+    throw new OwnedFailure("Strict native launcher did not confirm owned readiness",
+      answer.get("residual") === "none" ? "none" : owner && answer.get("residual") === "owned-running" ? "owned-running" : "unknown", owner);
+  }
+  const ownerArgs = ["--owner-token", token, "--session-id", owner.sessionId];
+  async function lifecycle(verb: "status-owned" | "close-owned") {
+    const closing = verb === "close-owned";
+    const response = await run(binding.client, ["process", verb, ...ownerArgs,
+      ...(closing ? ["--timeout-seconds", "15"] : []),
+    ], closing ? 20_000 : 6_000);
+    const f = fields(response.stdout);
+    if (!sameOwner(owner!, ownerFrom(f, token, binding.executable))) return "unknown";
+    if (response.success && f.get("status") === "exited" && f.get("residual") === "none") return "none";
+    if (f.get("residual") === "owned-running" && (closing || (response.success && f.get("status") === "owned-running"))) return "owned-running";
+    return "unknown";
+  }
+  let queue = Promise.resolve();
+  let identityFailure: OwnedFailure | undefined;
+  const adapter: DaemonAdapter = {
+    call(call) {
+      if (!STOCK_READ.has(call.command)) return Promise.resolve({ok:false,command:call.command,error:{code:"readonly_policy_denied",message:"Owned Stock allows only explicit read commands"}});
+      const invoke = queue.then(async () => {
+        if (identityFailure) throw identityFailure;
+        try {
+          const dir = await mkdtemp(join(tmpdir(), "xedit-mcp-owned-"));
+          const request = join(dir, "request.json");
+          const reply = join(dir, "response.json");
+          const requestId = randomUUID();
+          try {
+            await writeFile(request, JSON.stringify({ command: call.command, args: call.args ?? {}, requestId }), { flag: "wx" });
+            const result = await run(binding.client, ["automation", "read-owned", ...ownerArgs,
+              "--request-file", request, "--response-file", reply, "--timeout-seconds", "8"], 12_000);
+            const f = fields(result.stdout);
+            if (!result.success || f.get("status") !== "ok" || !sameOwner(owner, ownerFrom(f, token, binding.executable))) {
+              throw new OwnedFailure("Owned read was refused or did not attest the original daemon", "unknown", owner);
+            }
+            if ((await stat(reply)).size > 16 * 1024 * 1024) throw new Error("Owned response too large");
+            const raw = (await readFile(reply, "utf8")).replace(/^\uFEFF/, "");
+            const response = record(JSON.parse(raw));
+            const error = record(response?.error);
+            if (response?.requestId !== requestId || response.command !== call.command || typeof response.ok !== "boolean"
+                || (response.ok === true ? !Object.hasOwn(response, "result")
+                  : typeof error?.code !== "string" || typeof error?.message !== "string")) {
+              throw new OwnedFailure("Native reply does not match the bound request", "unknown", owner);
+            }
+            return response as NativeEnvelope;
+          } finally {
+            await Promise.all([unlink(request).catch(() => {}), unlink(reply).catch(() => {})]);
+            await rmdir(dir).catch(() => {});
+          }
+        } catch (error) {
+          identityFailure = error instanceof OwnedFailure && error.owner
+            ? error : new OwnedFailure("Bound native automation identity unavailable", "unknown", owner);
+          throw identityFailure;
+        }
+      });
+      queue = invoke.then(() => {}, () => {});
+      return invoke;
+    },
+  };
+  const get = async (command: string) => {
+    const response = await adapter.call({ command, args: {} });
+    if (!response.ok) throw new OwnedFailure(`Bound native command refused: ${command}`, "owned-running", owner);
+    return response.result;
+  };
+  try {
+    const observed = record(await get("system.describe"));
+    if (observed?.gameMode !== binding.nativeMode || !sameWindowsPath(binding.data, observed.dataPath)) {
+      throw new OwnedFailure("Native game mode or Data path differs from the Stock binding", "owned-running", owner);
+    }
+    const caps = record(record(await get("system.capabilities"))?.supports);
+    if (record(caps?.elementsMutation)?.iKnowWhatImDoing !== false
+        || record(record(caps?.scripts)?.execution)?.iKnowWhatImDoing !== false) {
+      throw new OwnedFailure("Both native consent flags must be explicitly false", "owned-running", owner);
+    }
+    const files = record(await get("files.list"))?.files;
+    const names = Array.isArray(files) ? files.map((row) => record(row)?.name) : [];
+    if (!binding.requiredFiles.every(name => names.some(row => typeof row === "string" && row.toLowerCase() === name.toLowerCase()))) {
+      throw new OwnedFailure("Native files.list does not include the caller's frozen Stock active files", "owned-running", owner);
+    }
+    if (!explicitClean(await get("session.get_dirty_state"))) {
+      throw new OwnedFailure("Fresh native dirty or pending state is not explicitly clean", "owned-running", owner);
+    }
+  } catch (error) {
+    if (error instanceof OwnedFailure && error.owner) throw error;
+    throw new OwnedFailure("Stock startup attestations unavailable; no close was sent", "unknown", owner);
+  }
+  return {
+    owner, adapter,
+    async close() {
+      // Both layers check: TypeScript needs fresh readback, and the launcher
+      // independently rechecks against the original owned handle before WM_CLOSE.
+      if (!explicitClean(await get("session.get_dirty_state"))) {
+        throw new OwnedFailure("Fresh native dirty or pending state is not explicitly clean; no close sent", "owned-running", owner);
+      }
+      const result = await lifecycle("close-owned");
+      if (result !== "none") throw new OwnedFailure("Normal close did not confirm original daemon exit", result, owner);
+    },
+  };
+}

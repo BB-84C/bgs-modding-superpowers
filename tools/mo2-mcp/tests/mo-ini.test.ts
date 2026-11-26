@@ -209,8 +209,8 @@ describe("resolveGameKey", () => {
     expect(resolveGameKey({ game: "fallout4", gameName: "Starfield" })).toBe("fallout4");
   });
 
-  it("defaults to fallout4 when both are missing", () => {
-    expect(resolveGameKey({})).toBe("fallout4");
+  it("leaves absent game unidentified", () => {
+    expect(resolveGameKey({})).toBeUndefined();
   });
 });
 
@@ -230,11 +230,11 @@ describe("resolveGameName", () => {
     expect(resolveGameName({ game: "fallout4", gameName: "Starfield" })).toBe("Starfield");
   });
 
-  it("defaults to Fallout4 when both are missing", () => {
-    expect(resolveGameName({})).toBe("Fallout4");
+  it("leaves absent display name unidentified", () => {
+    expect(resolveGameName({})).toBeUndefined();
   });
 
-  it("defaults to Fallout4 for unknown game key (no reverse mapping)", () => {
-    expect(resolveGameName({ game: "futuregame" })).toBe("Fallout4");
+  it("leaves unknown legacy game display name unidentified", () => {
+    expect(resolveGameName({ game: "futuregame" })).toBeUndefined();
   });
 });
