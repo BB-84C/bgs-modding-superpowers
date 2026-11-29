@@ -373,7 +373,8 @@ class PwshExitError extends Error {
 
 function runPwshCapture(pwsh: string, args: string[], timeoutMs?: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(pwsh, args, { stdio: ["ignore", "pipe", "pipe"] });
+    // Suppress the PowerShell helper console, not the Organizer-launched editor GUI.
+    const child = spawn(pwsh, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let settled = false;
