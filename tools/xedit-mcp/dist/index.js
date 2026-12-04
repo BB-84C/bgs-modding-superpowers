@@ -52,6 +52,7 @@ export function buildServerToolset(opts) {
         registry,
         audit,
         getContext: getCtx,
+        getPoseEpoch: opts.getPoseEpoch,
         onSuccessfulSessionSave: (result) => opts.pendingSaveTracker?.observeSuccessfulSave(result),
     });
     // xedit_flush is intentionally absent: it is owned by the stdio lifecycle
@@ -690,6 +691,10 @@ export async function main() {
                     adapter: daemon.adapter,
                     sessionId: `mcp-${process.pid}-${Date.now()}`,
                     daemonPid: daemon.pid,
+                    getPoseEpoch: () => !closing && state.status === "ready" &&
+                        launchGeneration === launchGen && daemonRef === daemon && state.pid === daemon.pid
+                        ? { daemonPid: state.pid, readySince: state.since, launchGeneration: launchGen }
+                        : undefined,
                     pendingSaveTracker,
                     audit,
                 });
