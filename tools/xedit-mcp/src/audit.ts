@@ -34,6 +34,11 @@ export interface AuditLogger {
    * - Production callers SHOULD provide `onError` to avoid silent loss of audit records.
    */
   append(record: AuditRecord): Promise<void>;
+  /** Prepare asynchronously, then synchronously capture one final decision before submitting the append.
+   * Invoke decide exactly once even on preparation failure. Await the append after capture;
+   * no caller may change the decision because of events occurring while the write settles.
+   */
+  appendDecision?(decide: () => AuditRecord): Promise<void>;
 }
 
 export interface AuditLoggerOptions {
@@ -47,7 +52,24 @@ export function createAuditLogger(opts: AuditLoggerOptions): AuditLogger {
   const now = opts.now ?? (() => new Date());
   const onError = opts.onError ?? (() => {});
 
+  const reportError = (err: unknown) => {
+    try { onError(err); } catch { /* Auditing is best-effort. */ }
+  };
   return {
+    async appendDecision(decide) {
+      let directoryReady = false;
+      try {
+        await mkdir(opts.baseDir, { recursive: true });
+        directoryReady = true;
+      } catch (err) { reportError(err); }
+      const record = decide();
+      if (!directoryReady) return;
+      try {
+        const stamp = now().toISOString();
+        const filePath = join(opts.baseDir, `${stamp.slice(0, 10)}.jsonl`);
+        await appendFile(filePath, JSON.stringify({ ...record, ts: stamp }) + "\n", "utf8");
+      } catch (err) { reportError(err); }
+    },
     async append(record: AuditRecord) {
       try {
         const ts = now();

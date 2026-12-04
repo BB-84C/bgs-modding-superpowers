@@ -7,7 +7,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { statSync } from "node:fs";
 
 import type { DaemonAdapter } from "./daemon-adapter.js";
-import type { Envelope } from "./types.js";
+import type { Envelope, PoseEpoch } from "./types.js";
 import { createAuditLogger, type AuditLogger } from "./audit.js";
 import { defaultRegistry } from "./rules/registry.js";
 import { xeditSessionTool } from "./tools/session.js";
@@ -48,6 +48,7 @@ export interface ServerToolsetOptions {
   mcpModeActive?: boolean;
   pendingSaveTracker?: PendingSaveTracker;
   audit?: AuditLogger;
+  getPoseEpoch?: () => PoseEpoch | undefined;
 }
 
 export interface ServerToolset {
@@ -83,6 +84,7 @@ export function buildServerToolset(opts: ServerToolsetOptions): ServerToolset {
     registry,
     audit,
     getContext: getCtx,
+    getPoseEpoch: opts.getPoseEpoch,
     onSuccessfulSessionSave: (result) => opts.pendingSaveTracker?.observeSuccessfulSave(result),
   });
 
@@ -862,6 +864,10 @@ export async function main(): Promise<void> {
           adapter: daemon.adapter,
           sessionId: `mcp-${process.pid}-${Date.now()}`,
           daemonPid: daemon.pid,
+          getPoseEpoch: () => !closing && state.status === "ready" &&
+            launchGeneration === launchGen && daemonRef === daemon && state.pid === daemon.pid
+            ? { daemonPid: state.pid, readySince: state.since, launchGeneration: launchGen }
+            : undefined,
           pendingSaveTracker,
           audit,
         });
