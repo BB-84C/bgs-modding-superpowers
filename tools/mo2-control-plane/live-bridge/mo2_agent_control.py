@@ -818,11 +818,15 @@ PROFILE_CLOSE_ACK_MAX = 512
 
 
 def wants_profile_close_ack(request, response):
-    return (request.get("method") == "profile.active"
+    method = request.get("method")
+    payload = request.get("payload")
+    allowed = (method == "profile.active" and payload == {"close_ack": PROFILE_CLOSE_ACK}) or (
+        method == SCOPED_FILE_METHOD and isinstance(payload, dict) and set(payload) == {"close_ack", "file_id"}
+        and payload.get("close_ack") == PROFILE_CLOSE_ACK)
+    return (allowed
             and request.get("protocol_version") == "1"
             and all(isinstance(request.get(k), str) and 1 <= len(request[k]) <= 96
                     for k in ("request_id", "session_id"))
-            and request.get("payload") == {"close_ack": PROFILE_CLOSE_ACK}
             and response.get("ok") is True)
 
 
@@ -2359,6 +2363,95 @@ def _handle_organizer_get_file_origins(organizer, payload):
     }
 
 
+SCOPED_FILE_METHOD = "profile.scoped_file"
+
+
+SCOPED_FILE_DEADLINE_SECONDS = 1.0
+# This lane owns at most one queued/running callback, per bridge process.
+# A timed-out queued callback retains the slot until the UI pump discards it;
+# releasing earlier would allow an unbounded backlog when Qt is stalled.
+_SCOPED_FILE_SLOT = threading.BoundedSemaphore(1)
+
+
+def _invoke_scoped_file(pump, read, deadline, result):
+    if time.monotonic() >= deadline:
+        return result("deadline_exceeded")
+    if not _SCOPED_FILE_SLOT.acquire(blocking=False):
+        return result("busy")
+
+    def run():
+        try:
+            if time.monotonic() >= deadline:
+                return result("deadline_exceeded")
+            value = read()
+            return value if time.monotonic() < deadline else result("deadline_exceeded")
+        except Exception:
+            return result("unavailable" if time.monotonic() < deadline else "deadline_exceeded")
+        finally:
+            # In-progress native calls cannot be cancelled or interrupted.
+            _SCOPED_FILE_SLOT.release()
+
+    try:
+        call = pump.enqueue(run)
+    except Exception:
+        _SCOPED_FILE_SLOT.release()
+        return result("unavailable")
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not call.completed.wait(remaining) or time.monotonic() >= deadline:
+        return result("deadline_exceeded")
+    return call.result if call.error is None else result("unavailable")
+
+
+def _handle_scoped_file(organizer, pump, payload):
+    """One allowlisted virtual leaf and profile, sampled in one UI callback."""
+    import ntpath
+    import re
+    deadline = time.monotonic() + SCOPED_FILE_DEADLINE_SECONDS
+
+    def result(status, **values):
+        return {"ok": True, "result": {"status": status, **values}, "error": None}
+
+    if not isinstance(payload, dict) or set(payload) != {"close_ack", "file_id"} or payload.get("close_ack") != PROFILE_CLOSE_ACK:
+        return result("not_granted")
+    file_id = payload.get("file_id")
+    if not isinstance(file_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", file_id):
+        return result("not_granted")
+    try:
+        raw = os.environ.get("BGS_MO2_SCOPED_VFS", "")
+        row = json.loads(raw) if len(raw) <= 4096 else None
+        if not isinstance(row, dict) or set(row) != {"file_id", "leaf", "profile_name", "profile_path"} or row["file_id"] != file_id:
+            return result("not_granted")
+        leaf, name, path = (row[k] for k in ("leaf", "profile_name", "profile_path"))
+        absfile = lambda p: isinstance(p, str) and len(p) <= 512 and re.fullmatch(r"[A-Z]:\\[^<>:\"/|?*\x00-\x1f]+", p, re.I) and ntpath.normpath(p) == p
+        if not isinstance(leaf, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,100}\.(?:esp|esm|esl)", leaf, re.I) or not isinstance(name, str) or not 1 <= len(name) <= 80 or not absfile(path):
+            return result("not_granted")
+    except (ValueError, TypeError):
+        return result("not_granted")
+
+    def observe(fn, *args):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("scoped file UI deadline")
+        return fn(*args)
+
+    def read():
+        before = (observe(organizer.profileName), observe(organizer.profilePath))
+        if before != (name, path):
+            return result("profile_mismatch")
+        origins = observe(organizer.getFileOrigins, leaf)
+        resolved = observe(organizer.resolvePath, leaf)
+        if (observe(organizer.profileName), observe(organizer.profilePath)) != before:
+            return result("profile_mismatch")
+        if not isinstance(origins, (tuple, list)) or len(origins) > 16 or any(not isinstance(o, str) or not 1 <= len(o) <= 96 for o in origins):
+            return result("unavailable")
+        profile = {"name": name, "path": path}
+        if not absfile(resolved) or not origins:
+            return result("unavailable")
+        return result("file_observed", profile=profile, resolved=resolved, origins=list(origins))
+
+    return _invoke_scoped_file(pump, read, deadline, result)
+
+
 def _handle_organizer_find_files(organizer, payload):
     """Background-safe: find files matching glob patterns under a virtual path."""
 
@@ -3275,6 +3368,9 @@ def build_command_handlers(
     handlers[PROFILE_ACTIVE_METHOD] = lambda request: _handle_profile_active(
         organizer,
         request.get("payload", {}),
+    )
+    handlers[SCOPED_FILE_METHOD] = lambda request: _handle_scoped_file(
+        organizer, main_thread_pump, request.get("payload", {}),
     )
     handlers[PROFILE_INITIALIZE_METHOD] = lambda request: _handle_profile_initialize(
         organizer,
