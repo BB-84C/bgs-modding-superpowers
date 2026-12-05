@@ -2424,7 +2424,18 @@ def _handle_scoped_file(organizer, pump, payload):
             return result("not_granted")
         leaf, name, path = (row[k] for k in ("leaf", "profile_name", "profile_path"))
         absfile = lambda p: isinstance(p, str) and len(p) <= 512 and re.fullmatch(r"[A-Z]:\\[^<>:\"/|?*\x00-\x1f]+", p, re.I) and ntpath.normpath(p) == p
-        if not isinstance(leaf, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,100}\.(?:esp|esm|esl)", leaf, re.I) or not isinstance(name, str) or not 1 <= len(name) <= 80 or not absfile(path):
+        def scoped_profile_path(value):
+            # Qt may return forward slashes on Windows. Check the original
+            # strict shape after substitution; never use normpath as a rewrite.
+            if not isinstance(value, str) or not 3 <= len(value) <= 512:
+                return None
+            replaced = value.replace("/", "\\")
+            if not re.fullmatch(r"[A-Za-z]:", replaced[:2]) or not absfile(replaced):
+                return None
+            return replaced
+
+        path = scoped_profile_path(path)
+        if not isinstance(leaf, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,100}\.(?:esp|esm|esl)", leaf, re.I) or not isinstance(name, str) or not 1 <= len(name) <= 80 or path is None:
             return result("not_granted")
     except (ValueError, TypeError):
         return result("not_granted")
@@ -2434,13 +2445,16 @@ def _handle_scoped_file(organizer, pump, payload):
             raise TimeoutError("scoped file UI deadline")
         return fn(*args)
 
+    def read_profile():
+        return (observe(organizer.profileName), scoped_profile_path(observe(organizer.profilePath)))
+
     def read():
-        before = (observe(organizer.profileName), observe(organizer.profilePath))
+        before = read_profile()
         if before != (name, path):
             return result("profile_mismatch")
         origins = observe(organizer.getFileOrigins, leaf)
         resolved = observe(organizer.resolvePath, leaf)
-        if (observe(organizer.profileName), observe(organizer.profilePath)) != before:
+        if read_profile() != before:
             return result("profile_mismatch")
         if not isinstance(origins, (tuple, list)) or len(origins) > 16 or any(not isinstance(o, str) or not 1 <= len(o) <= 96 for o in origins):
             return result("unavailable")
