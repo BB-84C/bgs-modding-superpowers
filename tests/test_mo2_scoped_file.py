@@ -183,6 +183,56 @@ class ScopedFileTest(unittest.TestCase):
         self.assertEqual(reply["result"], {"name": "Approved", "path": PROFILE})
         self.assertEqual(api.calls, ["profileName", "profilePath"])
 
+    def test_accepts_only_separator_equivalence_for_scoped_profile(self):
+        for configured, api_path, after_path in (
+            (PROFILE, PROFILE.replace("\\", "/"), PROFILE),
+            (PROFILE.replace("\\", "/"), PROFILE, PROFILE.replace("\\", "/")),
+        ):
+            with self.subTest(configured=configured):
+                with patch.dict(os.environ, {"BGS_MO2_SCOPED_VFS": json.dumps({**POLICY, "profile_path": configured})}):
+                    o = OrganizerFixture()
+                    o.profilePath = Mock(side_effect=[api_path, after_path])
+                    self.assertEqual(self.drain_request(o), {"status": "file_observed", "profile": {"name": "Approved", "path": PROFILE}, "resolved": RESOLVED, "origins": ["Provider"]})
+                    self.assertEqual(o.profilePath.call_count, 2)
+
+    def test_canonical_authorized_path_does_not_grant_other_profiles(self):
+        slash = PROFILE.replace("\\", "/")
+        for name, path in (("approved", slash), ("Other", slash), ("Approved", slash + "Sibling"), ("Approved", "c" + slash[1:]), ("Approved", slash.replace("fixture", "Fixture"))):
+            with self.subTest(name=name, path=path):
+                o = OrganizerFixture()
+                o.profileName = Mock(return_value=name)
+                o.profilePath = Mock(return_value=path)
+                self.assertEqual(self.drain_request(o), {"status": "profile_mismatch"})
+                self.assertNotIn("getFileOrigins", o.calls)
+        for changed in (slash + "Sibling", slash + "/", slash.replace("/profiles/", "//profiles/")):
+            o = OrganizerFixture()
+            o.profilePath = Mock(side_effect=[slash, changed])
+            self.assertEqual(self.drain_request(o), {"status": "profile_mismatch"})
+            self.assertEqual(o.profilePath.call_count, 2)
+            self.assertIn("resolvePath", o.calls)
+
+    def test_bad_profile_path_rejected_on_both_sides(self):
+        slash = PROFILE.replace("\\", "/")
+        bad_paths = (slash + "/", slash.replace("/profiles/", "//profiles/"), slash.replace("/profiles/", "/./profiles/"),
+                     slash.replace("/profiles/", "/other/../profiles/"), "//server/share/Approved", "//?/" + slash,
+                     "C:fixture/profiles/Approved", "/fixture/profiles/Approved", "\u0130" + slash[1:], None)
+        for path in bad_paths:
+            with self.subTest(path=path):
+                o = OrganizerFixture()
+                with patch.dict(os.environ, {"BGS_MO2_SCOPED_VFS": json.dumps({**POLICY, "profile_path": path})}):
+                    self.assertEqual(self.request(o), {"status": "not_granted"})
+                    self.assertEqual(o.calls, [])
+                o.profilePath = Mock(return_value=path)
+                self.assertEqual(self.drain_request(o), {"status": "profile_mismatch"})
+                self.assertNotIn("resolvePath", o.calls)
+
+    def test_resolve_and_legacy_path_contracts_are_not_rewritten(self):
+        slash = PROFILE.replace("\\", "/")
+        o = OrganizerFixture(resolved=RESOLVED.replace("\\", "/"))
+        o.profilePath = Mock(return_value=slash)
+        self.assertEqual(self.drain_request(o), {"status": "unavailable"})
+        self.assertEqual(self.bridge._handle_profile_active(o, {})["result"], {"name": "Approved", "path": slash})
+
 
 if __name__ == "__main__":
     unittest.main()
