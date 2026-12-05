@@ -264,10 +264,33 @@ function Copy-McpPackage {
   if (Test-Path -LiteralPath (Join-Path $RepoRoot "tools/$PackageName/tsconfig.json")) {
     Copy-FileOnly -From "tools/$PackageName/tsconfig.json" -To "tools/$PackageName/tsconfig.json"
   }
-  Copy-Tree -From "tools/$PackageName/dist" -To "tools/$PackageName/dist"
+  if ($PackageName -ne "mo2-mcp") {
+    Copy-Tree -From "tools/$PackageName/dist" -To "tools/$PackageName/dist"
+  }
   Copy-Tree -From "tools/$PackageName/src" -To "tools/$PackageName/src"
+  if ($PackageName -eq "mo2-mcp") {
+    # A registered peer observer without its runtime is not a valid portable package.
+    Copy-FileOnly -From "tools/mo2-mcp/peer/observe.py" -To "tools/mo2-mcp/peer/observe.py"
+  }
   Strip-PortableMcpPackageJson -PackageJsonPath (Join-Path $PluginRoot "tools/$PackageName/package.json")
   Copy-McpRuntimeDependencies -PackageName $PackageName
+  if ($PackageName -eq "mo2-mcp") {
+    # Compile the source that was just staged, against the packaged runtime
+    # dependency closure. Never read nor delete the checkout's dist directory.
+    $compiler = Join-Path $RepoRoot "tools/mo2-mcp/node_modules/typescript/bin/tsc"
+    $typeRoots = Join-Path $RepoRoot "tools/mo2-mcp/node_modules/@types"
+    $out = Join-Path $dst "dist"
+    if (!(Test-Path -LiteralPath $compiler -PathType Leaf) -or
+        !(Test-Path -LiteralPath (Join-Path $typeRoots "node/package.json") -PathType Leaf)) {
+      throw "Building portable mo2-mcp requires its local TypeScript and @types/node build dependencies."
+    }
+    if (Test-Path -LiteralPath $out) { throw "MO2 build output must start absent in staging: $out" }
+    $node = (Get-Command node -CommandType Application -ErrorAction Stop).Source
+    & $node $compiler --project (Join-Path $dst "tsconfig.json") --outDir $out --typeRoots $typeRoots --noEmitOnError --pretty false
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $out "index.js") -PathType Leaf)) {
+      throw "Portable mo2-mcp TypeScript build failed (exit $LASTEXITCODE)."
+    }
+  }
 }
 
 function Copy-McpRuntimeDependencies {

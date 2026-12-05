@@ -812,6 +812,67 @@ def serve_named_pipe_requests(pipe_name: str, handlers, stop_event: threading.Ev
                 KERNEL32.CloseHandle(pipe_handle)
 
 
+PROFILE_CLOSE_ACK = "peer-close-v1"
+PROFILE_CLOSE_WAIT_SECONDS = 0.5
+PROFILE_CLOSE_ACK_MAX = 512
+
+
+def wants_profile_close_ack(request, response):
+    return (request.get("method") == "profile.active"
+            and request.get("protocol_version") == "1"
+            and all(isinstance(request.get(k), str) and 1 <= len(request[k]) <= 96
+                    for k in ("request_id", "session_id"))
+            and request.get("payload") == {"close_ack": PROFILE_CLOSE_ACK}
+            and response.get("ok") is True)
+
+
+def write_profile_reply_and_wait_close_ack(pipe_handle, request, response):
+    """Bounded extension on the per-connection worker, never on the UI thread."""
+    # Byte read mode (0), NOWAIT (1). No FlushFileBuffers for this branch:
+    # a peer that never reads or acknowledges cannot indefinitely hold a worker.
+    set_mode = KERNEL32.SetNamedPipeHandleState
+    ptr = ctypes.POINTER(ctypes.c_uint32)
+    set_mode.argtypes = [ctypes.c_void_p, ptr, ptr, ptr]
+    set_mode.restype = ctypes.c_int
+    mode = ctypes.c_uint32(1)
+    if not set_mode(pipe_handle, ctypes.byref(mode), None, None):
+        return "mode_unavailable"
+    body = (json.dumps({**response, "close_ack": PROFILE_CLOSE_ACK}) + "\n").encode("utf-8")
+    if len(body) > NAMED_PIPE_BUFFER_SIZE:
+        return "reply_oversize"
+    written = ctypes.c_uint32()
+    if (not KERNEL32.WriteFile(pipe_handle, ctypes.c_char_p(body), len(body), ctypes.byref(written), None)
+            or written.value != len(body)):
+        return "reply_write_failed"  # never repeat a possibly partial write
+    cutoff = time.monotonic() + PROFILE_CLOSE_WAIT_SECONDS
+    ack = bytearray()
+    buf = ctypes.create_string_buffer(PROFILE_CLOSE_ACK_MAX + 1)
+    n = ctypes.c_uint32()
+    while time.monotonic() < cutoff:
+        if not KERNEL32.ReadFile(pipe_handle, buf, len(buf), ctypes.byref(n), None):
+            if ctypes.get_last_error() != ERROR_NO_DATA:
+                return "peer_disconnected_or_read_failed"
+            time.sleep(0.005)
+            continue
+        if not n.value:
+            return "peer_disconnected_or_read_failed"
+        ack.extend(buf.raw[:n.value])
+        if len(ack) > PROFILE_CLOSE_ACK_MAX:
+            return "bad_close_ack"
+        if b"\n" not in ack:
+            continue
+        if time.monotonic() >= cutoff or ack.count(b"\n") != 1 or not ack.endswith(b"\n"):
+            return "bad_close_ack"
+        try:
+            obj = json.loads(ack.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            return "bad_close_ack"
+        expected = {"protocol_version": "1", "request_id": request["request_id"],
+                    "session_id": request["session_id"], "type": "close_ack", "close_ack": PROFILE_CLOSE_ACK}
+        return "close_ack_verified" if obj == expected else "bad_close_ack"
+    return "close_ack_timeout"
+
+
 def serve_named_pipe_client(pipe_handle, handlers) -> None:
     """Handle one connected client without blocking the accept loop."""
 
@@ -831,6 +892,9 @@ def serve_named_pipe_client(pipe_handle, handlers) -> None:
             response = dispatch_transport_request(request, handlers)
         except json.JSONDecodeError as exc:
             response = build_invalid_request_response(exc)
+
+        if wants_profile_close_ack(request, response):
+            return write_profile_reply_and_wait_close_ack(pipe_handle, request, response)
 
         write_named_pipe_message(pipe_handle, response)
         KERNEL32.FlushFileBuffers(pipe_handle)
