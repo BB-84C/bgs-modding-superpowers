@@ -95,14 +95,18 @@ class PinnedTarget:
 
 def encode(obj):return (json.dumps(obj,sort_keys=True,separators=(',',':'),ensure_ascii=False)+'\n').encode('utf-8')
 
-def legacy_profile(win,target,*,timeout_s=2.0):
+def legacy_profile(win,target,*,timeout_s=2.0,file_id=None):
     trace=[];h=None;phase='connect';sent=False
     def log(name,**values):trace.append({'event':name,'at_ns':time.monotonic_ns(),**values})
     try:
         if not re.fullmatch(r'\\\\\.\\pipe\\[a-zA-Z0-9-]{1,95}',target.pipe):raise Refusal('invalid_local_host_endpoint')
         deadline=time.monotonic()+timeout_s;log('connect_attempt');h=win.connect_once(target.pipe);log('connected',handle=h);phase='before'
         pre=win.peer(h,target.process,target.identity);log('authenticated_before',handle=h,identity=vars(pre));phase='query'
-        req={'protocol_version':'1','request_id':'req-'+uuid4().hex,'session_id':'target-observer-'+uuid4().hex,'method':'profile.active','payload':{'close_ack':'peer-close-v1'}};q=encode(req);sent=True;log('business_write_attempt',handle=h,wire_hex=q.hex());win.send_once(h,q,deadline);log('business_write_ok',handle=h)
+        method='profile.active';payload={'close_ack':'peer-close-v1'}
+        if file_id is not None:
+            if not isinstance(file_id,str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,47}',file_id):raise Refusal('invalid_file_id')
+            method='profile.scoped_file';payload['file_id']=file_id
+        req={'protocol_version':'1','request_id':'req-'+uuid4().hex,'session_id':'target-observer-'+uuid4().hex,'method':method,'payload':payload};q=encode(req);sent=True;log('business_write_attempt',handle=h,wire_hex=q.hex());win.send_once(h,q,deadline);log('business_write_ok',handle=h)
         phase='read';raw=win.receive(h,deadline)
         if raw is None:raise Refusal('peer_disconnected_before_reply')
         log('reply_received',handle=h,wire_hex=raw.hex());phase='after';post=win.peer(h,target.process,target.identity);log('authenticated_after',handle=h,identity=vars(post))
@@ -112,11 +116,24 @@ def legacy_profile(win,target,*,timeout_s=2.0):
         except (UnicodeError,ValueError):raise Refusal('bad_reply') from None
         if type(r)is not dict or set(r)!={'protocol_version','request_id','session_id','ok','result','error','close_ack'} or any(r[x]!=req[x]for x in ('protocol_version','request_id','session_id')) or r['ok'] is not True or r['error'] is not None:raise Refusal('uncorrelated_or_refused_reply')
         p=r['result']
-        if type(p)is not dict or set(p)!={'name','path'} or not isinstance(p['name'],str) or not 1<=len(p['name'])<=80 or not isinstance(p['path'],str) or not 1<=len(p['path'])<=512 or not PureWindowsPath(p['path']).is_absolute():raise Refusal('invalid_profile_reply')
+        def valid_profile(row):
+            return type(row)is dict and set(row)=={'name','path'} and isinstance(row['name'],str) and 1<=len(row['name'])<=80 and isinstance(row['path'],str) and 1<=len(row['path'])<=512 and PureWindowsPath(row['path']).is_absolute()
+        if file_id is None:
+            if not valid_profile(p):raise Refusal('invalid_profile_reply')
+        else:
+            if type(p)is not dict:raise Refusal('invalid_scoped_reply')
+            state=p.get('status');keys=set(p)
+            if state in ('not_granted','profile_mismatch','unavailable','busy','deadline_exceeded'):
+                valid=keys=={'status'}
+            elif state=='file_observed':
+                valid=keys=={'status','profile','resolved','origins'} and valid_profile(p['profile']) and isinstance(p['resolved'],str) and 1<=len(p['resolved'])<=512 and PureWindowsPath(p['resolved']).is_absolute() and isinstance(p['origins'],list) and 1<=len(p['origins'])<=16 and all(isinstance(o,str)and 1<=len(o)<=96 for o in p['origins'])
+            else:valid=False
+            if not valid:raise Refusal('invalid_scoped_reply')
         if r['close_ack']!='peer-close-v1':raise Refusal('close_ack_not_negotiated')
         phase='close_ack'
         ack=encode({k:req[k]for k in ('protocol_version','request_id','session_id')}|{'type':'close_ack','close_ack':'peer-close-v1'})
         win.send_once(h,ack,deadline);log('close_ack_sent',handle=h,wire_hex=ack.hex())
+        if file_id is not None:return {'state':'verified_read_only_scoped_file','file':p,'trace':trace,'business_attempted':sent}
         return {'state':'verified_read_only_profile','profile':p,'trace':trace,'business_attempted':sent}
     except Refusal as e:
         log('refused',phase=phase,code=e.code,winerror=e.winerror);return {'state':'refused','reason':e.code,'trace':trace,'business_attempted':sent}
@@ -132,7 +149,7 @@ def main():
     original=op(0x101000,False,pid)
     if not original:
         print(json.dumps(dict(state='refused',reason='pinned_process_unavailable',trace=[],business_attempted=False)));return
-    try:result=legacy_profile(win,PinnedTarget(cfg['pipe'],original,expect,True))
+    try:result=legacy_profile(win,PinnedTarget(cfg['pipe'],original,expect,True),file_id=cfg.get("file_id"))
     finally:win.need(win.k.CloseHandle(original),'retained_process_close_failed')
     result['retained_process_closed']=True;print(json.dumps(result,ensure_ascii=True,separators=(',',':')))
 
