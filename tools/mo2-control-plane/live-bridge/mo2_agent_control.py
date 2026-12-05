@@ -492,7 +492,10 @@ def create_named_pipe_handle(pipe_path: str):
     return handle
 
 
-def read_named_pipe_message(pipe_handle) -> dict[str, object] | None:
+_DECODED_JSON_NULL = object()
+
+
+def read_named_pipe_message(pipe_handle) -> object:
     """Read one newline-delimited JSON request from a connected pipe."""
 
     chunks = bytearray()
@@ -527,7 +530,9 @@ def read_named_pipe_message(pipe_handle) -> dict[str, object] | None:
     if not raw_message:
         return None
 
-    return json.loads(raw_message.decode("utf-8"))
+    decoded = json.loads(raw_message.decode("utf-8"))
+    # Keep the existing no-message/EOF sentinel separate from a JSON null.
+    return _DECODED_JSON_NULL if decoded is None else decoded
 
 
 def write_named_pipe_message(pipe_handle, message: dict[str, object]) -> None:
@@ -551,7 +556,7 @@ def write_named_pipe_message(pipe_handle, message: dict[str, object]) -> None:
         offset += bytes_written.value
 
 
-def build_invalid_request_response(exc: json.JSONDecodeError) -> dict[str, object]:
+def build_invalid_request_response(exc: ValueError) -> dict[str, object]:
     """Return a transport error envelope for malformed JSON requests."""
 
     return build_transport_response(
@@ -883,7 +888,7 @@ def serve_named_pipe_client(pipe_handle, handlers) -> None:
     try:
         try:
             request = read_named_pipe_message(pipe_handle)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             write_named_pipe_message(pipe_handle, build_invalid_request_response(exc))
             KERNEL32.FlushFileBuffers(pipe_handle)
             drain_post_response_hooks()
@@ -892,13 +897,17 @@ def serve_named_pipe_client(pipe_handle, handlers) -> None:
         if request is None:
             return
 
-        try:
-            response = dispatch_transport_request(request, handlers)
-        except json.JSONDecodeError as exc:
-            response = build_invalid_request_response(exc)
-
-        if wants_profile_close_ack(request, response):
-            return write_profile_reply_and_wait_close_ack(pipe_handle, request, response)
+        if not isinstance(request, dict):
+            # A decoded scalar/list has no correlation fields to echo.
+            response = build_invalid_request_response(ValueError("Expected a JSON object request"))
+        else:
+            try:
+                response = dispatch_transport_request(request, handlers)
+            except json.JSONDecodeError as exc:
+                response = build_invalid_request_response(exc)
+            else:
+                if response.get("ok") is True and wants_profile_close_ack(request, response):
+                    return write_profile_reply_and_wait_close_ack(pipe_handle, request, response)
 
         write_named_pipe_message(pipe_handle, response)
         KERNEL32.FlushFileBuffers(pipe_handle)
