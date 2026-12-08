@@ -3,43 +3,102 @@
 Starts MO2 with a visible GUI window so the user can see and interact with it.
 
 .DESCRIPTION
-The bgs-modding-superpowers agent harness assumes MO2 is running with the
-Mo2AgentControl Python plugin loaded. This script launches MO2 the way a
-human would: a normal window, taskbar entry, optional profile activation.
+Starts MO2 in a visible window. The default route starts the executable with
+an explicit profile. On Windows with PowerShell 7+, -DesktopShortcut instead
+uses the user's existing Shell Link and treats the profile as a readback check.
 
-It does NOT start MO2 in any hidden / background mode. If a stale MO2 process
-exists with no main window (the symptom of a botched background launch), the
-script surfaces it and offers to terminate before launching a fresh one.
+Only the default route offers to terminate a process with no main window.
+The desktop route does not terminate or focus existing processes.
 
 .PARAMETER MO2Root
 Absolute path to the MO2 install root (contains ModOrganizer.exe). Required.
 
 .PARAMETER Profile
-MO2 profile to activate. Defaults to "Default".
+Profile to activate on the default route (defaults to "Default"). Required
+with -DesktopShortcut, where it asserts the actual profile without switching it.
 
 .PARAMETER KillStale
 Without prompting, terminate any existing MO2 process that has no visible
 main window (zombie / background-launched MO2).
 
 .PARAMETER WaitForWindowSeconds
-How long to wait for the MO2 main window to appear before reporting back.
-Defaults to 30. Set to 0 to skip the wait.
+Defaults to 30. On the default route, 0 skips the main-window wait.
+With -DesktopShortcut, use 5 to 45 seconds for cold-start verification.
+
+.PARAMETER DesktopShortcut
+Open an existing Windows Shell Link only when -AllowColdLaunch is explicit.
+Otherwise this mode verifies and attaches to the one running organizer only.
+The link must have an empty argument list and an explicit MO2 working directory.
+Profile is required and checked after observation; it is never passed to the link.
+
+.PARAMETER AllowColdLaunch
+Opt in to one desktop launch when no organizer exists. Requires a dedicated
+DispatchReceipt file path. Do not clear a pending receipt merely after a timeout.
+
+.PARAMETER DispatchReceipt
+New absolute JSON path in an existing caller-owned directory. Required for
+-DesktopShortcut -AllowColdLaunch; the receipt marks intent, not success.
+
+.PARAMETER ExpectedPid
+Optional attach-only pin. Supply it together with -ExpectedBirthFileTime.
+
+.PARAMETER ExpectedBirthFileTime
+Exact Windows creation FILETIME of the existing process, in decimal.
 
 .EXAMPLE
-.\scripts\start-mo2.ps1 -MO2Root "D:\ModOrganizer2"
+.\scripts\start-mo2.ps1 -MO2Root 'D:\ModOrganizer2'
 
 .EXAMPLE
-.\scripts\start-mo2.ps1 -MO2Root "D:\awesome-bgs-mod-master\.artifacts\mo2" -Profile "Default" -KillStale
+.\scripts\start-mo2.ps1 -MO2Root 'D:\ModOrganizer2' -Profile 'Default' -DesktopShortcut 'C:\Path\To\MO2.lnk'
+Verifies the existing process and profile without launching or bringing it forward.
+
+.EXAMPLE
+.\scripts\start-mo2.ps1 -MO2Root 'D:\ModOrganizer2' -Profile 'Default' -DesktopShortcut 'C:\Path\To\MO2.lnk' -AllowColdLaunch -DispatchReceipt 'D:\MyLaunchReceipts\mo2-start-01.json'
+Uses the shortcut once if no organizer exists, then verifies the new owner.
 #>
 param(
     [Parameter(Mandatory = $true)]
     [string]$MO2Root,
     [string]$Profile = "Default",
     [switch]$KillStale,
-    [int]$WaitForWindowSeconds = 30
+    [int]$WaitForWindowSeconds = 30,
+    [string]$DesktopShortcut,
+    [switch]$AllowColdLaunch,
+    [string]$DispatchReceipt,
+    [int]$ExpectedPid,
+    [string]$ExpectedBirthFileTime
 )
 
 $ErrorActionPreference = "Stop"
+
+# Shortcut mode is deliberately before legacy stale-process handling.
+# The shortcut supplies argv and Start in. Profile is only a live assertion.
+$desktopOptions = @('AllowColdLaunch', 'DispatchReceipt', 'ExpectedPid', 'ExpectedBirthFileTime')
+if ($PSBoundParameters.ContainsKey('DesktopShortcut')) {
+    if ([string]::IsNullOrWhiteSpace($DesktopShortcut)) {
+        throw 'DesktopShortcut must name an existing Shell Link; it cannot be blank.'
+    }
+    if ($PSBoundParameters.ContainsKey('KillStale') -or !$PSBoundParameters.ContainsKey('Profile')) {
+        throw 'DesktopShortcut requires an explicit expected -Profile and does not accept -KillStale.'
+    }
+    if (!$AllowColdLaunch -and $PSBoundParameters.ContainsKey('DispatchReceipt')) {
+        throw 'DispatchReceipt requires -AllowColdLaunch.'
+    }
+    $desktopArgs = @{
+        MO2Root = $MO2Root
+        DesktopShortcut = $DesktopShortcut
+        ExpectedProfile = $Profile
+        WaitSeconds = $WaitForWindowSeconds
+    }
+    foreach ($option in $desktopOptions) {
+        if ($PSBoundParameters.ContainsKey($option)) { $desktopArgs[$option] = $PSBoundParameters[$option] }
+    }
+    & (Join-Path $PSScriptRoot 'start-mo2-desktop.ps1') @desktopArgs
+    return
+}
+foreach ($option in $desktopOptions) {
+    if ($PSBoundParameters.ContainsKey($option)) { throw "-$option requires -DesktopShortcut." }
+}
 
 # --- Validate -------------------------------------------------------------
 

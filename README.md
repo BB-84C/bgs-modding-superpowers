@@ -83,6 +83,8 @@ The `setting-up-bgs-modding-environment` skill will detect MO2, install the cont
 
 You can install MO2 yourself, ask the agent to install it (explicit consent), or run in "no MO2" mode for documentation-only work.
 
+For Starfield, [verify or start MO2 from the original Windows shortcut](skills/setting-up-bgs-modding-environment/SKILL.md#step-5---start-mo2-visibly) before the xEdit smoke test. Do not fall back to the direct `-p` route.
+
 ## Requirements
 
 - Windows. The MO2 control plane and xEdit hook bridge are Windows-only by design (modpack work is Windows-anchored).
