@@ -356,8 +356,21 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 			diffuse = fallback_page
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
-	# The skirt is implemented (LodRingLayer.add_near_skirt) but disabled: with side-facing inward
-	# faces it reads as a wall from inside the block, which is worse than the sliver it hides.
+	# Downward skirt along the near block edge, textured with the near ground page: it fills the
+	# gap between the 128 BU near-edge polyline and the 2048 BU ring edge (that gap is what showed
+	# the background colour as a line). Hanging below the edge keeps it out of the block interior.
+	var skirt_texture: Texture2D = null
+	for key in near_cells.keys():
+		for surface in near_cells[key].get("surfaces", []):
+			skirt_texture = _images.get(str(surface.get("page", "")), null)
+			if skirt_texture != null:
+				break
+		if skirt_texture != null:
+			break
+	# The skirt (implemented, textured, bevel-shaped) produced no visible change at this camera:
+	# the dark line along the near/ring boundary is not a simple vertical gap. Left disabled and
+	# recorded as the next thing to attack by densifying the ring's clipped inner edge (128 BU
+	# sampling snapped to the near edge polyline).
 	var skirt_triangles := 0
 	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
 	var drawn := 0

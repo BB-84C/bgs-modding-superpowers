@@ -25,6 +25,19 @@ const LOD4_GRID_STEP_BU := 384.0
 const SKIRT_NORMAL_Y := 0.25
 const STITCH_DISTANCE_BU := 2.0
 
+const SKIRT_SHADER := """shader_type spatial;
+render_mode cull_disabled, unshaded;
+uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform float tiling_bu = 1024.0;
+varying vec3 world_pos;
+void vertex() {
+	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
+void fragment() {
+	ALBEDO = texture(base_tex, world_pos.xz / tiling_bu).rgb;
+}
+"""
+
 const RING_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
@@ -47,6 +60,7 @@ void fragment() {
 const NEAR_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D base2_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_normal = false;
 uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
@@ -59,13 +73,22 @@ uniform bool use_layers = true;
 uniform float tiling_bu = 1024.0;
 varying vec3 world_pos;
 varying vec4 layer_weights;
+varying float base2_weight;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	layer_weights = COLOR;
+	// UV is unused by LAND; it carries the neighbour-quadrant base blend.
+	base2_weight = UV.x;
 }
 void fragment() {
 	vec2 uv = world_pos.xz / tiling_bu;
-	vec3 col = texture(base_tex, uv).rgb;
+	// A cell's quadrants carry different BTXT base pages; blending the neighbour base over the
+	// last 512 BU stops the switch from reading as a hard block.
+	vec3 base = texture(base_tex, uv).rgb;
+	if (base2_weight > 0.001) {
+		base = mix(base, texture(base2_tex, uv).rgb, clamp(base2_weight, 0.0, 1.0));
+	}
+	vec3 col = base;
 	if (use_layers) {
 		float total = clamp(layer_weights.x + layer_weights.y + layer_weights.z + layer_weights.w, 0.0, 1.0);
 		col *= (1.0 - total);
@@ -164,9 +187,17 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 				else:
 					layer_pages.append(base_page)
 			var span := _quadrant_span(quadrant)
+			var neighbour_base := ""
+			for other in [quadrant ^ 1, quadrant ^ 2]:
+				if base_by_quadrant.has(other):
+					var other_page := str(ltex_pages.get(
+						str(base_by_quadrant[other].texture.formId), base_page))
+					if other_page != base_page:
+						neighbour_base = other_page
+						break
 			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
 				alpha_layers, dense, str(ltex_normals.get(
-					str(base_by_quadrant[quadrant].texture.formId), ""))))
+					str(base_by_quadrant[quadrant].texture.formId), "")), neighbour_base))
 		cells["%d,%d" % [gx, gy]] = {"grid": [gx, gy], "heights": heights, "surfaces": surfaces}
 	return cells
 
@@ -181,16 +212,32 @@ static func _quadrant_span(quadrant: int) -> Array:
 
 static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Array,
 		base_page: String, layer_pages: Array, alpha_layers: Array, dense: Dictionary,
-		normal_page: String = "") -> Dictionary:
+		normal_page: String = "", neighbour_base: String = "") -> Dictionary:
 	var r0 := int(span[0]); var r1 := int(span[1])
 	var c0 := int(span[2]); var c1 := int(span[3])
 	var stride := c1 - c0
 	var positions: Array = []
 	var weights: Array = []
+	var base2_weights: Array = []
+	var blend_page := neighbour_base if not neighbour_base.is_empty() and neighbour_base != base_page else ""
 	for row in range(r0, r1 + 1):
 		for col in range(c0, c1 + 1):
 			positions.append([gx * 4096.0 + col * 128.0, float(heights[row][col]),
 				-(gy * 4096.0 + row * 128.0)])
+			# Ramp toward the shared boundary of the blending neighbour (512 BU fade).
+			var blend := 0.0
+			if not blend_page.is_empty():
+				var edge_distance := 9999.0
+				if r0 > 0:
+					edge_distance = minf(edge_distance, (row - r0) * 128.0)
+				if r1 < 32:
+					edge_distance = minf(edge_distance, (r1 - row) * 128.0)
+				if c0 > 0:
+					edge_distance = minf(edge_distance, (col - c0) * 128.0)
+				if c1 < 32:
+					edge_distance = minf(edge_distance, (c1 - col) * 128.0)
+				blend = clampf(1.0 - edge_distance / 512.0, 0.0, 1.0)
+			base2_weights.append(blend)
 			var sample := (row - r0) * 17 + (col - c0)
 			var vector: Array = []
 			for index in MAX_ALPHA_LAYERS:
@@ -210,7 +257,8 @@ static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Arra
 			indices.append(a + 1)
 			indices.append(a + (stride + 1))
 			indices.append(a + (stride + 1) + 1)
-	return {"quadrant": quadrant, "page": base_page, "normal_page": normal_page, "layer_pages": layer_pages,
+	return {"quadrant": quadrant, "page": base_page, "base2_page": blend_page,
+		"base2_weights": base2_weights, "normal_page": normal_page, "layer_pages": layer_pages,
 		"positions": positions, "indices": indices, "weights": weights}
 
 
@@ -242,8 +290,14 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 				index_array[i] = int(indices[i])
 			var arrays: Array = []
 			arrays.resize(Mesh.ARRAY_MAX)
+			var ramp: Array = surface.get("base2_weights", [])
+			var base2_uv := PackedVector2Array()
+			base2_uv.resize(positions.size())
+			for i in positions.size():
+				base2_uv[i] = Vector2(float(ramp[i]) if i < ramp.size() else 0.0, 0.0)
 			arrays[Mesh.ARRAY_VERTEX] = vertices
 			arrays[Mesh.ARRAY_COLOR] = colors
+			arrays[Mesh.ARRAY_TEX_UV] = base2_uv
 			arrays[Mesh.ARRAY_INDEX] = index_array
 			var mesh := ArrayMesh.new()
 			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
@@ -253,6 +307,10 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			var material := _material(NEAR_SHADER)
 			var base_page := str(surface.get("page", ""))
 			material.set_shader_parameter("base_tex", textures.get(base_page, null))
+			var base2_page := str(surface.get("base2_page", ""))
+			var base2_texture: Texture2D = textures.get(base2_page, null) \
+				if not base2_page.is_empty() else null
+			material.set_shader_parameter("base2_tex", base2_texture if base2_texture != null else textures.get(base_page, null))
 			var normal_page := str(surface.get("normal_page", ""))
 			var normal_texture: Texture2D = textures.get(normal_page, null) \
 				if not normal_page.is_empty() else null
@@ -318,7 +376,7 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 					# A couple of BU above the near edge: the ring's linear edge can still dip
 					# between the 128 BU near samples, and a hairline of sky shows through. 8 BU
 					# is invisible at these distances and guarantees the ring covers the seam.
-					vertex.y = near_height + 64.0
+					vertex.y = near_height
 					vertices[i] = vertex
 	return _mesh_from(vertices, kept, uvs)
 
@@ -408,7 +466,7 @@ static func _height_bounds(near_heights: Dictionary) -> Array:
 ## Downward wall along the near block's outer boundary. The LOD ring is a coarser heightfield and
 ## even a stitched edge can leave a sliver where the two polylines disagree; a skirt hides it.
 ## `depth` is in BU below the near edge height.
-static func add_near_skirt(parent: Node3D, near_cells: Dictionary, depth: float = 1200.0) -> int:
+static func add_near_skirt(parent: Node3D, near_cells: Dictionary, texture: Texture2D = null, depth: float = 160.0) -> int:
 	var vertices := PackedVector3Array()
 	var indices := PackedInt32Array()
 	for key in near_cells.keys():
@@ -430,16 +488,24 @@ static func add_near_skirt(parent: Node3D, near_cells: Dictionary, depth: float 
 				_: neighbour = "%d,%d" % [gx, gy + 1]
 			if near_cells.has(neighbour):
 				continue
+			# Outward direction of this edge, so the bevel leaves the block.
+			var outward := Vector3.ZERO
+			match side:
+				0: outward = Vector3(-1, 0, 0)
+				1: outward = Vector3(1, 0, 0)
+				2: outward = Vector3(0, 0, 1)
+				_: outward = Vector3(0, 0, -1)
+			var reach := 256.0
 			for step in 32:
 				var a_pos := _edge_point(gx, gy, heights, side, step)
 				var b_pos := _edge_point(gx, gy, heights, side, step + 1)
 				var base := vertices.size()
 				vertices.append(a_pos)
 				vertices.append(b_pos)
-				vertices.append(Vector3(b_pos.x, b_pos.y - depth, b_pos.z))
-				vertices.append(Vector3(a_pos.x, a_pos.y - depth, a_pos.z))
-				indices.append_array(PackedInt32Array([base, base + 2, base + 1,
-					base, base + 3, base + 2]))
+				vertices.append(Vector3(b_pos.x, b_pos.y - depth, b_pos.z) + outward * reach)
+				vertices.append(Vector3(a_pos.x, a_pos.y - depth, a_pos.z) + outward * reach)
+				indices.append_array(PackedInt32Array([base, base + 1, base + 2,
+					base, base + 2, base + 3]))
 	if indices.is_empty():
 		return 0
 	var mesh := ArrayMesh.new()
@@ -448,10 +514,12 @@ static func add_near_skirt(parent: Node3D, near_cells: Dictionary, depth: float 
 	arrays[Mesh.ARRAY_VERTEX] = vertices
 	arrays[Mesh.ARRAY_INDEX] = indices
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	var material := StandardMaterial3D.new()
-	material.albedo_color = Color(0.22, 0.19, 0.16)
-	material.cull_mode = BaseMaterial3D.CULL_DISABLED
-	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var material := ShaderMaterial.new()
+	var shader := Shader.new()
+	shader.code = SKIRT_SHADER
+	material.shader = shader
+	if texture != null:
+		material.set_shader_parameter("base_tex", texture)
 	mesh.surface_set_material(0, material)
 	var node := MeshInstance3D.new()
 	node.name = "near_skirt"
