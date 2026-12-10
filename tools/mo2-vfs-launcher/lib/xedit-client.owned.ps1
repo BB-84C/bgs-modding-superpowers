@@ -152,6 +152,71 @@ function Assert-XeditClientOwnedRegularPath([string]$Path) {
     }
 }
 
+function Get-XeditClientOwnedNormalizedPath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    try { return [IO.Path]::GetFullPath($Path).TrimEnd('\', '/').ToLowerInvariant() } catch { return $null }
+}
+
+function Get-XeditClientOwnedSwitchValue([string]$CommandLine, [string]$Letter) {
+    # Read a -X:value switch without a full command-line parser: accept
+    # -D:plain, -D:"quoted path", and a whole-argument quoted "-D:path with space".
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $null }
+    $needle = '-' + $Letter + ':'
+    $idx = $CommandLine.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase)
+    if ($idx -lt 0) { return $null }
+    if ($idx -gt 0) {
+        $prev = $CommandLine[$idx - 1]
+        if ($prev -ne ' ' -and $prev -ne "`t" -and $prev -ne '"') { return $null }
+    }
+    $start = $idx + $needle.Length
+    $wholeQuoted = $idx -gt 0 -and $CommandLine[$idx - 1] -eq '"'
+    if (-not $wholeQuoted -and $start -lt $CommandLine.Length -and $CommandLine[$start] -eq '"') {
+        $end = $CommandLine.IndexOf('"', $start + 1)
+        if ($end -lt 0) { return $null }
+        return $CommandLine.Substring($start + 1, $end - $start - 1)
+    }
+    if ($wholeQuoted) {
+        $end = $CommandLine.IndexOf('"', $start)
+        if ($end -lt 0) { $end = $CommandLine.Length }
+        return $CommandLine.Substring($start, $end - $start)
+    }
+    $end = $start
+    while ($end -lt $CommandLine.Length -and -not [char]::IsWhiteSpace($CommandLine[$end]) -and $CommandLine[$end] -ne '"') { $end++ }
+    return $CommandLine.Substring($start, $end - $start)
+}
+
+function Resolve-XeditClientOwnedStockConflict {
+    # The old gate refused a Stock launch whenever ANY editor or game was running
+    # on the machine, which is broader than reality: two editors only conflict
+    # when they hold the same Data tree or the same plugin roster. Resolve each
+    # candidate's effective target instead of blocking on its process name.
+    param([object[]]$Processes, [string]$DataPath, [string]$PluginsFile)
+    $targetData = Get-XeditClientOwnedNormalizedPath $DataPath
+    $targetPlugins = Get-XeditClientOwnedNormalizedPath $PluginsFile
+    $out = @()
+    foreach ($p in $Processes) {
+        if ($null -eq $p) { continue }
+        $name = [string]$p.Name
+        if ($name -notmatch '^(?:[a-z0-9]*edit(?:64|-x64)?|creationkit(?:64)?|fallout4|starfield|skyrimse|skyrimvr)\.exe$') { continue }
+        $cmd = [string]$p.CommandLine
+        $exe = [string]$p.ExecutablePath
+        $pdata = Get-XeditClientOwnedNormalizedPath (Get-XeditClientOwnedSwitchValue $cmd 'D')
+        $pplugins = Get-XeditClientOwnedNormalizedPath (Get-XeditClientOwnedSwitchValue $cmd 'P')
+        if (-not $pdata -and $exe) {
+            $dir = Split-Path -Path $exe -Parent
+            if ($dir) { $pdata = Get-XeditClientOwnedNormalizedPath (Join-Path $dir 'Data') }
+        }
+        if ($targetData -and $pdata -and $pdata -ceq $targetData) {
+            $out += "pid $($p.ProcessId) $name holds the same Data directory ($pdata)"
+            continue
+        }
+        if ($targetPlugins -and $pplugins -and $pplugins -ceq $targetPlugins) {
+            $out += "pid $($p.ProcessId) $name holds the same plugin roster ($pplugins)"
+        }
+    }
+    return $out
+}
+
 function Invoke-XeditClientProcessLaunchOwned([string[]]$Arguments) {
     $process = $null; $receipt = $null; $session = $null; $residual = 'none'
     try {
@@ -171,8 +236,8 @@ function Invoke-XeditClientProcessLaunchOwned([string[]]$Arguments) {
         if ($env:BGS_XEDIT_READY_TIMEOUT_SECONDS -and (-not [int]::TryParse($env:BGS_XEDIT_READY_TIMEOUT_SECONDS,[ref]$seconds) -or $seconds -lt 1 -or $seconds -gt 900)) { throw 'Readiness timeout must be 1–900 seconds' }
         $null = Get-XeditClientOwnedSessionPath ('xedit-client-' + '0' * 32)
         $lines = @(Get-XeditClientOwnedPluginLines $pluginList $o['--plugins-sha256'])
-        $others = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.Name -match '^(?:[a-z0-9]*edit(?:64|-x64)?|creationkit(?:64)?|fallout4|starfield|skyrimse|skyrimvr)\.exe$' })
-        if ($others.Count) { throw 'Another editor/game is present; no Stock process was started' }
+        $conflicts = @(Resolve-XeditClientOwnedStockConflict -Processes @(Get-CimInstance Win32_Process -ErrorAction Stop) -DataPath $data -PluginsFile $pluginList)
+        if ($conflicts.Count) { throw ('Another editor/game already holds this target; no Stock process was started: ' + ($conflicts -join '; ')) }
         $session = New-XeditClientSessionContext -PluginLines $lines; $sp = $session.SessionPath
         foreach ($k in @('output','backup','scripts','profile','saves')) { $null = [IO.Directory]::CreateDirectory((Join-Path $sp $k)) }
         foreach ($name in @('local.ini','local-custom.ini')) { [IO.File]::WriteAllText((Join-Path $sp $name),"[General]`r`nsLanguage=ENGLISH`r`n") }
