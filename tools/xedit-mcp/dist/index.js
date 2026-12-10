@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAuditLogger } from "./audit.js";
+import { SessionTable, sessionRefusalSummary, withSessionSelector } from "./session-table.js";
 import { jsonResult, XeditSessionRuntime } from "./runtime.js";
 export { buildServerToolset, statusFields } from "./runtime.js";
 // Zod schemas in `src/tools/*.ts`. Tools with no inputs use the explicit empty
@@ -46,6 +47,24 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
         description: "Starfield only: pass the upstream save-unlock trio (-ItJustWorksTM -ThisIsFine -GiveMeTheRedPill) to xEdit. Default true — required to save small/medium/localized ESMs in SF1 mode. Set false to opt out. Side effects when on: window title shows ItJustWorks[TM] Edition; files.create no longer auto-adds Starfield.esm as master (pass initialMasters explicitly).",
     },
 };
+/** Attach the owning session id to a tool envelope so callers can keep routing. */
+export function annotateSessionId(result, sessionId) {
+    const envelope = result;
+    const text = envelope?.content?.[0]?.text;
+    if (typeof text !== "string")
+        return result;
+    try {
+        const body = JSON.parse(text);
+        body.sessionId = sessionId;
+        if (body.data && typeof body.data === "object" && !Array.isArray(body.data)) {
+            body.data = { ...body.data, sessionId };
+        }
+        return jsonResult(body, envelope?.isError === true);
+    }
+    catch {
+        return result;
+    }
+}
 export const TOOL_DEFINITIONS = [
     {
         name: "xedit_status",
@@ -423,74 +442,13 @@ export async function main() {
         throw new Error("Remove obsolete BGS_XEDIT_ACCESS_MODE before initializing the generic server; no policy fallback occurred.");
     const server = new Server({ name: "xedit-mcp", version: "0.1.0" }, { capabilities: { tools: {} } });
     const audit = createAuditLogger({ baseDir: join(tmpdir(), "xedit-mcp-audit") });
-    const sessions = new Map();
+    const sessions = new SessionTable();
     const newSessionId = () => "xs_" + Math.random().toString(16).slice(2, 10);
     function createSession() {
         const id = newSessionId();
-        const runtime = new XeditSessionRuntime({ id, audit });
-        sessions.set(id, runtime);
-        return runtime;
+        return sessions.add(new XeditSessionRuntime({ id, audit }));
     }
-    const sessionIdsHint = () => [...sessions.keys()].join(", ") || "(none)";
-    function sessionRefusal(code, requested) {
-        const summary = code === "session_required" ? "No xEdit session exists. Call xedit_start first."
-            : code === "ambiguous_session" ? `More than one xEdit session exists (${sessionIdsHint()}); pass the session id explicitly.`
-                : `Unknown xEdit session${requested ? ` '${requested}'` : ""}; known sessions: ${sessionIdsHint()}.`;
-        return jsonResult({
-            ok: false,
-            tool: "session",
-            code,
-            summary,
-            data: { sessions: [...sessions.values()].map((runtime) => runtime.snapshot()) },
-        }, true);
-    }
-    function pickSession(args) {
-        const requested = typeof args.session === "string" ? args.session.trim() : "";
-        if (requested) {
-            const runtime = sessions.get(requested);
-            return runtime ? { ok: true, runtime } : { ok: false, envelope: sessionRefusal("unknown_session", requested) };
-        }
-        if (sessions.size === 1)
-            return { ok: true, runtime: [...sessions.values()][0] };
-        if (sessions.size === 0)
-            return { ok: false, envelope: sessionRefusal("session_required") };
-        return { ok: false, envelope: sessionRefusal("ambiguous_session") };
-    }
-    function annotateSessionId(result, sessionId) {
-        const envelope = result;
-        const text = envelope?.content?.[0]?.text;
-        if (typeof text !== "string")
-            return result;
-        try {
-            const body = JSON.parse(text);
-            body.sessionId = sessionId;
-            if (body.data && typeof body.data === "object" && !Array.isArray(body.data)) {
-                body.data = { ...body.data, sessionId };
-            }
-            return jsonResult(body, envelope?.isError === true);
-        }
-        catch {
-            return result;
-        }
-    }
-    // Add the optional `session` selector to every tool without duplicating the
-    // hand-maintained input schemas above.
-    const toolsWithSession = TOOL_DEFINITIONS.map((tool) => {
-        const schema = (tool.inputSchema ?? { type: "object", properties: {} });
-        return {
-            ...tool,
-            inputSchema: {
-                ...schema,
-                properties: {
-                    ...(schema.properties ?? {}),
-                    session: {
-                        type: "string",
-                        description: "Session id returned by xedit_start. May be omitted only while exactly one session exists.",
-                    },
-                },
-            },
-        };
-    });
+    const toolsWithSession = withSessionSelector(TOOL_DEFINITIONS);
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolsWithSession }));
     server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const name = req.params.name;
@@ -508,16 +466,23 @@ export async function main() {
                     tool: name,
                     data: {
                         status: sessions.size === 0 ? "not_started" : "multiple",
-                        sessions: [...sessions.values()].map((runtime) => runtime.snapshot()),
+                        sessions: sessions.all().map((runtime) => runtime.snapshot()),
                     },
                     hint: sessions.size === 0 ? "Call xedit_start, then poll xedit_status until status='ready'." : undefined,
                 });
             }
         }
-        const picked = pickSession(args);
-        if (!picked.ok)
-            return picked.envelope;
-        const runtime = picked.runtime;
+        const picked = sessions.resolve(args);
+        if (!picked.ok) {
+            return jsonResult({
+                ok: false,
+                tool: "session",
+                code: picked.code,
+                summary: sessionRefusalSummary(picked.code, picked.sessions, picked.requested),
+                data: { sessions: picked.sessions.map((runtime) => runtime.snapshot()) },
+            }, true);
+        }
+        const runtime = picked.session;
         const result = await runtime.handleTool(name, args);
         if (name === "xedit_stop") {
             const envelope = result;
@@ -528,7 +493,7 @@ export async function main() {
     });
     const shutdown = async (signal) => {
         process.stderr.write(`xedit-mcp received ${signal}, shutting down...\n`);
-        for (const runtime of sessions.values())
+        for (const runtime of sessions.all())
             await runtime.dispose();
         process.exit(0);
     };
