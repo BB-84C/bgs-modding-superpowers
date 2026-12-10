@@ -166,15 +166,17 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
         if not missing or missing <= missing_seen:
             break
         missing_seen |= missing
-        try:
-            FREEZE_INDEX.ensure(root, sorted(missing))
-        except Exception as error:
-            # A NIF that names an absolute texture path from a replacer mod can never be lifted
-            # out of the stock archives; that model stays skipped and the reason is recorded.
-            print("freeze skipped: %s" % str(error)[:160], flush=True)
-            continue
+        lifted = 0
+        for path in sorted(missing):
+            try:
+                FREEZE_INDEX.ensure(root, [path])
+                lifted += 1
+            except Exception as error:
+                # A NIF that names an absolute texture path from a replacer mod can never be
+                # lifted out of the stock archives; that model stays skipped with the reason.
+                print("freeze skipped %s: %s" % (path, str(error)[:120]), flush=True)
         W.cell_asset_mirror(root, mirror)
-        print("freeze round %d: +%d textures" % (attempt + 1, len(missing)), flush=True)
+        print("freeze round %d: +%d/%d textures" % (attempt + 1, lifted, len(missing)), flush=True)
     else:
         raise SystemExit("export did not converge")
     final = out / "package"
@@ -198,7 +200,8 @@ def main(argv=None):
     parser.add_argument("--worldspace", default="0000003C")
     parser.add_argument("--grid-min", type=int, nargs=2, default=[3, -13])
     parser.add_argument("--grid-max", type=int, nargs=2, default=[5, -11])
-    parser.add_argument("--lod-level", type=int, default=4)
+    parser.add_argument("--lod-levels", type=int, nargs="+", default=[4, 32])
+    parser.add_argument("--lod-worldspace", default="tamriel")
     parser.add_argument("--fov", type=float, default=68.0)
     parser.add_argument("--eye", type=float, nargs=3, default=None)
     parser.add_argument("--look-at", type=float, nargs=3, default=None)
@@ -300,50 +303,64 @@ def main(argv=None):
     if skipped:
         print("first skip: %s" % skipped[0][:200], flush=True)
 
-    # 4. LOD4 far ring: tile envelopes plus the pages they sample.
-    lod_dir = out / "lod"
-    if lod_dir.exists():
-        shutil.rmtree(lod_dir)
-    lod_dir.mkdir(parents=True)
-    tiles, ring_textures = [], {}
-    for gx, gy in lod4_tiles(args.grid_min, args.grid_max):
-        logical = "meshes/terrain/tamriel/tamriel.%d.%d.%d.btr" % (args.lod_level, gx, gy)
-        try:
-            FREEZE_INDEX.ensure(root, [logical])
-        except Exception as error:
-            print("lod tile %s unavailable: %s" % (logical, str(error)[:120]), flush=True)
-            continue
-        done = subprocess.run([str(args.terrain), "inspect-land", "--game", "skyrim-se-classic",
-                               "--root", str(root), "--input", logical],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if done.returncode != 0:
-            print("inspect-land %s failed: %s" % (logical, (done.stdout or done.stderr)[-300:]), flush=True)
-            continue
-        target = lod_dir / ("tile.%d.%d.json" % (gx, gy))
-        target.write_text(done.stdout, encoding="utf-8")
-        tiles.append(pin(target))
-        try:
-            document = json.loads(done.stdout)
-        except ValueError:
-            document = {}
-        for texture in document.get("textures") or []:
-            name = texture.get("path") if isinstance(texture, dict) else texture
-            if not name:
-                continue
-            frozen = root / str(name).replace("\\", "/")
-            if frozen.is_file():
-                ring_textures[str(name)] = frozen
-    ring_pages_dir = out / "lod-pages"
-    if ring_pages_dir.exists():
-        shutil.rmtree(ring_pages_dir)
-    ring_pages_dir.mkdir(parents=True)
-    ring_pins = []
-    for name, source in sorted(ring_textures.items()):
-        target = ring_pages_dir / Path(name).name
-        shutil.copy2(source, target)
-        ring_pins.append(pin(target))
-    summary["lod_ring"] = {"tiles": len(tiles), "textures": len(ring_pins)}
-    print("lod ring: tiles=%d textures=%d" % (len(tiles), len(ring_pins)), flush=True)
+    # 4. LOD rings: `lod-tiles` turns the frozen BTRs into tile envelopes plus their pages, one
+    # level at a time. The innermost level's footprint must equal the near block's bbox; each
+    # outer level uses the previous level's world_rect, which is what `lod-tiles` reports.
+    near_footprint = [args.grid_min[0] * 4096.0, (args.grid_max[0] + 1) * 4096.0,
+                      args.grid_min[1] * 4096.0, (args.grid_max[1] + 1) * 4096.0]
+    levels = []
+    footprint = near_footprint
+    for level in args.lod_levels:
+        span = level
+        lx0 = (min(args.grid_min[0], args.grid_max[0]) // span) * span
+        ly0 = (min(args.grid_min[1], args.grid_max[1]) // span) * span
+        lx1 = (max(args.grid_min[0], args.grid_max[0]) // span) * span
+        ly1 = (max(args.grid_min[1], args.grid_max[1]) // span) * span
+        wanted = ["meshes/terrain/%s/%s.%d.%d.%d.btr" % (args.lod_worldspace, args.lod_worldspace,
+                                                         level, gx, gy)
+                  for gy in range(ly0, ly1 + 1, span) for gx in range(lx0, lx1 + 1, span)]
+        for logical in wanted:
+            try:
+                FREEZE_INDEX.ensure(root, [logical])
+            except Exception as error:
+                print("lod btr unavailable %s: %s" % (logical, str(error)[:120]), flush=True)
+        tiles_dir = out / ("lod-%d" % level)
+        if tiles_dir.exists():
+            shutil.rmtree(tiles_dir)
+        tile_span = level                                        # a level-N tile covers N x N cells
+        x0 = (min(args.grid_min[0], args.grid_max[0]) // tile_span) * tile_span
+        y0 = (min(args.grid_min[1], args.grid_max[1]) // tile_span) * tile_span
+        x1 = (max(args.grid_min[0], args.grid_max[0]) // tile_span) * tile_span
+        y1 = (max(args.grid_min[1], args.grid_max[1]) // tile_span) * tile_span
+        argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"), "lod-tiles",
+                "--game", "skyrim-se-classic", "--worldspace", args.lod_worldspace,
+                "--level", str(level), "--x0", str(x0), "--y0", str(y0),
+                "--x1", str(x1), "--y1", str(y1),
+                "--root", str(root), "--out", str(tiles_dir), "--terrain", str(args.terrain),
+                "--json"]
+        done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        payload = {}
+        for line in (done.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    payload = json.loads(line)
+                except ValueError:
+                    payload = {}
+        if payload.get("ok") is not True:
+            raise SystemExit("lod-tiles %d failed: %s" % (level, (done.stdout or done.stderr)[-600:]))
+        manifest = json.loads(Path(payload["manifest"]).read_text(encoding="utf-8"))
+        entry = {"level": level, "footprint": footprint,
+                 "tiles": manifest.get("tiles") or [],
+                 "textures": manifest.get("textures") or []}
+        levels.append(entry)
+        print("lod level %d: tiles=%d textures=%d skipped=%d world_rect=%s"
+              % (level, len(entry["tiles"]), len(entry["textures"]),
+                 len(manifest.get("skipped") or []), payload.get("world_rect")), flush=True)
+        footprint = payload.get("world_rect") or footprint
+        summary.setdefault("lod_ring", {})[str(level)] = {
+            "tiles": len(entry["tiles"]), "textures": len(entry["textures"]),
+            "world_rect": payload.get("world_rect")}
 
     # 5. The job config.
     centre_x = ((args.grid_min[0] + args.grid_max[0] + 1) / 2.0) * 4096.0
@@ -366,9 +383,8 @@ def main(argv=None):
             "look_at": [round(value, 3) for value in look_at],
             "up": [0.0, 1.0, 0.0], "fov": args.fov}}],
     }
-    if tiles:
-        job["lod_ring"] = {"footprint": [4 * 4096.0, 4 * 4096.0],
-                           "tiles": tiles, "textures": ring_pins}
+    if levels:
+        job["lod_ring"] = {"footprint": near_footprint, "levels": levels}
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
