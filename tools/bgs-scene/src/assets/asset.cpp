@@ -21,12 +21,25 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
     std::map<std::string,std::shared_ptr<const DdsTexture>> textures;
     for(const auto& instance:nif.instances) {
         const auto& shape=nif.shapes.at(instance.shape);const auto& material_path=nif.material_names.at(shape.shader);
-        if(!materials.contains(material_path)) {
-            auto material_file=required(material_path);
-            try{materials.emplace(material_path,read_material(*material_file,result.unsupported_features,result.unconsumed_features));}
-            catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material_path},{"detail",e.context()}});}
+        LocalMaterial inline_material;
+        const LocalMaterial* material_ptr=nullptr;
+        if(material_path.empty()) {
+            // Texture-set shader admitted by the reader; slot0 diffuse / slot1 normal only.
+            if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader])
+                throw Error("malformed_input","texture-set material",Json::Object{{"block_index",shape.block}});
+            inline_material=*nif.inline_materials[shape.shader];
+            inline_material.metadata["material_mode"]="texture_set_material_admitted_as_default";
+            feature(result.unconsumed_features,"texture_set_material_admitted_as_default");
+            material_ptr=&inline_material;
+        } else {
+            if(!materials.contains(material_path)) {
+                auto material_file=required(material_path);
+                try{materials.emplace(material_path,read_material(*material_file,result.unsupported_features,result.unconsumed_features));}
+                catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material_path},{"detail",e.context()}});}
+            }
+            material_ptr=&materials.at(material_path);
         }
-        const auto& material=materials.at(material_path);
+        const auto& material=*material_ptr;
         if(!textures.contains(material.diffuse_logical)) {
             auto texture_file=required(material.diffuse_logical);
             try{textures.emplace(material.diffuse_logical,read_dds(texture_file));}

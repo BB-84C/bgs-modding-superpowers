@@ -18,9 +18,10 @@ struct Parser {
     std::vector<Block> blocks;std::vector<std::string> strings;
     std::vector<Object> objects;std::vector<uint32_t> roots;
     Nif out;Json table=Json::array(),string_table=Json::array(),node_table=Json::array(),shader_table=Json::array();
-    struct TextureSet { Json slots,fields;std::string diffuse; };
+    struct TextureSet { Json slots,fields;std::string diffuse,normal; };
     std::vector<std::optional<TextureSet>> texture_sets;
     std::vector<uint32_t> inline_texture_refs;
+    std::vector<bool> texture_set_admitted;
     explicit Parser(const FileData& f,NifDialect dialect):file(f),header(f.bytes,"NIF header"),profile(nif_profile(dialect)){}
     uint32_t ref(Reader& r,size_t base,std::string_view field) {
         auto at=base+r.offset();auto v=r.u32();
@@ -87,7 +88,7 @@ struct Parser {
         if(header.remaining())fail("malformed_input","NIF EOF",header.offset(),"Trailing bytes after footer roots");
         if(roots.empty())fail("malformed_input","footer roots",footer,"No NIF footer roots");
         out.metadata=Json::Object{{"file_version","20.2.0.7"},{"user_version",12},{"bs_version",profile.bs_version},{"footer_source_offset",footer},{"export_raw_hex",std::move(exports)},{"groups",std::move(group_table)}};
-        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);
+        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);texture_set_admitted.resize(n,false);
     }
     void shape(Reader& r,const Block& b,Object& o,uint32_t index,Json j,bool terrain_land=false,bool object_lod=false,bool diagnostic_model=false) {
         o.shape=true;o.shape_index=out.shapes.size();Shape s;s.block=index;s.name=o.name;s.local=o.local;
@@ -174,13 +175,23 @@ struct Parser {
         if(type==1){number("environment_map_scale");auto ssr=r.u8(),wet=r.u8();if(ssr>1||wet>1)fail("malformed_input","shader SSR bool",b.offset+r.offset()-2,"Invalid shader Boolean");j["use_ssr"]=ssr;j["wetness_use_ssr"]=wet;}
         else if(type!=0){feature(out.unsupported,"NIF lighting subtype "+std::to_string(type));j["opaque_subtype_tail_hex"]=hex(r.bytes(r.remaining()));}
         if(f1&(2|8)||f2&32||alpha!=1)feature(out.unsupported,"NIF skin/vertex alpha/colors/nonopaque shader on block "+std::to_string(index));
-        if(o.name.empty())fail("unsupported_feature","shader Name",b.offset+4,"Local BGSM material Name is required; texture-set fallback is not covered");
-        out.material_names[index]=normalize_authored_material_path(o.name);
-        if(!out.material_names[index].ends_with(".bgsm"))fail("unsupported_format","shader material",b.offset+4,"Shader material must be BGSM");
-        feature(out.unconsumed,"NIF shader lighting state at block "+std::to_string(index)+"; local BGSM projection is authoritative");
+        const bool texture_set_material=o.name.empty();
+        if(texture_set_material) {
+            // FO4 LOD terrain tiles bind a texture set instead of a local BGSM. Degrade the
+            // material to slot0 diffuse + slot1 normal and keep the tile drawable.
+            out.inline_materials[index]=LocalMaterial{};
+            inline_texture_refs[index]=textures;
+            texture_set_admitted[index]=true;
+            j["material_mode"]="texture_set_material_admitted_as_default";
+            feature(out.unconsumed,"texture_set_material_admitted_as_default");
+        } else {
+            out.material_names[index]=normalize_authored_material_path(o.name);
+            if(!out.material_names[index].ends_with(".bgsm"))fail("unsupported_format","shader material",b.offset+4,"Shader material must be BGSM");
+            feature(out.unconsumed,"NIF shader lighting state at block "+std::to_string(index)+"; local BGSM projection is authoritative");
+        }
         j["block_index"]=index;j["shader_type_before_name"]=type;j["early_return"]=false;j["shader_flags1"]=f1;j["shader_flags2"]=f2;
         j["texture_set_ref"]=textures;j["root_material_name"]=root_material;j["texture_clamp"]=clamp;j["fields"]=std::move(fields);
-        j["material_logical"]=out.material_names[index];shader_table.push_back(std::move(j));
+        j["material_logical"]=out.material_names[index];j["texture_set_ref"]=textures;shader_table.push_back(std::move(j));
     }
     void classic_shader(Reader& r,const Block& b,Object& o,uint32_t index) {
         // BS100 default lighting wire facts: nifly Objects.cpp:12-24,
@@ -254,11 +265,15 @@ struct Parser {
         for(size_t index=0;index<out.inline_materials.size();++index)if(out.inline_materials[index]) {
             auto ref=inline_texture_refs[index];
             if(ref==no_ref||blocks[ref].type!="BSShaderTextureSet"||!texture_sets[ref])
-                fail("malformed_input","classic textureSetRef",blocks[index].offset,"Embedded shader must reference a BSShaderTextureSet block");
+                fail("malformed_input","textureSetRef",blocks[index].offset,"Inline shader must reference a BSShaderTextureSet block");
             auto& material=*out.inline_materials[index];const auto& set=*texture_sets[ref];
-            if(set.diffuse.empty())fail("missing_asset","classic local diffuse slot0",blocks[ref].offset,"No diffuse in embedded texture set; no white fallback");
+            if(set.diffuse.empty())fail("missing_asset","local diffuse slot0",blocks[ref].offset,"No diffuse in texture set; no white fallback");
             material.diffuse_logical=texture_path(set.diffuse);
             material.metadata["texture_slots"]=set.slots;material.metadata["texture_set_fields"]=set.fields;
+            if(texture_set_admitted[index]) {
+                material.metadata["material_mode"]="texture_set_material_admitted_as_default";
+                if(!set.normal.empty())material.metadata["slot1_normal"]=set.normal;
+            }
         }
     }
     void read_blocks() {
@@ -284,8 +299,18 @@ struct Parser {
                 else if(b.type=="BSShaderTextureSet") {
                     if(profile.embedded_material)classic_texture_set(r,b,index,entry);
                     else {
-                        auto n=r.u32();count(r,n,4,"texture-set strings",32);auto paths=Json::array();for(uint32_t k=0;k<n;++k)paths.push_back(r.sized_string());
-                        entry["paths"]=std::move(paths);entry["status"]="unconsumed NIF lighting texture references";
+                        auto n=r.u32();count(r,n,4,"texture-set strings",32);auto paths=Json::array();
+                        TextureSet set;set.slots=Json::array();set.fields=Json::array();
+                        for(uint32_t k=0;k<n;++k) {
+                            auto value=r.sized_string();paths.push_back(value);
+                            const char* role=k==0?"Diffuse":k==1?"Normal":"unconsumed_shader_dependent_slot";
+                            set.slots.push_back(Json::Object{{"ordinal",k},{"declared_role",role},{"path",value},{"consumed",k<=1}});
+                            if(k==0)set.diffuse=value;
+                            else if(k==1)set.normal=value;
+                        }
+                        entry["paths"]=std::move(paths);
+                        entry["status"]="texture-set slots; slot0 diffuse and slot1 normal admitted for tile materials";
+                        entry["texture_slots"]=set.slots;texture_sets[index]=std::move(set);
                     }
                 } else {
                     const bool collision=b.type.starts_with("bhk");entry["status"]=collision?"opaque collision/physics; not a draw":"unsupported opaque block";
@@ -925,7 +950,7 @@ struct Parser {
 }
 Nif read_nif(const FileData& file,NifDialect dialect) {
     Parser p(file,dialect);p.read_table();p.read_blocks();
-    if(p.profile.embedded_material)p.resolve_inline_materials();
+    p.resolve_inline_materials();
     p.graph();return std::move(p.out);
 }
 } // namespace bgs::scene::assets
