@@ -703,7 +703,15 @@ def verify_capture(response, layout, expected_size):
     if expected_size is not None:
         require(size == tuple(expected_size), "capture_size", f"capture is {size[0]}x{size[1]}, expected {expected_size[0]}x{expected_size[1]}")
     raw_pin = capture.get("raw") or {}
-    return {"png": str(path), "bytes": len(raw), "sha256": sha256(raw), "size": list(size), "raw_sha256": raw_pin.get("sha256")}
+    shot = {"png": str(path), "bytes": len(raw), "sha256": sha256(raw), "size": list(size),
+            "raw_sha256": raw_pin.get("sha256")}
+    # An empty frame is published as a degraded capture, never as a session failure; surface the
+    # coverage numbers so callers can distinguish "nothing in frame" from "renderer broke".
+    if isinstance(capture.get("diagnostic"), dict):
+        shot["diagnostic"] = capture["diagnostic"]
+        shot["diagnostic_degraded"] = bool(capture.get("diagnostic_degraded",
+                                                    capture["diagnostic"].get("degraded", False)))
+    return shot
 
 
 def state_camera(response):
@@ -1238,7 +1246,57 @@ def infer_game(pipe, files):
     raise WorkerError("game_inference", "cannot name the game from the session's master files")
 
 
+def read_cell_references(pipe, file_name, cell_form):
+    """Read a cell through the daemon's `cell.references` command (contract 0.31+).
+
+    Returns None when the daemon does not implement it, so an older runtime still works through the
+    Pascal roster script.
+    """
+    rows = []
+    offset = 0
+    while True:
+        reply = pipe.call("cell.references",
+                          {"file": file_name, "formId": cell_form, "limit": 2000,
+                           "offset": offset})
+        if reply.get("ok") is not True or not isinstance(reply.get("result"), dict):
+            code = str((reply.get("error") or {}).get("code", ""))
+            if code in {"unknown_command", "invalid_request"}:
+                return None
+            raise WorkerError("xedit_read", "cell.references failed: %s"
+                              % json.dumps(reply.get("error"))[:200])
+        result = reply["result"]
+        references = result.get("references") or []
+        for row in references:
+            base = row.get("base") or {}
+            model = base.get("modelLogical") or base.get("model") or ""
+            position = row.get("position") or {}
+            rotation = row.get("rotation") or {}
+            translation = [float(position.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")]
+            # The daemon reports raw radians; the package dialect wants degrees.
+            angles = [math.degrees(float(rotation.get(axis, 0.0) or 0.0))
+                      for axis in ("x", "y", "z")]
+            scale = row.get("scale")
+            xscale = 1.0 if scale in (None, "", "-") else float(scale)
+            if xscale <= 0:
+                xscale = 1.0
+            rows.append({"refr": str(row.get("formId", "")).upper().zfill(8), "base": str(
+                base.get("formId", "")).upper().zfill(8), "model": model,
+                "translation": translation, "angles": angles, "scale": xscale})
+        if not result.get("hasMore") or not references:
+            break
+        offset += len(references)
+    return rows
+
+
 def read_cell_roster(pipe, file_name, cell_form):
+    """Read one CELL's REFR rows: `cell.references` first, the Pascal roster script as fallback."""
+    rows = read_cell_references(pipe, file_name, cell_form)
+    if rows is not None:
+        return rows, "cell.references"
+    return read_cell_roster_script(pipe, file_name, cell_form), "bgs_cell_roster.pas"
+
+
+def read_cell_roster_script(pipe, file_name, cell_form):
     """Run the roster script on one CELL and return its REFR rows."""
     source = VIEW_CELL_SCRIPT.read_text(encoding="utf-8")
     _xedit_call(pipe, "scripts.write",
@@ -1347,8 +1405,11 @@ def _tree_digest(root, limit=20000):
     return digest.hexdigest()
 
 
+CAMERA_LOGIC_VERSION = "2"
+
+
 def cached_camera(cache_root, key, frame):
-    path = Path(cache_root) / "cameras" / ("%s-%s.json" % (key, frame))
+    path = Path(cache_root) / "cameras" / ("%s-%s-%s.json" % (key, frame, CAMERA_LOGIC_VERSION))
     if not path.is_file():
         return None
     try:
@@ -1361,7 +1422,7 @@ def cached_camera(cache_root, key, frame):
 def remember_camera(cache_root, key, frame, camera):
     if camera is None:
         return
-    target = Path(cache_root) / "cameras" / ("%s-%s.json" % (key, frame))
+    target = Path(cache_root) / "cameras" / ("%s-%s-%s.json" % (key, frame, CAMERA_LOGIC_VERSION))
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(camera), encoding="utf-8")
 
@@ -1636,8 +1697,10 @@ def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
             focus_x = center_x
             focus_y = center_y + max(hi[1] - lo[1], 1.0) * 0.35
 
-    eye = [center_x + (focus_x - center_x) * 0.25, center_y + (focus_y - center_y) * 0.25, floor_z + 140.0]
-    look_at = [focus_x, focus_y, floor_z + 95.0]
+    # Stand a little back and slightly higher: with a 75-degree perspective camera this keeps the
+    # hearth, the long table and the benches in the same frame instead of filling the floor with logs.
+    eye = [center_x + (focus_x - center_x) * 0.12, center_y + (focus_y - center_y) * 0.12, floor_z + 155.0]
+    look_at = [focus_x, focus_y, floor_z + 108.0]
     distance = max(((look_at[0] - eye[0]) ** 2 + (look_at[1] - eye[1]) ** 2) ** 0.5, 1.0)
     span = 2.0 * distance * math.tan(math.radians(fov_degrees) / 2.0)
     return {"eye": eye, "look_at": look_at, "up": [0.0, 0.0, 1.0],
@@ -1802,7 +1865,7 @@ def command_view(args):
                 raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
             cell_id = cell_id.upper().zfill(8)
             cell_file = _file_for_form_id(files, cell_id)
-            rows = read_cell_roster(pipe, cell_file, cell_id)
+            rows, roster_source = read_cell_roster(pipe, cell_file, cell_id)
             require(bool(rows), "cell_roster",
                     "the roster script found no REFR under %s:%s" % (cell_file, cell_id))
             models, instances, markers = build_cell_scene(rows)
@@ -1810,6 +1873,7 @@ def command_view(args):
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
             cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
+                         "roster_source": roster_source,
                          "markers": markers, "models": len(models), "instances": len(instances),
                          "identity": identity.get("object")}
             read = []
@@ -1986,11 +2050,18 @@ def command_view(args):
                   else frame_camera(bounds))
         remember_camera(cache_root, package_dir.name, args.frame, camera)
     timings["camera"] = round(time.time() - clock0, 2)
+    interior_frame = cell_view is not None and args.frame == "interior"
+    projection = args.projection or ("perspective" if interior_frame else "orthogonal")
+    fov = args.fov if args.fov is not None else (75.0 if projection == "perspective" else None)
+    if cell_view is not None:
+        cell_view["projection"] = projection
+        cell_view["fov"] = fov
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
+        projection=projection, fov=fov,
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)
     timings["package_ready"] = round(time.time() - clock0, 2)
@@ -2018,6 +2089,7 @@ def command_view(args):
                        "png": {"path": str(target), "bytes": target.stat().st_size,
                                "sha256": pin(target)["sha256"], "size": shot.get("size")},
                        "records": [], "cell": cell_view, "camera": camera,
+                       "diagnostic": shot.get("diagnostic"),
                        "timings": dict(timings, total=round(time.time() - clock0, 2))}
             (out_dir / (args.session_id + "-view.json")).write_text(
                 json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
@@ -2064,6 +2136,7 @@ def command_view(args):
         "refr_list": pin(refr_list) if refr_list is not None else None,
         "asset_mirror": str(asset_mirror) if asset_mirror is not None else None,
         "camera": camera,
+        "diagnostic": shot.get("diagnostic"),
         "worker": {"start": started, "capture": shot, "close": closed},
         "timings": dict(timings, total=round(time.time() - clock0, 2)),
     }
