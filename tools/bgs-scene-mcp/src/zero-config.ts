@@ -12,6 +12,7 @@
  *    (MO2 priority for an MO2 session, the game's own BSA/BA2 set for a stock
  *    session), into a scratch directory owned by the scene work root.
  */
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -180,7 +181,63 @@ export interface ResolveAssetsOptions {
   game: ViewGame;
   session: XeditSessionRecord;
   nifs: string[];
+  /** Shared cache directory; defaults to the per-call work root (tests only). */
+  cacheRoot?: string;
   timeoutMs?: number;
+}
+
+export interface FrozenRootResult {
+  root: string;
+  cached: boolean;
+  cacheEntry: string;
+  report: string;
+  stats?: Record<string, unknown>;
+  missing: string[];
+}
+
+/** Directory holding materialized asset roots, shared by every view of one work root. */
+export function frozenCacheRoot(workRoot: string): string {
+  return join(workRoot, "frozen-cache");
+}
+
+/**
+ * Stable identity of one materialized asset set: the same xEdit session, game, Data
+ * directory and logical asset list resolve to the same bytes, so a second view reuses
+ * the first one's root instead of re-reading hundreds of megabytes of archives.
+ */
+export function frozenCacheKey(game: ViewGame, session: XeditSessionRecord, nifs: string[]): string {
+  const material = JSON.stringify({
+    game,
+    dataPath: (session.dataPath ?? "").toLowerCase(),
+    launchMode: session.launchMode,
+    moRoot: (session.moRoot ?? "").toLowerCase(),
+    moProfile: session.moProfile ?? "",
+    nifs: [...nifs].map((entry) => entry.toLowerCase()).sort(),
+  });
+  return createHash("sha256").update(material).digest("hex").slice(0, 20);
+}
+
+/**
+ * Remove materialized roots whose xEdit session is no longer registered (the session
+ * closed or its MCP went away), so a long-lived scene MCP does not keep a closed
+ * session's assets on disk. Returns the entries it deleted.
+ */
+export function pruneFrozenCache(workRoot: string, liveSessionIds: Set<string>): string[] {
+  const cacheRoot = frozenCacheRoot(workRoot);
+  if (!existsSync(cacheRoot)) return [];
+  const removed: string[] = [];
+  for (const entry of readdirSync(cacheRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const sessionId = entry.name.split("-")[0];
+    if (liveSessionIds.has(sessionId)) continue;
+    try {
+      rmSync(join(cacheRoot, entry.name), { recursive: true, force: true });
+      removed.push(entry.name);
+    } catch {
+      // A directory held open by a reader is retried on the next prune.
+    }
+  }
+  return removed;
 }
 
 export interface ResolveAssetsResult {
@@ -213,12 +270,20 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs:
  * references) into `<workRoot>/<sessionKey>-root`, which is what the exporter
  * consumes as its frozen root.
  */
-export async function materializeAssetRoot(options: ResolveAssetsOptions): Promise<ResolveAssetsResult> {
+export async function materializeAssetRoot(options: ResolveAssetsOptions): Promise<FrozenRootResult> {
   const { python, assetsEngineSrc, workRoot, sessionKey, game, session, nifs } = options;
-  // The worker owns `<sessionKey>-root` (its cell asset mirror) and `<sessionKey>-assets`
-  // (its archive freeze target); this root must not collide with either.
+  // Reuse an earlier view's materialized root for the same session + asset set; the
+  // worker owns `<sessionKey>-root` (cell mirror) and `<sessionKey>-assets` (freeze),
+  // so the cache lives in its own tree keyed by the xEdit session id.
+  const key = frozenCacheKey(game, session, nifs);
+  const cacheEntry = join(frozenCacheRoot(options.cacheRoot ?? workRoot), `${session.sessionId}-${key}`);
+  const marker = join(cacheEntry, ".complete.json");
+  if (existsSync(marker) && nifs.every((nif) => existsSync(join(cacheEntry, nif)))) {
+    return { root: cacheEntry, cached: true, cacheEntry, report: "", stats: undefined, missing: [] };
+  }
+  rmSync(cacheEntry, { recursive: true, force: true });
   const instanceDir = join(workRoot, `${sessionKey}-instance`);
-  const root = join(workRoot, `${sessionKey}-frozen`);
+  const root = cacheEntry;
   const pathsFile = join(workRoot, `${sessionKey}-frozen-paths.txt`);
   const reportPath = join(workRoot, `${sessionKey}-frozen-resolve.json`);
   const useRealInstance = session.launchMode === "mo2" && session.moRoot && existsSync(join(session.moRoot, "ModOrganizer.ini"));
@@ -280,7 +345,10 @@ export async function materializeAssetRoot(options: ResolveAssetsOptions): Promi
       // The materialized root is still usable when only the report is unreadable.
     }
   }
-  return { root, report: reportPath, stats, missing };
+  writeFileSync(marker, JSON.stringify({ key, sessionId: session.sessionId, game, nifs, stats }, null, 1), "utf8");
+  // The synthetic instance only exists to answer the resolver once.
+  rmSync(instanceDir, { recursive: true, force: true });
+  return { root, cached: false, cacheEntry, report: reportPath, stats, missing };
 }
 
 export interface RosterResult {

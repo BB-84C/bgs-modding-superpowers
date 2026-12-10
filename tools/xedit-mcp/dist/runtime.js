@@ -244,6 +244,27 @@ export class XeditSessionRuntime {
     snapshot() {
         return { sessionId: this.id, ...this.statusFields(), target: this.target };
     }
+    /**
+     * Bind this runtime to a daemon that is already running (owned stock session left
+     * behind by an earlier MCP process). The session id is preserved because the id is
+     * chosen by the caller before adoption; everything else matches a normal launch.
+     */
+    adopt(daemon, target) {
+        this.target = target;
+        this.daemonRef = daemon;
+        this.launchGeneration += 1;
+        this.toolset = buildServerToolset({
+            adapter: daemon.adapter,
+            sessionId: this.id,
+            daemonPid: daemon.pid,
+            getPoseEpoch: () => !this.closing && this.state.status === "ready" && this.daemonRef === daemon && this.state.pid === daemon.pid
+                ? { daemonPid: this.state.pid, readySince: this.state.since, launchGeneration: this.launchGeneration }
+                : undefined,
+            pendingSaveTracker: this.pendingSaveTracker,
+            audit: this.audit,
+        });
+        this.state = { status: "ready", pid: daemon.pid, since: Date.now() };
+    }
     /** Owned-edit sessions discard in-memory edits on close; closing needs no force. */
     discardOnClose() {
         return this.daemonRef?.discardEdits === true;

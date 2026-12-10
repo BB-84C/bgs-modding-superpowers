@@ -21,14 +21,17 @@ import {
   type WorkerConfig,
 } from "./worker.js";
 import {
+  frozenCacheRoot,
   isPidAlive,
   materializeAssetRoot,
+  pruneFrozenCache,
   readRoster,
   readXeditSession,
   resolveViewGame,
   xeditRegistryRoot,
   type ViewGame,
 } from "./zero-config.js";
+import { readdirSync as readRegistryDir } from "node:fs";
 
 const settings = (() => {
   const env = process.env;
@@ -345,6 +348,19 @@ async function main(): Promise<void> {
   const sessions = new SessionTable<SceneSession>();
   const inputs = join(settings.workRoot, "inputs");
   mkdirSync(inputs, { recursive: true });
+  // A closed xEdit session must not keep its materialized assets on disk.
+  const pruneClosedSessions = () => {
+    try {
+      const live = new Set<string>();
+      for (const entry of readRegistryDir(xeditRegistryRoot())) {
+        if (entry.endsWith(".json")) live.add(entry.slice(0, -5));
+      }
+      pruneFrozenCache(settings.workRoot, live);
+    } catch {
+      // Best effort: a missing registry or a locked directory is retried next call.
+    }
+  };
+  pruneClosedSessions();
 
   const tools = withSessionSelector(TOOL_DEFINITIONS);
 
@@ -510,13 +526,16 @@ async function main(): Promise<void> {
             });
             const materialized = await materializeAssetRoot({
               python: settings.python, assetsEngineSrc: settings.assetsEngineSrc,
-              workRoot, sessionKey: id, game: resolvedGame as ViewGame, session: sessionRecord,
+              workRoot, cacheRoot: settings.workRoot, sessionKey: id, game: resolvedGame as ViewGame, session: sessionRecord,
               nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
             });
             resolvedRoot = materialized.root;
             derived = {
               ...derived,
-              assets: { root: materialized.root, files: roster.nifs.length, missing: materialized.missing.length, stats: materialized.stats },
+              assets: {
+                root: materialized.root, cached: materialized.cached, files: roster.nifs.length,
+                missing: materialized.missing.length, stats: materialized.stats,
+              },
               roster: { kind: roster.cell ? "cell" : "records", nifs: roster.nifs.length },
             };
           } catch (error) {
@@ -561,9 +580,11 @@ async function main(): Promise<void> {
         keepPackage: args.keepPackage === true,
       });
       if (!outcome.ok) {
+        pruneClosedSessions();
         const failed = failure(name, outcome);
         return derived ? jsonResult({ ok: false, tool: name, code: (outcome as { code?: string }).code, summary: (outcome as { message?: string }).message, resolved: derived }, true) : failed;
       }
+      pruneClosedSessions();
       const data: Record<string, unknown> = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
       const png = (data.png as { path?: string } | undefined)?.path;
       if (typeof png === "string") {
