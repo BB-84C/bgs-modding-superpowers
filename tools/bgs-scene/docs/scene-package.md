@@ -356,6 +356,16 @@ CPU oracle. `farmbcorner01.nif` additionally carries `NIF AlphaProperty dependen
 and `NiAlphaProperty` notes, so it is inspectable but still refused for export until
 that dependency's semantics are decided.
 
+The same recipe drives the NG line against the 1.7.104 install
+(`B:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data`): the BSAs split by
+kind, so `norextrubblepile03.nif` comes out of `Skyrim - Meshes0.bsa` while its
+three slot-0 diffuses (`ridgedstone05/06`, `rubblepile02`) come out of
+`Skyrim - Textures4.bsa`. That four-surface rock (416 v / 1500 i, 3 textures) is
+the `--game skyrim-ng` smoke: every surface exports a complete frame stream and the
+package validates with `cdb_source_id`/`material_source_id` null. A REFR whose
+`XSCL` subrecord is absent uses the engine default 1.0 for the placement scale — the
+default is not a readback and must be stated as such.
+
 ## 当前硬件捕获操作（2026-11-14）
 
 本节是当前产品源码的操作入口。后面的 G2A 软件段保留接受时点原文，不再定义
