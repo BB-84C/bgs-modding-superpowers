@@ -204,6 +204,8 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                          struct.pack("<%dI" % len(indices), *indices))
         texture_id = None
         texture_name = meta.get("texture")
+        opacity_id = None
+        opacity_name_meta = meta.get("opacity")
         if texture_name:
             if texture_name not in texture_by_name:
                 info = dds_level_zero(scene / "textures" / texture_name)
@@ -219,14 +221,32 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                 texture_by_name[texture_name] = texture_id
             else:
                 texture_id = texture_by_name[texture_name]
+        if opacity_name_meta:
+            if opacity_name_meta not in texture_by_name:
+                info = dds_level_zero(scene / "textures" / opacity_name_meta)
+                if info is not None:
+                    img_file = add_file("t_%s.bin" % opacity_name_meta.replace(".dds", ""), info["bytes"])
+                    opacity_id = "tex_%s" % hashlib.sha256(opacity_name_meta.encode()).hexdigest()[:16]
+                    textures.append({"texture_id": opacity_id, "file_id": img_file,
+                                     "width": info["width"], "height": info["height"],
+                                     "image_format": info["format"],
+                                     "mips": [{"bytes": info["level_zero"]}]})
+                    texture_by_name[opacity_name_meta] = opacity_id
+                else:
+                    texture_by_name[opacity_name_meta] = ""
+            else:
+                opacity_id = texture_by_name[opacity_name_meta] or None
         constant = meta.get("color")
+        alpha_test = bool(meta.get("alpha_test")) and (opacity_id is not None)
         surface_id = "s_%s" % hashlib.sha256(mesh_key.encode()).hexdigest()[:16]
         surfaces.append({
             "surface_id": surface_id,
             "geometry": {"vertices": {"file_id": vfile, "count": vcount, "stride_bytes": 20},
                          "indices": {"file_id": ifile, "count": len(indices)}},
-            "material": {"bindings": [{"role": "color", "texture_id": texture_id}],
-                         "raster": {"alpha_test": False},
+            "material": {"bindings": [{"role": "color", "texture_id": texture_id},
+                                      {"role": "opacity", "texture_id": opacity_id}],
+                         "raster": {"alpha_test": alpha_test,
+                                    "alpha_threshold": float(meta.get("alpha_threshold", 0.5))},
                          "tint": constant,
                          "constant_color": constant},
         })
@@ -239,7 +259,9 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                           "effective_world_source": godot_to_native_matrix(
                               [float(v) for v in inst["matrix"]])})
     textured_surfaces = sum(1 for row in surfaces
-                            if any(b.get("texture_id") for b in row["material"]["bindings"]))
+                            if any(b.get("texture_id") for b in row["material"]["bindings"]
+                                   if b.get("role") == "color"))
+    alpha_surfaces = sum(1 for row in surfaces if row["material"]["raster"].get("alpha_test"))
     tinted_surfaces = sum(1 for row in surfaces if row["material"].get("tint"))
     surface_textured = {row["surface_id"]: bool(
         any(b.get("texture_id") for b in row["material"]["bindings"])) for row in surfaces}
@@ -247,7 +269,8 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
     package = {"schema": PACKAGE_SCHEMA, "files": files, "textures": textures,
                "surfaces": surfaces, "draws": draw_rows,
                "summary": {"surfaces": len(surfaces), "texturedSurfaces": textured_surfaces,
-                            "tintedSurfaces": tinted_surfaces, "draws": len(draw_rows),
+                            "tintedSurfaces": tinted_surfaces,
+                            "alphaCutSurfaces": alpha_surfaces, "draws": len(draw_rows),
                             "texturedDraws": textured_draws}}
     path = out_dir / "scene.json"
     path.write_text(json.dumps(package), encoding="utf-8")

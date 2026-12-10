@@ -511,6 +511,74 @@ def material_color_page(cdb: Path, material: str) -> tuple[str | None, str]:
     return None, "material_no_textures"
 
 
+_ALPHA_CACHE: dict[str, dict] = {}
+
+
+def material_alpha(cdb: Path, material: str) -> dict:
+    """Alpha cut-out settings of one material: HasOpacity, its threshold and the opacity page.
+
+    Foliage materials carry `BSMaterial::AlphaSettingsComponent` with HasOpacity=true, an
+    AlphaTestThreshold around 0.31 and an `_opacity.dds` in texture slot 2. Anything else has
+    no cut-out.
+    """
+    out = run_json([str(CLI), "inspect-material", "--game", "starfield", "--cdb", str(cdb),
+                    "--material", material, "--json"])
+    if not out.get("ok"):
+        return {}
+    inspection = (out.get("data") or {}).get("inspection") or {}
+    result: dict = {"alpha_test": False, "threshold": 0.5, "opacity": None}
+    for obj in inspection.get("objects") or []:
+        for comp in (obj.get("components") or []):
+            if comp.get("class_name") != "BSMaterial::AlphaSettingsComponent":
+                continue
+            for field in ((comp.get("value") or {}).get("fields") or []):
+                name = field.get("name")
+                value = (field.get("value") or {}).get("value")
+                if name == "HasOpacity" and value is True:
+                    result["alpha_test"] = True
+                elif name == "AlphaTestThreshold" and isinstance(value, (int, float)):
+                    result["threshold"] = float(value)
+    for row in ((inspection.get("derived") or {}).get("textures") or []):
+        if int(row.get("slot", -1)) == 2:
+            path = str(row.get("normalized_path") or "")
+            if path.lower().endswith("_opacity.dds"):
+                result["opacity"] = path
+                result["alpha_test"] = True
+                break
+    return result
+
+
+def resolve_alpha_for(nif_logical: str) -> dict:
+    """Cut-out settings for one NIF: first cited material that reports HasOpacity."""
+    cached = _ALPHA_CACHE.get(nif_logical.lower())
+    if cached is not None:
+        return cached
+    cdb = extract(CDB)
+    nif = extract(nif_logical)
+    if cdb is None or nif is None:
+        return {}
+    for material in prefer_own_material(nif_logical, nif_material_paths(nif))[:6]:
+        alpha = material_alpha(cdb, material)
+        if alpha.get("alpha_test"):
+            _ALPHA_CACHE[nif_logical.lower()] = alpha
+            return alpha
+    _ALPHA_CACHE[nif_logical.lower()] = {}
+    return {}
+
+
+def prefer_own_material(nif_logical: str, materials: list[str]) -> list[str]:
+    """Put the material named after the NIF first.
+
+    A tree/prop NIF usually cites bark, leaf and decal materials; the one whose stem matches the
+    model is the one the ref is about, so it must win over mere file order.
+    """
+    stem = os.path.basename(nif_logical).rsplit(".", 1)[0].lower()
+    if not stem:
+        return materials
+    own = [m for m in materials if os.path.basename(m).rsplit(".", 1)[0].lower() == stem]
+    return own + [m for m in materials if m not in own]
+
+
 def resolve_material_color(nif_logical: str) -> tuple[str | None, str]:
     """Fallback for materials the lit projection refuses: NIF material scan -> CDB slot 0."""
     cdb = extract(CDB)
@@ -518,9 +586,12 @@ def resolve_material_color(nif_logical: str) -> tuple[str | None, str]:
     if cdb is None or nif is None:
         return None, "cdb_or_nif_missing"
     code = "material_scan_empty"
-    for material in nif_material_paths(nif)[:6]:
+    for material in prefer_own_material(nif_logical, nif_material_paths(nif))[:6]:
         color, code = material_color_page(cdb, material)
         if color:
+            alpha = material_alpha(cdb, material)
+            if alpha:
+                _ALPHA_CACHE[nif_logical.lower()] = alpha
             return color, code
     return None, code
 
@@ -546,6 +617,15 @@ def resolve_color_texture(nif_logical: str, material_stem: str = "") -> tuple[st
     if hit and (hit.get("color") or hit.get("constant")):
         return hit.get("color"), hit.get("constant"), hit.get("how", "cache")
     code = "unknown"
+
+    def remember(color, how, constant=None):
+        key = nif_logical.lower()
+        _LIT[key] = {"color": color, "how": how}
+        if constant is not None:
+            _LIT[key]["constant"] = constant
+        _atomic_write(LIT_CACHE, json.dumps(_LIT).encode("utf-8"))
+        return color, constant, how
+
     for _ in range(24):
         out = run_json([str(CLI), "inspect-lit-object", "--game", "starfield", "--root", str(FROZEN),
                         "--input", nif_logical, "--cdb", str(cdb), "--root-block", "0", "--json"])
@@ -565,14 +645,6 @@ def resolve_color_texture(nif_logical: str, material_stem: str = "") -> tuple[st
         files = [f.get("logical_path", "") for f in (base.get("required_files") or [])
                  if isinstance(f, dict)]
         colors = [f for f in files if f.lower().endswith("_color.dds")]
-
-        def remember(color, how, constant=None):
-            key = nif_logical.lower()
-            _LIT[key] = {"color": color, "how": how}
-            if constant is not None:
-                _LIT[key]["constant"] = constant
-            _atomic_write(LIT_CACHE, json.dumps(_LIT).encode("utf-8"))
-            return color, constant, how
 
         def constant_color() -> list | None:
             """Layer0 linear tint of the first surface the product flagged as constant-coloured."""
@@ -692,6 +764,7 @@ def recolour_scene(bases_path: Path) -> int:
         return name
 
     recoloured = 0
+    with_alpha = 0
     reasons: dict[str, int] = {}
     for base, draws in base_draws.items():
         rows = [d for d in draws if isinstance(d, dict)]
@@ -707,6 +780,20 @@ def recolour_scene(bases_path: Path) -> int:
             continue
         if not modl.startswith("meshes/"):
             modl = "meshes/" + modl
+        alpha = resolve_alpha_for(modl)
+        if alpha.get("alpha_test"):
+            opacity_name = copy_texture(alpha["opacity"]) if alpha.get("opacity") else None
+            for draw in rows:
+                row = meshes.get(str(draw.get("mesh")))
+                if row is None:
+                    continue
+                row["alpha_test"] = True
+                row["alpha_threshold"] = float(alpha.get("threshold", 0.5))
+                if opacity_name:
+                    row["opacity"] = opacity_name
+            with_alpha += 1
+        if not plain:
+            continue
         color, how = resolve_material_color(modl)
         if not color:
             reasons[how] = reasons.get(how, 0) + 1
@@ -721,7 +808,8 @@ def recolour_scene(bases_path: Path) -> int:
                 row["texture"] = name
         recoloured += 1
     _atomic_write(scene / "meshes.json", json.dumps(meshes).encode("utf-8"))
-    print(json.dumps({"recolouredBases": recoloured, "skipReasons": reasons}, indent=1), flush=True)
+    print(json.dumps({"recolouredBases": recoloured, "alphaCutBases": with_alpha,
+                      "skipReasons": reasons}, indent=1), flush=True)
     return 0
 
 
@@ -786,6 +874,13 @@ def main() -> int:
     spec.loader.exec_module(ref_math)
 
     refs = json.loads(Path(a.refs).read_text(encoding="utf-8"))["refs"]
+    # The worldspace also carries orbiting/sky-box objects tens of kilometres up; they are not part
+    # of an exterior ground view (one is a rock at z=100046). Anything beyond this shell is dropped
+    # and counted, never silently kept.
+    shell = float(os.environ.get("BGS_EXTERIOR_ABOVE_SHELL", "5000"))
+    before_shell = len(refs)
+    refs = [r for r in refs if abs(float((r.get("pos") or [0.0, 0.0, 0.0])[2])) <= shell]
+    refs_outside_shell = before_shell - len(refs)
     bases = json.loads(Path(a.bases).read_text(encoding="utf-8"))["bases"]
 
     inside = [r for r in refs
@@ -843,6 +938,7 @@ def main() -> int:
     pathA_failures: dict[str, int] = {}
     bases_with_texture = 0
     bases_with_constant = 0
+    bases_with_alpha_cut = 0
     texture_skips: dict[str, int] = {}
     displacement_max = 0.0
     displaced_over_1 = 0
@@ -941,6 +1037,16 @@ def main() -> int:
                         for row in draws:
                             mesh_meta[row["mesh"]]["texture"] = tex_name
                         bases_with_texture += 1
+                        alpha = _ALPHA_CACHE.get(nif.lower()) or {}
+                        if alpha.get("alpha_test"):
+                            opacity_name = ensure_texture(alpha["opacity"]) if alpha.get("opacity") else None
+                            for row in draws:
+                                row_meta = mesh_meta[row["mesh"]]
+                                row_meta["alpha_test"] = True
+                                row_meta["alpha_threshold"] = float(alpha.get("threshold", 0.5))
+                                if opacity_name:
+                                    row_meta["opacity"] = opacity_name
+                            bases_with_alpha_cut += 1
                     elif const_color:
                         for row in draws:
                             mesh_meta[row["mesh"]]["color"] = const_color
@@ -1009,6 +1115,7 @@ def main() -> int:
     (outdir / "base_draws.json").write_text(json.dumps(base_draws, indent=1), encoding="utf-8")
     census = {
         "refsIn25Cells": len(inside),
+        "refsOutsideVerticalShell": refs_outside_shell,
         "refsWithModelledBase": refs_total,
         "distinctBases": len({r["base"] for r in inside}),
         "distinctBasesWithModel": len({r["base"] for r in inside if bases.get(r["base"], {}).get("modl")}),
@@ -1024,6 +1131,8 @@ def main() -> int:
         "meshesWithConstantColor": sum(1 for m in mesh_meta.values() if m.get("color")),
 
         "meshesWithColorTexture": sum(1 for m in mesh_meta.values() if m.get("texture")),
+        "basesWithAlphaCut": bases_with_alpha_cut,
+        "meshesWithAlphaCut": sum(1 for m in mesh_meta.values() if m.get("alpha_test")),
         "colorTextureSkips": texture_skips,
         "instancesDisplacedOver1UnitByNodeChain": displaced_over_1,
         "maxDrawDisplacementFromRefrOnly": round(displacement_max, 3),

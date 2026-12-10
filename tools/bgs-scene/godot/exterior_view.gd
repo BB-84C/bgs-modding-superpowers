@@ -16,11 +16,13 @@ const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
 const OBJECT_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D opacity_tex : filter_linear_mipmap, repeat_enable;
 uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
 uniform float ambient = 0.45;
 uniform vec2 uv_scale = vec2(1.0, 1.0);
 uniform vec2 uv_offset = vec2(0.0, 0.0);
 uniform bool alpha_cut = false;
+uniform float alpha_threshold = 0.5;
 uniform vec3 tint = vec3(1.0);
 varying vec3 world_pos;
 void vertex() {
@@ -29,8 +31,13 @@ void vertex() {
 void fragment() {
 	vec2 uv = vec2(UV) * uv_scale + uv_offset;
 	vec4 sampled = texture(diffuse_tex, uv);
-	if (alpha_cut && sampled.a < 0.5) {
-		discard;
+	if (alpha_cut) {
+		// Starfield keeps leaf/branch cut-out in its own `_opacity` page rather than in the
+		// colour page's alpha channel, so the cut reads that map when the package provides one.
+		float coverage = texture(opacity_tex, uv).r;
+		if (coverage < alpha_threshold) {
+			discard;
+		}
 	}
 	vec3 albedo = sampled.rgb;
 	// The package carries an authored shading frame, but the preview lights from the
@@ -423,10 +430,18 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
 			texture_key = str(binding.texture_id)
 			break
+	var opacity := _opacity_texture(material_row)
+	var opacity_key := "none"
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "opacity" and binding.get("texture_id") != null:
+			opacity_key = str(binding.texture_id)
+			break
+	var threshold := float(material_row.raster.get("alpha_threshold", 0.5))
 	var tint := _material_tint(material_row)
 	# Every value that reaches a shader uniform belongs in the key: sharing one material
 	# between two tints is invisible in code and obvious only in the rendered frame.
-	var key := "%s|%s|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), tint.r, tint.g, tint.b]
+	var key := "%s|%s|%.3f|%s|%.2f|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), threshold,
+		opacity_key, tint.r, tint.g, tint.b]
 	if _material_cache.has(key):
 		return _material_cache[key]
 	if _object_shader == null:
@@ -435,8 +450,11 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 	var material := ShaderMaterial.new()
 	material.shader = _object_shader
 	material.set_shader_parameter("diffuse_tex", texture if texture != null else _neutral_page())
+	if opacity != null:
+		material.set_shader_parameter("opacity_tex", opacity)
 	material.set_shader_parameter("tint", tint)
 	material.set_shader_parameter("alpha_cut", alpha_cut)
+	material.set_shader_parameter("alpha_threshold", threshold)
 	_material_cache[key] = material
 	return material
 
@@ -467,6 +485,20 @@ func _neutral_page() -> Texture2D:
 	var texture := ImageTexture.create_from_image(image)
 	_images["object_neutral"] = texture
 	return texture
+
+
+func _opacity_texture(material_row: Dictionary) -> Texture2D:
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) != "opacity":
+			continue
+		var texture_id: Variant = binding.get("texture_id")
+		if texture_id == null:
+			return null
+		var key := str(texture_id)
+		if _images.has(key):
+			return _images[key]
+		return null
+	return null
 
 
 func _tangent_stream(tangents: PackedVector3Array, normals: PackedVector3Array) -> PackedFloat32Array:
