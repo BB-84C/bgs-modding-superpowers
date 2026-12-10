@@ -1,7 +1,7 @@
 # xEdit 记录更新批量消息（`bgs-scene-record-updates/v1`）
 
 把 xEdit 读到的**未保存** REFR 变更整批交给正在运行的 worker：CLI 先校验，再用产品唯一的
-REFR 数学推导绝对位姿，最后以一次 `state.apply` 原子提交。属于
+REFR 数学推导绝对位姿（旋转读数按包 game 选：starfield 用已验收的引擎逆旋转读法，allout4/skyrim-se-classic/skyrim-ng 用导出器的直接 Rz(theta) 读法；两者差一个转置，混用会让「恢复原值」与基线差出一整帧），最后以一次 `state.apply` 原子提交。属于
 [T5 控制合同](godot-worker-control-contract.md) 的扩展点，不新增 GDScript wire。
 
 ## 消息
