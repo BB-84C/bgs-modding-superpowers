@@ -164,7 +164,9 @@ def build_lod_level(args, out, root, index, level, margin):
             "--root", str(root), "--out", str(target), "--terrain", str(args.terrain),
             "--bgs-archive", str(args.bgs_archive), "--json"]
     for gx, gy in coords:
-        argv.extend(["--tile", "%d:%d" % (gx, gy)])
+        # `--tile=X:Y`, not `--tile X:Y`: a negative cell coordinate ("-16:-16") would
+        # otherwise be parsed as another option.
+        argv.append("--tile=%d:%d" % (gx, gy))
     for archive in GAMES[args.game]["textures"]:
         argv.extend(["--archive", str(args.data_dir / archive)])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
