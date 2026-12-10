@@ -492,10 +492,7 @@ def create_named_pipe_handle(pipe_path: str):
     return handle
 
 
-_DECODED_JSON_NULL = object()
-
-
-def read_named_pipe_message(pipe_handle) -> object:
+def read_named_pipe_message(pipe_handle) -> dict[str, object] | None:
     """Read one newline-delimited JSON request from a connected pipe."""
 
     chunks = bytearray()
@@ -530,9 +527,7 @@ def read_named_pipe_message(pipe_handle) -> object:
     if not raw_message:
         return None
 
-    decoded = json.loads(raw_message.decode("utf-8"))
-    # Keep the existing no-message/EOF sentinel separate from a JSON null.
-    return _DECODED_JSON_NULL if decoded is None else decoded
+    return json.loads(raw_message.decode("utf-8"))
 
 
 def write_named_pipe_message(pipe_handle, message: dict[str, object]) -> None:
@@ -556,7 +551,7 @@ def write_named_pipe_message(pipe_handle, message: dict[str, object]) -> None:
         offset += bytes_written.value
 
 
-def build_invalid_request_response(exc: ValueError) -> dict[str, object]:
+def build_invalid_request_response(exc: json.JSONDecodeError) -> dict[str, object]:
     """Return a transport error envelope for malformed JSON requests."""
 
     return build_transport_response(
@@ -817,78 +812,13 @@ def serve_named_pipe_requests(pipe_name: str, handlers, stop_event: threading.Ev
                 KERNEL32.CloseHandle(pipe_handle)
 
 
-PROFILE_CLOSE_ACK = "peer-close-v1"
-PROFILE_CLOSE_WAIT_SECONDS = 0.5
-PROFILE_CLOSE_ACK_MAX = 512
-
-
-def wants_profile_close_ack(request, response):
-    method = request.get("method")
-    payload = request.get("payload")
-    allowed = (method == "profile.active" and payload == {"close_ack": PROFILE_CLOSE_ACK}) or (
-        method == SCOPED_FILE_METHOD and isinstance(payload, dict) and set(payload) == {"close_ack", "file_id"}
-        and payload.get("close_ack") == PROFILE_CLOSE_ACK)
-    return (allowed
-            and request.get("protocol_version") == "1"
-            and all(isinstance(request.get(k), str) and 1 <= len(request[k]) <= 96
-                    for k in ("request_id", "session_id"))
-            and response.get("ok") is True)
-
-
-def write_profile_reply_and_wait_close_ack(pipe_handle, request, response):
-    """Bounded extension on the per-connection worker, never on the UI thread."""
-    # Byte read mode (0), NOWAIT (1). No FlushFileBuffers for this branch:
-    # a peer that never reads or acknowledges cannot indefinitely hold a worker.
-    set_mode = KERNEL32.SetNamedPipeHandleState
-    ptr = ctypes.POINTER(ctypes.c_uint32)
-    set_mode.argtypes = [ctypes.c_void_p, ptr, ptr, ptr]
-    set_mode.restype = ctypes.c_int
-    mode = ctypes.c_uint32(1)
-    if not set_mode(pipe_handle, ctypes.byref(mode), None, None):
-        return "mode_unavailable"
-    body = (json.dumps({**response, "close_ack": PROFILE_CLOSE_ACK}) + "\n").encode("utf-8")
-    if len(body) > NAMED_PIPE_BUFFER_SIZE:
-        return "reply_oversize"
-    written = ctypes.c_uint32()
-    if (not KERNEL32.WriteFile(pipe_handle, ctypes.c_char_p(body), len(body), ctypes.byref(written), None)
-            or written.value != len(body)):
-        return "reply_write_failed"  # never repeat a possibly partial write
-    cutoff = time.monotonic() + PROFILE_CLOSE_WAIT_SECONDS
-    ack = bytearray()
-    buf = ctypes.create_string_buffer(PROFILE_CLOSE_ACK_MAX + 1)
-    n = ctypes.c_uint32()
-    while time.monotonic() < cutoff:
-        if not KERNEL32.ReadFile(pipe_handle, buf, len(buf), ctypes.byref(n), None):
-            if ctypes.get_last_error() != ERROR_NO_DATA:
-                return "peer_disconnected_or_read_failed"
-            time.sleep(0.005)
-            continue
-        if not n.value:
-            return "peer_disconnected_or_read_failed"
-        ack.extend(buf.raw[:n.value])
-        if len(ack) > PROFILE_CLOSE_ACK_MAX:
-            return "bad_close_ack"
-        if b"\n" not in ack:
-            continue
-        if time.monotonic() >= cutoff or ack.count(b"\n") != 1 or not ack.endswith(b"\n"):
-            return "bad_close_ack"
-        try:
-            obj = json.loads(ack.decode("utf-8"))
-        except (ValueError, UnicodeError):
-            return "bad_close_ack"
-        expected = {"protocol_version": "1", "request_id": request["request_id"],
-                    "session_id": request["session_id"], "type": "close_ack", "close_ack": PROFILE_CLOSE_ACK}
-        return "close_ack_verified" if obj == expected else "bad_close_ack"
-    return "close_ack_timeout"
-
-
 def serve_named_pipe_client(pipe_handle, handlers) -> None:
     """Handle one connected client without blocking the accept loop."""
 
     try:
         try:
             request = read_named_pipe_message(pipe_handle)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except json.JSONDecodeError as exc:
             write_named_pipe_message(pipe_handle, build_invalid_request_response(exc))
             KERNEL32.FlushFileBuffers(pipe_handle)
             drain_post_response_hooks()
@@ -897,17 +827,10 @@ def serve_named_pipe_client(pipe_handle, handlers) -> None:
         if request is None:
             return
 
-        if not isinstance(request, dict):
-            # A decoded scalar/list has no correlation fields to echo.
-            response = build_invalid_request_response(ValueError("Expected a JSON object request"))
-        else:
-            try:
-                response = dispatch_transport_request(request, handlers)
-            except json.JSONDecodeError as exc:
-                response = build_invalid_request_response(exc)
-            else:
-                if response.get("ok") is True and wants_profile_close_ack(request, response):
-                    return write_profile_reply_and_wait_close_ack(pipe_handle, request, response)
+        try:
+            response = dispatch_transport_request(request, handlers)
+        except json.JSONDecodeError as exc:
+            response = build_invalid_request_response(exc)
 
         write_named_pipe_message(pipe_handle, response)
         KERNEL32.FlushFileBuffers(pipe_handle)
@@ -2372,109 +2295,6 @@ def _handle_organizer_get_file_origins(organizer, payload):
     }
 
 
-SCOPED_FILE_METHOD = "profile.scoped_file"
-
-
-SCOPED_FILE_DEADLINE_SECONDS = 1.0
-# This lane owns at most one queued/running callback, per bridge process.
-# A timed-out queued callback retains the slot until the UI pump discards it;
-# releasing earlier would allow an unbounded backlog when Qt is stalled.
-_SCOPED_FILE_SLOT = threading.BoundedSemaphore(1)
-
-
-def _invoke_scoped_file(pump, read, deadline, result):
-    if time.monotonic() >= deadline:
-        return result("deadline_exceeded")
-    if not _SCOPED_FILE_SLOT.acquire(blocking=False):
-        return result("busy")
-
-    def run():
-        try:
-            if time.monotonic() >= deadline:
-                return result("deadline_exceeded")
-            value = read()
-            return value if time.monotonic() < deadline else result("deadline_exceeded")
-        except Exception:
-            return result("unavailable" if time.monotonic() < deadline else "deadline_exceeded")
-        finally:
-            # In-progress native calls cannot be cancelled or interrupted.
-            _SCOPED_FILE_SLOT.release()
-
-    try:
-        call = pump.enqueue(run)
-    except Exception:
-        _SCOPED_FILE_SLOT.release()
-        return result("unavailable")
-
-    remaining = deadline - time.monotonic()
-    if remaining <= 0 or not call.completed.wait(remaining) or time.monotonic() >= deadline:
-        return result("deadline_exceeded")
-    return call.result if call.error is None else result("unavailable")
-
-
-def _handle_scoped_file(organizer, pump, payload):
-    """One allowlisted virtual leaf and profile, sampled in one UI callback."""
-    import ntpath
-    import re
-    deadline = time.monotonic() + SCOPED_FILE_DEADLINE_SECONDS
-
-    def result(status, **values):
-        return {"ok": True, "result": {"status": status, **values}, "error": None}
-
-    if not isinstance(payload, dict) or set(payload) != {"close_ack", "file_id"} or payload.get("close_ack") != PROFILE_CLOSE_ACK:
-        return result("not_granted")
-    file_id = payload.get("file_id")
-    if not isinstance(file_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", file_id):
-        return result("not_granted")
-    try:
-        raw = os.environ.get("BGS_MO2_SCOPED_VFS", "")
-        row = json.loads(raw) if len(raw) <= 4096 else None
-        if not isinstance(row, dict) or set(row) != {"file_id", "leaf", "profile_name", "profile_path"} or row["file_id"] != file_id:
-            return result("not_granted")
-        leaf, name, path = (row[k] for k in ("leaf", "profile_name", "profile_path"))
-        absfile = lambda p: isinstance(p, str) and len(p) <= 512 and re.fullmatch(r"[A-Z]:\\[^<>:\"/|?*\x00-\x1f]+", p, re.I) and ntpath.normpath(p) == p
-        def scoped_profile_path(value):
-            # Qt may return forward slashes on Windows. Check the original
-            # strict shape after substitution; never use normpath as a rewrite.
-            if not isinstance(value, str) or not 3 <= len(value) <= 512:
-                return None
-            replaced = value.replace("/", "\\")
-            if not re.fullmatch(r"[A-Za-z]:", replaced[:2]) or not absfile(replaced):
-                return None
-            return replaced
-
-        path = scoped_profile_path(path)
-        if not isinstance(leaf, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,100}\.(?:esp|esm|esl)", leaf, re.I) or not isinstance(name, str) or not 1 <= len(name) <= 80 or path is None:
-            return result("not_granted")
-    except (ValueError, TypeError):
-        return result("not_granted")
-
-    def observe(fn, *args):
-        if time.monotonic() >= deadline:
-            raise TimeoutError("scoped file UI deadline")
-        return fn(*args)
-
-    def read_profile():
-        return (observe(organizer.profileName), scoped_profile_path(observe(organizer.profilePath)))
-
-    def read():
-        before = read_profile()
-        if before != (name, path):
-            return result("profile_mismatch")
-        origins = observe(organizer.getFileOrigins, leaf)
-        resolved = observe(organizer.resolvePath, leaf)
-        if read_profile() != before:
-            return result("profile_mismatch")
-        if not isinstance(origins, (tuple, list)) or len(origins) > 16 or any(not isinstance(o, str) or not 1 <= len(o) <= 96 for o in origins):
-            return result("unavailable")
-        profile = {"name": name, "path": path}
-        if not absfile(resolved) or not origins:
-            return result("unavailable")
-        return result("file_observed", profile=profile, resolved=resolved, origins=list(origins))
-
-    return _invoke_scoped_file(pump, read, deadline, result)
-
-
 def _handle_organizer_find_files(organizer, payload):
     """Background-safe: find files matching glob patterns under a virtual path."""
 
@@ -2573,13 +2393,24 @@ def _handle_organizer_startApplication(organizer, pump, payload):
             forced_overwrite,
             ignore_overwrite,
         )
-        if handle == 0:
+        # mobase reports a failed launch as INVALID_HANDLE_VALUE, not as 0. A
+        # 64-bit -1 becomes 18446744073709551615 over JSON, so a caller that
+        # only tests "handle != 0" treats a refused launch as success (seen
+        # against a live organizer on 2026-12-09: ok=true, handle=2**64-1, and
+        # no process was ever created).
+        if not isinstance(handle, int) or isinstance(handle, bool):
             return (
                 "error",
                 ErrorCode.INTERNAL_ERROR,
-                f"startApplication returned 0 (launch failed for '{name_or_path}')",
+                f"startApplication returned {type(handle).__name__} (launch failed for '{name_or_path}')",
             )
-        return ("ok", {"handle": int(handle), "executable": name_or_path})
+        if handle in (0, -1, INVALID_HANDLE_VALUE):
+            return (
+                "error",
+                ErrorCode.INTERNAL_ERROR,
+                f"startApplication returned an invalid handle {handle} (launch failed for '{name_or_path}')",
+            )
+        return ("ok", {"handle": handle, "executable": name_or_path})
 
     try:
         outcome = pump.invoke_blocking(_main, timeout_s=15)
@@ -3129,8 +2960,9 @@ def start_organizer_launch(
     target_path = str(payload["target_path"])
     args = list(payload.get("args", []))
     if required_organizer and os.name == "nt":
-        # MO2 joins the list at the Windows command-line boundary. Quote the
-        # original argv only here, not in the request or Popen fallback.
+        # NativeOrganizer's caller supplies raw argv; MO2 joins these list
+        # items with spaces rather than encoding them. Encode each item only
+        # on this opt-in path, not in the request, registry or Popen fallback.
         args = [subprocess.list2cmdline([arg]) for arg in args]
     cwd = str(payload.get("cwd") or "")
 
@@ -3391,9 +3223,6 @@ def build_command_handlers(
     handlers[PROFILE_ACTIVE_METHOD] = lambda request: _handle_profile_active(
         organizer,
         request.get("payload", {}),
-    )
-    handlers[SCOPED_FILE_METHOD] = lambda request: _handle_scoped_file(
-        organizer, main_thread_pump, request.get("payload", {}),
     )
     handlers[PROFILE_INITIALIZE_METHOD] = lambda request: _handle_profile_initialize(
         organizer,
@@ -3666,10 +3495,12 @@ class Mo2AgentControlPlugin(mobase.IPluginTool):
         # intentionally do not surface a tools-menu entry, but MO2 doesn't
         # care about our intent — it enumerates every IPluginTool subclass
         # through the full vtable. Provide safe no-op stubs for all three.
-        # Lazy import keeps unit tests (which stub mobase without a real
-        # PyQt6) loadable.
-        from PyQt6.QtGui import QIcon
-        return QIcon()
+        # Use the same Qt major selected for the host main-thread pump.
+        # Never mix QtCore from one Qt ABI with a QtGui object from another.
+        qt_core = import_qt_core_module()
+        qt_package = qt_core.__name__.split(".", 1)[0]
+        qt_gui = __import__(qt_package + ".QtGui", fromlist=["QIcon"])
+        return qt_gui.QIcon()
 
     def setParentWidget(self, widget):
         # IPluginTool::setParentWidget pure virtual. We don't render any UI

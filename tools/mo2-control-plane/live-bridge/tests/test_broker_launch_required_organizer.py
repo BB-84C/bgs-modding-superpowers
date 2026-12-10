@@ -1,6 +1,7 @@
 """Pure mock proof of the opt-in native launch contract; no live processes."""
 
 import os
+import subprocess
 import types
 from unittest.mock import Mock
 
@@ -195,8 +196,10 @@ def test_checked_profile_native_arguments_and_handle_ownership(monkeypatch):
     assert response["result"]["artifacts"]["backend"] == "organizer"
     assert response["result"]["artifacts"]["profile"] is observed
     assert pump.calls == 1
+    raw_args = message["payload"]["transport"]["args"]
+    native_args = [subprocess.list2cmdline([arg]) for arg in raw_args] if os.name == "nt" else raw_args
     organizer.startApplication.assert_called_once_with(
-        message["payload"]["transport"]["target_path"], message["payload"]["transport"]["args"], "X:/Tool Dir", "",
+        message["payload"]["transport"]["target_path"], native_args, "X:/Tool Dir", "",
     )
     bridge.KERNEL32.GetProcessId.assert_called_once_with(0x1234567887654321)
     bridge.KERNEL32.CloseHandle.assert_called_once_with(0x1234567887654321)

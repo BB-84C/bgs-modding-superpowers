@@ -1,376 +1,186 @@
-$ErrorActionPreference = "Stop"
-
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\")).Path
-$commonLibPath = Join-Path $repoRoot "tools/mo2-vfs-launcher/lib/xedit-client.common.ps1"
-$sessionLibPath = Join-Path $repoRoot "tools/mo2-vfs-launcher/lib/xedit-client.session.ps1"
-$launchLibPath = Join-Path $repoRoot "tools/mo2-vfs-launcher/lib/xedit-client.launch.ps1"
-
-. $commonLibPath
-. $sessionLibPath
-. $launchLibPath
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "$Message`nExpected: $Expected`nActual: $Actual"
-    }
+param([Parameter(Mandatory = $true)][string]$ArtifactRoot)
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'tools/mo2-vfs-launcher/lib/xedit-client.launch.ps1') -PathType Leaf)) { throw 'Invalid repository root' }
+if (-not [IO.Path]::IsPathFullyQualified($ArtifactRoot) -or -not (Test-Path -LiteralPath $ArtifactRoot -PathType Container)) { throw 'Supply an existing owned artifact directory' }
+$artifactDirectory = (Get-Item -LiteralPath $ArtifactRoot).FullName
+if ($artifactDirectory -eq [IO.Path]::GetPathRoot($artifactDirectory)) { throw 'Drive roots are not test directories' }
+$rootBefore = @{}
+foreach ($drive in @('C:/', 'D:/')) { $rootBefore[$drive] = @([IO.Directory]::EnumerateFileSystemEntries($drive) | Sort-Object) }
+$testRoot = Join-Path $artifactDirectory ('native-organizer-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $testRoot
+$previousSessionBase = $env:XEDIT_CLIENT_SESSION_BASE_PATH
+$previousMo2Root = $env:BGS_MO2_ROOT
+$previousReadiness = $env:BGS_XEDIT_READY_TIMEOUT_SECONDS
+$previousTemp = $env:TEMP
+$previousTmp = $env:TMP
+$checks = [Collections.Generic.List[string]]::new()
+function Assert-True([bool]$Value, [string]$Message) { if (-not $Value) { throw $Message }; $checks.Add($Message) }
+function Assert-SameArray($Actual, $Expected, [string]$Message) {
+    Assert-True ((ConvertTo-Json -InputObject @($Actual) -Compress) -ceq (ConvertTo-Json -InputObject @($Expected) -Compress)) $Message
 }
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw $Message }
-}
-
-function Assert-Null {
-    param($Actual, [string]$Message)
-    if ($null -ne $Actual) {
-        throw "$Message`nExpected: <null>`nActual: $Actual"
-    }
-}
-
-function Invoke-ProcessLaunchWithOutput {
-    param([string[]]$Arguments)
-
+function Invoke-ProcessLaunchWithOutput([string[]]$Arguments) {
     $records = @(& { Invoke-XeditClientProcessLaunch -Arguments $Arguments } 6>&1)
-    $result = [int]($records | Where-Object { $_ -is [int] } | Select-Object -Last 1)
-    $output = ($records | Where-Object { $_ -isnot [int] } | ForEach-Object { $_.ToString() }) -join "`n"
-    return [pscustomobject]@{ Result = $result; Output = $output }
+    return [pscustomobject]@{ Result = [int]($records | Where-Object { $_ -is [int] } | Select-Object -Last 1); Output = (($records | Where-Object { $_ -isnot [int] } | ForEach-Object { $_.ToString() }) -join "`n") }
 }
-
-$projectRoot = Get-XeditClientProjectRoot
-$tempSandboxRoot = Join-Path $env:TEMP ('xedit-client-mo2-adapter-' + [guid]::NewGuid().ToString('N'))
-$previousSessionBasePath = $env:XEDIT_CLIENT_SESSION_BASE_PATH
-$session = $null
-
 try {
-    $env:XEDIT_CLIENT_SESSION_BASE_PATH = Join-Path $tempSandboxRoot 'xedit-client-sessions'
-    $session = New-XeditClientSessionContext -PluginLines @('*Example.esm', '*Patch.esp')
-    $expectedPwshPath = (Get-Command pwsh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    $expectedLauncherScriptPath = Join-Path $repoRoot 'tools\mo2-vfs-launcher\mo2-vfs-launcher.ps1'
-    $expectedSessionPluginsArgument = ('-P:' + $session.SessionPluginsFilePath)
-
-    $request = New-XeditClientMo2LaunchRequest -Profile 'Default' -SandboxRoot $null -TargetPath 'C:\Games\xEdit\FO4Edit.exe' -TargetArguments @('-FO4', '-automation-serve', $expectedSessionPluginsArgument) -TargetWorkingDirectory 'C:\Games\xEdit' -Session $session
-
-    Assert-Equal -Actual $request.profile -Expected 'Default' -Message 'adapter should preserve the requested MO2 profile'
-    Assert-Equal -Actual $request.runner -Expected 'OpenCodeVfsLauncher' -Message 'adapter metadata should target the generic OpenCodeVfsLauncher runner'
-    Assert-Equal -Actual $request.target.path -Expected 'C:\Games\xEdit\FO4Edit.exe' -Message 'adapter should preserve the xEdit target path in generic target metadata'
-    Assert-Equal -Actual $request.target.cwd -Expected 'C:\Games\xEdit' -Message 'adapter should preserve the xEdit working directory in generic target metadata'
-    Assert-True -Condition ($request.target.args -contains '-automation-serve') -Message 'launch args should always enable native automation serve mode'
-    Assert-True -Condition ($request.target.args[-1] -eq ('-P:' + $session.SessionPluginsFilePath)) -Message 'launch args should end with the session plugins file'
-    Assert-True -Condition (-not (@($request.target.args) | Where-Object { $_ -match '^-moprofile:' })) -Message 'the new client should not forward -moprofile into native xEdit args'
-    Assert-Equal -Actual $request.artifacts.state_file -Expected (Join-Path $session.SessionPath 'mo2-launch-state.json') -Message 'adapter should materialize a predictable state file path under the session'
-    Assert-Equal -Actual $request.artifacts.request_file -Expected (Join-Path $session.SessionPath 'mo2-launch-request.json') -Message 'adapter should materialize a predictable request file path under the session'
-    Assert-Equal -Actual $request.artifacts.response_file -Expected (Join-Path $session.SessionPath 'mo2-launch-response.json') -Message 'adapter should materialize a predictable response file path under the session'
-    Assert-Equal -Actual $request.sandbox_root -Expected (Join-Path $projectRoot '.artifacts\mo2') -Message 'adapter should default the real verification sandbox root to the repo-level .artifacts/mo2'
-
-    Assert-Equal -Actual $request.request.command -Expected 'launch.start' -Message 'adapter should emit a control-plane launch.start request'
-    Assert-Equal -Actual $request.request.session_id -Expected $session.SessionId -Message 'adapter should preserve the client session id in the control-plane envelope'
-    Assert-Equal -Actual $request.request.payload.profile -Expected 'Default' -Message 'adapter should preserve the requested profile in the generic payload'
-    Assert-Equal -Actual $request.request.payload.runner -Expected 'OpenCodeVfsLauncher' -Message 'adapter should target OpenCodeVfsLauncher in the generic payload'
-    Assert-Equal -Actual $request.request.payload.target.path -Expected 'C:\Games\xEdit\FO4Edit.exe' -Message 'adapter should preserve the xEdit target path in the generic payload'
-    Assert-Equal -Actual $request.request.payload.target.cwd -Expected 'C:\Games\xEdit' -Message 'adapter should preserve the xEdit working directory in the generic payload'
-    Assert-True -Condition ($request.request.payload.target.args -contains '-automation-serve') -Message 'adapter should carry native automation serve mode into the generic payload'
-    Assert-Equal -Actual $request.request.payload.target.args[-1] -Expected $expectedSessionPluginsArgument -Message 'adapter should carry the session plugins argument into the generic payload'
-    Assert-Equal -Actual $request.request.payload.sandbox.root -Expected (Join-Path $projectRoot '.artifacts\mo2') -Message 'adapter should carry the repo-level sandbox root in the generic payload'
-    Assert-Equal -Actual $request.request.payload.transport.target_path -Expected $expectedPwshPath -Message 'adapter should launch the VFS launcher through pwsh.exe for organizer-backed transport'
-    Assert-Equal -Actual $request.request.payload.transport.cwd -Expected (Join-Path $repoRoot 'tools\mo2-vfs-launcher') -Message 'adapter should launch the VFS launcher from its tool directory'
-    Assert-Equal -Actual $request.request.payload.transport.args[4] -Expected $request.artifacts.wrapper_file -Message 'adapter transport should invoke the generated wrapper script'
-    Assert-True -Condition (Test-Path $request.artifacts.wrapper_file -PathType Leaf) -Message 'adapter should materialize a wrapper script artifact for organizer-backed launch'
-
-    $wrapperContent = Get-Content -Path $request.artifacts.wrapper_file -Raw
-    Assert-True -Condition ($wrapperContent -match [regex]::Escape($expectedLauncherScriptPath)) -Message 'adapter wrapper should invoke the VFS launcher PowerShell entrypoint'
-    Assert-True -Condition ($wrapperContent -match [regex]::Escape('direct-child')) -Message 'adapter wrapper should force the VFS launcher to launch the real target directly inside the MO2 context'
-    Assert-True -Condition ($wrapperContent -match [regex]::Escape('C:\Games\xEdit\FO4Edit.exe')) -Message 'adapter wrapper should forward the real xEdit executable path'
-    Assert-True -Condition ($wrapperContent -match [regex]::Escape('-automation-serve')) -Message 'adapter wrapper should forward native automation serve mode'
-    Assert-True -Condition ($wrapperContent -match [regex]::Escape($expectedSessionPluginsArgument)) -Message 'adapter wrapper should forward the session plugins argument through the VFS launcher'
-
-    $script:CapturedStartProcessParameters = $null
-    function Start-Process {
-        param(
-            [string]$FilePath,
-            [string[]]$ArgumentList,
-            [switch]$PassThru,
-            [hashtable]$Environment,
-            [string]$WorkingDirectory,
-            [System.Diagnostics.ProcessWindowStyle]$WindowStyle
-        )
-        $script:CapturedStartProcessParameters = $PSBoundParameters
-        return [pscustomobject]@{ Id = 4242 }
-    }
-
-    $null = Start-XeditClientLauncherProcess -LauncherPath 'D:\launcher\runFO4Edit.cmd' -ArgumentList @('-FO4') -WorkingDirectory 'D:\launcher' -EnvironmentVariables @{}
-    Assert-Equal -Actual $script:CapturedStartProcessParameters.WindowStyle -Expected ([System.Diagnostics.ProcessWindowStyle]::Hidden) -Message 'wrapper .cmd launchers should start hidden so their helper console does not interrupt desktop work'
-
-    $null = Start-XeditClientLauncherProcess -LauncherPath 'D:\xedit\FO4Edit.exe' -ArgumentList @('-FO4') -WorkingDirectory 'D:\xedit' -EnvironmentVariables @{}
-    Assert-Null -Actual $script:CapturedStartProcessParameters.WindowStyle -Message 'direct .exe xEdit launches should not be globally hidden'
-
-    $profilePluginsPath = Join-Path $tempSandboxRoot 'profiles\Default\plugins.txt'
-    $null = New-Item -ItemType Directory -Path (Split-Path -Path $profilePluginsPath -Parent) -Force
-    Set-Content -Path $profilePluginsPath -Value @('*ProfileOnly.esm', '*ProfilePatch.esp')
-    $resolvedMo2ProfilePluginSource = Get-XeditClientResolvedPluginSource -Options @{ '--mo-profile' = 'Default' } -GameMode 'Fallout4' -MoProfile 'Default' -SandboxRoot $tempSandboxRoot
-    Assert-Equal -Actual $resolvedMo2ProfilePluginSource.SourcePluginFilePath -Expected $profilePluginsPath -Message 'plugin resolution should prefer the selected MO2 profile plugins.txt when --mo-profile is present'
-    Assert-Equal -Actual $resolvedMo2ProfilePluginSource.PluginLines.Count -Expected 2 -Message 'plugin resolution should read plugin lines from the selected MO2 profile plugins.txt'
-
-    $callerPluginsPath = Join-Path $tempSandboxRoot 'caller-plugins.txt'
-    Set-Content -Path $callerPluginsPath -Value @('*Caller.esm', '*CallerPatch.esp')
-
-    $realWrapperSandbox = Join-Path $tempSandboxRoot 'real-wrapper-shape'
-    $null = New-Item -ItemType Directory -Path $realWrapperSandbox -Force
-    $realWrapperPath = Join-Path $realWrapperSandbox 'runFO4Edit.bat'
-    $realHelperPath = Join-Path $realWrapperSandbox 'hdtTES5EditUTF8_loader.exe'
-    $realFo4EditPath = Join-Path $realWrapperSandbox 'FO4Edit.exe'
-    Set-Content -Path $realWrapperPath -Value @'
-@echo off
-hdtTES5EditUTF8_loader.exe FO4Edit.exe
-'@
-    Set-Content -Path $realHelperPath -Value 'fixture helper executable placeholder'
-    Set-Content -Path $realFo4EditPath -Value 'fixture xEdit executable placeholder'
-
-    function Test-XeditClientExecutablePathLooksLikeXedit {
-        param([string]$Path)
-        return ([System.IO.Path]::GetFileName($Path) -ieq 'FO4Edit.exe')
-    }
-
-    $normalizedRealWrapperCommand = Get-XeditClientNormalizedLauncherCommand -LauncherPath $realWrapperPath -GameModeArgument '-FO4'
-    Assert-True -Condition (@($normalizedRealWrapperCommand.ArgumentList) -contains 'FO4Edit.exe') -Message 'direct helper launch args should keep the wrapped xEdit path for non-MO2 wrapper execution'
-    Assert-True -Condition (-not (@($normalizedRealWrapperCommand.NativeArgumentList) | Where-Object { $_ -ieq 'FO4Edit.exe' -or $_ -ieq $realFo4EditPath })) -Message 'native xEdit args should exclude the wrapped xEdit path for MO2 execution'
-    Assert-True -Condition (@($normalizedRealWrapperCommand.NativeArgumentList) -contains '-FO4') -Message 'native xEdit args should preserve the mapped game mode for MO2 execution'
-
-    $script:CapturedRealWrapperLaunchRequest = $null
+    . (Join-Path $repoRoot 'tools/mo2-vfs-launcher/lib/xedit-client.launch.ps1')
+    $env:TEMP = $testRoot
+    $env:TMP = $testRoot
+    $env:XEDIT_CLIENT_SESSION_BASE_PATH = $null
+    $env:BGS_MO2_ROOT = $testRoot
+    $env:BGS_XEDIT_READY_TIMEOUT_SECONDS = '900'
+    $session = New-XeditClientSessionContext -PluginLines @('*Fixture.esm')
+    $targetDir = Join-Path $testRoot "native xEdit's folder"
+    $null = New-Item -ItemType Directory -Path $targetDir
+    $target = Join-Path $targetDir 'SF1Edit64.exe'
+    # Placeholder bytes only; executable identity is mocked and nothing is run.
+    Set-Content -LiteralPath $target -Value 'source-test placeholder'
+    $pluginsArg = '-P:' + $session.SessionPluginsFilePath
+    $nativeArgs = @('-SF1', '-automation-serve', $pluginsArg, '-D:C:\Game Files\Data\', '-IKnowWhatImDoing', '-ThisIsFine', 'quoted "value"', '-moprofile:remove')
+    $expectedArgs = @($nativeArgs | Where-Object { $_ -notmatch '^-moprofile:' })
+    function Get-XeditClientPwshPath { throw 'Native organizer must not resolve pwsh' }
+    function Get-XeditClientMo2VfsLauncherScriptPath { throw 'Native organizer must not resolve generic launcher' }
+    function Write-XeditClientMo2LaunchWrapperScript { throw 'Native organizer must not create a wrapper' }
+    function Wait-XeditClientMo2ArtifactFile { throw 'Native organizer must not wait for a state file' }
+    function Start-Process { throw 'Host-shell/native fallback forbidden' }
+    function Get-CimInstance { return @() } # No live process enumeration in source tests.
+    $script:DispatchCalls = 0
     function Invoke-Mo2ControlPlaneClientRequest {
-        param([hashtable]$Request, [string]$LiveRoot)
-        $script:CapturedRealWrapperLaunchRequest = [pscustomobject]@{ Request = $Request; LiveRoot = $LiveRoot }
-        $stateFile = [string]$Request.payload.state.file
-        $stateDirectory = Split-Path -Path $stateFile -Parent
-        if (-not (Test-Path $stateDirectory)) { $null = New-Item -ItemType Directory -Path $stateDirectory -Force }
-        @{ status = 'spawned'; pid = 54321; session_id = [string]$Request.session_id; target_path = [string]$Request.payload.target.path; args = @($Request.payload.target.args) } |
-            ConvertTo-Json -Depth 10 | Set-Content -Path $stateFile
-        return [ordered]@{ ok = $true; result = [ordered]@{ launch_id = 'real-wrapper-launch'; pid = 12345; status = 'running'; artifacts = [ordered]@{ backend = 'organizer' } } }
+        param($Request, $LiveRoot)
+        $script:DispatchCalls++
+        $script:CapturedRequest = $Request
+        return $script:Reply
     }
+
+    $request = New-XeditClientMo2LaunchRequest -Profile 'Fixture profile' -SandboxRoot $testRoot -TargetPath $target -TargetArguments $nativeArgs -TargetWorkingDirectory $targetDir -Session $session
+    $transport = $request.request.payload.transport
+    Assert-True ($transport.target_path -ceq $target) 'transport targets the native executable, never pwsh'
+    Assert-SameArray $transport.args $expectedArgs 'native transport preserves ordered arguments with spaces, quotes and trailing backslash'
+    Assert-True ($transport.cwd -ceq $targetDir -and $transport.env.Count -eq 0) 'native cwd is preserved and transport env is explicitly empty'
+    Assert-True ($transport.required_backend -ceq 'organizer' -and $transport.expected_profile -ceq 'Fixture profile') 'backend and expected profile requirements are explicit'
+    Assert-True ($request.runner -ceq 'NativeOrganizer' -and $request.request.payload.runner -ceq 'NativeOrganizer') 'runner metadata describes native organizer dispatch'
+    Assert-True (-not $request.artifacts.Contains('state_file') -and -not $request.artifacts.Contains('wrapper_file') -and -not $request.request.payload.Contains('state')) 'native request has no wrapper or launcher-state metadata'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $session.SessionPath 'mo2-launch-wrapper.ps1')) -and -not (Test-Path -LiteralPath (Join-Path $session.SessionPath 'mo2-launch-state.json'))) 'native construction creates no wrapper or state file'
+    $added = New-XeditClientMo2LaunchRequest -Profile 'Fixture profile' -SandboxRoot $testRoot -TargetPath $target -TargetArguments @('-SF1') -TargetWorkingDirectory $targetDir -Session $session
+    Assert-SameArray $added.request.payload.transport.args @('-SF1', '-automation-serve', $pluginsArg) 'required native flags remain separate tokens and are added exactly once'
+    $session.EnvironmentVariables = @{ FIXTURE_TOKEN = 'must-not-be-forwarded' }
+    $failure = $null
+    try { $null = New-XeditClientMo2LaunchRequest -Profile 'Fixture profile' -SandboxRoot $testRoot -TargetPath $target -TargetArguments @('-SF1') -TargetWorkingDirectory $targetDir -Session $session } catch { $failure = $_ }
+    Assert-True ($null -ne $failure -and $script:DispatchCalls -eq 0 -and -not $failure.Exception.Message.Contains('must-not-be-forwarded')) 'nonempty environment overrides are rejected explicitly before dispatch without leaking values'
+    $session.EnvironmentVariables = @{}
+
+    $script:Reply = @{ ok = $true; result = @{ pid = [long]12345; launch_id = 'native-fixture'; artifacts = @{ backend = 'organizer'; profile = 'Fixture profile' } } }
+    $result = Invoke-XeditClientMo2LaunchStart -LaunchRequest $request
+    Assert-True ($result.ProcessId -eq 12345 -and $result.ProcessId -is [int] -and [object]::ReferenceEquals($result.Response, $script:Reply)) 'valid native reply returns one validated ProcessId and the original Response'
+    Assert-True ($result.PSObject.Properties.Name -notcontains 'State') 'native result never fabricates State'
+    $saved = Get-Content -LiteralPath $request.artifacts.response_file -Raw | ConvertFrom-Json
+    Assert-True ($saved.result.pid -eq 12345 -and $saved.result.artifacts.profile -ceq 'Fixture profile') 'actual reply is retained immediately without a state artifact'
+    Copy-Item -LiteralPath $request.artifacts.response_file -Destination (Join-Path $artifactDirectory 'native-response.sample.json')
+    $request | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $artifactDirectory 'native-request.sample.json')
+
+    $invalid = @(
+        @{ name = 'false ok'; ok = $false; pid = 12345; backend = 'organizer'; profile = 'Fixture profile' },
+        @{ name = 'string ok'; ok = 'true'; pid = 12345; backend = 'organizer'; profile = 'Fixture profile' },
+        @{ name = 'numeric ok'; ok = 1; pid = 12345; backend = 'organizer'; profile = 'Fixture profile' },
+        @{ name = 'missing ok'; ok = $null; pid = 12345; backend = 'organizer'; profile = 'Fixture profile' },
+        @{ name = 'fallback backend'; ok = $true; pid = 12345; backend = 'subprocess'; profile = 'Fixture profile' },
+        @{ name = 'missing backend'; ok = $true; pid = 12345; backend = $null; profile = 'Fixture profile' },
+        @{ name = 'backend case'; ok = $true; pid = 12345; backend = 'Organizer'; profile = 'Fixture profile' },
+        @{ name = 'wrong profile'; ok = $true; pid = 12345; backend = 'organizer'; profile = 'Other' },
+        @{ name = 'missing actual profile'; ok = $true; pid = 12345; backend = 'organizer'; profile = $null },
+        @{ name = 'profile case'; ok = $true; pid = 12345; backend = 'organizer'; profile = 'fixture profile' }
+    )
+    foreach ($badPid in @($null, 0, -1, $true, $false, '12345', 12345.0, [decimal]12345, [long]2147483648, @(1, 2))) {
+        $invalid += @{ name = 'invalid PID ' + $(if ($null -eq $badPid) { 'null' } else { $badPid.GetType().Name + ':' + [string]$badPid }); ok = $true; pid = $badPid; backend = 'organizer'; profile = 'Fixture profile' }
+    }
+    foreach ($item in $invalid) {
+        $script:Reply = @{ ok = $item.ok; error = @{ message = 'fixture rejected' }; result = @{ pid = $item.pid; artifacts = @{ backend = $item.backend; profile = $item.profile } } }
+        $failure = $null
+        $callsBefore = $script:DispatchCalls
+        try { $null = Invoke-XeditClientMo2LaunchStart -LaunchRequest $request } catch { $failure = $_ }
+        Assert-True ($null -ne $failure -and $script:DispatchCalls -eq $callsBefore + 1) ('invalid reply rejected without retry/fallback: ' + $item.name)
+    }
+    # A requested profile echoed elsewhere must not replace an observed profile.
+    $script:Reply = @{ ok = $true; result = @{ pid = 12345; profile = 'Fixture profile'; artifacts = @{ backend = 'organizer' } } }
+    $failure = $null
+    try { $null = Invoke-XeditClientMo2LaunchStart -LaunchRequest $request } catch { $failure = $_ }
+    Assert-True ($null -ne $failure) 'actual profile must come specifically from result.artifacts.profile'
+
+    # Existing process-launch consumers: mock every launch/readiness/cleanup boundary.
+    function Test-XeditClientExecutablePathLooksLikeXedit { param([string]$Path) return ([IO.Path]::GetFileName($Path) -eq 'SF1Edit64.exe') }
+    $callerPlugins = Join-Path $testRoot 'caller-plugins.txt'
+    Set-Content -LiteralPath $callerPlugins -Value @('*Fixture.esm', '*Patch.esp')
     function Wait-XeditClientAutomationReady {
-        param([string]$XeditExecutablePath, [int]$XeditPid, [string]$SessionPath, [int]$TimeoutSeconds = 30)
-        return @{ ok = $true; result = @{ command = 'system.describe' } }
-    }
-
-    $realWrapperLaunch = Invoke-ProcessLaunchWithOutput -Arguments @('--launcher-path', $realWrapperPath, '--game-mode', 'Fallout4', '--plugins-file', $callerPluginsPath, '--mo-profile', 'Default')
-    Assert-Equal -Actual $realWrapperLaunch.Result -Expected 0 -Message 'real parsed wrapper launch should succeed while constructing the MO2 launch request'
-    Assert-True -Condition ($null -ne $script:CapturedRealWrapperLaunchRequest) -Message 'real parsed wrapper launch should dispatch an MO2 request'
-    $capturedRealWrapperArgs = $script:CapturedRealWrapperLaunchRequest.Request.payload.target.args
-    $realWrapperTargetArgs = @($capturedRealWrapperArgs | ForEach-Object { $_ })
-    $realWrapperTargetArgsText = $realWrapperTargetArgs -join "`n"
-    Assert-Equal -Actual $script:CapturedRealWrapperLaunchRequest.Request.payload.target.path -Expected $realFo4EditPath -Message 'real parsed wrapper launch should target the wrapped xEdit executable under MO2'
-    Assert-True -Condition (-not ($realWrapperTargetArgs | Where-Object { $_ -ieq 'FO4Edit.exe' -or $_ -ieq $realFo4EditPath })) -Message 'real parsed wrapper launch should not forward the wrapped xEdit path as a positional native argument'
-    Assert-True -Condition ($realWrapperTargetArgsText.Contains('-automation-serve')) -Message 'real parsed wrapper launch should enable native automation serve mode'
-    Assert-True -Condition ($realWrapperTargetArgsText.Contains('-P:')) -Message 'real parsed wrapper launch should include a session plugins file argument'
-
-    $script:CapturedLaunchRequest = $null
-    function Test-XeditClientLauncherPath { param([string]$Path) return $true }
-    function Get-XeditClientNormalizedLauncherCommand {
-        param([string]$LauncherPath, [string]$GameModeArgument)
-        return [pscustomobject]@{
-            FilePath = 'D:\launcher\OpenCodeVfsLauncher.cmd'
-            ArgumentList = @('-FO4')
-            SourcePath = $LauncherPath
-            DetectionPath = 'D:\xedit\FO4Edit.exe'
-            WorkingDirectory = 'D:\xedit'
-        }
+        param([string]$XeditExecutablePath, [int]$XeditPid, [string]$SessionPath, [int]$TimeoutSeconds)
+        $script:Readiness = $PSBoundParameters
+        if ($script:ReadinessFails) { throw 'fixture readiness failure' }
+        return @{ ok = $true }
     }
     function Invoke-Mo2ControlPlaneClientRequest {
-        param([hashtable]$Request, [string]$LiveRoot)
-        $script:CapturedLaunchRequest = [pscustomobject]@{ Request = $Request; LiveRoot = $LiveRoot }
-        $stateFile = [string]$Request.payload.state.file
-        $stateDirectory = Split-Path -Path $stateFile -Parent
-        if (-not (Test-Path $stateDirectory)) { $null = New-Item -ItemType Directory -Path $stateDirectory -Force }
-        @{ status = 'spawned'; pid = 54321; session_id = [string]$Request.session_id; target_path = [string]$Request.payload.target.path; args = @($Request.payload.target.args) } |
-            ConvertTo-Json -Depth 10 | Set-Content -Path $stateFile
-        return [ordered]@{ ok = $true; result = [ordered]@{ launch_id = 'launch-123'; pid = 12345; status = 'running'; artifacts = [ordered]@{ backend = 'organizer' } } }
+        param($Request, $LiveRoot)
+        $script:CapturedRequest = $Request
+        $script:CapturedLiveRoot = $LiveRoot
+        return @{ ok = $true; result = @{ pid = 54321; launch_id = 'process-fixture'; artifacts = @{ backend = 'organizer'; profile = 'Fixture profile' } } }
     }
-
-    $beforeSessions = @{}
-    Get-ChildItem $env:XEDIT_CLIENT_SESSION_BASE_PATH -Directory -ErrorAction SilentlyContinue | ForEach-Object { $beforeSessions[$_.FullName] = $true }
-
-    $launchInvocation = Invoke-ProcessLaunchWithOutput -Arguments @('--launcher-path', 'D:\launcher\runFO4EditCN.bat', '--game-mode', 'Fallout4', '--plugins-file', $callerPluginsPath, '--mo-profile', 'Default')
-
-    Assert-Equal -Actual $launchInvocation.Result -Expected 0 -Message 'Invoke-XeditClientProcessLaunch should succeed while constructing the MO2 launch request'
-    Assert-True -Condition ($null -ne $script:CapturedLaunchRequest) -Message 'Invoke-XeditClientProcessLaunch should dispatch the MO2 request through the live control plane'
-    Assert-Equal -Actual $script:CapturedLaunchRequest.LiveRoot -Expected (Join-Path $projectRoot '.artifacts\mo2\plugins\Mo2AgentControl\bootstrap\runtime') -Message 'Invoke-XeditClientProcessLaunch should target the project-local MO2 live runtime root'
-    Assert-True -Condition ($launchInvocation.Output -match [regex]::Escape('mo2-sandbox-root: ' + (Join-Path $projectRoot '.artifacts\mo2'))) -Message 'Invoke-XeditClientProcessLaunch should surface the resolved MO2 sandbox root'
-    Assert-True -Condition ($launchInvocation.Output -match [regex]::Escape('mo2-launch-runner: OpenCodeVfsLauncher')) -Message 'Invoke-XeditClientProcessLaunch should surface the selected MO2 launch runner'
-    Assert-True -Condition ($launchInvocation.Output -match [regex]::Escape('mo2-launch-state-file: ')) -Message 'Invoke-XeditClientProcessLaunch should surface the launcher state artifact path'
-    Assert-True -Condition ($launchInvocation.Output -match [regex]::Escape('mo2-launch-response-file: ')) -Message 'Invoke-XeditClientProcessLaunch should surface the control-plane response artifact path'
-    Assert-True -Condition ($launchInvocation.Output -match [regex]::Escape('mo2-launch-backend: organizer')) -Message 'Invoke-XeditClientProcessLaunch should surface the organizer-backed launch backend'
-    Assert-True -Condition ($launchInvocation.Output -match [regex]::Escape('xedit-pid: 54321')) -Message 'Invoke-XeditClientProcessLaunch should prefer the VFS launcher state pid as the real xEdit pid'
-    Assert-True -Condition (-not $launchInvocation.Output.Contains('hook-session-id:')) -Message 'launch output should not expose removed hook-session fields'
-    Assert-True -Condition (-not $launchInvocation.Output.Contains('hook-session-path:')) -Message 'launch output should not expose removed hook-session fields'
-    Assert-True -Condition (-not $launchInvocation.Output.Contains('hook-dll-path:')) -Message 'launch output should not expose removed hook-session fields'
-
-    $newSession = Get-ChildItem $env:XEDIT_CLIENT_SESSION_BASE_PATH -Directory -ErrorAction SilentlyContinue | Where-Object { -not $beforeSessions.ContainsKey($_.FullName) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    Assert-True -Condition ($null -ne $newSession) -Message 'Invoke-XeditClientProcessLaunch should create a new client session directory'
-    $requestFilePath = Join-Path $newSession.FullName 'mo2-launch-request.json'
-    $responseFilePath = Join-Path $newSession.FullName 'mo2-launch-response.json'
-    $wrapperFilePath = Join-Path $newSession.FullName 'mo2-launch-wrapper.ps1'
-    Assert-True -Condition (Test-Path $requestFilePath -PathType Leaf) -Message 'Invoke-XeditClientProcessLaunch should materialize the MO2 launch request artifact'
-    Assert-True -Condition (Test-Path $responseFilePath -PathType Leaf) -Message 'Invoke-XeditClientProcessLaunch should materialize the MO2 launch response artifact'
-    Assert-True -Condition (Test-Path $wrapperFilePath -PathType Leaf) -Message 'Invoke-XeditClientProcessLaunch should materialize the MO2 launch wrapper artifact'
-    $cliRequest = Get-Content -Path $requestFilePath -Raw | ConvertFrom-Json -AsHashtable
-    $cliResponse = Get-Content -Path $responseFilePath -Raw | ConvertFrom-Json -AsHashtable
-    Assert-Equal -Actual $cliRequest.request.command -Expected 'launch.start' -Message 'The CLI path should emit a real control-plane launch.start request artifact'
-    Assert-Equal -Actual $cliRequest.request.payload.runner -Expected 'OpenCodeVfsLauncher' -Message 'The CLI path should target OpenCodeVfsLauncher in the generic payload'
-    Assert-Equal -Actual $cliRequest.request.payload.transport.target_path -Expected $expectedPwshPath -Message 'The CLI request artifact should target pwsh.exe for the VFS launcher transport path'
-    Assert-True -Condition ($cliRequest.request.payload.target.args -contains '-automation-serve') -Message 'The CLI request artifact should enable native automation serve mode'
-    Assert-True -Condition (-not (@($cliRequest.request.payload.target.args) | Where-Object { $_ -match '^-moprofile:' })) -Message 'The CLI request artifact should not forward -moprofile into native xEdit args'
-    Assert-Equal -Actual $cliRequest.request.payload.target.args[-1] -Expected ('-P:' + (Join-Path $newSession.FullName 'plugins.txt')) -Message 'The CLI request artifact should carry the session plugins argument'
-    Assert-Equal -Actual $cliResponse.result.launch_id -Expected 'launch-123' -Message 'The CLI response artifact should preserve the control-plane launch id'
-    Assert-Equal -Actual $cliResponse.result.artifacts.backend -Expected 'organizer' -Message 'The CLI response artifact should preserve the organizer backend'
-
-    $script:CapturedSingleNativeArgLaunchRequest = $null
-    function Test-XeditClientLauncherPath { param([string]$Path) return $true }
-    function Get-XeditClientNormalizedLauncherCommand {
-        param([string]$LauncherPath, [string]$GameModeArgument)
-        return [pscustomobject]@{
-            FilePath = 'D:\xedit\SF1Edit64.exe'
-            ArgumentList = @($GameModeArgument)
-            NativeArgumentList = @($GameModeArgument)
-            SourcePath = $LauncherPath
-            DetectionPath = 'D:\xedit\SF1Edit64.exe'
-            WorkingDirectory = 'D:\xedit'
-        }
+    $launchArgs = @('--launcher-path', $target, '--game-mode', 'Starfield', '--plugins-file', $callerPlugins, '--mo-profile', 'Fixture profile', '--data-path', 'C:/Game Files/Data', '--i-know-what-im-doing', '1')
+    $invocation = Invoke-ProcessLaunchWithOutput $launchArgs
+    Assert-True ($invocation.Result -eq 0 -and $script:Readiness.XeditPid -eq 54321 -and $script:Readiness.TimeoutSeconds -eq 900) 'consumer uses the validated native PID and unchanged configured 900-second readiness'
+    Assert-True ($script:CapturedRequest.payload.transport.target_path -ceq $target -and $script:CapturedLiveRoot -ceq (Join-Path $testRoot 'plugins/Mo2AgentControl/bootstrap/runtime')) 'process path uses the existing broker endpoint and native target'
+    $expectedProcessArgs = @('-SF1', '-automation-serve', ('-P:' + $script:Readiness.SessionPath + '\plugins.txt'), '-D:C:\Game Files\Data\', '-IKnowWhatImDoing', '-ItJustWorksTM', '-ThisIsFine', '-GiveMeTheRedPill')
+    Assert-SameArray $script:CapturedRequest.payload.transport.args $expectedProcessArgs 'process path preserves mode, P/D, consent and RedPill arguments without joining'
+    Assert-True ($invocation.Output.Contains('xedit-pid: 54321') -and $invocation.Output.Contains('mo2-launch-runner: NativeOrganizer') -and -not $invocation.Output.Contains('mo2-launch-state-file:')) 'output reports native PID/runner without a fake launcher state path'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $script:Readiness.SessionPath 'mo2-launch-wrapper.ps1'))) 'process launch never creates the old VFS PowerShell wrapper'
+    $originalRequestWriter = (Get-Command Write-XeditClientMo2LaunchRequestArtifact).ScriptBlock
+    $originalStderr = [Console]::Error
+    $warningSink = [IO.StringWriter]::new()
+    function Write-XeditClientMo2LaunchRequestArtifact { param($LaunchRequest) throw 'fixture write failure' }
+    try {
+        [Console]::SetError($warningSink)
+        $invocation = Invoke-ProcessLaunchWithOutput $launchArgs
     }
-    function Invoke-Mo2ControlPlaneClientRequest {
-        param([hashtable]$Request, [string]$LiveRoot)
-        $script:CapturedSingleNativeArgLaunchRequest = [pscustomobject]@{ Request = $Request; LiveRoot = $LiveRoot }
-        $stateFile = [string]$Request.payload.state.file
-        $stateDirectory = Split-Path -Path $stateFile -Parent
-        if (-not (Test-Path $stateDirectory)) { $null = New-Item -ItemType Directory -Path $stateDirectory -Force }
-        @{ status = 'spawned'; pid = 65432; session_id = [string]$Request.session_id; target_path = [string]$Request.payload.target.path; args = @($Request.payload.target.args) } |
-            ConvertTo-Json -Depth 10 | Set-Content -Path $stateFile
-        return [ordered]@{ ok = $true; result = [ordered]@{ launch_id = 'single-native-arg-launch'; pid = 65432; status = 'running'; artifacts = [ordered]@{ backend = 'organizer' } } }
+    finally {
+        [Console]::SetError($originalStderr)
+        Set-Item -LiteralPath Function:Write-XeditClientMo2LaunchRequestArtifact -Value $originalRequestWriter
     }
-    function Wait-XeditClientAutomationReady {
-        param([string]$XeditExecutablePath, [int]$XeditPid, [string]$SessionPath, [int]$TimeoutSeconds = 30)
-        return @{ ok = $true; result = @{ command = 'system.describe' } }
-    }
+    Assert-True ($invocation.Result -eq 0 -and $script:Readiness.XeditPid -eq 54321 -and $warningSink.ToString() -ceq ('{"component":"xedit-client","event":"mo2-launch-request-artifact-write-failed"}' + [Environment]::NewLine) -and -not $invocation.Output.Contains('artifact-write-failed')) 'request artifact failure does not block native launch or contaminate stdout'
+    $warningSink.Dispose()
+    $script:ReadinessFails = $true
+    $script:Stopped = @()
+    function Get-XeditClientValidatedLiveProcess { param([string]$ProcessId) return [pscustomobject]@{ ProcessId = [int]$ProcessId } }
+    function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) $script:Stopped += $Id }
+    $invocation = Invoke-ProcessLaunchWithOutput $launchArgs
+    Assert-True ($invocation.Result -eq 1 -and $invocation.Output.Contains('fixture readiness failure') -and $script:Stopped.Count -eq 1 -and $script:Stopped[0] -eq 54321) 'readiness failure retains existing validated cleanup behavior'
+    $script:ReadinessFails = $false
 
-    $singleNativeArgLaunch = Invoke-ProcessLaunchWithOutput -Arguments @('--launcher-path', 'D:\xedit\SF1Edit64.exe', '--game-mode', 'Starfield', '--plugins-file', $callerPluginsPath, '--mo-profile', 'Default')
-    Assert-Equal -Actual $singleNativeArgLaunch.Result -Expected 0 -Message 'single native xEdit mode launch should succeed while constructing the MO2 launch request'
-    Assert-True -Condition ($null -ne $script:CapturedSingleNativeArgLaunchRequest) -Message 'single native xEdit mode launch should dispatch an MO2 request'
-    $singleNativeArgTargetArgs = @($script:CapturedSingleNativeArgLaunchRequest.Request.payload.target.args)
-    Assert-Equal -Actual $singleNativeArgTargetArgs.Count -Expected 3 -Message 'single native xEdit mode launch should preserve three distinct native arguments'
-    Assert-Equal -Actual $singleNativeArgTargetArgs[0] -Expected '-SF1' -Message 'single native xEdit mode launch should preserve the mapped game mode as its own argument'
-    Assert-Equal -Actual $singleNativeArgTargetArgs[1] -Expected '-automation-serve' -Message 'single native xEdit mode launch should preserve automation serve as a separate argument'
-    Assert-True -Condition ($singleNativeArgTargetArgs[2].StartsWith('-P:')) -Message 'single native xEdit mode launch should preserve the session plugins file as a separate argument'
-    Assert-True -Condition (-not ($singleNativeArgTargetArgs | Where-Object { $_ -like '-SF1-automation-serve*' })) -Message 'single native xEdit mode launch should never glue the game mode and automation flags into one token'
-
-    $script:CapturedMixedSlashDataPathLaunchRequest = $null
-    function Test-XeditClientLauncherPath { param([string]$Path) return $true }
-    function Get-XeditClientNormalizedLauncherCommand {
-        param([string]$LauncherPath, [string]$GameModeArgument)
-        return [pscustomobject]@{
-            FilePath = 'D:\xedit\SF1Edit64.exe'
-            ArgumentList = @($GameModeArgument)
-            NativeArgumentList = @($GameModeArgument)
-            SourcePath = $LauncherPath
-            DetectionPath = 'D:\xedit\SF1Edit64.exe'
-            WorkingDirectory = 'D:\xedit'
-        }
-    }
-    function Invoke-Mo2ControlPlaneClientRequest {
-        param([hashtable]$Request, [string]$LiveRoot)
-        $script:CapturedMixedSlashDataPathLaunchRequest = [pscustomobject]@{ Request = $Request; LiveRoot = $LiveRoot }
-        $stateFile = [string]$Request.payload.state.file
-        $stateDirectory = Split-Path -Path $stateFile -Parent
-        if (-not (Test-Path $stateDirectory)) { $null = New-Item -ItemType Directory -Path $stateDirectory -Force }
-        @{ status = 'spawned'; pid = 76543; session_id = [string]$Request.session_id; target_path = [string]$Request.payload.target.path; args = @($Request.payload.target.args) } |
-            ConvertTo-Json -Depth 10 | Set-Content -Path $stateFile
-        return [ordered]@{ ok = $true; result = [ordered]@{ launch_id = 'mixed-slash-data-path-launch'; pid = 76543; status = 'running'; artifacts = [ordered]@{ backend = 'organizer' } } }
-    }
-    function Wait-XeditClientAutomationReady {
-        param([string]$XeditExecutablePath, [int]$XeditPid, [string]$SessionPath, [int]$TimeoutSeconds = 30)
-        return @{ ok = $true; result = @{ command = 'system.describe' } }
-    }
-
-    $mixedSlashDataPath = 'D:/SteamLibrary/steamapps/common/Starfield/Data'
-    $mixedSlashDataPathLaunch = Invoke-ProcessLaunchWithOutput -Arguments @('--launcher-path', 'D:\xedit\SF1Edit64.exe', '--game-mode', 'Starfield', '--plugins-file', $callerPluginsPath, '--mo-profile', 'Default', '--data-path', $mixedSlashDataPath)
-    Assert-Equal -Actual $mixedSlashDataPathLaunch.Result -Expected 0 -Message 'mixed-slash data path launch should succeed while constructing the MO2 launch request'
-    Assert-True -Condition ($null -ne $script:CapturedMixedSlashDataPathLaunchRequest) -Message 'mixed-slash data path launch should dispatch an MO2 request'
-    $mixedSlashDataPathTargetArgs = @($script:CapturedMixedSlashDataPathLaunchRequest.Request.payload.target.args)
-    $dataPathArg = $mixedSlashDataPathTargetArgs | Where-Object { $_ -like '-D:*' } | Select-Object -First 1
-    Assert-Equal -Actual $dataPathArg -Expected '-D:D:\SteamLibrary\steamapps\common\Starfield\Data\' -Message 'mixed-slash data path launch should normalize the native -D: argument to backslashes with a trailing slash'
-    Assert-True -Condition (-not ($mixedSlashDataPathTargetArgs | Where-Object { $_ -like '-I:*' })) -Message 'mixed-slash data path launch should not inject a native -I: override and should preserve xEdit native ini routing'
-    Assert-True -Condition (-not ($mixedSlashDataPathTargetArgs | Where-Object { $_ -like '-M:*' })) -Message 'mixed-slash data path launch should not inject a native -M: override and should preserve xEdit native ini routing'
-
-    $script:CapturedDirectReadiness = $null
-    function Test-XeditClientLauncherPath { param([string]$Path) return $true }
-    function Get-XeditClientNormalizedLauncherCommand {
-        param([string]$LauncherPath, [string]$GameModeArgument)
-        return [pscustomobject]@{
-            FilePath = 'D:\xedit\FO4Edit.exe'
-            ArgumentList = @($GameModeArgument)
-            SourcePath = $LauncherPath
-            DetectionPath = 'D:\xedit\FO4Edit.exe'
-            WorkingDirectory = 'D:\xedit'
-        }
-    }
+    # Legacy non-MO2 helper parsing remains supported but entirely mocked here.
+    $helper = Join-Path $targetDir 'helper.exe'
+    Set-Content -LiteralPath $helper -Value 'fixture only'
+    $wrapper = Join-Path $targetDir 'runSF.cmd'
+    Set-Content -LiteralPath $wrapper -Value @('@echo off', 'helper.exe SF1Edit64.exe')
+    $normalized = Get-XeditClientNormalizedLauncherCommand -LauncherPath $wrapper -GameModeArgument '-SF1'
+    Assert-SameArray $normalized.NativeArgumentList @('-SF1') 'legacy helper normalization excludes the positional native executable from native args'
+    Assert-SameArray $normalized.ArgumentList @('SF1Edit64.exe', '-SF1') 'non-MO2 helper launch retains its positional executable'
     function Start-XeditClientLauncherProcess {
         param([string]$LauncherPath, [string[]]$ArgumentList, [string]$WorkingDirectory, [hashtable]$EnvironmentVariables)
-        return [pscustomobject]@{ Id = 13579 }
+        $script:Direct = $PSBoundParameters
+        return [pscustomobject]@{ Id = 100 }
     }
-    function Get-XeditClientLaunchedProcessId {
-        param([object]$WrapperProcess, [string]$LauncherPath, [datetime]$StartedAt, [int[]]$KnownProcessIds)
-        return 24680
-    }
-    function Wait-XeditClientAutomationReady {
-        param([string]$XeditExecutablePath, [int]$XeditPid, [string]$SessionPath, [int]$TimeoutSeconds = 30)
-        $script:CapturedDirectReadiness = $PSBoundParameters
-        return @{ ok = $true; result = @{ command = 'system.describe' } }
-    }
-
-    $directReadinessLaunch = Invoke-ProcessLaunchWithOutput -Arguments @('--launcher-path', 'D:\xedit\FO4Edit.exe', '--game-mode', 'Fallout4', '--plugins-file', $callerPluginsPath)
-    Assert-Equal -Actual $directReadinessLaunch.Result -Expected 0 -Message 'direct process launch should succeed after native automation readiness is confirmed'
-    Assert-True -Condition ($null -ne $script:CapturedDirectReadiness) -Message 'direct process launch should use native automation readiness as its success gate'
-    Assert-Equal -Actual $script:CapturedDirectReadiness.XeditExecutablePath -Expected 'D:\xedit\FO4Edit.exe' -Message 'direct readiness should call the launched xEdit executable directly'
-    Assert-Equal -Actual $script:CapturedDirectReadiness.XeditPid -Expected 24680 -Message 'direct readiness should target the discovered xEdit pid'
-
-    $script:StoppedPidsAfterReadinessFailure = @()
-    function Stop-Process {
-        param([int]$Id, [switch]$Force, [System.Management.Automation.ActionPreference]$ErrorAction)
-        $script:StoppedPidsAfterReadinessFailure += $Id
-    }
-    function Get-XeditClientValidatedLiveProcess {
-        param([string]$ProcessId)
-        return [pscustomobject]@{ ProcessId = [int]$ProcessId }
-    }
-    function Wait-XeditClientAutomationReady {
-        param([string]$XeditExecutablePath, [int]$XeditPid, [string]$SessionPath, [int]$TimeoutSeconds = 30)
-        throw 'readiness failed for cleanup regression'
-    }
-
-    $directReadinessFailure = Invoke-ProcessLaunchWithOutput -Arguments @('--launcher-path', 'D:\xedit\FO4Edit.exe', '--game-mode', 'Fallout4', '--plugins-file', $callerPluginsPath)
-    Assert-Equal -Actual $directReadinessFailure.Result -Expected 1 -Message 'direct process launch should fail when native automation readiness fails'
-    Assert-True -Condition ($directReadinessFailure.Output.Contains('readiness failed for cleanup regression')) -Message 'direct readiness failure should report the readiness error'
-    Assert-True -Condition ($script:StoppedPidsAfterReadinessFailure -contains 24680) -Message 'direct readiness failure should stop the launched xEdit pid before returning failure'
-
-    $script:StoppedPidsAfterReadinessFailure = @()
-    function Invoke-Mo2ControlPlaneClientRequest {
-        param([hashtable]$Request, [string]$LiveRoot)
-        $stateFile = [string]$Request.payload.state.file
-        $stateDirectory = Split-Path -Path $stateFile -Parent
-        if (-not (Test-Path $stateDirectory)) { $null = New-Item -ItemType Directory -Path $stateDirectory -Force }
-        @{ status = 'spawned'; pid = 54321; session_id = [string]$Request.session_id; target_path = [string]$Request.payload.target.path; args = @($Request.payload.target.args) } |
-            ConvertTo-Json -Depth 10 | Set-Content -Path $stateFile
-        return [ordered]@{ ok = $true; result = [ordered]@{ launch_id = 'readiness-failure-launch'; pid = 12345; status = 'running'; artifacts = [ordered]@{ backend = 'organizer' } } }
-    }
-
-    $mo2ReadinessFailure = Invoke-ProcessLaunchWithOutput -Arguments @('--launcher-path', 'D:\xedit\FO4Edit.exe', '--game-mode', 'Fallout4', '--plugins-file', $callerPluginsPath, '--mo-profile', 'Default')
-    Assert-Equal -Actual $mo2ReadinessFailure.Result -Expected 1 -Message 'MO2 process launch should fail when native automation readiness fails'
-    Assert-True -Condition ($mo2ReadinessFailure.Output.Contains('readiness failed for cleanup regression')) -Message 'MO2 readiness failure should report the readiness error'
-    Assert-True -Condition ($script:StoppedPidsAfterReadinessFailure -contains 54321) -Message 'MO2 readiness failure should stop the launched xEdit pid before returning failure'
+    function Get-XeditClientLaunchedProcessId { param($WrapperProcess, $LauncherPath, $StartedAt, $KnownProcessIds) return 24680 }
+    $invocation = Invoke-ProcessLaunchWithOutput @('--launcher-path', $wrapper, '--game-mode', 'Starfield', '--plugins-file', $callerPlugins, '--no-starfield-redpill', '1')
+    Assert-True ($invocation.Result -eq 0 -and $script:Direct.LauncherPath -ceq $helper -and $script:Readiness.XeditPid -eq 24680) 'non-MO2 route retains helper selection and discovered PID readiness'
+    Assert-True ($script:Direct.ArgumentList -notcontains '-ThisIsFine') 'explicit RedPill opt-out remains unchanged'
+    @{ count = $checks.Count; checks = @($checks); target_processes_started = 0 } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $artifactDirectory 'adapter-result.json')
+    Write-Host "PASS: $($checks.Count) native-organizer source/mock checks; no target processes"
 }
 finally {
-    $env:XEDIT_CLIENT_SESSION_BASE_PATH = $previousSessionBasePath
-    if ($session -and (Test-Path $session.SessionPath -PathType Container)) { Remove-Item -Path $session.SessionPath -Recurse -Force }
-    if ($tempSandboxRoot -and (Test-Path $tempSandboxRoot -PathType Container)) { Remove-Item -Path $tempSandboxRoot -Recurse -Force }
+    $env:XEDIT_CLIENT_SESSION_BASE_PATH = $previousSessionBase
+    $env:BGS_MO2_ROOT = $previousMo2Root
+    $env:BGS_XEDIT_READY_TIMEOUT_SECONDS = $previousReadiness
+    $env:TEMP = $previousTemp
+    $env:TMP = $previousTmp
+    if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+    foreach ($drive in @('C:/', 'D:/')) {
+        if (Compare-Object $rootBefore[$drive] @([IO.Directory]::EnumerateFileSystemEntries($drive) | Sort-Object)) { throw "Drive root changed: $drive" }
+    }
 }
-
-Write-Host 'xedit-client MO2 launch adapter checks passed.'
-exit 0

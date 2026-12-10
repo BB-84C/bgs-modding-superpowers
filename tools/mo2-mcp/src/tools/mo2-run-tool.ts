@@ -44,6 +44,13 @@ function _numberHandle(result: unknown): number {
   if (typeof handle !== "number") {
     throw new Error("start_application_missing_handle");
   }
+  // A real usvfs HANDLE is a small integer. mobase reports launch failure as
+  // INVALID_HANDLE_VALUE (-1); over JSON that becomes 2**64-1, which is not a
+  // safe JS integer. Accepting it made a refused launch look applied (live
+  // broker, 2026-12-09), so a non-safe or non-positive value is a failure.
+  if (!Number.isSafeInteger(handle) || handle <= 0) {
+    throw new Error(`start_application_invalid_handle: ${String(handle)}`);
+  }
   return handle;
 }
 
