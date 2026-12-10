@@ -37,6 +37,11 @@ class ArchiveIndex:
         self.bgs_archive = str(bgs_archive)
         self.archives = [str(Path(archive)) for archive in archives]
         self.found = {}
+        # The archive's own entry spelling for each lower-cased logical path. The
+        # extract filter is matched against the archive listing, which is not always
+        # lower case, so extracting the lower-cased request can report success while
+        # writing nothing.
+        self.spelling = {}
         self.searched = set()
 
     def locate(self, logical_path):
@@ -55,9 +60,11 @@ class ArchiveIndex:
                 continue
             payload = _parse_envelope(completed.stdout)
             for row in payload:
-                path = str(row.get("path") or "").replace("\\", "/").lower()
+                original = str(row.get("path") or "").replace("\\", "/")
+                path = original.lower()
                 if path:
                     self.found[path] = archive
+                    self.spelling.setdefault(path, original)
             self.searched.add(key)
             if wanted in self.found:
                 return self.found[wanted]
@@ -68,7 +75,9 @@ class ArchiveIndex:
         archive = self.locate(logical_path)
         if archive is None:
             raise RuntimeError("no archive under the configured set carries " + logical_path)
-        completed = _run([self.bgs_archive, "extract", archive, "--filter", logical_path,
+        wanted = logical_path.replace("\\", "/").lower()
+        filter_path = self.spelling.get(wanted, logical_path)
+        completed = _run([self.bgs_archive, "extract", archive, "--filter", filter_path,
                           "--out", str(root), "--allow-game-data"])
         if completed.returncode != 0:
             raise RuntimeError("extract failed for " + logical_path + ": " +
@@ -103,9 +112,11 @@ class ArchiveIndex:
             if completed.returncode != 0:
                 continue
             for row in _parse_envelope(completed.stdout):
-                path = str(row.get("path") or "").replace("\\", "/").lower()
+                original = str(row.get("path") or "").replace("\\", "/")
+                path = original.lower()
                 if path:
                     self.found.setdefault(path, archive)
+                    self.spelling.setdefault(path, original)
             self.searched.add(archive)
 
 

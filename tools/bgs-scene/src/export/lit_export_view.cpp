@@ -159,13 +159,17 @@ LitExportView make_lit_export_view(const LitExportScene& owner) {
                 const auto& s=asset.base.surfaces[i];const auto& in=asset.inputs[i];const auto& r=retained.surfaces[i];
                 admit(contains_source(asset.base.required_files,r.mesh_source),"Export mesh receipt absent from asset sources");
                 // Single material origin per domain: the explicit CDB on starfield,
-                // the surface's own NIF elsewhere. Both geometry and material are
-                // the same NIF receipt in the second case.
+                // the surface's own NIF otherwise. Fallout 4 is the one native adapter
+                // whose material is a separate local BGSM resolved beside the NIF: that
+                // file is part of this asset's own required sources, so it stays a local
+                // origin and never becomes a foreign/CDB material.
                 if(owner.explicit_cdb)
                     admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
                 else
-                    admit(same_source(s.material.source,asset.base.nif)&&same_source(r.mesh_source,asset.base.nif),
-                        "Export surface material and geometry sources are not its own NIF");
+                    admit(same_source(r.mesh_source,asset.base.nif)&&
+                        (same_source(s.material.source,asset.base.nif)||
+                         contains_source(asset.base.required_files,s.material.source)),
+                        "Export surface material source is neither its NIF nor a resolved local material");
                 asset_geometry=detail::export_add(asset_geometry,validate_surface(s,in,r,owner.explicit_cdb));
                 av.surfaces.push_back({&s,&in,&r});
             }catch(const Error& e) {

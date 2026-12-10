@@ -62,6 +62,8 @@ struct Shape {
     // carries both normal and tangent. Empty means the stream was not present,
     // never "present but dropped": the export path refuses an incomplete roster.
     std::vector<ShadingFrame> frames;
+    // Descriptor declares no UV channel; the vertex UVs stay zero.
+    bool uv_absent{};
 };
 struct Nif {
     std::vector<Shape> shapes;
