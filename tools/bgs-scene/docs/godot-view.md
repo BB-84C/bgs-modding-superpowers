@@ -140,3 +140,22 @@ object with one entry per phase plus cache_hit_* flags.
   "renderer broke". Only genuine contract violations (wrong size/revision/PNG bytes) still fail.
 - The cached interior camera is keyed by a CAMERA_LOGIC_VERSION; bump it whenever the framing
   math changes so warm packages do not replay an old camera.
+
+## Lighting (package `lights[]` + `cell_lighting`)
+
+`view --cell` lights a cell from the cell itself; no flag is needed.
+
+- The exporter carries an optional `lights[]` table (`id`, `formId`, `base`, `kind: "omni"`,
+  `position`, `rotationDegrees`, `scale`, `radius`, `color`, `flags`, optional `flicker`) and a
+  `cell_lighting` block (`cell`, `ambient`, `directional`, `fog`, `units`). A package exported without
+  them is byte-identical to before, and the validator admits the tables only when present.
+- The worker builds the exporter's `--light-list` from the roster it already read, through the
+  product module `cell_lights` (`bgs-scene-light-list/v1`). Order: `--light-list`, then
+  `BGS_SCENE_LIGHT_LIST`, then the module. Only a daemon with `cell.references` can build it.
+- The runtime maps the nearest N lights (8 by default, `light_limit` in the preview side file) onto
+  `OmniLight3D`, and takes ambient colour/energy, the directional tint and fog from `cell_lighting`.
+  Authored LIGH radii are engine-local spheres (a candle is ~10 BU); the preview widens them to a
+  readable pool (`clamp(radius * 10, 320, 1100)`) and the receipt states how many lights came from
+  the package (`cell.lights`, `cell.cell_lighting`).
+- Flicker is carried by the contract but not animated yet; the worker hands the exporter the
+  17-column arm and drops the optional flicker triples.
