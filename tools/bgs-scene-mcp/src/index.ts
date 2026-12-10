@@ -3,7 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,7 +39,12 @@ const settings = (() => {
     script: env.BGS_SCENE_SCRIPT?.trim() || join(productRoot, "scripts", "bgs_scene_worker.py"),
     python: env.BGS_SCENE_PYTHON?.trim() || "python",
     godot: env.BGS_SCENE_GODOT?.trim() || "",
-    workRoot: env.BGS_SCENE_WORK_ROOT?.trim() || join(tmpdir(), "bgs-scene-mcp"),
+    // Never default a work root into the system temp tree: the exporter refuses
+    // temp work roots, this host's TEMP is an 8.3 short name (C:\Users\ADMINI~1\...)
+    // that the pin comparison would reject, and workspace scratch does not belong
+    // in %TEMP%. A per-user local application directory is the ordinary place.
+    workRoot: env.BGS_SCENE_WORK_ROOT?.trim()
+      || join(env.LOCALAPPDATA?.trim() || homedir(), "bgs-scene-mcp", "work"),
     device: env.BGS_SCENE_DEVICE?.trim() || "hardware",
     adapterIndex: number(env.BGS_SCENE_ADAPTER_INDEX, 1),
     deviceName: env.BGS_SCENE_DEVICE_NAME?.trim() || "NVIDIA GeForce RTX 4090",
