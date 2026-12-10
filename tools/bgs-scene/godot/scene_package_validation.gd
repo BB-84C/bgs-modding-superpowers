@@ -349,8 +349,15 @@ func _validate(bytes: PackedByteArray) -> bool:
 		error = admitted.error
 		return false
 	scene = admitted.value if admitted.value is Dictionary else {}
-	if not keys(scene,["schema","artifact_kind","dataset_id","revision","game","coordinate_contract","producer","provider","sources","assets","models","surfaces","instances","draws","textures","files","counts","budgets"],"$"):
-		return false
+	# `lights` and `cell_lighting` are optional tables: a package exported without a light list
+	# is byte-identical to before, and a package with one carries the authored light set.
+	var root_required = ["schema","artifact_kind","dataset_id","revision","game","coordinate_contract","producer","provider","sources","assets","models","surfaces","instances","draws","textures","files","counts","budgets"]
+	for name in root_required:
+		if not scene.has(name):
+			return fail("$/" + name,"record_keys","Missing field")
+	for name in scene.keys():
+		if not name in root_required and not name in ["lights","cell_lighting"]:
+			return fail("$/" + str(name),"record_keys","Unknown field")
 	# Every adapter writes the same v1 layout. The starfield domain is the only one
 	# with an explicit material CDB; the NIF-embedded adapters carry their material
 	# and geometry in the surface NIF, so cdb_source_id/material_source_id are null
@@ -377,6 +384,10 @@ func _validate(bytes: PackedByteArray) -> bool:
 		return false
 	if _file_uses.size() != tables.files.size() or _texture_uses.size() != tables.textures.size():
 		return fail("$","unreferenced_payload","Unreferenced file/texture row")
+	if scene.has("lights") and not _lights():
+		return false
+	if scene.has("cell_lighting") and not _cell_lighting():
+		return false
 	if not _counts_and_budgets():
 		return false
 	if not _memory_only and not _inventory(_root):
@@ -755,6 +766,54 @@ func _graph() -> bool:
 	return true
 
 
+func _lights() -> bool:
+	# Authored omni light set: the runtime maps each row onto an OmniLight3D and later prunes to
+	# the nearest N. Positions/radii are native game units in the same z-up frame as instances.
+	for row in scene.lights:
+		var p = "$/lights/" + str(row.get("id","?")) if row is Dictionary else "$/lights"
+		var light_fields = ["id","formId","base","kind","position","rotationDegrees","scale","radius","color","flags"]
+		if row is Dictionary and row.has("flicker"):
+			light_fields.append("flicker")
+		if not keys(row,light_fields,p):
+			return false
+		if row.has("flicker") and (not keys(row.flicker,["period","intensity","movement"],p+"/flicker") or not f(row.flicker.period) or not f(row.flicker.intensity) or not f(row.flicker.movement)):
+			return false
+		if not id(row.id,p+"/id") or not id(row.formId,p+"/formId") or not id(row.base,p+"/base"):
+			return false
+		if row.kind != "omni":
+			return fail(p+"/kind","light_kind","Only authored omni lights are supported")
+		if not vector(row.position,3,p+"/position") or not vector(row.rotationDegrees,3,p+"/rotationDegrees"):
+			return false
+		if not vector(row.color,3,p+"/color"):
+			return false
+		for c in row.color:
+			if not f(c) or c < 0 or c > 1:
+				return fail(p+"/color","light_color","Authored color must be 0..1")
+		if not f(row.scale) or row.scale <= 0 or not f(row.radius) or row.radius <= 0:
+			return fail(p+"/radius","light_radius","Scale/radius must be positive")
+		if not uint(row.flags,0,2147483647,p+"/flags"):
+			return false
+	return true
+
+
+func _cell_lighting() -> bool:
+	var row = scene.cell_lighting
+	if not row is Dictionary:
+		return fail("$/cell_lighting","cell_lighting","Object required")
+	if not keys(row,["cell","ambient","directional","fog","units"],"$/cell_lighting"):
+		return false
+	if not keys(row.cell,["file","formId","editorId","interior"],"$/cell_lighting/cell") or not row.cell.file is String or row.cell.file.is_empty() or not id(row.cell.formId,"$/cell_lighting/cell/formId") or not row.cell.editorId is String or not boolean(row.cell.interior,"$/cell_lighting/cell/interior"):
+		return false
+	if not vector(row.ambient,3,"$/cell_lighting/ambient"):
+		return false
+	if not keys(row.directional,["color","rotationDegrees","fade"],"$/cell_lighting/directional") or not vector(row.directional.color,3,"$/cell_lighting/directional/color") or not vector(row.directional.rotationDegrees,3,"$/cell_lighting/directional/rotationDegrees") or not f(row.directional.fade):
+		return false
+	if not keys(row.fog,["color","near","far","power"],"$/cell_lighting/fog") or not vector(row.fog.color,3,"$/cell_lighting/fog/color") or not f(row.fog.near) or not f(row.fog.far) or not f(row.fog.power) or row.fog.far <= 0:
+		return false
+	if not keys(row.units,["length","angle","color"],"$/cell_lighting/units") or not row.units.length is String or not row.units.angle is String or not row.units.color is String:
+		return false
+	return true
+
 func _counts_and_budgets() -> bool:
 	var count = {"assets":scene.assets.size(),"models":scene.models.size(),"surfaces":scene.surfaces.size(),
 		"instances":scene.instances.size(),"draws":scene.draws.size(),"textures":scene.textures.size(),
@@ -772,7 +831,12 @@ func _counts_and_budgets() -> bool:
 		count.geometry_bytes = add(count.geometry_bytes,_surface_geometry[s.surface_id],"$/counts")
 	for t in scene.textures: count.texture_bytes = add(count.texture_bytes,int(tables.files[t.file_id].bytes),"$/counts")
 	for file in scene.files: count.payload_bytes = add(count.payload_bytes,int(file.bytes),"$/counts")
-	if not error.is_empty() or not keys(scene.counts,count.keys(),"$/counts"):
+	if scene.has("lights") and (not scene.lights is Array or not scene.counts.has("lights")):
+		return fail("$/counts/lights","counts","A light table requires its count row")
+	for name in scene.counts.keys():
+		if not name in count and name != "lights":
+			return fail("$/counts/" + str(name),"counts","Unknown count row")
+	if not error.is_empty() or not keys(scene.counts,count.keys() if not scene.has("lights") else count.keys() + ["lights"],"$/counts"):
 		return false
 	for name in count:
 		if not eq_u(scene.counts[name],count[name],"$/counts/"+name): return false
