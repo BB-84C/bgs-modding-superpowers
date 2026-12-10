@@ -339,7 +339,8 @@ func _upload() -> bool:
 		var uploaded_bytes = _rd.call("texture_get_data",rid,0)
 		if not uploaded_bytes is PackedByteArray or uploaded_bytes!=data: return _v.fail(t.texture_id,"texture_data_readback","Actual RD layer0/all-mip bytes differ or readback unsupported")
 		_textures[t.texture_id] = texture
-		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"bytes":data.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
+		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
+		"declared_mips":int(t.mip_count),"rd_format_enum":actual.format,"mips":actual.mipmaps,"bytes":data.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
 		_v.buffers.erase(t.file_id)
 	return true
 
@@ -359,7 +360,12 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	while side > 1:
 		side = maxi(1,side >> 1); maximum += 1
 	var mips: Array = t.mips
-	var full_chain = int(t.mip_count) == maximum
+	var declared_mips = int(t.mip_count)
+	if declared_mips > maximum:
+		return _v.fail(t.texture_id,"mip_chain","Declared mip count exceeds the full chain for these dimensions")
+	if mips.size() != mini(declared_mips, mips.size()):
+		return _v.fail(t.texture_id,"mip_chain","Declared mip count exceeds the authored chain")
+	var full_chain = declared_mips == maximum
 	var upload = data
 	var levels = mips.size()
 	var mip_source = "bc-source-chain"
@@ -384,6 +390,8 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
 		"rd_format_enum":actual.format,"mips":levels,"bytes":upload.size(),"source_format":t.source_format,
 		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes)})
+	if int(_uploads[-1].mips) != (declared_mips if full_chain else 1):
+		return _v.fail(t.texture_id,"mip_chain","Uploaded mip levels disagree with the declared chain")
 	return true
 
 

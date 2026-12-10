@@ -1169,6 +1169,43 @@ def read_view_record(pipe, files, file_name, form_id, game):
     }
 
 
+#: The exporter names a dependency it could not open as `... Required resource is missing: <path>`.
+MISSING_RESOURCE = re.compile(r"Required resource is missing:\s*([^\s\"']+)")
+
+
+def materialize_until_complete(run, root, ensure_missing, attempts=24, after_round=None):
+    """Run an exporter, materialize every dependency it names, retry until it names nothing new.
+
+    `run()` returns one exporter payload (`--json`). `ensure_missing(paths)` lifts those logical
+    paths into `root` (archive freezer, MO2 resolver, ...). Returns
+    `(payload, skipped_ledger, materialized_paths)`. Shared by `view --cell` and by the exterior
+    block job (`exterior_job_build.py`), so there is exactly one convergence rule.
+    """
+    materialized = set()
+    for _attempt in range(attempts):
+        payload = run()
+        ledger = _skipped_ledger(payload)
+        paths = []
+        for line in ledger:
+            match = MISSING_RESOURCE.search(str(line))
+            if not match:
+                continue
+            candidate = match.group(1).strip()
+            if candidate and candidate not in materialized and not (Path(root) / candidate).is_file():
+                paths.append(candidate)
+        if payload.get("ok") is True and not paths:
+            return payload, ledger, materialized
+        if not paths:
+            detail = payload.get("error") or payload.get("_stderr") or ""
+            raise WorkerError("export", "exporter failed (%s): %s"
+                              % (payload.get("_returncode"), json.dumps(detail)[:800]))
+        ensure_missing(sorted(set(paths)))
+        materialized.update(paths)
+        if after_round is not None:
+            after_round()
+    raise WorkerError("export", "the cell kept asking for new assets")
+
+
 def _exporter_payload(exporter, argv):
     completed = subprocess.run([str(exporter)] + argv, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=900)
@@ -1557,6 +1594,39 @@ def materialize_mo2_assets(source, refr_list, destination):
                               cwd=str(engine) if engine.is_dir() else None)
     require(resolved.returncode == 0, "asset_source",
             "MO2 asset resolution failed: " + (resolved.stdout[-1200:] + resolved.stderr[-1200:]))
+    return destination
+
+
+def materialize_mo2_paths(source, paths, destination):
+    """Materialize explicit virtual paths through MO2 priority into an existing virtual Data root.
+
+    Same resolver as `materialize_mo2_assets`, but driven by an explicit path list: this is how a
+    missing dependency the exporter named (Starfield's external `geometries/<h>/<h>.mesh`, a texture
+    a NIF names) is lifted into the root without re-listing the whole roster.
+    """
+    raw = source[len("mo2:"):]
+    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
+    if not root:
+        root, profile = raw, "Default"
+    engine = Path(os.environ.get("BGS_MO2_ASSETS_ENGINE", str(MO2_ASSETS_ENGINE)))
+    installed = shutil.which("mo2-assets")
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    paths_file = destination.parent / (destination.name + ".extra-paths.txt")
+    paths_file.write_text("\n".join(sorted(paths)) + "\n", encoding="utf-8")
+    launcher = [installed] if installed else [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"]
+    argv = launcher + ["resolve-assets",
+                       "--root", root, "--profile", profile or "Default",
+                       "--paths-file", str(paths_file),
+                       "--materialize", str(destination)]
+    cache_dir = os.environ.get("BGS_MO2_ASSETS_CACHE")
+    if cache_dir:
+        argv.extend(["--cache-dir", str(cache_dir)])
+    resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
+                              cwd=str(engine) if engine.is_dir() else None)
+    require(resolved.returncode == 0, "asset_source",
+            "MO2 extra-path materialization failed: "
+            + (resolved.stdout[-1000:] + resolved.stderr[-1000:]))
     return destination
 
 
@@ -2323,27 +2393,29 @@ def command_view(args):
             cached_package.parent.mkdir(parents=True, exist_ok=True)
             argv[argv.index("--out") + 1] = str(cached_package)
             frozen = set()
-            for _attempt in range(24):
+
+            def ensure_missing(paths):
+                if freezer is not None:
+                    freezer.ensure(export_root, paths)
+                elif args.asset_source:
+                    materialize_mo2_paths(args.asset_source, paths, export_root)
+                else:
+                    raise WorkerError("export",
+                                      "the cell needs %s but no --asset-archive/--asset-source was "
+                                      "given" % paths[0])
+
+            def run_export():
                 shutil.rmtree(cached_package, ignore_errors=True)
-                payload = _exporter_payload(exporter, argv)
-                ledger = _skipped_ledger(payload)
-                paths = [path for path in (_skip_dependency(line) for line in ledger)
-                         if path and not (Path(export_root) / path).is_file()]
-                if payload.get("ok") is True and not paths:
-                    skipped = ledger
-                    break
-                if not paths:
-                    detail = payload.get("error") or payload.get("_stderr") or ""
-                    raise WorkerError("export", "exporter failed (%d): %s"
-                                      % (payload["_returncode"], json.dumps(detail)[:800]))
-                if freezer is None:
-                    raise WorkerError("export", "the cell needs %s but no --asset-archive was given"
-                                      % paths[0])
-                freezer.ensure(export_root, paths)
-                frozen.update(paths)
-                write_cell_refr_list(refr_list, instances, aliases)
-            else:
-                raise WorkerError("export", "the cell kept asking for new assets")
+                return _exporter_payload(exporter, argv)
+
+            def after_round():
+                frozen.update(frozen_paths)
+                if freezer is not None:
+                    write_cell_refr_list(refr_list, instances, aliases)
+
+            frozen_paths = set()
+            payload, skipped, frozen_paths = materialize_until_complete(
+                run_export, export_root, ensure_missing, after_round=after_round)
             for line in skipped:
                 logical, code, detail = _split_skip(line)
                 degraded.append({"logical_nif": logical, "reason": code, "detail": detail[:200],
