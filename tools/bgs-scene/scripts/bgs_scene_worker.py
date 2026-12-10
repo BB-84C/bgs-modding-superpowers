@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import godot_session  # noqa: E402  (sibling module; no package install)
 import bgs_scene_reconnect as reconnect  # noqa: E402
 import world_capture_contract as world_contract  # noqa: E402
-from starfield_ref_math import placement_matrix  # noqa: E402
+from starfield_ref_math import package_placement_matrix, placement_matrix  # noqa: E402
 
 SCHEMA_CONTROL = "bgs-scene-worker-control/v1"
 SCHEMA_SESSION = "bgs-scene-godot-session/v1"
@@ -250,8 +250,14 @@ def decode_bits(text):
     return value
 
 
-def record_placement(fields):
-    """Derive one absolute row-major placement from the seven xEdit REFR leaves."""
+def record_placement(fields, game="starfield"):
+    """Derive one absolute row-major placement from the seven xEdit REFR leaves.
+
+    Starfield REFR angles read as the validated engine (inverse-rotation) convention; the native
+    dialects (fallout4 / skyrim-se-classic / skyrim-ng) read as the package-direct convention the
+    exporter emits. A restored edit must reproduce the package placement byte-for-byte, and the two
+    pipelines disagree by a rotation transpose, so the package game selects the reading.
+    """
     require(isinstance(fields, list) and len(fields) == len(REFR_FIELDS), "record_fields", "exactly seven REFR leaves required")
     values = {}
     for entry, expected in zip(fields, REFR_FIELDS):
@@ -262,13 +268,16 @@ def record_placement(fields):
     position = [values[REFR_FIELDS[index]] for index in range(3)]
     rotation = [values[REFR_FIELDS[index]] for index in range(3, 6)]
     try:
-        matrix = placement_matrix(position, rotation, values["XSCL"])
+        if game == "starfield":
+            matrix = placement_matrix(position, rotation, values["XSCL"])
+        else:
+            matrix = package_placement_matrix(position, rotation, values["XSCL"])
     except ValueError as error:
         raise WorkerError("record_placement", str(error)) from None
     return values, matrix
 
 
-def validate_record_batch(value, known_instances):
+def validate_record_batch(value, known_instances, game="starfield"):
     """Validate one `bgs-scene-record-updates/v1` batch and derive its absolute placements."""
     require(isinstance(value, dict), "batch_shape", "record batch must be an object")
     require(set(value) == {"schema", "expected_state_revision", "updates"}, "batch_keys",
@@ -299,7 +308,7 @@ def validate_record_batch(value, known_instances):
         text = form_id[2:] if form_id[:2].lower() == "0x" else form_id
         require(1 <= len(text) <= 8 and all(c in "0123456789abcdefABCDEF" for c in text), "batch_record",
                 "formId must be 1..8 hex digits")
-        values, matrix = record_placement(update["fields"])
+        values, matrix = record_placement(update["fields"], game)
         placements[instance_id] = matrix
         normalized.append({"instance_id": instance_id,
                            "record": {"file": record["file"], "formId": text.upper().zfill(8)},
@@ -393,6 +402,7 @@ def load_scene(scene_path):
     return {
         "pin": {"path": str(path), "bytes": len(raw), "sha256": sha256(raw)},
         "scene": {"dataset_id": value["dataset_id"], "revision": int(revision), "entry_sha256": sha256(raw)},
+        "game": value.get("game"),
     }
 
 
@@ -733,6 +743,7 @@ def command_start(args):
         "adapter_index": args.adapter_index,
         "expected_device_name": args.expected_device_name,
         "scene": loaded["scene"],
+        "game": loaded["game"],
         "scene_pin": loaded["pin"],
         "startup_pin": startup_pin,
         "capture_config_pin": config_pin,
@@ -918,9 +929,9 @@ def command_capture(args):
     return {"ok": True, "status": "completed", "sequence": int(response["sequence"]), "state_revision": int(response["state_revision"]), **shot}
 
 
-def apply_record_batch(layout, control, batch_value, *, reason, timeout, session=None, generation=None, batch_pin=None):
+def apply_record_batch(layout, control, batch_value, *, reason, timeout, session=None, generation=None, batch_pin=None, game=None):
     """Validate one record-update batch and submit it as a single atomic state.apply."""
-    batch = validate_record_batch(batch_value, control.get("instances") or ())
+    batch = validate_record_batch(batch_value, control.get("instances") or (), game or control.get("game", "starfield"))
     require(batch["expected_state_revision"] == int(control["state_revision"]), "batch_revision",
             f"batch expects revision {batch['expected_state_revision']} but the worker is at "
             f"{control['state_revision']}; re-read and rebuild the batch")
@@ -980,7 +991,7 @@ def command_reconnect(args):
     require(isinstance(records, list) and records, "observation_records", "observation needs at least one record")
     probe = {"schema": reconnect.SCHEMA_BATCH, "expected_state_revision": int(control["state_revision"]),
              "updates": records}
-    validate_record_batch(probe, control.get("instances") or ())  # record shape/binding only; not applied yet
+    validate_record_batch(probe, control.get("instances") or (), control.get("game", "starfield"))  # record shape/binding only; not applied yet
     records_sha = reconnect.records_digest(records)
     decision = reconnect.decide(state, session, records_sha, observation["observed_at_ms"])
     summary = {"ok": decision["op"] != "reject", "op": decision["op"], "reason": decision["reason"],

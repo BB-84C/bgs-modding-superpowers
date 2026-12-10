@@ -88,7 +88,7 @@ func _start_session() -> void:
 	var ready={"schema":"bgs-scene-godot-ready/v1","session_id":_io.startup.session_id,"worker_pid":OS.get_process_id(),
 		"engine":Engine.get_version_info(),"scene":_scene,"scene_pin":_v.scene_pin,"dataset_id":_scene.dataset_id,"package_revision":_scene.revision,
 		"state_revision":_revision,"next_sequence":_sequence,"initial_state":_adopted,"members":_runtime.members(),
-		"device":_runtime.device_facts(),"quality":_runtime.quality_snapshot(),"setup":setup,"sources":_v.scene.sources,
+		"device":_runtime.device_facts(),"quality":_runtime.quality_snapshot(),"setup":setup,"sources":_v.scene.sources,"normal_source":_runtime.normal_source(),
 		"producer":_v.scene.producer,"provider":_v.scene.provider,"consumer_pins":pins,"dependency_pins":pins,
 		"startup_pin":_io.startup_pin,"capture_config_pin":_io.startup.capture_config,
 		"capture_settings":{"effective":_io.capture,"origins":_io.capture_origins},
@@ -236,7 +236,7 @@ func _on_diagnostic(value: Dictionary) -> void:
 		"draw_to_capture_us":value.draw_to_capture_us,"scope":"normal red/green shader diagnostic; no diagnostic image published"}
 	_diagnostic_raw_sha256=_v.sha(raw)
 	_diagnostic_quality=value.quality_after.duplicate(true)
-	if bad!=0 or covered==0: _terminal("shader_diagnostic",_error("diagnostic","Invalid visible normal/shader output"),79); return
+	if bad!=0 or covered==0: _terminal("shader_diagnostic",_error("diagnostic","Invalid visible normal/shader output bad=%d covered=%d"%[bad,covered]),79); return
 	_runtime.set_diagnostic(false)
 	# Callback can be invoked after the shared runtime has cleared its single
 	# in-flight flag. Defer the next draw without admitting any next request.

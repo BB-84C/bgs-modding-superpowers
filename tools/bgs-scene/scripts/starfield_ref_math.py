@@ -73,6 +73,45 @@ def decode_f32(details, context):
     return struct.unpack("<f", raw)[0]
 
 
+def package_placement_matrix(translation, rotation_radians, scale):
+    """Package-contract row-major placement: Rz*Ry*Rx with column vectors, no transpose.
+
+    placement_matrix above is the validated REFR-ingress (engine) reading, which stores the
+    inverse rotation. Scene packages store the directive matrix (
+ow-major-column-vector-
+    root-once-source-v1) that the exporter emits from the same REFR DATA angles with plain
+    Rz(theta); record batches must reproduce that matrix exactly or a restored edit would render
+    differently from the baseline. Values are rounded to f32 like the manifest.
+    """
+    if len(translation) != 3 or len(rotation_radians) != 3:
+        raise ValueError("matrix: requires three raw positions and three raw radian angles")
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in [*translation, *rotation_radians, scale]):
+        raise ValueError("matrix: finite numeric inputs required")
+    if scale <= 0:
+        raise ValueError("XSCL: explicit finite positive scale required")
+    x, y, z = rotation_radians
+    cx, sx, cy, sy, cz, sz = math.cos(x), math.sin(x), math.cos(y), math.sin(y), math.cos(z), math.sin(z)
+    rx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]]
+    ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]]
+    rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]]
+
+    def multiply(a, b):
+        return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+    rotation = multiply(multiply(rz, ry), rx)
+    result = []
+    for i in range(3):
+        result.extend(f32(scale * rotation[i][j]) for j in range(3))
+        result.append(f32(translation[i]))
+    result.extend([0.0, 0.0, 0.0, 1.0])
+    determinant = (result[0]*(result[5]*result[10]-result[6]*result[9])
+                   - result[1]*(result[4]*result[10]-result[6]*result[8])
+                   + result[2]*(result[4]*result[9]-result[5]*result[8]))
+    if not math.isfinite(determinant) or determinant <= 0:
+        raise ValueError("matrix: final f32 affine requires a positive finite determinant")
+    return result
+
+
 def placement_matrix(translation, rotation_radians, scale):
     """binary64 Rz*Ry*Rx, transpose only the 3x3, scale, then round to f32.
 

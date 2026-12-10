@@ -28,6 +28,7 @@ var _depth_usage_observation: Dictionary = {}
 var _expected_msaa_samples = 0
 var _quality_history: Array = []
 var _uploads: Array = []
+var _normal_sources: Dictionary = {}
 var _attempted = false
 var _assembled = false
 var _ready = false
@@ -307,18 +308,33 @@ func _upload() -> bool:
 		var rd_format = {"RF":RenderingDevice.DATA_FORMAT_R32_SFLOAT,"RGF":RenderingDevice.DATA_FORMAT_R32G32_SFLOAT,"RGBAF":RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT}[t.image_format]
 		if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_float_format",t.image_format)
 		var data: PackedByteArray = _v.buffers[t.file_id]
-		var image = Image.create_from_data(int(t.width),int(t.height),int(t.mip_count)>1,image_format,data)
-		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_mipmap_count()+1!=int(t.mip_count) or image.get_data()!=data: return _v.fail(t.texture_id,"image_upload","Actual Image bytes/format/mips differ")
+		# A source DDS may ship a contiguous prefix of its chain (the game asset itself is
+		# truncated). Godot's Image only builds a complete chain, so a truncated source is
+		# uploaded as level 0 alone: byte-exact, no invented tail levels.
+		var levels_maximal: int = 1
+		var sw: int = int(t.width); var sh: int = int(t.height)
+		while sw>1 or sh>1:
+			sw = maxi(1,sw >> 1); sh = maxi(1,sh >> 1); levels_maximal += 1
+		var truncated: bool = int(t.mip_count) < levels_maximal
+		var upload_mips: int = 1 if truncated else int(t.mip_count)
+		var upload_bytes: PackedByteArray = data
+		if truncated:
+			var channels: int = {"RF":1,"RGF":2,"RGBAF":4}[t.image_format]
+			var level0: int = int(t.width)*int(t.height)*channels*4
+			if data.size() < level0: return _v.fail(t.texture_id,"image_upload","Truncated chain level0 bytes missing")
+			upload_bytes = data.slice(0,level0)
+		var image = Image.create_from_data(int(t.width),int(t.height),upload_mips>1,image_format,upload_bytes)
+		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_mipmap_count()+1!=upload_mips or image.get_data()!=upload_bytes: return _v.fail(t.texture_id,"image_upload","Actual Image bytes/format/mips differ")
 		var texture = ImageTexture.create_from_image(image)
 		if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
 		var rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
 		if not rid.is_valid() or not _rd.texture_is_valid(rid): return _v.fail(t.texture_id,"image_upload","No actual RD texture")
 		var actual = _rd.texture_get_format(rid)
-		if actual.format!=rd_format or actual.width!=int(t.width) or actual.height!=int(t.height) or actual.mipmaps!=int(t.mip_count): return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback")
+		if actual.format!=rd_format or actual.width!=int(t.width) or actual.height!=int(t.height) or actual.mipmaps!=upload_mips: return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback")
 		var uploaded_bytes = _rd.call("texture_get_data",rid,0)
-		if not uploaded_bytes is PackedByteArray or uploaded_bytes!=data: return _v.fail(t.texture_id,"texture_data_readback","Actual RD layer0/all-mip bytes differ or readback unsupported")
+		if not uploaded_bytes is PackedByteArray or uploaded_bytes!=upload_bytes: return _v.fail(t.texture_id,"texture_data_readback","Actual RD layer0/all-mip bytes differ or readback unsupported")
 		_textures[t.texture_id] = texture
-		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"bytes":data.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
+		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"mip_source":"level0-only-truncated-source" if truncated else "file-chain","bytes":upload_bytes.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
 		_v.buffers.erase(t.file_id)
 	return true
 
@@ -326,13 +342,17 @@ func _upload() -> bool:
 func _mesh(s: Dictionary) -> ArrayMesh:
 	var g = s.geometry
 	var vertices: PackedByteArray = _v.buffers[g.vertices.file_id]
-	var frames: PackedByteArray = _v.buffers[g.frames.file_id]
+	# A native dialect without a frame stream gets flat geometric normals (de-indexed below);
+	# the indexed Starfield path is byte-identical.
+	var frames: PackedByteArray = _v.buffers[g.frames.file_id] if int(g.frames.count)>0 else PackedByteArray()
 	var positions = PackedVector3Array(); var normals = PackedVector3Array(); var tangents = PackedFloat32Array()
 	var uv1 = PackedVector2Array(); var uv2 = PackedVector2Array(); var colors = PackedColorArray(); var indices = PackedInt32Array()
 	for i in range(int(s.vertex_count)):
-		positions.append(P*_float3(vertices,i*20)); normals.append(P*_float3(frames,i*28))
-		var t = P*_float3(frames,i*28+12)
-		tangents.append_array(PackedFloat32Array([t.x,t.y,t.z,frames.decode_float(i*28+24)]))
+		positions.append(P*_float3(vertices,i*20))
+		if not frames.is_empty():
+			normals.append(P*_float3(frames,i*28))
+			var t = P*_float3(frames,i*28+12)
+			tangents.append_array(PackedFloat32Array([t.x,t.y,t.z,frames.decode_float(i*28+24)]))
 		uv1.append(Vector2(vertices.decode_float(i*20+12),vertices.decode_float(i*20+16)))
 		if g.uv2.file_id!=null:
 			var data: PackedByteArray = _v.buffers[g.uv2.file_id]
@@ -343,13 +363,52 @@ func _mesh(s: Dictionary) -> ArrayMesh:
 	var data: PackedByteArray = _v.buffers[g.indices.file_id]
 	for i in range(int(s.index_count)): indices.append(data.decode_u32(i*4))
 	var arrays: Array = []; arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX]=positions; arrays[Mesh.ARRAY_NORMAL]=normals; arrays[Mesh.ARRAY_TANGENT]=tangents
-	arrays[Mesh.ARRAY_TEX_UV]=uv1; arrays[Mesh.ARRAY_INDEX]=indices
-	if not uv2.is_empty(): arrays[Mesh.ARRAY_TEX_UV2]=uv2
-	if not colors.is_empty(): arrays[Mesh.ARRAY_COLOR]=colors
+	var flat: bool = frames.is_empty()
+	if flat:
+		var fp_positions = PackedVector3Array(); var fp_normals = PackedVector3Array(); var fp_tangents = PackedFloat32Array()
+		var fp_uv1 = PackedVector2Array(); var fp_uv2 = PackedVector2Array(); var fp_colors = PackedColorArray()
+		for tri in range(0,indices.size(),3):
+			var i0: int = indices[tri]; var i1: int = indices[tri+1]; var i2: int = indices[tri+2]
+			var a: Vector3 = positions[i0]
+			var face: Vector3 = (positions[i1]-a).cross(positions[i2]-a)
+			var normal: Vector3 = face.normalized() if face.length_squared()>0.0 else Vector3.UP
+			var edge: Vector3 = positions[i1]-a
+			var tangent_raw: Vector3 = edge - normal*normal.dot(edge)
+			var tangent: Vector3 = tangent_raw.normalized() if tangent_raw.length_squared()>0.0 else (Vector3.RIGHT if absf(normal.x)<0.9 else Vector3.UP).cross(normal).normalized()
+			for index in [i0,i1,i2]:
+				fp_positions.append(positions[index]); fp_normals.append(normal)
+				fp_tangents.append_array(PackedFloat32Array([tangent.x,tangent.y,tangent.z,1.0]))
+				fp_uv1.append(uv1[index])
+				if not uv2.is_empty(): fp_uv2.append(uv2[index])
+				if not colors.is_empty(): fp_colors.append(colors[index])
+		arrays[Mesh.ARRAY_VERTEX]=fp_positions; arrays[Mesh.ARRAY_NORMAL]=fp_normals; arrays[Mesh.ARRAY_TANGENT]=fp_tangents
+		arrays[Mesh.ARRAY_TEX_UV]=fp_uv1
+		if not fp_uv2.is_empty(): arrays[Mesh.ARRAY_TEX_UV2]=fp_uv2
+		if not fp_colors.is_empty(): arrays[Mesh.ARRAY_COLOR]=fp_colors
+	else:
+		arrays[Mesh.ARRAY_VERTEX]=positions; arrays[Mesh.ARRAY_NORMAL]=normals; arrays[Mesh.ARRAY_TANGENT]=tangents
+		arrays[Mesh.ARRAY_TEX_UV]=uv1; arrays[Mesh.ARRAY_INDEX]=indices
+		if not uv2.is_empty(): arrays[Mesh.ARRAY_TEX_UV2]=uv2
+		if not colors.is_empty(): arrays[Mesh.ARRAY_COLOR]=colors
 	var mesh = ArrayMesh.new(); mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
-	if mesh.get_surface_count()!=1 or mesh.surface_get_array_len(0)!=int(s.vertex_count) or mesh.surface_get_array_index_len(0)!=int(s.index_count): _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	if flat:
+		_normal_sources[s.surface_id] = "flat"
+	else:
+		_normal_sources[s.surface_id] = "tangent"
+	if mesh.get_surface_count()!=1: _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	if flat:
+		if mesh.surface_get_array_len(0)!=int(s.index_count) or mesh.surface_get_array_index_len(0)!=0: _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	elif mesh.surface_get_array_len(0)!=int(s.vertex_count) or mesh.surface_get_array_index_len(0)!=int(s.index_count): _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
 	return mesh
+
+
+func normal_source() -> Dictionary:
+	var kinds: Array = []
+	for id in _normal_sources:
+		if not _normal_sources[id] in kinds: kinds.append(_normal_sources[id])
+	var kind := "mixed"
+	if kinds.size()==1: kind = str(kinds[0])
+	return {"kind":kind,"surfaces":_normal_sources.duplicate(true)}
 
 
 func _uv_parameters(uv: Dictionary, legacy: bool) -> Dictionary:
