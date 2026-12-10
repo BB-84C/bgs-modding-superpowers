@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import godot_session  # noqa: E402  (sibling module; no package install)
 import bgs_scene_reconnect as reconnect  # noqa: E402
+import world_capture_contract as world_contract  # noqa: E402
 from starfield_ref_math import placement_matrix  # noqa: E402
 
 SCHEMA_CONTROL = "bgs-scene-worker-control/v1"
@@ -65,9 +66,13 @@ CLOSURE = (
     "bgs_preview.gdshader",
 )
 
+#: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
+WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
+
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
 DEFAULT_EXIT_TIMEOUT = 60.0
+DEFAULT_JOB_TIMEOUT = 300.0
 MAX_SCENE_JSON = 64 * 1024 * 1024
 MAX_FILE = 512 * 1024 * 1024
 DEVICE_KINDS = ("hardware", "software-regression")
@@ -318,6 +323,9 @@ def _layout_paths(work_root, session_id):
         "capture_config": session / "capture-settings.json",
         "control": session / "control.json",
         "close": session / "close.json",
+        "job": session / "job",
+        "job_receipt": session / "job.json",
+        "staged_config": session / "job-config.json",
     }
 
 
@@ -334,12 +342,12 @@ def existing_session_layout(work_root, session_id):
     return layout
 
 
-def stage_project(product_root, stage):
+def stage_project(product_root, stage, closure=CLOSURE):
     source = Path(product_root) / "godot"
     require(source.is_dir(), "product_root", "product root must contain godot/")
     stage.mkdir(parents=True)
     pins = {}
-    for name in CLOSURE:
+    for name in closure:
         origin = source / name
         require(origin.is_file(), "dependency", f"missing staged consumer dependency: {name}")
         shutil.copyfile(origin, stage / name)
@@ -732,6 +740,126 @@ def command_start(args):
     }
 
 
+def world_job_argv(godot, stage, adapter_index, log_path, config_path, config_pin):
+    """Finite job argv: normal render loop, no scene-worker flags, no --disable-render-loop."""
+    return [
+        str(godot),
+        "--path", str(stage),
+        "--rendering-driver", "d3d12",
+        "--rendering-method", "mobile",
+        "--gpu-index", str(adapter_index),
+        "--audio-driver", "Dummy",
+        "--xr-mode", "off",
+        "--accessibility", "disabled",
+        "--script", "res://world_capture.gd",
+        "--log-file", str(log_path),
+        "--",
+        "--world-capture", str(config_path), str(config_pin["bytes"]), config_pin["sha256"],
+    ]
+
+
+def load_world_job(config_path, device_name):
+    """Validate a world-capture job config, its world pin and the caller-declared device."""
+    raw = read_bounded(config_path, 1024 * 1024)
+    try:
+        job, pin = world_contract.load_job(str(config_path))
+    except (world_contract.ContractError, ValueError) as error:
+        raise WorkerError("world_job", str(error)) from None
+    require(job["device_name"] == device_name, "world_device",
+            f"config device_name {job['device_name']!r} != --device-name {device_name!r}")
+    require(job["device"]["kind"] == "hardware", "world_device", "world-capture is hardware-only (no software fallback)")
+    try:
+        world_contract.verify_world_pin(job["world"]["path"], job["world"])
+    except (world_contract.ContractError, ValueError) as error:
+        raise WorkerError("world_pin", str(error)) from None
+    return job, pin, raw
+
+
+def finalize_world_job(layout, job_output, job, argv, pid, exit_code, elapsed, pins):
+    receipt_path = job_output / "capture.json"
+    require(receipt_path.is_file(), "world_receipt", "world job exited 0 without capture.json")
+    raw = read_bounded(receipt_path, 16 * 1024 * 1024)
+    receipt = godot_session.strict_json(raw)
+    try:
+        checked = world_contract.check_receipt(receipt, job, verify_files=True)
+    except (world_contract.ContractError, ValueError) as error:
+        raise WorkerError("world_receipt", str(error)) from None
+    summary = {
+        "schema": "bgs-scene-world-job/v1",
+        "ok": True,
+        "status": "completed",
+        "session_id": layout["session_dir"].name,
+        "pid": pid,
+        "exit_code": exit_code,
+        "elapsed_ms": int(elapsed * 1000),
+        "argv": argv,
+        "device": receipt["device"],
+        "viewport": checked["viewport"],
+        "frames": [{"id": frame["id"], "png": pin(frame["png"]["path"])} for frame in receipt["frames"]],
+        "receipt": pin(receipt_path),
+        "pins": pins,
+    }
+    write_atomic_json(layout["job_receipt"], summary)
+    return summary
+
+
+def command_world_capture(args):
+    """Run the finite portable-world job: stage, launch, wait for exit, verify the receipt."""
+    layout = new_session_layout(args.work_root, args.session_id)
+    require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
+            "--adapter-index must be a non-negative integer")
+    godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
+    require(str(godot) not in ("", ".") and godot.is_file(), "godot",
+            "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
+    product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
+    layout["session_dir"].mkdir(parents=True)
+    job_output = layout["job"] / "output"
+    job, config_pin, _ = load_world_job(Path(godot_session.ordinary_path(args.config)), args.device_name)
+    staged = dict(job)
+    staged["output"] = str(job_output)
+    try:
+        staged = world_contract.validate_job(staged)
+    except (world_contract.ContractError, ValueError) as error:
+        raise WorkerError("world_job", str(error)) from None
+    staged_pin = write_new_json(layout["staged_config"], staged)
+    stage_pins = stage_project(product_root, layout["stage"], WORLD_CLOSURE)
+    prepare_profile(layout)
+    argv = world_job_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["staged_config"], staged_pin)
+    if args.dry_run:
+        return {"ok": True, "status": "validated", "dry_run": True, "world": job["world"],
+                "poses": [pose["id"] for pose in job["poses"]],
+                "resolution": job["resolution"], "argv": argv, "stage_pins": stage_pins}
+    started = time.time()
+    process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
+    hidden = hide_process_windows(process.pid)
+    try:
+        exit_code = process.wait(timeout=args.job_timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise WorkerError("timeout", f"world job still running after {args.job_timeout:.0f}s; "
+                                     f"log tail: {_last_lines(layout['log'])}", exit_code=EXIT_TIMEOUT)
+    elapsed = time.time() - started
+    if exit_code != 0:
+        failed_path = job_output / "failed.json"
+        detail = {}
+        if failed_path.is_file():
+            try:
+                detail = read_json(failed_path)
+            except WorkerError:
+                detail = {"error": "failed.json unreadable"}
+        raise WorkerError("world_failed",
+                          f"world job exited {exit_code}: {json.dumps(detail, sort_keys=True, ensure_ascii=True)}; "
+                          f"log tail: {_last_lines(layout['log'])}", exit_code=EXIT_PROCESS)
+    pins = {"godot": pin(godot), "config_source": config_pin, "config_staged": staged_pin,
+            "stage": stage_pins,
+            "world": {"path": job["world"]["path"], "bytes": job["world"]["bytes"],
+                      "sha256": job["world"]["sha256"]}}
+    summary = finalize_world_job(layout, job_output, job, argv, process.pid, exit_code, elapsed, pins)
+    summary["hidden_windows"] = hidden
+    return summary
+
+
 def command_camera(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
@@ -1016,6 +1144,18 @@ def build_parser():
     reconnect_parser.add_argument("--dry-run", action="store_true",
                                   help="decide only; submit nothing and persist nothing")
 
+    world = commands.add_parser("world-capture",
+                                help="run the finite portable-world capture job and verify its receipt")
+    _add_session_arguments(world)
+    world.add_argument("--config", required=True, type=Path, help="bgs-scene-world-capture/v1 job config")
+    world.add_argument("--device-name", required=True, help="exact qualified adapter name")
+    world.add_argument("--adapter-index", required=True, type=int,
+                       help="qualified GPU ordinal from a fresh adapter inventory")
+    world.add_argument("--godot", type=Path, help="qualified Godot GUI executable (else BGS_SCENE_GODOT)")
+    world.add_argument("--product-root", type=Path)
+    world.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT, help="whole-job budget (s)")
+    world.add_argument("--dry-run", action="store_true", help="validate config/world/stage only; launch nothing")
+
     status = commands.add_parser("status", help="read session state without changing it")
     _add_session_arguments(status)
 
@@ -1038,6 +1178,7 @@ HANDLERS = {
     "capture": command_capture,
     "apply-records": command_apply_records,
     "reconnect": command_reconnect,
+    "world-capture": command_world_capture,
     "status": command_status,
     "close": command_close,
     "demo": command_demo,
