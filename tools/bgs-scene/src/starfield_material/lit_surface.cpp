@@ -260,7 +260,11 @@ RootState root_flags(Projection& p,const State& state) {
         } else if(named(c.name,{"BSMaterial::LODMaterialID","BSMaterial::LevelOfDetailSettings","BSMaterial::CollisionComponent"}))p.ignored(p.root,c,"selected current material reference: LOD/physics metadata is not evaluated");
         else p.fail("unclassified/unsupported active root component",p.root,c.name,c.value);
     }
-    p.need(route==0&&!opacity&&!dither&&!emissive&&!layered_emissive&&!translucency&&!vegetation&&!decal&&!parallax,"two-layer reference requires static Deferred opaque, no emission/SSS/decal/animation/opacity",p.root);
+    // Owner ruling 2026-12-10: decal- and opacity-flagged two-layer materials project as an
+    // opaque surface too; the consumer decides alpha from the DDS alpha channel.
+    p.need(route==0&&!dither&&!emissive&&!layered_emissive&&!translucency&&!vegetation&&!parallax,"two-layer reference requires static Deferred, no emission/SSS/animation/parallax",p.root);
+    p.fact("root.decal_admitted_as_opaque",decal,{},"owner ruling: decal materials project as opaque base color; no decal blending claim");
+    p.fact("root.opacity_admitted_as_opaque",opacity,{},"owner ruling: opacity-flagged materials keep their bindings; consumer decides alpha");
     return out;
 }
 struct LayerLinks {uint32_t material=0,uv=0;};
@@ -274,7 +278,7 @@ LayerLinks layer_links(Projection& p,uint32_t id) {
     }
     p.need(out.material!=0,"Layer has no Material; no default-material fallback",id,"layer.material");return out;
 }
-PbrLayerProjection layer(Projection& p,uint32_t id) {
+PbrLayerProjection layer(Projection& p,uint32_t id,const PbrLayerProjection* color_fallback=nullptr) {
     const auto dependencies=layer_links(p,id);const auto material=p.object(dependencies.material,"Material");
     uint32_t set_id=0;unsigned mode=1;bool vertex_tint=false,flipbook=false;std::array<float,4> tint{1,1,1,0};
     p.fact("material.tint",Json::Array{1,1,1,0},{},"material.cpp:102-110 floating tint, Lerp, no vertex tint, no flipbook");
@@ -314,16 +318,27 @@ PbrLayerProjection layer(Projection& p,uint32_t id) {
     }
     constexpr std::array<unsigned,5> slots{0,1,3,4,5};
     Json curvature;
+    // Extra channels of the same TextureSet are recorded and ignored rather than rejecting the
+    // whole layer; the projection samples only the five roles below and claims nothing else.
+    Json::Array ignored_channels;
     for(size_t slot=0;slot<textures.size();++slot)if(std::find(slots.begin(),slots.end(),slot)==slots.end()) {
-        if(slot==9) {
-            p.need(textures[slot].path.empty(),"only fileless unconsumed slot9 curvature is supported",set_id,"slot9");
-            curvature=texture_evidence(p,textures[slot]);curvature["disposition"]="reference-viewer-unconsumed-curvature";
+        const auto& state=textures[slot];
+        if(slot==9&&state.path.empty()&&!state.enabled) {
+            curvature=texture_evidence(p,state);curvature["disposition"]="reference-viewer-unconsumed-curvature";
             curvature["reason"]="renderer.cpp:484-536 samples j<9; no AO/fuzz/game interpretation";
-        } else p.need(textures[slot].path.empty()&&!textures[slot].enabled,"active texture/replacement outside five-channel subset",set_id,"texture_set.slot");
+            continue;
+        }
+        ignored_channels.push_back(Json::Object{{"texture_set_slot",slot},
+            {"effective_path",state.path},{"replacement_enabled",state.enabled},{"sampled",false},
+            {"authority","reference-not-game"},
+            {"disposition","unconsumed extra channel; recorded, never sampled or defaulted"}});
     }
+    bool color_fallback_used=false;
     for(size_t role=0;role<slots.size();++role) {
         const auto slot=slots[role];const auto& state=textures[slot];auto& binding=out.bindings[role];
-        p.need(role!=0||!state.path.empty()||state.enabled,"layer color requires actual file or enabled authored constant",set_id,"color");
+        const bool color_absent=state.path.empty()&&!state.enabled;
+        p.need(role!=0||!color_absent||color_fallback!=nullptr,
+            "layer color requires actual file, enabled authored constant, or a bound fallback layer",set_id,"color");
         binding.kind=!state.path.empty()?LitBindingKind::texture:state.enabled?LitBindingKind::authored_constant:LitBindingKind::reference_default;
         binding.logical_path=state.path;std::array<float,4> rgba;for(size_t i=0;i<4;++i)rgba[i]=float((state.packed>>(8*i))&255)*packed_byte_reciprocal;
         if(role==0) {binding.constant=rgba;for(size_t i=0;i<3;++i)binding.constant[i]=linear_color(rgba[i]);}
@@ -332,10 +347,24 @@ PbrLayerProjection layer(Projection& p,uint32_t id) {
         binding.evidence=texture_evidence(p,state);binding.evidence["role"]=role;binding.evidence["texture_set_slot"]=slot;
         binding.evidence["kind"]=uint32_t(binding.kind);binding.evidence["constant_used"]=binding.kind!=LitBindingKind::texture;
         binding.evidence["conversion"]=role==0?"replacement nearest-even RGBA8 then viewer RGB polynomial; DDS is sRGB SRV":role==1?"replacement UNORM XY to signed; BC5_SNORM files already signed; strength/blend/order evaluated only by renderer":"linear R; reference rough/metal0 and AO1";
+        if(role==0&&color_absent&&color_fallback) {
+            // An upper layer whose TextureSet carries neither a color file nor an enabled
+            // authored constant borrows the base layer color instead of rejecting the whole
+            // material. No reference default is invented, and the borrow is recorded here.
+            binding=color_fallback->bindings[0];
+            binding.evidence["role"]=role;
+            binding.evidence["color_fallback"]=Json::Object{
+                {"policy","upper-layer color borrows the base layer color"},
+                {"reason","layer TextureSet has no color file and no enabled authored constant"},
+                {"reference_default_invented",false},{"source_layer_ordinal",0}};
+            binding.evidence["conversion"]="inherited from the base layer color binding; no packing of its own";
+            color_fallback_used=true;
+        }
     }
     out.normal_strength=strength;
     out.evidence=Json::Object{{"layer_db_id",id},{"material_db_id",dependencies.material},{"texture_set_db_id",set_id},{"uv_stream_db_id",dependencies.uv},
         {"normal_strength_raw",value_json(p.db,strength_raw)},{"normal_strength",strength},{"unconsumed_curvature",std::move(curvature)},
+        {"ignored_unconsumed_channels",std::move(ignored_channels)},{"color_fallback_used",color_fallback_used},
         {"authority","reference-not-game"},{"binding_verified",false},{"normal_order","per-layer strength and reconstruction, then mixing in renderer; no early normalization here"}};
     out.evidence["layer_source"]=p.state_evidence(id,p.object(id,"Layer"));
     out.evidence["material_source"]=p.state_evidence(dependencies.material,material);
@@ -388,7 +417,7 @@ OpaqueTwoLayerProjection project_two_layer(Database& db,const StarfieldLitMateri
     p.need(std::all_of(selected.blenders.begin()+1,selected.blenders.end(),[](uint32_t id){return id==0;}),"extra active Blender is unsupported",p.root);
     const auto flags=root_flags(p,root);OpaqueTwoLayerProjection out;
     for(size_t i=0;i<out.layers.size();++i) {
-        try {out.layers[i]=layer(p,selection.layers[i]);out.layers[i].evidence["layer_ordinal"]=i;}
+        try {out.layers[i]=layer(p,selection.layers[i],i==1?&out.layers[0]:nullptr);out.layers[i].evidence["layer_ordinal"]=i;}
         catch(const Error& error) {throw Error(error.code(),error.what(),Json::Object{{"layer_ordinal",i},{"layer_db_id",selection.layers[i]},
             {"logical_material",request.logical_material},{"cause_code",error.code()},{"cause",error.context()}});}
     }

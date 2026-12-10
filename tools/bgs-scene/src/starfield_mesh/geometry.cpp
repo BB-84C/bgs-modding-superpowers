@@ -491,10 +491,11 @@ Header read_header(const FileData& nif, HeaderUse use = HeaderUse::Selected173) 
              Json::Object{{"file_version", header.file_version}, {"endian", header.endian},
                           {"user", header.user}});
     }
-    if (header.bs != 173 && !(use == HeaderUse::GraphPrefix && header.bs == 175)) {
-        fail("unsupported_format", use == HeaderUse::GraphPrefix
-                 ? "Structural graph covers only BS173/175 prefixes"
-                 : "Only BS173 geometry binding is covered",
+    // BS175 shares the BS173 header layout (the export slot is a length-prefixed byte run
+    // in both, and the string/block tables are the same widths); only the block bodies can
+    // differ. GraphPrefix keeps accepting 175 for the structural projection.
+    if (header.bs != 173 && header.bs != 175) {
+        fail("unsupported_format", "NIF BS version is neither 173 nor 175",
              Json::Object{{"bs_version", header.bs}});
     }
     if (header.block_count > kMaxBlocks) {
@@ -1302,3 +1303,4 @@ Json starfield_diagnostic_binding_to_json(const StarfieldDiagnosticBinding& bind
         {"material_qualified", false}, {"world_transform_computed", false}, {"runtime_observed", false}};
 }
 } // namespace bgs::scene
+

@@ -107,30 +107,28 @@ const GAME_KEY_TO_NAME = (() => {
 /**
  * Resolve the lowercase internal game KEY (e.g. "starfield", "fallout4") from
  * a parsed `[General]` section. Prefers an explicit `game=` field; falls back
- * to mapping `gameName=` (the modern-MO2 field that newer installs use); final
- * fallback is "fallout4" (legacy default to preserve existing behavior).
+ * to mapping `gameName=`. Unknown names remain identifiable for disk reads;
+ * absent identity is never interpreted as Fallout 4.
  */
+const normalizeGame = (value) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+const GAME_ALIASES = new Map(Object.entries(GAME_NAME_TO_KEY).map(([name, key]) => [normalizeGame(name), key]));
+GAME_ALIASES.set("skyrimspecialedition", "skyrimSE");
+GAME_ALIASES.set("skyrimanniversaryedition", "skyrimSE");
+GAME_ALIASES.set("newvegas", "falloutNV");
 export function resolveGameKey(general) {
-    if (general.game)
-        return general.game;
-    if (general.gameName) {
-        return GAME_NAME_TO_KEY[general.gameName] ?? general.gameName.toLowerCase();
-    }
-    return "fallout4";
+    const candidates = [general.game, general.gameName].map(value => normalizeGame(value ?? ""));
+    return candidates.map(key => GAME_ALIASES.get(key)).find(key => key !== undefined) ?? candidates.find(Boolean);
 }
 /**
  * Resolve the TitleCase display NAME (e.g. "Starfield", "Fallout4") for
  * meta.ini `gameName=` field writes and for per-game INI filename prefixes
  * (e.g. `Starfield.ini`, `StarfieldPrefs.ini`). Prefers `gameName=` directly;
- * falls back to mapping `game=` (older MO2) via the reverse map; final
- * fallback is "Fallout4".
+ * falls back to mapping `game=` (older MO2) via the reverse map.
+ * A configuration with no known name remains unidentified.
  */
 export function resolveGameName(general) {
-    if (general.gameName)
-        return general.gameName;
-    if (general.game && GAME_KEY_TO_NAME[general.game])
-        return GAME_KEY_TO_NAME[general.game];
-    return "Fallout4";
+    const key = resolveGameKey({ game: general.game });
+    return general.gameName || (key && Object.hasOwn(GAME_KEY_TO_NAME, key) ? GAME_KEY_TO_NAME[key] : undefined);
 }
 export async function readMoIni(path) {
     const raw = await readFile(path, "utf8");
@@ -155,11 +153,19 @@ export async function readMoIni(path) {
     if (currentSection)
         sectionRanges.set(currentSection, [sectionStart, lines.length - 1]);
     const parseFlat = (sectionName) => {
-        const result = {};
-        for (const line of sectionLines.get(sectionName) ?? []) {
-            const eq = line.indexOf("=");
-            if (eq > 0)
-                result[line.slice(0, eq).trim()] = decodeIniValue(line.slice(eq + 1));
+        const result = Object.create(null);
+        for (const [name, section] of sectionLines) {
+            if (name.toLowerCase() !== sectionName.toLowerCase())
+                continue;
+            for (const line of section) {
+                if (/^\s*[#;]/.test(line))
+                    continue;
+                const eq = line.indexOf("=");
+                if (eq > 0) {
+                    const key = line.slice(0, eq).trim();
+                    result[sectionName === "customExecutables" ? key : key.toLowerCase()] = decodeIniValue(line.slice(eq + 1));
+                }
+            }
         }
         return result;
     };
@@ -191,8 +197,8 @@ export async function readMoIni(path) {
         raw,
         general: {
             game: general.game,
-            gameName: general.gameName,
-            gamePath: general.gamePath,
+            gameName: general.gamename,
+            gamePath: general.gamepath,
             selectedProfile: general.selected_profile,
         },
         settings: {

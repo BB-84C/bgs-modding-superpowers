@@ -143,7 +143,10 @@ limits. The following values are source defaults, not measured process memory:
 Input bytes count unique canonical physical path/hash/length receipts, including
 the CDB once. Geometry counts shared source streams, not repeated draw copies;
 object byte budgets measure the maximum per asset. Texture bytes count every
-purpose-qualified texture and every original mip. Decode scratch measures the
+purpose-qualified texture and every original mip the source file actually ships: a diffuse whose
+DDS header stops before the 1x1 level is accepted as a contiguous prefix of its chain, and the
+consumer then uploads level 0 alone (byte-exact, no invented tail) and records
+mip_source: level0-only-truncated-source in its upload receipt. Decode scratch measures the
 largest float output row: decoding is streamed, not a full decoded-texture cache.
 The producer working-set estimate reserves unique input + 4*geometry +
 2*largest source file + decode scratch + 2*manifest limit + headroom, and retains
@@ -611,3 +614,24 @@ the internal v1 package is not a published tool registry or shipping contract.
 - [开发态文件会话指南](godot-session.md)与[共享 runtime](../godot/scene_runtime.gd)：绝对状态、修订、请求/帧/source 关联及父控生命周期边界。
 - [Godot test/staging instructions](../tests/godot/README.md); headless tests are not a graphics acceptance receipt.
 - [Frozen native reference](../README.md#frozen-native-cli-reference); existing native CLI fenced examples remain historical reference procedures, not exporter commands.
+
+## Native dialects (fallout4 / skyrim-se-classic / skyrim-ng)
+
+The same v1 layout carries the non-Starfield games with three domain fields:
+
+- ssets[].cdb_source_id is 
+ull (no explicit CDB; materials are inline);
+- surfaces[].material_source_id is 
+ull and surfaces[].mesh_source_id equals that asset's
+  
+if_source_id (one NIF supplies both geometry and texture set);
+- surfaces[].geometry.frames is { "file_id": null, "count": 0, "stride_bytes": 28 }: those
+  loaders do not decode packed normal/tangent lanes, so the consumer de-indexes the mesh and
+  shades with flat geometric normals, declaring 
+ormal_source.kind = "flat" in 
+eady.json.
+
+source_world / placement matrices are the **directive** rotation (Rz(theta) with column vectors,
+no transpose) for these dialects, matching the exporter; Starfield placements keep the validated
+engine (inverse) reading. Record batches select their REFR math by package game, and the two
+readings differ by exactly that transpose.

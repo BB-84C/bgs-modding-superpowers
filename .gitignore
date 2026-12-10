@@ -75,3 +75,5 @@ AGENTS.md
 docs/superpowers/
 
 ModOrganizer-*.dmp
+# scene MCP runtime dependencies: install with scripts/install-mcp-runtime-deps.ps1
+/tools/bgs-scene-mcp/node_modules/

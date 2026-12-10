@@ -1,5 +1,6 @@
 export const MCP_ERROR_CODES = {
   INVALID_REQUEST: "invalid_request",
+  READONLY_POLICY_DENIED: "readonly_policy_denied",
   INVALID_ARGUMENTS: "invalid_arguments",
   STATE_VIOLATION: "state_violation",
   DAEMON_ERROR: "daemon_error",
@@ -47,7 +48,24 @@ export interface EnvelopeBase {
   warnings: Warning[];
 }
 
+export interface PoseEpoch {
+  daemonPid: number;
+  readySince: number;
+  launchGeneration: number;
+}
+
+export interface PoseCorrelation extends PoseEpoch {
+  schema: "xedit-pose-correlation/v1";
+  requestId: string;
+  responseRequestId: string;
+  command: "records.pose_snapshot";
+  requestProjectionSha256: string;
+  resultProjectionSha256: string;
+}
+
 export interface EnvelopeOk extends EnvelopeBase {
+  /** Only a successful, correlated atomic pose reply carries this metadata. */
+  nativeCorrelation?: PoseCorrelation;
   ok: true;
   data?: unknown;
   changed?: ChangedSet;

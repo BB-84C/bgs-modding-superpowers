@@ -6,7 +6,7 @@ const loc = (p) => win32.normalize(p).replace(/\\$/, "");
 const same = (a, b) => abs(a) && loc(a).toLowerCase() === loc(b).toLowerCase();
 export function resolveSelection(o, env, defaultClient) {
     const launchMode = o.launchMode ?? "mo2";
-    if (launchMode !== "mo2" && launchMode !== "stock-read-only")
+    if (launchMode !== "mo2" && launchMode !== "stock-read-only" && launchMode !== "stock-owned-edit")
         return { error: "Unknown launchMode." };
     const clientScript = env.BGS_XEDIT_CLIENT_SCRIPT ?? defaultClient;
     const explicit = [o.moRoot, o.gameMode, o.launcherPath, o.dataPath, o.pluginsFile, o.moProfile].some(x => x !== undefined);
@@ -36,6 +36,9 @@ export function resolveSelection(o, env, defaultClient) {
         return { error: "pluginsFile must be an absolute local path." };
     if (launchMode === "stock-read-only" && (!explicit || !pluginsFile || o.moRoot !== undefined || o.moProfile !== undefined || o.iKnowWhatImDoing || o.starfieldRedPill === true))
         return { error: "Stock read-only requires an explicit Data, exe and roster; no MO2 root/profile, consent or save-unlock flags." };
+    // In-memory editing needs its own explicit consent; it never inherits MO2 paths or save-unlock flags.
+    if (launchMode === "stock-owned-edit" && (!explicit || !pluginsFile || o.moRoot !== undefined || o.moProfile !== undefined || !o.iKnowWhatImDoing || o.starfieldRedPill === true))
+        return { error: "Stock owned-edit requires an explicit Data, exe, roster and iKnowWhatImDoing:true; no MO2 root/profile or save-unlock flags." };
     if (launchMode === "mo2" && !abs(moRoot))
         return { error: "Supply moRoot for the MO2 target." };
     return { launchMode, clientScript: loc(clientScript), launcherPath: loc(launcherPath), gameMode, moRoot, dataPath: loc(dataPath), pluginsFile: pluginsFile && loc(pluginsFile), moProfile: profile ?? "Default", iKnowWhatImDoing: o.iKnowWhatImDoing === true, starfieldRedPill: o.starfieldRedPill };
@@ -69,6 +72,6 @@ export function resolveStockApproval(o, env) {
     const secs = Number(env.BGS_XEDIT_READY_TIMEOUT_SECONDS ?? 900);
     if (!Number.isInteger(secs) || secs < 1 || secs > 900)
         throw new Error("Readiness timeout must be 1–900 seconds.");
-    return { executable: image, executableSha256: sha(readFileSync(image)), data, plugins, pluginsSha256: sha(list), nativeMode, game: o.gameMode, requiredFiles: active, client: o.clientScript, stateDir: canonical(scratch), readyTimeoutSeconds: secs };
+    return { executable: image, executableSha256: sha(readFileSync(image)), data, plugins, pluginsSha256: sha(list), nativeMode, game: o.gameMode, requiredFiles: active, client: o.clientScript, stateDir: canonical(scratch), readyTimeoutSeconds: secs, mutationConsent: o.launchMode === "stock-owned-edit" };
 }
 //# sourceMappingURL=targets.js.map

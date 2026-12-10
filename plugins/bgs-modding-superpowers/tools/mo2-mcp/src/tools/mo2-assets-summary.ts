@@ -5,12 +5,12 @@
  * (S1b sidecar wraps mo2_assets_engine).
  */
 import { z } from "zod";
-import { join } from "node:path";
+import { resolveReadProfile } from "../path-helpers.js";
 import { registerTool } from "../tool-registry.js";
 import { requireBoundContext, bindingSnapshot } from "../binding.js";
 
 const inputSchema = z.object({
-  profile: z.string().default("Default"),
+  profile: z.string().optional(),
 });
 
 registerTool({
@@ -27,8 +27,7 @@ registerTool({
         error: { code: "sidecar_not_ready", message: "Python sidecar not available" },
       };
     }
-    const profile = (args.profile as string) ?? "Default";
-    const profileDir = join(bound.config.mo2Root, "profiles", profile);
+    const { profileDir } = await resolveReadProfile(ctx, args.profile);
     const result = await bound.sidecar.call("assets.summary", { profile_dir: profileDir });
     return { ok: true, result, error: null };
   },

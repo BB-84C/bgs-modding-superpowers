@@ -219,7 +219,7 @@ void project_object_color(Consumer& c,const State& material,const std::array<dou
 // This is a typed consumer projection, not a second CDB parser or an inspection
 // JSON adapter. The same Database/replay instance supplies the old safety gates
 // and the new channel payloads. Component insertion order is handler order.
-void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,StarfieldLitMaterial& out) {
+void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,StarfieldLitMaterial& out,bool decal_admitted,bool opacity_admitted) {
     constexpr std::array<unsigned,5> slots{0,1,3,4,5};
     constexpr std::array<std::string_view,5> roles{"color","normal","roughness","metalness","occlusion"};
     constexpr std::array<uint32_t,21> defaults{
@@ -268,6 +268,10 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
         } else c.reject("unclassified TextureSet component in lit subset",p.value);
     }
     Json curvature;
+    // Extra TextureSet channels outside the five sampled ones are not sampled by this reference
+    // projection. They are recorded and ignored instead of rejecting the whole material: the
+    // projection makes no claim about them, and nothing is invented in their place.
+    Json::Array ignored_channels;
     for(size_t slot=0;slot<paths.size();++slot) {
         if(std::find(slots.begin(),slots.end(),slot)!=slots.end())continue;
         if(c.object_color_mode&&slot==9) {
@@ -296,7 +300,10 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
                 {"authority","reference-not-game"},{"game_shader_claim",false}};
             continue;
         }
-        c.guard(paths[slot].empty()&&!enabled[slot],"no texture or enabled replacement outside color/normal/roughness/metalness/AO subset");
+        ignored_channels.push_back(Json::Object{{"texture_set_slot",slot},
+            {"effective_path",paths[slot]},{"replacement_enabled",enabled[slot]},
+            {"sampled",false},{"authority","reference-not-game"},
+            {"disposition","unconsumed extra channel; recorded, never sampled or defaulted"}});
     }
     if(c.object_color_mode)c.guard(!paths[0].empty()||enabled[0],"object color requires actual DDS path or enabled authored replacement; no reference default/failure fallback");
     else c.guard(!paths[0].empty(),"lit color requires an actual DDS path, never a replacement/default file");
@@ -341,7 +348,9 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
         {"normal_strength",Json::Object{{"effective",out.normal_strength},{"raw",value_json(c.db,strength_raw)},
             {"reference_default",1},{"authority",strength_raw?"observed-local-or-inherited":"reference constructor; NOT observed"},
             {"diagnostic_override",Json()},{"source","material.cpp:117; matcomps.cpp:1836-1848 at 380631a4"}}},
-        {"texture_set_component_order",std::move(order)},{"engine_lighting_claim",false},{"complete_pbr_claim",false},
+        {"texture_set_component_order",std::move(order)},{"ignored_unconsumed_channels",std::move(ignored_channels)},
+        {"decal_admitted_as_opaque",decal_admitted},{"opacity_admitted_as_opaque",opacity_admitted},
+        {"engine_lighting_claim",false},{"complete_pbr_claim",false},
         {"game_shader_claim",false},{"diagnostic_overrides_applied",false}};
     if(c.object_color_mode)out.evidence["unconsumed_curvature"]=std::move(curvature);
 }
@@ -403,8 +412,20 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
         else if(named(p.name,{"BSComponentDB::CTName","BSMaterial::LayerID","BSMaterial::BlenderID","BSMaterial::LODMaterialID","BSMaterial::LevelOfDetailSettings","BSMaterial::LayeredEmissivityComponent","BSMaterial::EmissiveSettingsComponent","BSMaterial::TranslucencySettingsComponent","BSMaterial::DetailBlenderSettingsComponent","BSMaterial::ParamBool"}))c.ignored_component(c.target,p,"not an RGB writer or source-ignored slot in this static opaque baseMap expression; not a full shader claim");
         else c.reject("unclassified active root component",p.value);
     }
-    c.guard(shader==11||shader==21||shader==27||shader==30||shader==31||shader==54,"ShaderModel is in checked static standard/BaseMaterial/TwoSided subset");
-    c.guard(route==0&&!is_decal&&!projected_parallax&&!has_opacity&&!dither,"non-effect Deferred opaque/no decal/no parallax/no active opacity");
+    // 12 = 1LayerStandardDecal, the dominant static-architecture model in the shipped data.
+    c.guard(shader==11||shader==12||shader==21||shader==27||shader==30||shader==31||shader==54,
+        std::string("ShaderModel is not in the checked static standard/BaseMaterial/TwoSided subset: ")+
+        std::string(shader<std::size(shader_names)?shader_names[shader]:"<out of range>"));
+    c.guard(route==0,"shader route is Deferred");
+    // Owner ruling 2026-12-10: decal- and opacity-flagged static materials project their base
+    // color/PBR as an OPAQUE surface. Decal projection and blending are not implemented; the
+    // consumer decides alpha from the DDS alpha channel (alpha-scissor). Both are recorded.
+    c.fact("root.decal_admitted_as_opaque",is_decal,{},
+        "owner ruling: decal materials project as opaque base color; no decal blending claim");
+    c.fact("root.opacity_admitted_as_opaque",has_opacity,{},
+        "owner ruling: opacity-flagged materials keep their bindings; consumer decides alpha");
+    c.guard(!projected_parallax,"material has projected parallax");
+    c.guard(!dither,"material has dither enabled");
     unsigned mask=0;for(size_t i=0;i<layers.size();++i)if(layers[i])mask|=1U<<i;
     if(lit) {c.guard(mask==1,"lit layer mask must equal 1; later RGB-disabled layers can still write PBR channels");c.guard(!emissive&&!layered_emissive,"no active emissive or layered emissivity");}
     unsigned count=std::countr_one(mask&0x3fU);c.guard(count>0,"layerMask has nonempty continuous prefix from bit0");
@@ -436,7 +457,12 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
         else if(p.name=="BSMaterial::ParamBool"&&p.slot==0)color_flags=(color_flags&1)|(unsigned(c.boolean(at(p.value,0),(color_flags&2)!=0,"Layer0.use_vertex_tint","matcomps.cpp:1081-1085 Material ParamBool[0], NOT root/Blender bool"))<<1);
         else if(p.name=="BSMaterial::FlipbookComponent")animated=c.boolean(at(p.value,0),animated,"Layer0.flipbook","matcomps.cpp:564-580");
     }
-    c.guard(!(color_flags&2),"no effective vertex color tint dependency (LocalMaterial cannot carry vertex colors)");
+    // Owner ruling 2026-12-10 (same class as decal/opacity): a material that depends on vertex
+    // color tint still has a well-defined base-color binding, so it is admitted with the tint
+    // recorded as NOT applied instead of refusing the whole surface. LocalMaterial carries no
+    // vertex colors, so no tint is invented here.
+    c.fact("root.vertex_tint_admitted_unmodulated",(color_flags&2)!=0,{},
+        "owner ruling: vertex-color tint dependency is recorded but not applied; base color is projected unmodulated");
     c.guard(!animated,"no active flipbook/UV animation");
     bool identity=(color_flags&1)?tint[3]==0:(tint[0]==1&&tint[1]==1&&tint[2]==1);
     if(c.object_color_mode)project_object_color(c,material,tint,color_flags,identity,*lit);
@@ -456,7 +482,7 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
     c.guard(address<=1,"Wrap or Clamp required; Mirror/Border not representable");
     auto set=c.object(set_id,"TextureSet");std::string diffuse,height;
     if(lit) {
-        project_lit_channels(c,set_id,set,*lit);diffuse=lit->bindings[0].logical_path;
+        project_lit_channels(c,set_id,set,*lit,is_decal,has_opacity);diffuse=lit->bindings[0].logical_path;
     } else for(const auto& p:set.components) {
         if(named(p.name,{"BSMaterial::TextureFile","BSMaterial::MRTextureFile"})) {
             auto n=at(p.value,0);if(!n)continue;std::string path=c.text(n,"",p.slot==0?"Layer0.diffuse":"Layer0.height","matcomps.cpp:readTextureFile/readMRTextureFile; filebuf.cpp:188-227");

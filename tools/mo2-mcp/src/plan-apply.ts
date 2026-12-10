@@ -30,6 +30,8 @@ export interface PlanRecord {
   args: Record<string, unknown>;
   diff: string;
   affectedFiles: string[];
+  /** Optional plan-time advisories (e.g. "this tool item is a .bat wrapper"). */
+  warnings?: string[];
   lease: Lease;
   leaseLockTargetHashes: string[];
   binding?: BoundContext;
@@ -113,6 +115,12 @@ export interface PlanApplyHandler {
     diff: string;
     affectedFiles: string[];
     targets: LeaseTarget[];
+    /**
+     * Plan-time advisories the caller must see before applying (e.g. "this MO2
+     * tool item is a batch wrapper, so launching it spawns nothing"). Surfaced as
+     * `warnings` in both the plan and the apply result.
+     */
+    warnings?: string[];
   }>;
   applyMutation(
     plan: PlanRecord,
@@ -129,6 +137,7 @@ export interface PlanModeOk {
     lease_token: string;
     diff: string;
     affected_files: string[];
+    warnings: string[];
     expires_at: string;
     snapshot_id?: string;
   };
@@ -234,6 +243,7 @@ export async function runPlanMode(
       args,
       diff: built.diff,
       affectedFiles: built.affectedFiles,
+      warnings: built.warnings,
       lease,
       leaseLockTargetHashes,
       binding: ctx.binding ? bound : undefined,
@@ -258,6 +268,7 @@ export async function runPlanMode(
       lease_token: lease.token,
       diff: built.diff,
       affected_files: built.affectedFiles,
+      warnings: rec.warnings ?? [],
       expires_at: new Date(rec.expiresAt).toISOString(),
     },
   };
@@ -372,6 +383,7 @@ export async function runApplyMode(
         mode: "apply",
         plan_id: rec.planId,
         snapshot_id: rec.snapshotId,
+        warnings: rec.warnings ?? [],
         ...result,
       },
     };

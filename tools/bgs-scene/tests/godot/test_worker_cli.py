@@ -83,7 +83,7 @@ class SceneAndStartupTests(unittest.TestCase):
     def test_load_scene_pins_actual_bytes(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "scene.json"
-            raw = b'{"dataset_id":"fixture","revision":1,"other":true}'
+            raw = b'{"dataset_id":"fixture","revision":1,"game":"starfield","other":true}'
             path.write_bytes(raw)
             loaded = worker.load_scene(path)
             self.assertEqual(loaded["scene"], {"dataset_id": "fixture", "revision": 1,
@@ -93,7 +93,7 @@ class SceneAndStartupTests(unittest.TestCase):
     def test_load_scene_rejects_missing_revision(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "scene.json"
-            path.write_bytes(b'{"dataset_id":"fixture"}')
+            path.write_bytes(b'{"dataset_id":"fixture","game":"starfield"}')
             with self.assertRaises(worker.WorkerError):
                 worker.load_scene(path)
 
@@ -203,6 +203,25 @@ class RecordBatchTests(unittest.TestCase):
         self.assertEqual(matrix, self.BASELINE_MATRIX)
         self.assertEqual(values["XSCL"], 0.9799999594688416)
 
+    def test_native_dialect_reads_the_package_direct_rotation(self):
+        # Skyrim-se-classic table REFR: X -8, Y 595.6452026367188, Z -256, RZ 4.541593551635742 rad.
+        # The exporter emits Rz(theta) directly, so a restored edit reproduces these rows exactly.
+        leaves = [
+            {"path": "DATA\\Position\\X", "bits": "C1000000"},
+            {"path": "DATA\\Position\\Y", "bits": "4414E94B"},
+            {"path": "DATA\\Position\\Z", "bits": "C3800000"},
+            {"path": "DATA\\Rotation\\X", "bits": "00000000"},
+            {"path": "DATA\\Rotation\\Y", "bits": "80000000"},
+            {"path": "DATA\\Rotation\\Z", "bits": "409154BC"},
+            {"path": "XSCL", "bits": "3F800000"},
+        ]
+        _, matrix = worker.record_placement(leaves, "skyrim-se-classic")
+        self.assertEqual(matrix[:3], [-0.16996625065803528, 0.9854499101638794, 0.0])
+        self.assertEqual(matrix[4:7], [-0.9854499101638794, -0.16996625065803528, 0.0])
+        self.assertEqual(matrix[3], -8.0)
+        _, starfield = worker.record_placement(leaves, "starfield")
+        self.assertEqual(starfield[:3], [-0.16996625065803528, -0.9854499101638794, 0.0])
+
     def test_x_only_update_changes_only_the_translation(self):
         edited = [dict(entry) for entry in self.BASELINE]
         edited[0]["bits"] = "40C80000"  # X 5.0 -> 6.25
@@ -250,6 +269,25 @@ class DemoShotPersistenceTests(unittest.TestCase):
             self.assertEqual(control["last_capture"], shot)
             self.assertEqual(control["shots"][0]["label"], "camera-b")
             self.assertEqual(control["shots"][0]["apply_sequence"], 1)
+
+
+class StageClosureTests(unittest.TestCase):
+    """A preload the closure misses kills the worker at parse time (field 2026-12-10)."""
+
+    PRODUCT = Path(__file__).resolve().parents[2]
+
+    def test_staged_closure_covers_every_transitive_preload(self):
+        self.assertEqual(worker.closure_gaps(self.PRODUCT, worker.CLOSURE), [])
+        self.assertEqual(worker.closure_gaps(self.PRODUCT, worker.WORLD_CLOSURE, "world_capture.gd"), [])
+
+    def test_missing_preload_is_reported_before_staging(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "godot"
+            source.mkdir()
+            (source / "entry.gd").write_text('const A = preload("res://a.gd")\n', encoding="utf-8")
+            self.assertEqual(worker.closure_gaps(Path(folder), ("entry.gd",), "entry.gd"), ["a.gd"])
+            with self.assertRaises(worker.WorkerError):
+                worker.stage_project(Path(folder), Path(folder) / "stage", ("entry.gd",))
 
 
 if __name__ == "__main__":

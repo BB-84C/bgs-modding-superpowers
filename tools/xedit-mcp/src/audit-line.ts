@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AuditLogger } from "./audit.js";
+import type { AuditLogger, AuditRecord } from "./audit.js";
 import type { Envelope, ToolContext, Warning } from "./types.js";
 
 /**
@@ -33,10 +33,10 @@ export interface EmitAuditOptions {
   ruleHits?: string[];
 }
 
-export async function emitAudit(opts: EmitAuditOptions): Promise<void> {
+function auditRecord(opts: EmitAuditOptions): AuditRecord {
   const decision: "ok" | "refused" | "warned" =
     opts.decision ?? (opts.env.ok ? (warningCount(opts.env.warnings) > 0 ? "warned" : "ok") : "refused");
-  await opts.audit.append({
+  return {
     tool: opts.tool,
     argsHash: hashArgs(opts.args),
     decision,
@@ -45,7 +45,28 @@ export async function emitAudit(opts: EmitAuditOptions): Promise<void> {
     ruleHits: opts.ruleHits,
     daemonPid: opts.ctx?.daemonPid,
     sessionId: opts.ctx?.sessionId,
-  });
+  };
+}
+
+export async function emitAudit(opts: EmitAuditOptions): Promise<void> {
+  await opts.audit.append(auditRecord(opts));
+}
+
+/** For a late publication decision, return exactly the envelope whose audit was committed. */
+export async function commitAuditedDecision(
+  opts: Omit<EmitAuditOptions, "env">,
+  decide: () => Envelope,
+): Promise<Envelope> {
+  let committed: Envelope | undefined;
+  const record = () => {
+    if (committed) throw new Error("Audit decision already committed");
+    committed = decide();
+    return auditRecord({ ...opts, env: committed });
+  };
+  if (opts.audit.appendDecision) await opts.audit.appendDecision(record);
+  else await opts.audit.append(record());
+  if (!committed) throw new Error("Audit decision was not committed");
+  return committed;
 }
 
 function warningCount(warnings: Warning[] | undefined): number {

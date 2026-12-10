@@ -120,13 +120,18 @@ async function main(): Promise<void> {
     }),
   }));
 
+  // Binding and tool work share one queue: a rebind cannot split a plan or
+  // apply between its checks and a handler that resolves the current target.
+  let toolQueue: Promise<unknown> = Promise.resolve();
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    return dispatchToolCall({
+    const call = toolQueue.then(() => dispatchToolCall({
       toolName: req.params.name,
       rawArgs: req.params.arguments,
       ctx,
       rules,
-    }) as any;
+    }));
+    toolQueue = call.catch(() => undefined);
+    return call as any;
   });
 
   lifecycle.markReady({

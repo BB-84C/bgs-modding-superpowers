@@ -170,8 +170,9 @@ void retained_batch_and_old_control() {
     b.bs = 175; b.export_data = std::string("\0\xff\0", 3);
     const auto newer = read_starfield_diagnostic_binding(file(b.build()), 0);
     check(newer.raw_graph.bs_version == 175 && newer.geometries.size() == 3, "175 actual geometry tails");
-    try { (void)read_starfield_geometry_binding(file(b.build()), 1, 0); check(false, "selected175 admitted"); }
-    catch (const Error& error) { check(error.code() == "unsupported_format", "selected remains173"); }
+    // Slice 3 admitted BS175 in the selected binding, so the version gate must no longer fire.
+    try { (void)read_starfield_geometry_binding(file(b.build()), 1, 0); }
+    catch (const Error& error) { check(error.code() != "unsupported_format", "selected 175 no longer refused by version"); }
     b.strings[1] = std::string("keepA\0\xff", 7);
     const auto raw_names = read_starfield_diagnostic_binding(file(b.build()), 0);
     Json raw_facts = raw_names.geometries[0].source_facts;

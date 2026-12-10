@@ -17,6 +17,7 @@ import os
 import queue
 import re as _re
 import subprocess
+import sys
 import tempfile as _tempfile
 import threading
 import time
@@ -492,7 +493,10 @@ def create_named_pipe_handle(pipe_path: str):
     return handle
 
 
-def read_named_pipe_message(pipe_handle) -> dict[str, object] | None:
+_DECODED_JSON_NULL = object()
+
+
+def read_named_pipe_message(pipe_handle) -> object:
     """Read one newline-delimited JSON request from a connected pipe."""
 
     chunks = bytearray()
@@ -527,7 +531,9 @@ def read_named_pipe_message(pipe_handle) -> dict[str, object] | None:
     if not raw_message:
         return None
 
-    return json.loads(raw_message.decode("utf-8"))
+    decoded = json.loads(raw_message.decode("utf-8"))
+    # Keep the existing no-message/EOF sentinel separate from a JSON null.
+    return _DECODED_JSON_NULL if decoded is None else decoded
 
 
 def write_named_pipe_message(pipe_handle, message: dict[str, object]) -> None:
@@ -551,7 +557,7 @@ def write_named_pipe_message(pipe_handle, message: dict[str, object]) -> None:
         offset += bytes_written.value
 
 
-def build_invalid_request_response(exc: json.JSONDecodeError) -> dict[str, object]:
+def build_invalid_request_response(exc: ValueError) -> dict[str, object]:
     """Return a transport error envelope for malformed JSON requests."""
 
     return build_transport_response(
@@ -812,13 +818,78 @@ def serve_named_pipe_requests(pipe_name: str, handlers, stop_event: threading.Ev
                 KERNEL32.CloseHandle(pipe_handle)
 
 
+PROFILE_CLOSE_ACK = "peer-close-v1"
+PROFILE_CLOSE_WAIT_SECONDS = 0.5
+PROFILE_CLOSE_ACK_MAX = 512
+
+
+def wants_profile_close_ack(request, response):
+    method = request.get("method")
+    payload = request.get("payload")
+    allowed = (method == "profile.active" and payload == {"close_ack": PROFILE_CLOSE_ACK}) or (
+        method == SCOPED_FILE_METHOD and isinstance(payload, dict) and set(payload) == {"close_ack", "file_id"}
+        and payload.get("close_ack") == PROFILE_CLOSE_ACK)
+    return (allowed
+            and request.get("protocol_version") == "1"
+            and all(isinstance(request.get(k), str) and 1 <= len(request[k]) <= 96
+                    for k in ("request_id", "session_id"))
+            and response.get("ok") is True)
+
+
+def write_profile_reply_and_wait_close_ack(pipe_handle, request, response):
+    """Bounded extension on the per-connection worker, never on the UI thread."""
+    # Byte read mode (0), NOWAIT (1). No FlushFileBuffers for this branch:
+    # a peer that never reads or acknowledges cannot indefinitely hold a worker.
+    set_mode = KERNEL32.SetNamedPipeHandleState
+    ptr = ctypes.POINTER(ctypes.c_uint32)
+    set_mode.argtypes = [ctypes.c_void_p, ptr, ptr, ptr]
+    set_mode.restype = ctypes.c_int
+    mode = ctypes.c_uint32(1)
+    if not set_mode(pipe_handle, ctypes.byref(mode), None, None):
+        return "mode_unavailable"
+    body = (json.dumps({**response, "close_ack": PROFILE_CLOSE_ACK}) + "\n").encode("utf-8")
+    if len(body) > NAMED_PIPE_BUFFER_SIZE:
+        return "reply_oversize"
+    written = ctypes.c_uint32()
+    if (not KERNEL32.WriteFile(pipe_handle, ctypes.c_char_p(body), len(body), ctypes.byref(written), None)
+            or written.value != len(body)):
+        return "reply_write_failed"  # never repeat a possibly partial write
+    cutoff = time.monotonic() + PROFILE_CLOSE_WAIT_SECONDS
+    ack = bytearray()
+    buf = ctypes.create_string_buffer(PROFILE_CLOSE_ACK_MAX + 1)
+    n = ctypes.c_uint32()
+    while time.monotonic() < cutoff:
+        if not KERNEL32.ReadFile(pipe_handle, buf, len(buf), ctypes.byref(n), None):
+            if ctypes.get_last_error() != ERROR_NO_DATA:
+                return "peer_disconnected_or_read_failed"
+            time.sleep(0.005)
+            continue
+        if not n.value:
+            return "peer_disconnected_or_read_failed"
+        ack.extend(buf.raw[:n.value])
+        if len(ack) > PROFILE_CLOSE_ACK_MAX:
+            return "bad_close_ack"
+        if b"\n" not in ack:
+            continue
+        if time.monotonic() >= cutoff or ack.count(b"\n") != 1 or not ack.endswith(b"\n"):
+            return "bad_close_ack"
+        try:
+            obj = json.loads(ack.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            return "bad_close_ack"
+        expected = {"protocol_version": "1", "request_id": request["request_id"],
+                    "session_id": request["session_id"], "type": "close_ack", "close_ack": PROFILE_CLOSE_ACK}
+        return "close_ack_verified" if obj == expected else "bad_close_ack"
+    return "close_ack_timeout"
+
+
 def serve_named_pipe_client(pipe_handle, handlers) -> None:
     """Handle one connected client without blocking the accept loop."""
 
     try:
         try:
             request = read_named_pipe_message(pipe_handle)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             write_named_pipe_message(pipe_handle, build_invalid_request_response(exc))
             KERNEL32.FlushFileBuffers(pipe_handle)
             drain_post_response_hooks()
@@ -827,10 +898,17 @@ def serve_named_pipe_client(pipe_handle, handlers) -> None:
         if request is None:
             return
 
-        try:
-            response = dispatch_transport_request(request, handlers)
-        except json.JSONDecodeError as exc:
-            response = build_invalid_request_response(exc)
+        if not isinstance(request, dict):
+            # A decoded scalar/list has no correlation fields to echo.
+            response = build_invalid_request_response(ValueError("Expected a JSON object request"))
+        else:
+            try:
+                response = dispatch_transport_request(request, handlers)
+            except json.JSONDecodeError as exc:
+                response = build_invalid_request_response(exc)
+            else:
+                if response.get("ok") is True and wants_profile_close_ack(request, response):
+                    return write_profile_reply_and_wait_close_ack(pipe_handle, request, response)
 
         write_named_pipe_message(pipe_handle, response)
         KERNEL32.FlushFileBuffers(pipe_handle)
@@ -2075,7 +2153,7 @@ def _handle_executables_list(organizer, payload):
 
     import sys as _sys
 
-    broker_dir = str(Path(__file__).parent)
+    broker_dir = str(plugin_module_file().parent)
     if broker_dir not in _sys.path:
         _sys.path.insert(0, broker_dir)
     try:
@@ -2293,6 +2371,109 @@ def _handle_organizer_get_file_origins(organizer, payload):
         "result": {"filename": filename, "origins": origins},
         "error": None,
     }
+
+
+SCOPED_FILE_METHOD = "profile.scoped_file"
+
+
+SCOPED_FILE_DEADLINE_SECONDS = 1.0
+# This lane owns at most one queued/running callback, per bridge process.
+# A timed-out queued callback retains the slot until the UI pump discards it;
+# releasing earlier would allow an unbounded backlog when Qt is stalled.
+_SCOPED_FILE_SLOT = threading.BoundedSemaphore(1)
+
+
+def _invoke_scoped_file(pump, read, deadline, result):
+    if time.monotonic() >= deadline:
+        return result("deadline_exceeded")
+    if not _SCOPED_FILE_SLOT.acquire(blocking=False):
+        return result("busy")
+
+    def run():
+        try:
+            if time.monotonic() >= deadline:
+                return result("deadline_exceeded")
+            value = read()
+            return value if time.monotonic() < deadline else result("deadline_exceeded")
+        except Exception:
+            return result("unavailable" if time.monotonic() < deadline else "deadline_exceeded")
+        finally:
+            # In-progress native calls cannot be cancelled or interrupted.
+            _SCOPED_FILE_SLOT.release()
+
+    try:
+        call = pump.enqueue(run)
+    except Exception:
+        _SCOPED_FILE_SLOT.release()
+        return result("unavailable")
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not call.completed.wait(remaining) or time.monotonic() >= deadline:
+        return result("deadline_exceeded")
+    return call.result if call.error is None else result("unavailable")
+
+
+def _handle_scoped_file(organizer, pump, payload):
+    """One allowlisted virtual leaf and profile, sampled in one UI callback."""
+    import ntpath
+    import re
+    deadline = time.monotonic() + SCOPED_FILE_DEADLINE_SECONDS
+
+    def result(status, **values):
+        return {"ok": True, "result": {"status": status, **values}, "error": None}
+
+    if not isinstance(payload, dict) or set(payload) != {"close_ack", "file_id"} or payload.get("close_ack") != PROFILE_CLOSE_ACK:
+        return result("not_granted")
+    file_id = payload.get("file_id")
+    if not isinstance(file_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", file_id):
+        return result("not_granted")
+    try:
+        raw = os.environ.get("BGS_MO2_SCOPED_VFS", "")
+        row = json.loads(raw) if len(raw) <= 4096 else None
+        if not isinstance(row, dict) or set(row) != {"file_id", "leaf", "profile_name", "profile_path"} or row["file_id"] != file_id:
+            return result("not_granted")
+        leaf, name, path = (row[k] for k in ("leaf", "profile_name", "profile_path"))
+        absfile = lambda p: isinstance(p, str) and len(p) <= 512 and re.fullmatch(r"[A-Z]:\\[^<>:\"/|?*\x00-\x1f]+", p, re.I) and ntpath.normpath(p) == p
+        def scoped_profile_path(value):
+            # Qt may return forward slashes on Windows. Check the original
+            # strict shape after substitution; never use normpath as a rewrite.
+            if not isinstance(value, str) or not 3 <= len(value) <= 512:
+                return None
+            replaced = value.replace("/", "\\")
+            if not re.fullmatch(r"[A-Za-z]:", replaced[:2]) or not absfile(replaced):
+                return None
+            return replaced
+
+        path = scoped_profile_path(path)
+        if not isinstance(leaf, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,100}\.(?:esp|esm|esl)", leaf, re.I) or not isinstance(name, str) or not 1 <= len(name) <= 80 or path is None:
+            return result("not_granted")
+    except (ValueError, TypeError):
+        return result("not_granted")
+
+    def observe(fn, *args):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("scoped file UI deadline")
+        return fn(*args)
+
+    def read_profile():
+        return (observe(organizer.profileName), scoped_profile_path(observe(organizer.profilePath)))
+
+    def read():
+        before = read_profile()
+        if before != (name, path):
+            return result("profile_mismatch")
+        origins = observe(organizer.getFileOrigins, leaf)
+        resolved = observe(organizer.resolvePath, leaf)
+        if read_profile() != before:
+            return result("profile_mismatch")
+        if not isinstance(origins, (tuple, list)) or len(origins) > 16 or any(not isinstance(o, str) or not 1 <= len(o) <= 96 for o in origins):
+            return result("unavailable")
+        profile = {"name": name, "path": path}
+        if not absfile(resolved) or not origins:
+            return result("unavailable")
+        return result("file_observed", profile=profile, resolved=resolved, origins=list(origins))
+
+    return _invoke_scoped_file(pump, read, deadline, result)
 
 
 def _handle_organizer_find_files(organizer, payload):
@@ -3224,6 +3405,9 @@ def build_command_handlers(
         organizer,
         request.get("payload", {}),
     )
+    handlers[SCOPED_FILE_METHOD] = lambda request: _handle_scoped_file(
+        organizer, main_thread_pump, request.get("payload", {}),
+    )
     handlers[PROFILE_INITIALIZE_METHOD] = lambda request: _handle_profile_initialize(
         organizer,
         main_thread_pump,
@@ -3388,10 +3572,52 @@ def start_transport(
     return bootstrap_named_pipe_server(resolved_runtime_root, handlers, pipe_name=get_runtime_pipe_name())
 
 
+def plugin_module_file(module_path: str | Path | None = None) -> Path:
+    """Resolve this plugin file without assuming the runtime defines ``__file__``.
+
+    MO2 2.5.x imports plugins through importlib, which sets ``__file__``. MO2 2.4.2
+    executes the plugin source in a bare namespace instead, so ``__file__`` raised
+    NameError inside init and the runtime bootstrap was never published (the
+    control plane then looks stale: old status.json, no pipe). Fall back to the
+    module object, the compiled source filename, the Qt application directory
+    (the MO2 root), and finally the working directory, which is also the MO2
+    root at plugin init time.
+    """
+    if module_path is not None:
+        return Path(module_path)
+    name = globals().get("__file__")
+    if name:
+        return Path(name)
+    module = sys.modules.get(__name__)
+    candidate = getattr(module, "__file__", None) if module is not None else None
+    if candidate:
+        return Path(candidate)
+    try:
+        import inspect
+
+        candidate = inspect.getsourcefile(inspect.currentframe())
+    except (ImportError, OSError, TypeError):
+        candidate = None
+    if candidate:
+        return Path(candidate)
+    # Qt is the only host API guaranteed to be loaded at plugin init; its
+    # application directory is the MO2 installation root for every MO2 build.
+    for qt_module in ("PyQt5.QtCore", "PyQt6.QtCore"):
+        try:
+            import importlib
+
+            application_dir = importlib.import_module(qt_module).QCoreApplication.applicationDirPath()
+        except (ImportError, AttributeError):
+            continue
+        if application_dir:
+            return Path(application_dir) / "plugins" / "mo2_agent_control.py"
+    return Path.cwd() / "plugins" / "mo2_agent_control.py"
+
+
 def get_runtime_root(module_path: str | Path | None = None) -> Path:
     """Return the deployed bootstrap runtime directory."""
 
-    module_file = Path(module_path) if module_path is not None else Path(__file__)
+    module_file = plugin_module_file(module_path)
     return (
         module_file.resolve().parent
         / PLUGIN_NAME

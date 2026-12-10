@@ -12,6 +12,7 @@ var _tables: Dictionary = {}
 var _scene_pin: Dictionary = {}
 var _budget_report: Dictionary = {}
 var _textures: Dictionary = {}
+var _uploaded_mips: Dictionary = {}
 # Compressed payload formats the package may carry. Payload bytes are the
 # authored source slices, so the upload hands them to Godot unchanged.
 const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT3":Image.FORMAT_DXT3,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG,"BPTC_RGBA":Image.FORMAT_BPTC_RGBA,"BPTC_RGBFU":Image.FORMAT_BPTC_RGBFU}
@@ -32,6 +33,8 @@ var _depth_usage_observation: Dictionary = {}
 var _expected_msaa_samples = 0
 var _quality_history: Array = []
 var _uploads: Array = []
+var _normal_sources: Dictionary = {}
+var _fill_light: DirectionalLight3D = null
 var _attempted = false
 var _assembled = false
 var _ready = false
@@ -134,6 +137,8 @@ func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
 		products[id]=product
 	_camera.position=P*_vec(c.eye)
 	_camera.size=float(c.span); _camera.look_at(P*_vec(c.look_at),P*_vec(c.up)); _camera.force_update_transform()
+	if _fill_light != null:
+		_fill_light.look_at(P*_vec(c.look_at),P*_vec(c.up)); _fill_light.force_update_transform()
 	for id in _nodes:
 		_nodes[id].node.transform=_convert(products[id]); _nodes[id].node.force_update_transform()
 		_nodes[id].applied_source_world=products[id]
@@ -370,6 +375,7 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	if not uploaded_bytes is PackedByteArray: return _v.fail(t.texture_id,"texture_data_readback","RD readback of a compressed texture is unsupported")
 	if uploaded_bytes!=upload: return _v.fail(t.texture_id,"texture_data_readback","RD compressed bytes differ from the authored source slice")
 	_textures[t.texture_id] = texture
+	_uploaded_mips[t.texture_id] = levels
 	_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
 		"rd_format_enum":actual.format,"mips":levels,"bytes":upload.size(),"source_format":t.source_format,
 		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes)})
@@ -379,13 +385,17 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 func _mesh(s: Dictionary) -> ArrayMesh:
 	var g = s.geometry
 	var vertices: PackedByteArray = _v.buffers[g.vertices.file_id]
-	var frames: PackedByteArray = _v.buffers[g.frames.file_id]
+	# A native dialect without a frame stream gets flat geometric normals (de-indexed below);
+	# the indexed Starfield path is byte-identical.
+	var frames: PackedByteArray = _v.buffers[g.frames.file_id] if int(g.frames.count)>0 else PackedByteArray()
 	var positions = PackedVector3Array(); var normals = PackedVector3Array(); var tangents = PackedFloat32Array()
 	var uv1 = PackedVector2Array(); var uv2 = PackedVector2Array(); var colors = PackedColorArray(); var indices = PackedInt32Array()
 	for i in range(int(s.vertex_count)):
-		positions.append(P*_float3(vertices,i*20)); normals.append(P*_float3(frames,i*28))
-		var t = P*_float3(frames,i*28+12)
-		tangents.append_array(PackedFloat32Array([t.x,t.y,t.z,frames.decode_float(i*28+24)]))
+		positions.append(P*_float3(vertices,i*20))
+		if not frames.is_empty():
+			normals.append(P*_float3(frames,i*28))
+			var t = P*_float3(frames,i*28+12)
+			tangents.append_array(PackedFloat32Array([t.x,t.y,t.z,frames.decode_float(i*28+24)]))
 		uv1.append(Vector2(vertices.decode_float(i*20+12),vertices.decode_float(i*20+16)))
 		if g.uv2.file_id!=null:
 			var data: PackedByteArray = _v.buffers[g.uv2.file_id]
@@ -396,13 +406,52 @@ func _mesh(s: Dictionary) -> ArrayMesh:
 	var data: PackedByteArray = _v.buffers[g.indices.file_id]
 	for i in range(int(s.index_count)): indices.append(data.decode_u32(i*4))
 	var arrays: Array = []; arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX]=positions; arrays[Mesh.ARRAY_NORMAL]=normals; arrays[Mesh.ARRAY_TANGENT]=tangents
-	arrays[Mesh.ARRAY_TEX_UV]=uv1; arrays[Mesh.ARRAY_INDEX]=indices
-	if not uv2.is_empty(): arrays[Mesh.ARRAY_TEX_UV2]=uv2
-	if not colors.is_empty(): arrays[Mesh.ARRAY_COLOR]=colors
+	var flat: bool = frames.is_empty()
+	if flat:
+		var fp_positions = PackedVector3Array(); var fp_normals = PackedVector3Array(); var fp_tangents = PackedFloat32Array()
+		var fp_uv1 = PackedVector2Array(); var fp_uv2 = PackedVector2Array(); var fp_colors = PackedColorArray()
+		for tri in range(0,indices.size(),3):
+			var i0: int = indices[tri]; var i1: int = indices[tri+1]; var i2: int = indices[tri+2]
+			var a: Vector3 = positions[i0]
+			var face: Vector3 = (positions[i1]-a).cross(positions[i2]-a)
+			var normal: Vector3 = face.normalized() if face.length_squared()>0.0 else Vector3.UP
+			var edge: Vector3 = positions[i1]-a
+			var tangent_raw: Vector3 = edge - normal*normal.dot(edge)
+			var tangent: Vector3 = tangent_raw.normalized() if tangent_raw.length_squared()>0.0 else (Vector3.RIGHT if absf(normal.x)<0.9 else Vector3.UP).cross(normal).normalized()
+			for index in [i0,i1,i2]:
+				fp_positions.append(positions[index]); fp_normals.append(normal)
+				fp_tangents.append_array(PackedFloat32Array([tangent.x,tangent.y,tangent.z,1.0]))
+				fp_uv1.append(uv1[index])
+				if not uv2.is_empty(): fp_uv2.append(uv2[index])
+				if not colors.is_empty(): fp_colors.append(colors[index])
+		arrays[Mesh.ARRAY_VERTEX]=fp_positions; arrays[Mesh.ARRAY_NORMAL]=fp_normals; arrays[Mesh.ARRAY_TANGENT]=fp_tangents
+		arrays[Mesh.ARRAY_TEX_UV]=fp_uv1
+		if not fp_uv2.is_empty(): arrays[Mesh.ARRAY_TEX_UV2]=fp_uv2
+		if not fp_colors.is_empty(): arrays[Mesh.ARRAY_COLOR]=fp_colors
+	else:
+		arrays[Mesh.ARRAY_VERTEX]=positions; arrays[Mesh.ARRAY_NORMAL]=normals; arrays[Mesh.ARRAY_TANGENT]=tangents
+		arrays[Mesh.ARRAY_TEX_UV]=uv1; arrays[Mesh.ARRAY_INDEX]=indices
+		if not uv2.is_empty(): arrays[Mesh.ARRAY_TEX_UV2]=uv2
+		if not colors.is_empty(): arrays[Mesh.ARRAY_COLOR]=colors
 	var mesh = ArrayMesh.new(); mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
-	if mesh.get_surface_count()!=1 or mesh.surface_get_array_len(0)!=int(s.vertex_count) or mesh.surface_get_array_index_len(0)!=int(s.index_count): _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	if flat:
+		_normal_sources[s.surface_id] = "flat"
+	else:
+		_normal_sources[s.surface_id] = "tangent"
+	if mesh.get_surface_count()!=1: _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	if flat:
+		if mesh.surface_get_array_len(0)!=int(s.index_count) or mesh.surface_get_array_index_len(0)!=0: _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	elif mesh.surface_get_array_len(0)!=int(s.vertex_count) or mesh.surface_get_array_index_len(0)!=int(s.index_count): _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
 	return mesh
+
+
+func normal_source() -> Dictionary:
+	var kinds: Array = []
+	for id in _normal_sources:
+		if not _normal_sources[id] in kinds: kinds.append(_normal_sources[id])
+	var kind := "mixed"
+	if kinds.size()==1: kind = str(kinds[0])
+	return {"kind":kind,"surfaces":_normal_sources.duplicate(true)}
 
 
 func _uv_parameters(uv: Dictionary, legacy: bool) -> Dictionary:
@@ -435,7 +484,7 @@ func _material(s: Dictionary) -> ShaderMaterial:
 				bits |= 1 << (i*5+role)
 				var name = "l%d_%s"%[i,ROLES[role]]
 				mat.set_shader_parameter(name,_textures[b.texture_id])
-				mat.set_shader_parameter(name+"_mips",int(_tables.textures[b.texture_id].mip_count))
+				mat.set_shader_parameter(name+"_mips",int(_uploaded_mips.get(b.texture_id,_tables.textures[b.texture_id].mip_count)))
 	if two:
 		var b = src.blender
 		var mask_values = Vector2.ZERO
@@ -466,7 +515,13 @@ func _material(s: Dictionary) -> ShaderMaterial:
 
 
 func _assemble() -> bool:
-	_shader = Shader.new(); _shader.code = FileAccess.get_file_as_string(ProjectSettings.globalize_path("res://bgs_preview.gdshader"))
+	_shader = Shader.new()
+	var shader_source = FileAccess.get_file_as_string(ProjectSettings.globalize_path("res://bgs_preview.gdshader"))
+	# A native interior is authored with many one-sided panels whose inward faces the cell depends on;
+	# the preview projects both faces so a floor or wall is not invisible from the room side.
+	if str(_scene.get("game","starfield")) != "starfield":
+		shader_source = shader_source.replace("render_mode cull_back, depth_draw_opaque;", "render_mode cull_disabled, depth_draw_opaque;")
+	_shader.code = shader_source
 	var names: Array = []
 	for row in _shader.get_shader_uniform_list(): names.append(row.name)
 	for name in ["l0_color","l0_color_mips","blender_mips","detail_mips","diagnostic_normals","two_layer"]:
@@ -478,11 +533,20 @@ func _assemble() -> bool:
 	_viewport.own_world_3d=true; _viewport.render_target_update_mode=SubViewport.UPDATE_ALWAYS; _tree.root.add_child(_viewport)
 	if not set_msaa(int(_capture_effective.msaa_samples)): return false
 	_world = Node3D.new(); _world.name="Scene"; _viewport.add_child(_world)
+	# Native-dialect scenes (Classic/NG/FO4) are lit only by their NIF shader state and carry no
+	# scene light entries, so a camera-side fill keeps an interior readable; the Starfield path
+	# keeps its accepted fixed lighting so pinned frames stay byte-identical.
+	var native_dialect = str(_scene.get("game","starfield")) != "starfield"
 	var world_env = WorldEnvironment.new(); var env = Environment.new()
 	env.background_mode=Environment.BG_COLOR; env.background_color=Color(0,0,0.04)
-	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1); env.ambient_light_energy=0.25
+	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1)
+	env.ambient_light_energy=0.35 if native_dialect else 0.25
 	world_env.environment=env; _world.add_child(world_env)
-	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0); light.light_energy=1.5; _world.add_child(light)
+	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0)
+	light.light_energy=0.8 if native_dialect else 1.5; _world.add_child(light)
+	if native_dialect:
+		_fill_light = DirectionalLight3D.new(); _fill_light.name="CameraFill"; _fill_light.light_energy=0.7
+		_world.add_child(_fill_light)
 	_camera=Camera3D.new(); _camera.projection=Camera3D.PROJECTION_ORTHOGONAL; _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
 	for s in _scene.surfaces:
 		var mesh = _mesh(s)

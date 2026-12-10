@@ -6,13 +6,14 @@
  * via mobase IPluginList.
  */
 import { z } from "zod";
-import { join } from "node:path";
+import { resolveReadProfile } from "../path-helpers.js";
 import { registerTool } from "../tool-registry.js";
 import { readProfile } from "../profile-reader.js";
 import { requireBoundContext } from "../binding.js";
+import { readActiveProfileList } from "../profile-guard.js";
 
 const inputSchema = z.object({
-  profile: z.string().default("Default"),
+  profile: z.string().optional(),
   enrich: z.boolean().default(false),
 });
 
@@ -57,21 +58,15 @@ registerTool({
   inputSchema,
   handler: async (args, ctx) => {
     const bound = requireBoundContext(ctx);
-    const profile = (args.profile as string) ?? "Default";
-    const profileDir = join(bound.config.mo2Root, "profiles", profile);
+    const { profileDir, profile } = await resolveReadProfile(ctx, args.profile);
     const p = await readProfile(profileDir);
     let plugins: PluginRow[] = p.plugins.map((pl) => ({ ...pl }));
     if (args.enrich && bound.pipeClient) {
-      try {
-        const resp = await bound.pipeClient.call("plugins.list", {});
-        if (resp.ok && resp.result && typeof resp.result === "object") {
-          const livePlugins = (resp.result as { plugins?: Array<{ name: string }> }).plugins ?? [];
-          const liveMap = new Map<string, Record<string, unknown>>();
-          for (const lp of livePlugins) liveMap.set(lp.name, lp);
-          plugins = plugins.map((pl) => ({ ...pl, ...(liveMap.get(pl.name) ?? {}) }));
-        }
-      } catch {
-        // Silent fail
+      const resp = await readActiveProfileList(bound.pipeClient, profile, profileDir, "plugins.list");
+      const livePlugins = (resp?.result as { plugins?: Array<{ name: string }> } | undefined)?.plugins;
+      if (Array.isArray(livePlugins)) {
+        const liveMap = new Map(livePlugins.map((lp) => [lp.name, lp]));
+        plugins = plugins.map((pl) => pl.isComment ? pl : { ...pl, ...(liveMap.get(pl.name) ?? {}) });
       }
     }
     plugins = enrichGuiFields(plugins);

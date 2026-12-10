@@ -1,8 +1,9 @@
 import { z } from "zod";
+import { createHash, randomUUID } from "node:crypto";
 import type { DaemonAdapter } from "../daemon-adapter.js";
 import type { AuditLogger } from "../audit.js";
 import type { Registry } from "../rules/registry.js";
-import type { Envelope, ToolContext } from "../types.js";
+import type { Envelope, ToolContext, PoseCorrelation, PoseEpoch } from "../types.js";
 import { refuse } from "../envelope.js";
 import { MCP_ERROR_CODES } from "../types.js";
 import { validateArgs } from "../pipeline/validate.js";
@@ -10,7 +11,7 @@ import { precheck } from "../pipeline/state-precheck.js";
 import { runRules } from "../pipeline/rules.js";
 import { forwardCall } from "../pipeline/forward.js";
 import { allDigestCommands } from "../capabilities-digest.js";
-import { emitAudit } from "../audit-line.js";
+import { commitAuditedDecision, emitAudit } from "../audit-line.js";
 
 // Some MCP clients serialize the `args` sub-object to a JSON string before
 // sending. Accept either an object (canonical) or a string (which we parse).
@@ -49,9 +50,14 @@ export interface CallOptions {
   registry: Registry;
   audit: AuditLogger;
   getContext: () => ToolContext | undefined;
+  getPoseEpoch?: () => PoseEpoch | undefined;
   /** Observes only successful daemon session.save results. */
   onSuccessfulSessionSave?: (result: unknown) => void;
 }
+
+const POSE = "records.pose_snapshot";
+const projectionSha256 = (projection: unknown) => createHash("sha256")
+  .update(JSON.stringify(projection), "utf8").digest("hex");
 
 export function makeCallHandler(opts: CallOptions) {
   const knownCommands = new Set(allDigestCommands());
@@ -110,8 +116,26 @@ export function makeCallHandler(opts: CallOptions) {
       return p;
     }
 
+    const seen = command === POSE ? opts.getPoseEpoch?.() : undefined;
+    const epoch = seen && { ...seen };
+    const sameEpoch = () => {
+      const now = opts.getPoseEpoch?.();
+      return !!epoch && !!now && epoch.daemonPid === ctx.daemonPid &&
+        now.daemonPid === epoch.daemonPid && now.readySince === epoch.readySince &&
+        now.launchGeneration === epoch.launchGeneration;
+    };
+    const epochRefusal = () => refuse({
+      tool: "xedit_call", summary: "Pose epoch unavailable or changed before publication",
+      code: MCP_ERROR_CODES.STATE_CONFLICT,
+    });
+
     // Rules opt-in by listing "xedit_call" in appliesTo. LOAD001 lists it already.
     const r = await runRules({ tool: "xedit_call", args, ctx, registry: opts.registry });
+    if (command === POSE && !sameEpoch()) {
+      const env = epochRefusal();
+      await emitAudit({ audit: opts.audit, tool: "xedit_call", args: rawArgs, env, ctx });
+      return env;
+    }
     if (r.refusal) {
       await emitAudit({
         audit: opts.audit,
@@ -124,11 +148,55 @@ export function makeCallHandler(opts: CallOptions) {
       return r.refusal;
     }
 
+    // Use the same forwarder, rules and adapter, but correlate only this read.
+    // The ID is service-owned and is supplied before dispatch, not inferred from a reply.
+    const correlationFailure = (reason: string) => ({
+      ok: false as const, command,
+      error: { code: "pose_correlation_refused", message: "Pose was not admitted", details: { reason } },
+    });
+    let correlation: PoseCorrelation | undefined;
+    const adapter: DaemonAdapter = command !== POSE ? opts.adapter : {
+      async call(input) {
+        if (!epoch || !sameEpoch()) return correlationFailure("epoch_unavailable_or_changed");
+        const requestId = randomUUID();
+        const requestProjectionSha256 = projectionSha256({ command: POSE, args, requestId });
+        const native = await opts.adapter.call({ ...input, requestId });
+        if (!sameEpoch()) return correlationFailure("epoch_unavailable_or_changed");
+        if (!native || typeof native !== "object" || Array.isArray(native) || typeof native.ok !== "boolean") {
+          return correlationFailure("invalid_native_reply");
+        }
+        if (!native.ok) {
+          const error = native.error;
+          if (!error || typeof error !== "object" || Array.isArray(error) ||
+              typeof error.code !== "string" || !error.code.trim() ||
+              typeof error.message !== "string" || !error.message.trim()) {
+            return correlationFailure("invalid_native_error");
+          }
+          // A local route refusal has no inner response ID and never returns data.
+          if (error.code === "readonly_policy_denied" && native.requestId === undefined && native.command === POSE) {
+            return { ok: false, command, error: { code: error.code, message: error.message } };
+          }
+        }
+        if (typeof native.requestId !== "string" || !native.requestId) return correlationFailure("response_id_missing_or_invalid");
+        if (native.requestId !== requestId || native.command !== POSE) return correlationFailure("response_id_or_command_mismatch");
+        if (native.ok !== true) return native;
+        if (!native.result || typeof native.result !== "object" ||
+            (native.result as { native_process_id?: unknown }).native_process_id !== epoch.daemonPid) {
+          return correlationFailure("native_pid_mismatch");
+        }
+        correlation = {
+          schema: "xedit-pose-correlation/v1", command: POSE, ...epoch,
+          requestId, responseRequestId: native.requestId, requestProjectionSha256,
+          resultProjectionSha256: projectionSha256(native.result),
+        };
+        return native;
+      },
+    };
     const env = await forwardCall({
       tool: "xedit_call",
       command,
       args,
-      adapter: opts.adapter,
+      adapter,
       summary: `passthrough ${command}`,
     });
     if (env.ok && !knownToDigest) {
@@ -144,14 +212,20 @@ export function makeCallHandler(opts: CallOptions) {
     if (env.ok && command === "session.save") {
       opts.onSuccessfulSessionSave?.(env.data);
     }
-    await emitAudit({
+    const audit = {
       audit: opts.audit,
       tool: "xedit_call",
       args: rawArgs,
-      env,
       ctx,
       ruleHits: r.ruleHits.length ? r.ruleHits : undefined,
-    });
+    };
+    if (env.ok && command === POSE) {
+      return commitAuditedDecision(audit, () => {
+        if (!correlation || !sameEpoch()) return epochRefusal();
+        return { ...env, nativeCorrelation: correlation };
+      });
+    }
+    await emitAudit({ ...audit, env });
     return env;
   };
 }

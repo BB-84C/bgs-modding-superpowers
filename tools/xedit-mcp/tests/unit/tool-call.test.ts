@@ -92,3 +92,45 @@ describe("xedit_call atomic passthrough", () => {
     expect(forwarded).toBe(false);
   });
 });
+
+// Correlation must be proved from the inner request and actual native reply.
+describe("atomic pose correlation", () => {
+  const command = "records.pose_snapshot";
+  const args = { file: "Patch.esp", formId: "02000800" };
+  const origin = { daemonPid: 1234, readySince: 1234567, launchGeneration: 3 };
+  const result = { native_process_id: origin.daemonPid, position_rotation: { "DATA\\Rotation\\Y": { valueType: "f32", bitsHex: "80000000", payloadHex: "00000080" } }, XSCL: { present: false } };
+  const expected = { ...ctx, capabilities: { ...ctx.capabilities!, commands: [command] } };
+  const audit = { append: async () => {} } as ReturnType<typeof createAuditLogger>;
+  it.each(["match", "wrong", "missing", "generation"])("binds or refuses %s without retry", async (mode) => {
+    let epoch = origin;
+    let count = 0;
+    let sent: string | undefined;
+    const handler = makeCallHandler({
+      adapter: { async call(q) {
+        count++; sent = q.requestId;
+        if (mode === "generation") epoch = { ...origin, launchGeneration: 4 };
+        return { ok: true, command: q.command, result, ...(mode === "missing" ? {} : { requestId: mode === "wrong" ? "foreign" : sent }) };
+      } }, registry: defaultRegistry(), audit, getContext: () => expected,
+      ...{ getPoseEpoch: () => epoch },
+    });
+    const env = await handler({ command, args });
+    expect(count).toBe(1);
+    if (mode === "match") {
+      expect(sent).toMatch(/^[0-9a-f-]{36}$/);
+      expect(env).toMatchObject({ ok: true, data: result, nativeCorrelation: { schema: "xedit-pose-correlation/v1", requestId: sent, responseRequestId: sent, ...origin } });
+    } else {
+      expect(env.ok).toBe(false);
+      expect(env).not.toHaveProperty("data");
+      expect(env).not.toHaveProperty("nativeCorrelation");
+    }
+  });
+  it("keeps an ordinary record call ID-optional and output unchanged", async () => {
+    let count = 0;
+    const handler = makeCallHandler({ adapter: { async call(q) {
+      count++; expect(q.requestId).toBeUndefined(); return { ok: true, command: q.command, result: { legacy: true } };
+    } }, registry: defaultRegistry(), audit, getContext: () => expected, ...{ getPoseEpoch: () => origin } });
+    const env = await handler({ command: "records.get", args });
+    expect(count).toBe(1);
+    expect(env).toEqual({ ok: true, tool: "xedit_call", summary: "passthrough records.get", data: { legacy: true }, status: "completed", warnings: [] });
+  });
+});

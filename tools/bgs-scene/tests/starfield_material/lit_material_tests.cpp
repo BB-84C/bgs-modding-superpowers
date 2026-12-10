@@ -96,10 +96,24 @@ void strict_negative_and_old_seams() {
     LitTiny tint;tint.add(102,tint.color,floats({0.5f,0.5f,0.5f,1}));rejects([&]{project(tint);});
     LitTiny uv;uv.add(104,uv.channel,string("Two"));rejects([&]{project(uv);});
     LitTiny flip;flip.add(102,flip.flip,word(1,1));rejects([&]{project(flip);});
-    LitTiny alpha;alpha.has_opacity(true);rejects([&]{project(alpha);});
-    LitTiny height;height.path(6,"tests/height.dds");rejects([&]{project(height);});
-    LitTiny extra;extra.path(9,"tests/curvature.dds");rejects([&]{project(extra);});
-    LitTiny extra_repl;extra_repl.replacement_value(7,true,{1,1,1,1});rejects([&]{project(extra_repl);});
+    // Owner ruling 2026-12-10: opacity-flagged materials are admitted as an opaque projection
+    // and recorded; the consumer decides alpha from the DDS alpha channel.
+    LitTiny alpha;alpha.has_opacity(true);auto alpha_out=project(alpha);
+    require(alpha_out.evidence.dump().find("\"opacity_admitted_as_opaque\":true")!=std::string::npos,
+            "admitted opacity was not recorded");
+    // Extra TextureSet channels are recorded and ignored instead of rejecting the material; the
+    // five sampled roles must keep binding exactly as before (slice 5 relaxation).
+    for(int variant=0;variant<3;++variant) {
+        LitTiny t;t.path(1,"tests/normal.dds");
+        if(variant==0)t.path(6,"tests/height.dds");
+        if(variant==1)t.path(9,"tests/curvature.dds");
+        if(variant==2)t.replacement_value(7,true,{1,1,1,1});
+        auto out=project(t);const auto evidence=out.evidence.dump();
+        require(evidence.find("ignored_unconsumed_channels")!=std::string::npos&&
+                evidence.find("unconsumed extra channel")!=std::string::npos,"ignored extra channel was not recorded");
+        require(!out.bindings[0].logical_path.empty()&&out.bindings[1].logical_path=="textures/tests/normal.dds",
+                "ignored extra channel changed a sampled binding");
+    }
     // Typed replay rejects controller semantics before the lit projector runs.
     LitTiny controller;controller.add(103,controller.controller,{});rejects([&]{project(controller);},"unsupported_selected_type");
     LitTiny nan;nan.add(103,nan.float_param,word(0x7fc00001));rejects([&]{project(nan);});

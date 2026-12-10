@@ -56,10 +56,23 @@ void constructors_and_ordered_handlers() {
     for(float bad:{std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity()}) {TwoLayerTiny invalid;invalid.blender_float(3,bad);rejects([&]{two(invalid);});}
 }
 void replacement_and_tint_domains() {
-    TwoLayerTiny disabled;disabled.layer1_replacement(false,{0.2f,0.4f,0.6f,1});rejects([&]{two(disabled);});
+    // Slice 5: an upper layer whose color binding is absent (no file, no enabled authored
+    // constant) borrows the base layer color instead of rejecting the material. The borrow is
+    // recorded and no reference default is invented.
+    TwoLayerTiny disabled;disabled.layer1_replacement(false,{0.2f,0.4f,0.6f,1});auto borrowed=two(disabled);
+    require(borrowed.layers[1].evidence.dump().find("\"color_fallback_used\":true")!=std::string::npos,
+            "layer1 color fallback was not recorded");
+    require(!borrowed.layers[0].bindings[0].logical_path.empty()&&
+            borrowed.layers[1].bindings[0].logical_path==borrowed.layers[0].bindings[0].logical_path&&
+            borrowed.layers[1].bindings[0].kind==borrowed.layers[0].bindings[0].kind,
+            "layer1 color did not borrow the base layer binding");
+    // A layer1 color whose replacement entry is gone and whose null Enabled retains the prior
+    // mask bit still has no effective color binding, so it takes the same recorded borrow.
     TwoLayerTiny stored;stored.entries.erase(std::remove_if(stored.entries.begin(),stored.entries.end(),[&](const Tiny::Entry& e){return e.db==stored.second_set&&e.ref==stored.replacement&&e.key==0;}),stored.entries.end());
     stored.null_enabled(0,{0.1f,0.2f,0.3f,1});stored.entries.back().db=stored.second_set;
-    rejects([&]{two(stored);});
+    auto stored_borrow=two(stored);
+    require(stored_borrow.layers[1].evidence.dump().find("\"color_fallback_used\":true")!=std::string::npos,
+            "null-retained replacement did not take the recorded color borrow");
     TwoLayerTiny file;file.layer1_replacement(true,{1,1,1,1});file.add(file.second_set,file.mr,string("tests/declared-missing-color.dds"));auto p=two(file);
     require(p.layers[1].bindings[0].kind==LitBindingKind::texture&&p.layers[1].bindings[0].logical_path=="textures/tests/declared-missing-color.dds","nonempty path fell back to replacement");
     require(p.layers[1].bindings[0].evidence.dump().find("binding_verified\":false")!=std::string::npos,"source projection pretended the declared file loaded");
@@ -104,7 +117,10 @@ void uv_flags_and_atomicity() {
     catch(const Error& error) {require(error.context().dump().find("\"layer_ordinal\":1")!=std::string::npos,"bad second layer lost its source identity");}
     TwoLayerTiny disconnected;disconnected.add(106,disconnected.material,word(0));rejects([&]{two(disconnected);});
     TwoLayerTiny hole;hole.add(100,hole.layer,word(0),1);hole.add(100,hole.layer,word(101),2);rejects([&]{two(hole);});
-    TwoLayerTiny alpha;alpha.has_opacity(true);rejects([&]{two(alpha);});
+    // Owner ruling 2026-12-10: opacity-flagged two-layer materials are admitted and recorded.
+    TwoLayerTiny alpha;alpha.has_opacity(true);auto alpha_two=two(alpha);
+    require(alpha_two.raster.metadata.dump().find("opacity_admitted_as_opaque")!=std::string::npos,
+            "admitted two-layer opacity was not recorded");
     TwoLayerTiny emission;emission.add(100,emission.emissive,word(1,1));rejects([&]{two(emission);});
     TwoLayerTiny controller;controller.add(100,controller.controller,{});rejects([&]{two(controller);});
     TwoLayerTiny directory;auto dir=directory.f.cls("BSBind::DirectoryComponent",{});directory.add(100,dir,{});rejects([&]{two(directory);});

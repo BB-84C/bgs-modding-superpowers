@@ -55,7 +55,7 @@ export class SidecarClient {
   }
 
   private async launch(opts: SidecarStartOptions): Promise<void> {
-    const python = opts.pythonPath ?? "python";
+    const python = opts.pythonPath ?? (process.env.BGS_MO2_SIDECAR_PYTHON_EXE || "python");
     const args = [
       "-m",
       "mo2_mcp_sidecar",

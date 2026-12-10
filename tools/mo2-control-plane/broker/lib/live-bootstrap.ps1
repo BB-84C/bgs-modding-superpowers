@@ -87,22 +87,88 @@ function Test-Mo2ControlPlaneLiveBootstrapProcess {
     return $null -ne (Get-Process -Id $parsedProcessId -ErrorAction SilentlyContinue)
 }
 
+function Get-Mo2ControlPlaneLiveBootstrapMo2Root {
+    param(
+        [string]$RuntimeRoot
+    )
+
+    # <MO2 root>\plugins\Mo2AgentControl\bootstrap\runtime
+    $pluginDir = Split-Path -Parent (Split-Path -Parent $RuntimeRoot)
+    $pluginsDir = Split-Path -Parent $pluginDir
+    return (Split-Path -Parent $pluginsDir)
+}
+
+function Test-Mo2ControlPlaneLiveBootstrapMo2AtRoot {
+    param(
+        [string]$Mo2Root
+    )
+
+    try {
+        $running = Get-CimInstance Win32_Process -Filter "Name = 'ModOrganizer.exe'" -ErrorAction Stop |
+            Where-Object { $_.ExecutablePath -and ((Split-Path -Parent $_.ExecutablePath) -ieq $Mo2Root) } |
+            Select-Object -First 1
+        return ($null -ne $running)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-Mo2ControlPlaneLiveBootstrapRepublishTimeout {
+    $timeout = 20
+    if ($env:BGS_XEDIT_MO2_BOOTSTRAP_WAIT_SECONDS -and [int]::TryParse($env:BGS_XEDIT_MO2_BOOTSTRAP_WAIT_SECONDS, [ref]$null)) {
+        $parsed = [int]$env:BGS_XEDIT_MO2_BOOTSTRAP_WAIT_SECONDS
+        if ($parsed -ge 0 -and $parsed -le 300) { $timeout = $parsed }
+    }
+    return $timeout
+}
+
 function Get-Mo2ControlPlaneLiveBootstrapRuntime {
     param(
         [string]$LiveRoot
     )
 
     $runtimeRoot = Resolve-Mo2ControlPlaneLiveBootstrapRoot -Path $LiveRoot
-    $status = Read-Mo2ControlPlaneLiveBootstrapJsonFile -RuntimeRoot $runtimeRoot -FileName "status.json" -RequiredFields @("schemaVersion", "state", "mo2Pid")
+    $status = $null
+    try {
+        $status = Read-Mo2ControlPlaneLiveBootstrapJsonFile -RuntimeRoot $runtimeRoot -FileName "status.json" -RequiredFields @("schemaVersion", "state", "mo2Pid")
+    }
+    catch {
+        $status = $null
+    }
+
+    if ($null -eq $status -or -not (Test-Mo2ControlPlaneLiveBootstrapProcess -ProcessId $status.mo2Pid)) {
+        # A MO2 that just restarted leaves the previous process's runtime files behind until
+        # the plugin publishes its own. Treat a dead mo2Pid as "not published yet" while a
+        # MO2 at this root is alive and wait for it, instead of failing the whole launch.
+        $mo2Root = Get-Mo2ControlPlaneLiveBootstrapMo2Root -RuntimeRoot $runtimeRoot
+        $timeoutSeconds = Get-Mo2ControlPlaneLiveBootstrapRepublishTimeout
+        $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+        # A missing or mid-write status.json is equally "not published yet"; only refuse
+        # outright when no MO2 at this root could ever publish one.
+        if (-not (Test-Mo2ControlPlaneLiveBootstrapMo2AtRoot -Mo2Root $mo2Root)) {
+            throw "Stale live bootstrap file: status.json"
+        }
+        while ($true) {
+            if ($null -ne $status -and (Test-Mo2ControlPlaneLiveBootstrapProcess -ProcessId $status.mo2Pid)) { break }
+            if ((Get-Date) -ge $deadline) {
+                throw "Stale live bootstrap file: status.json (the running MO2 at $mo2Root did not publish a live runtime within ${timeoutSeconds}s; check $mo2Root\logs\mo_interface.log for plugin init errors)"
+            }
+            Start-Sleep -Milliseconds 500
+            try {
+                $status = Read-Mo2ControlPlaneLiveBootstrapJsonFile -RuntimeRoot $runtimeRoot -FileName "status.json" -RequiredFields @("schemaVersion", "state", "mo2Pid")
+            }
+            catch {
+                $status = $null
+            }
+        }
+    }
+
     $endpoint = Read-Mo2ControlPlaneLiveBootstrapJsonFile -RuntimeRoot $runtimeRoot -FileName "endpoint.json" -RequiredFields @("schemaVersion", "transport")
     $capabilities = $null
 
     if ([string]::IsNullOrWhiteSpace([string]$status.state)) {
         throw "Malformed live bootstrap file: status.json"
-    }
-
-    if (-not (Test-Mo2ControlPlaneLiveBootstrapProcess -ProcessId $status.mo2Pid)) {
-        throw "Stale live bootstrap file: status.json"
     }
 
     if ([string]::IsNullOrWhiteSpace([string]$endpoint.transport)) {

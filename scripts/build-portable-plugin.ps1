@@ -88,7 +88,12 @@
     tools/xedit-hook-bridge/dist/xEditHookBridge.dll
 #>
 
-[CmdletBinding(SupportsShouldProcess, ConfirmImpact='High')]
+# ConfirmImpact is Medium on purpose: with High, every non-interactive run (the
+# documented two-commit packaging command, a release pipeline, an agent) reached
+# ShouldProcess and crashed with a NullReferenceException because the host cannot
+# render a confirmation prompt. -WhatIf / -Confirm still work; overwriting an
+# existing tree is already gated by -Force plus the generated-marker check.
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact='Medium')]
 param(
   [ValidateNotNullOrEmpty()]
   [string]$OutputDir = "dist/portable-plugin",
@@ -102,7 +107,13 @@ param(
 
   [bool]$EmitMarketplace = $true,
 
-  [switch]$Force
+  [switch]$Force,
+
+  # Issue #44: never publish a portable tree whose MCP servers cannot start.
+  # The check runs scripts/verify-plugin-bundle.ps1 against the materialized tree
+  # (complete dist + runtime deps + a real MCP initialize/tools-list handshake).
+  # -SkipVerify exists for the rare case of debugging the build itself.
+  [switch]$SkipVerify
 )
 
 $ErrorActionPreference = "Stop"
@@ -264,10 +275,33 @@ function Copy-McpPackage {
   if (Test-Path -LiteralPath (Join-Path $RepoRoot "tools/$PackageName/tsconfig.json")) {
     Copy-FileOnly -From "tools/$PackageName/tsconfig.json" -To "tools/$PackageName/tsconfig.json"
   }
-  Copy-Tree -From "tools/$PackageName/dist" -To "tools/$PackageName/dist"
+  if ($PackageName -ne "mo2-mcp") {
+    Copy-Tree -From "tools/$PackageName/dist" -To "tools/$PackageName/dist"
+  }
   Copy-Tree -From "tools/$PackageName/src" -To "tools/$PackageName/src"
+  if ($PackageName -eq "mo2-mcp") {
+    # A registered peer observer without its runtime is not a valid portable package.
+    Copy-FileOnly -From "tools/mo2-mcp/peer/observe.py" -To "tools/mo2-mcp/peer/observe.py"
+  }
   Strip-PortableMcpPackageJson -PackageJsonPath (Join-Path $PluginRoot "tools/$PackageName/package.json")
   Copy-McpRuntimeDependencies -PackageName $PackageName
+  if ($PackageName -eq "mo2-mcp") {
+    # Compile the source that was just staged, against the packaged runtime
+    # dependency closure. Never read nor delete the checkout's dist directory.
+    $compiler = Join-Path $RepoRoot "tools/mo2-mcp/node_modules/typescript/bin/tsc"
+    $typeRoots = Join-Path $RepoRoot "tools/mo2-mcp/node_modules/@types"
+    $out = Join-Path $dst "dist"
+    if (!(Test-Path -LiteralPath $compiler -PathType Leaf) -or
+        !(Test-Path -LiteralPath (Join-Path $typeRoots "node/package.json") -PathType Leaf)) {
+      throw "Building portable mo2-mcp requires its local TypeScript and @types/node build dependencies."
+    }
+    if (Test-Path -LiteralPath $out) { throw "MO2 build output must start absent in staging: $out" }
+    $node = (Get-Command node -CommandType Application -ErrorAction Stop).Source
+    & $node $compiler --project (Join-Path $dst "tsconfig.json") --outDir $out --typeRoots $typeRoots --noEmitOnError --pretty false
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $out "index.js") -PathType Leaf)) {
+      throw "Portable mo2-mcp TypeScript build failed (exit $LASTEXITCODE)."
+    }
+  }
 }
 
 function Copy-McpRuntimeDependencies {
@@ -603,6 +637,26 @@ if ($EmitMarketplace) {
   $mpPath = Join-Path $OutputDir "marketplace.json"
   Move-Item -LiteralPath $StagedMarketplacePath -Destination $mpPath -Force -ErrorAction Stop
   Write-Host "[build-portable-plugin] wrote marketplace: $mpPath"
+}
+
+# ---- 10b. Verify the materialized tree can actually start its MCP servers ----
+# A portable tree that ships without a complete dist or without runtime
+# dependencies is the exact defect reported in issue #44; fail the build here
+# instead of letting a consumer discover it at startup.
+$verifyScript = Join-Path $PSScriptRoot 'verify-plugin-bundle.ps1'
+if ($SkipVerify) {
+  Write-Host ""
+  Write-Host "[build-portable-plugin] WARNING: -SkipVerify set; MCP startup was not verified" -ForegroundColor Yellow
+} else {
+  if (-not (Test-Path -LiteralPath $verifyScript)) {
+    throw "scripts/verify-plugin-bundle.ps1 is missing; the portable packaging check is mandatory (issue #44)"
+  }
+  Write-Host ""
+  Write-Host "[build-portable-plugin] verifying MCP servers in the materialized tree"
+  & pwsh -NoProfile -File $verifyScript -Root $PluginRoot
+  if ($LASTEXITCODE -ne 0) {
+    throw "portable tree failed MCP verification (scripts/verify-plugin-bundle.ps1); refusing to publish a tree whose servers cannot start"
+  }
 }
 
 # ---- 11. Summary ------------------------------------------------------------

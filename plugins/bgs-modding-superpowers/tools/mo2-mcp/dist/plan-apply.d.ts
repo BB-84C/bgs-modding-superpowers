@@ -1,6 +1,7 @@
 import { type Lease, type LeaseTarget } from "./lease.js";
 import type { SnapshotManager } from "./snapshot.js";
 import type { ToolContext } from "./types.js";
+import { type BoundContext } from "./binding.js";
 export interface PlanRecord {
     planId: string;
     tool: string;
@@ -9,6 +10,8 @@ export interface PlanRecord {
     affectedFiles: string[];
     lease: Lease;
     leaseLockTargetHashes: string[];
+    binding?: BoundContext;
+    leaseRoot?: string;
     snapshotId?: string;
     /** ms epoch */
     expiresAt: number;

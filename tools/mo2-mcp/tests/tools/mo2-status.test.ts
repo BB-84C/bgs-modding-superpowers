@@ -76,4 +76,38 @@ describe("mo2_status", () => {
     expect(result.result.counts?.mods_enabled).toBe(1);
     expect(result.result.counts?.plugins_enabled).toBe(1);
   });
+
+  it("reports the startup-diagnostics surface without failing when the watchdog has no snapshot", async () => {
+    // Point the reader at an empty state dir: no snapshot and no probe.ps1, so the
+    // test never depends on this machine's live watchdog state.
+    const stateDir = await createTrackedTempDir("mo2-status-dialogs-");
+    const previousStateDir = process.env.BGS_MO2_DIALOGS_DIR;
+    process.env.BGS_MO2_DIALOGS_DIR = stateDir;
+    const mo2Root = await _setupMo2Root();
+    const ctx = _buildCtx(mo2Root);
+    const tool = getTool("mo2_status")!;
+    const result = (await tool.handler({}, ctx)) as {
+      ok: boolean;
+      result: {
+        blocked_by_dialog: boolean;
+        blockingDialogs: unknown[];
+        startupErrors: { available: boolean; source: string; records: unknown[]; hint?: string };
+        startupWatcher: { running: boolean; stateDir: string };
+      };
+    };
+    expect(result.ok).toBe(true);
+    // No watchdog snapshot exists for this throwaway instance root: the fields must
+    // exist, say so explicitly, and never invent a dialog or an error.
+    expect(result.result.blocked_by_dialog).toBe(false);
+    expect(result.result.blockingDialogs).toEqual([]);
+    expect(result.result.startupErrors.available).toBe(false);
+    expect(result.result.startupErrors.source).toBe("unavailable");
+    expect(result.result.startupErrors.records).toEqual([]);
+    expect(typeof result.result.startupErrors.hint).toBe("string");
+    expect(typeof result.result.startupWatcher.running).toBe("boolean");
+    expect(result.result.startupErrors.probe_used).toBe(false);
+    if (previousStateDir === undefined) delete process.env.BGS_MO2_DIALOGS_DIR;
+    else process.env.BGS_MO2_DIALOGS_DIR = previousStateDir;
+  });
 });
+

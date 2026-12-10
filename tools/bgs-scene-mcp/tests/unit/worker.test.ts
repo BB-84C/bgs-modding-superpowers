@@ -1,0 +1,236 @@
+import { describe, expect, test } from "vitest";
+
+import {
+  buildWorkerArgv,
+  classifyWorkerFailure,
+  normalizeCamera,
+  parseWorkerStdout,
+  sessionRefusalSummary,
+  SessionTable,
+  withSessionSelector,
+  type WorkerConfig,
+} from "../../src/worker.js";
+
+const config = (overrides: Partial<WorkerConfig> = {}): WorkerConfig => ({
+  python: "python",
+  script: "D:\\tools\\bgs-scene\\scripts\\bgs_scene_worker.py",
+  godot: "D:\\tools\\godot\\Godot.exe",
+  productRoot: "D:\\tools\\bgs-scene",
+  workRoot: "D:\\work\\sc_abc",
+  sessionId: "sc_abc",
+  timeoutSeconds: 120,
+  device: "hardware",
+  adapterIndex: 1,
+  deviceName: "NVIDIA GeForce RTX 4090",
+  width: 1280,
+  height: 720,
+  msaa: 0,
+  readyTimeoutSeconds: 300,
+  exitTimeoutSeconds: 60,
+  jobTimeoutSeconds: 3600,
+  ...overrides,
+});
+
+const flagValue = (argv: string[], flag: string): string | undefined => {
+  const index = argv.indexOf(flag);
+  return index >= 0 ? argv[index + 1] : undefined;
+};
+
+describe("buildWorkerArgv", () => {
+  test("start pins the scene, device, 720p capture and readiness budget", () => {
+    const argv = buildWorkerArgv(config(), "start", { scene: "D:\\pkg\\scene.json" });
+    expect(argv.slice(0, 3)).toEqual(["-B", config().script, "start"]);
+    expect(flagValue(argv, "--work-root")).toBe("D:\\work\\sc_abc");
+    expect(flagValue(argv, "--session-id")).toBe("sc_abc");
+    expect(flagValue(argv, "--scene")).toBe("D:\\pkg\\scene.json");
+    expect(flagValue(argv, "--device")).toBe("hardware");
+    expect(flagValue(argv, "--adapter-index")).toBe("1");
+    expect(flagValue(argv, "--device-name")).toBe("NVIDIA GeForce RTX 4090");
+    expect(flagValue(argv, "--width")).toBe("1280");
+    expect(flagValue(argv, "--height")).toBe("720");
+    expect(flagValue(argv, "--msaa")).toBe("0");
+    expect(flagValue(argv, "--ready-timeout")).toBe("300");
+  });
+
+  test("start forwards one absolute camera as JSON", () => {
+    const camera = { eye: [1, 2, 3] as [number, number, number], look_at: [0, 0, 0] as [number, number, number], up: [0, 0, 1] as [number, number, number], span: 5 };
+    const argv = buildWorkerArgv(config(), "start", { scene: "D:\\pkg\\scene.json", camera });
+    expect(JSON.parse(flagValue(argv, "--camera") as string)).toEqual(camera);
+  });
+
+  test("start uses an explicit capture config instead of width/height/msaa", () => {
+    const argv = buildWorkerArgv(config({ width: null, height: null, msaa: null }), "start", {
+      scene: "D:\\pkg\\scene.json",
+      captureConfig: "D:\\pkg\\capture.json",
+    });
+    expect(flagValue(argv, "--capture-config")).toBe("D:\\pkg\\capture.json");
+    expect(flagValue(argv, "--width")).toBeUndefined();
+  });
+
+  test("camera, capture, status and close reuse the session arguments", () => {
+    const camera = { eye: [1, 0, 0] as [number, number, number], look_at: [0, 0, 0] as [number, number, number], up: [0, 0, 1] as [number, number, number], span: 4 };
+    const cameraArgv = buildWorkerArgv(config(), "camera", { camera });
+    expect(cameraArgv[2]).toBe("camera");
+    expect(JSON.parse(flagValue(cameraArgv, "--camera") as string)).toEqual(camera);
+    for (const command of ["capture", "status"] as const) {
+      const argv = buildWorkerArgv(config(), command);
+      expect(argv[2]).toBe(command);
+      expect(flagValue(argv, "--session-id")).toBe("sc_abc");
+      expect(flagValue(argv, "--timeout")).toBe("120");
+    }
+    expect(flagValue(buildWorkerArgv(config(), "close"), "--exit-timeout")).toBe("60");
+  });
+
+  test("apply-records and world-capture carry their batch/config pins", () => {
+    const records = buildWorkerArgv(config(), "apply-records", { batch: "D:\\work\\batch.json" });
+    expect(flagValue(records, "--batch")).toBe("D:\\work\\batch.json");
+    const world = buildWorkerArgv(config(), "world-capture", { config: "D:\\work\\world.json", dryRun: true });
+    expect(flagValue(world, "--config")).toBe("D:\\work\\world.json");
+    expect(flagValue(world, "--adapter-index")).toBe("1");
+    expect(flagValue(world, "--job-timeout")).toBe("3600");
+    expect(world).toContain("--dry-run");
+    expect(world).not.toContain("--session-id");
+  });
+
+  test("missing required extras fail before spawning", () => {
+    expect(() => buildWorkerArgv(config(), "camera")).toThrow(/camera requires/);
+    expect(() => buildWorkerArgv(config(), "start")).toThrow(/scene package/);
+    expect(() => buildWorkerArgv(config(), "apply-records")).toThrow(/batch file/);
+    expect(() => buildWorkerArgv(config(), "world-capture")).toThrow(/job config/);
+  });
+});
+
+describe("parseWorkerStdout", () => {
+  test("reads the single JSON line even after plain-text noise", () => {
+    const parsed = parseWorkerStdout("BGS_SCENE line\n{\"ok\": true, \"session_id\": \"sc_abc\"}\n");
+    expect(parsed).toMatchObject({ ok: true, session_id: "sc_abc" });
+  });
+
+  test("returns undefined when no JSON object was printed", () => {
+    expect(parseWorkerStdout("only text\n")).toBeUndefined();
+  });
+});
+
+describe("classifyWorkerFailure", () => {
+  test("maps the documented exit codes", () => {
+    expect(classifyWorkerFailure(2, "", "code: message").code).toBe("worker_usage");
+    expect(classifyWorkerFailure(3, "", "{\"ok\":false,\"error\":\"nope\",\"code\":\"camera_span\"}").code).toBe("camera_span");
+    expect(classifyWorkerFailure(3, "", "{\"ok\":false,\"error\":\"nope\",\"code\":\"camera_span\"}").message).toBe("nope");
+    expect(classifyWorkerFailure(4, "", "timeout").code).toBe("worker_timeout");
+    expect(classifyWorkerFailure(5, "", "process").code).toBe("worker_process");
+    expect(classifyWorkerFailure(9, "", "boom").code).toBe("worker_crash");
+  });
+
+  test("keeps a bounded stderr tail", () => {
+    const stderr = Array.from({ length: 12 }, (_, index) => `line ${index}`).join("\n");
+    const failure = classifyWorkerFailure(4, "", stderr);
+    expect((failure.detail as { stderrTail: string[] }).stderrTail).toHaveLength(8);
+  });
+});
+
+describe("normalizeCamera", () => {
+  test("accepts arrays and comma-separated strings", () => {
+    expect(normalizeCamera({ eye: [1, 2, 3], look_at: "0,0,0", up: [0, 0, 1], span: 5 })).toEqual({
+      eye: [1, 2, 3], look_at: [0, 0, 0], up: [0, 0, 1], span: 5,
+    });
+  });
+
+  test("rejects malformed cameras", () => {
+    expect(() => normalizeCamera({ eye: [1, 2], look_at: [0, 0, 0], up: [0, 0, 1], span: 5 })).toThrow(/eye/);
+    expect(() => normalizeCamera({ eye: [1, 2, 3], look_at: [0, 0, 0], up: [0, 0, 1], span: 0 })).toThrow(/span/);
+    expect(normalizeCamera(undefined)).toBeUndefined();
+  });
+});
+
+interface FakeSession { readonly id: string; snapshot(): unknown }
+const fake = (id: string): FakeSession => ({ id, snapshot: () => ({ sessionId: id }) });
+
+describe("SessionTable", () => {
+  test("refuses without a session, defaults with one, refuses to guess with two", () => {
+    const empty = new SessionTable<FakeSession>();
+    expect(empty.resolve({}).ok).toBe(false);
+    const one = new SessionTable<FakeSession>();
+    one.add(fake("sc_a"));
+    const picked = one.resolve({});
+    expect(picked.ok && picked.session.id).toBe("sc_a");
+    const two = new SessionTable<FakeSession>();
+    two.add(fake("sc_a"));
+    two.add(fake("sc_b"));
+    const ambiguous = two.resolve({});
+    expect(!ambiguous.ok && ambiguous.code).toBe("ambiguous_session");
+    const explicit = two.resolve({ session: "sc_b" });
+    expect(explicit.ok && explicit.session.id).toBe("sc_b");
+    const unknown = two.resolve({ session: "sc_missing" });
+    expect(!unknown.ok && unknown.code).toBe("unknown_session");
+  });
+
+  test("close retires exactly one session", () => {
+    const table = new SessionTable<FakeSession>();
+    table.add(fake("sc_a"));
+    table.add(fake("sc_b"));
+    expect(table.delete("sc_a")).toBe(true);
+    expect(table.ids()).toEqual(["sc_b"]);
+  });
+
+  test("refusal summaries name the live sessions", () => {
+    expect(sessionRefusalSummary("ambiguous_session", [fake("sc_a"), fake("sc_b")])).toContain("sc_a, sc_b");
+    expect(sessionRefusalSummary("unknown_session", [fake("sc_a")], "sc_z")).toContain("sc_z");
+    expect(sessionRefusalSummary("session_required", [])).toContain("scene_start");
+  });
+});
+
+describe("withSessionSelector", () => {
+  test("adds the optional session to every published tool", () => {
+    const tools = withSessionSelector([{ name: "scene_capture", inputSchema: { type: "object", properties: { foo: { type: "string" } } } }]);
+    const schema = tools[0].inputSchema as { properties: Record<string, { type?: string }> };
+    expect(schema.properties.session?.type).toBe("string");
+    expect(schema.properties.foo).toBeDefined();
+  });
+});
+
+describe("buildWorkerArgv view", () => {
+  const camera = { eye: [-43, 500.6, -172] as [number, number, number], look_at: [-8, 595.6, -252] as [number, number, number], up: [0, 0, 1] as [number, number, number], span: 110 };
+  const extras = {
+    game: "skyrim-se-classic",
+    xeditPid: 1234,
+    records: ["Skyrim.esm:0001A2B3", "Skyrim.esm:0001A2B4"],
+    root: "D:\\frozen-root",
+    exporter: "D:\\export\\bgs-scene-export.exe",
+    camera,
+    out: "D:\\out",
+    keepSession: true,
+    keepPackage: true,
+  };
+
+  test("pins the xEdit pid, records, asset root, exporter and camera", () => {
+    const argv = buildWorkerArgv(config(), "view", extras);
+    expect(argv.slice(0, 3)).toEqual(["-B", config().script, "view"]);
+    expect(flagValue(argv, "--game")).toBe("skyrim-se-classic");
+    expect(flagValue(argv, "--xedit-pid")).toBe("1234");
+    const records = argv.reduce<string[]>((acc, part, index) => (part === "--record" ? [...acc, argv[index + 1]] : acc), []);
+    expect(records).toEqual(["Skyrim.esm:0001A2B3", "Skyrim.esm:0001A2B4"]);
+    expect(flagValue(argv, "--root")).toBe("D:\\frozen-root");
+    expect(flagValue(argv, "--exporter")).toBe("D:\\export\\bgs-scene-export.exe");
+    expect(flagValue(argv, "--out")).toBe("D:\\out");
+    expect(JSON.parse(flagValue(argv, "--camera") as string)).toEqual(camera);
+    expect(flagValue(argv, "--adapter-index")).toBe("1");
+    expect(flagValue(argv, "--device-name")).toBe("NVIDIA GeForce RTX 4090");
+    expect(argv).toContain("--keep-session");
+    expect(argv).toContain("--keep-package");
+    expect(flagValue(argv, "--width")).toBe("1280");
+    expect(flagValue(argv, "--height")).toBe("720");
+  });
+
+  test("accepts a cdb file for starfield only when provided", () => {
+    const argv = buildWorkerArgv(config(), "view", { ...extras, game: "starfield", cdb: "D:\\cdb.json" });
+    expect(flagValue(argv, "--cdb")).toBe("D:\\cdb.json");
+    const without = buildWorkerArgv(config(), "view", extras);
+    expect(without).not.toContain("--cdb");
+  });
+
+  test("refuses a view without the required pins", () => {
+    expect(() => buildWorkerArgv(config(), "view", { game: "skyrim-se-classic" })).toThrow(/view requires/);
+    expect(() => buildWorkerArgv(config(), "view", { ...extras, records: [] })).toThrow(/records/);
+    expect(() => buildWorkerArgv(config(), "view", { ...extras, xeditPid: undefined })).toThrow(/xeditPid/);
+  });
+});

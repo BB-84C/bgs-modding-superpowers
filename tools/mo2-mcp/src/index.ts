@@ -29,12 +29,15 @@ import { PlanCache } from "./plan-apply.js";
 import { getAllTools } from "./tool-registry.js";
 import { getAllRules } from "./pipeline/registry.js";
 import { dispatchToolCall } from "./dispatch.js";
+import { createToolCallScheduler } from "./observer-lane.js";
 import "./pipeline/rules/STOCK001-stock-game-deny.js"; // side-effect: register STOCK001
 import "./pipeline/rules/PATHSAFE001-path-traversal-deny.js"; // side-effect: register PATHSAFE001
 import "./pipeline/rules/NAMESAFE001-no-path-in-name.js"; // side-effect: register NAMESAFE001
 import "./pipeline/rules/CEILING001-permission-ceiling.js"; // side-effect: register CEILING001
+import "./tools/target-observation.js";
 import "./tools/mo2-session.js"; // side-effect: register mo2_session
 import "./tools/mo2-status.js"; // side-effect: register mo2_status
+import "./tools/mo2-dismiss-dialog.js"; // side-effect: register mo2_dismiss_dialog
 import "./tools/mo2-machine-contract.js"; // side-effect: register mo2_machine_contract
 import "./tools/mo2-modlist.js"; // side-effect: register mo2_modlist
 import "./tools/mo2-pluginlist.js"; // side-effect: register mo2_pluginlist
@@ -44,6 +47,7 @@ import "./tools/mo2-profile-ini-get.js"; // side-effect: register mo2_profile_in
 import "./tools/mo2-assets-summary.js"; // side-effect: register mo2_assets_summary
 import "./tools/mo2-assets-conflicts.js"; // side-effect: register mo2_assets_conflicts
 import "./tools/mo2-assets-resolve.js"; // side-effect: register mo2_assets_resolve
+import "./tools/mo2-assets-materialize.js"; // side-effect: register mo2_assets_materialize
 import "./tools/mo2-search-files.js"; // side-effect: register mo2_search_files
 import "./tools/mo2-list-executables.js"; // side-effect: register mo2_list_executables
 import "./tools/mo2-audit-query.js"; // side-effect: register mo2_audit_query
@@ -122,17 +126,15 @@ async function main(): Promise<void> {
 
   // Binding and tool work share one queue: a rebind cannot split a plan or
   // apply between its checks and a handler that resolves the current target.
-  let toolQueue: Promise<unknown> = Promise.resolve();
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    const call = toolQueue.then(() => dispatchToolCall({
+  const schedule = createToolCallScheduler();
+  server.setRequestHandler(CallToolRequestSchema, async (req) =>
+    schedule(req.params.name, () => dispatchToolCall({
       toolName: req.params.name,
       rawArgs: req.params.arguments,
       ctx,
       rules,
-    }));
-    toolQueue = call.catch(() => undefined);
-    return call as any;
-  });
+    })) as any);
+
 
   lifecycle.markReady({
     sidecarPid: undefined,
@@ -462,3 +464,4 @@ function _flattenUnionBranches(branches: unknown[]): unknown[] {
   }
   return flat;
 }
+
