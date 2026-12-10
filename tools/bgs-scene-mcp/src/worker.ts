@@ -6,6 +6,7 @@ export const WORKER_COMMANDS = [
   "status",
   "close",
   "world-capture",
+  "view",
 ] as const;
 
 export type WorkerCommand = (typeof WORKER_COMMANDS)[number];
@@ -39,6 +40,15 @@ export interface WorkerConfig {
 
 export interface CommandExtras {
   scene?: string;
+  game?: string;
+  xeditPid?: number;
+  records?: string[];
+  root?: string;
+  cdb?: string;
+  exporter?: string;
+  out?: string;
+  keepSession?: boolean;
+  keepPackage?: boolean;
   camera?: Camera;
   captureConfig?: string;
   batch?: string;
@@ -56,6 +66,8 @@ const sessionArgs = (config: WorkerConfig): string[] => [
 ];
 
 const cameraArgs = (camera: Camera): string[] => ["--camera", JSON.stringify(camera)];
+
+const joinPath = (base: string, name: string): string => `${base.replace(/[\\/]+$/, "")}\\${name}`;
 
 /**
  * Build the exact argv for one worker CLI command. Pure so the MCP tool surface
@@ -96,6 +108,29 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
     case "close":
       argv.push(...sessionArgs(config), "--exit-timeout", String(config.exitTimeoutSeconds));
       return argv;
+    case "view": {
+      const required = { game: extras.game, xeditPid: extras.xeditPid, records: extras.records, root: extras.root, exporter: extras.exporter };
+      for (const [field, value] of Object.entries(required)) {
+        if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
+          throw new Error(`view requires ${field}`);
+        }
+      }
+      argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid));
+      for (const record of extras.records as string[]) argv.push("--record", record);
+      argv.push("--root", extras.root as string);
+      if (extras.cdb) argv.push("--cdb", extras.cdb);
+      argv.push("--exporter", extras.exporter as string);
+      if (extras.camera) argv.push(...cameraArgs(extras.camera));
+      argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
+      if (config.godot) argv.push("--godot", config.godot);
+      if (config.productRoot) argv.push("--product-root", config.productRoot);
+      if (config.width !== null) argv.push("--width", String(config.width));
+      if (config.height !== null) argv.push("--height", String(config.height));
+      if (config.msaa !== null) argv.push("--msaa", String(config.msaa));
+      if (extras.keepSession) argv.push("--keep-session");
+      if (extras.keepPackage) argv.push("--keep-package");
+      return argv;
+    }
     case "world-capture": {
       if (!extras.config) throw new Error("world-capture requires a job config path");
       argv.push("--config", extras.config, "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex));
