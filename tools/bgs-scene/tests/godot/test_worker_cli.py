@@ -252,5 +252,24 @@ class DemoShotPersistenceTests(unittest.TestCase):
             self.assertEqual(control["shots"][0]["apply_sequence"], 1)
 
 
+class StageClosureTests(unittest.TestCase):
+    """A preload the closure misses kills the worker at parse time (field 2026-12-10)."""
+
+    PRODUCT = Path(__file__).resolve().parents[2]
+
+    def test_staged_closure_covers_every_transitive_preload(self):
+        self.assertEqual(worker.closure_gaps(self.PRODUCT, worker.CLOSURE), [])
+        self.assertEqual(worker.closure_gaps(self.PRODUCT, worker.WORLD_CLOSURE, "world_capture.gd"), [])
+
+    def test_missing_preload_is_reported_before_staging(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "godot"
+            source.mkdir()
+            (source / "entry.gd").write_text('const A = preload("res://a.gd")\n', encoding="utf-8")
+            self.assertEqual(worker.closure_gaps(Path(folder), ("entry.gd",), "entry.gd"), ["a.gd"])
+            with self.assertRaises(worker.WorkerError):
+                worker.stage_project(Path(folder), Path(folder) / "stage", ("entry.gd",))
+
+
 if __name__ == "__main__":
     unittest.main()
