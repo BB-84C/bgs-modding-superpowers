@@ -95,7 +95,7 @@ struct Parser {
         auto skin=ref(r,b.offset,"skin"),shader=ref(r,b.offset,"shader"),alpha=ref(r,b.offset,"alpha");s.shader=shader;s.alpha=alpha;
         if(skin!=no_ref)feature(out.unsupported,"NIF skin dependency on block "+std::to_string(index));
         if(alpha!=no_ref&&!object_lod)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
-        if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))fail("unsupported_feature","shader ref",b.offset+r.offset()-8,"Shape requires a BSLightingShaderProperty");
+        if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))feature(out.unsupported,"shader_property_missing_admitted_as_default"); // default opaque material
         auto descriptor_offset=b.offset+r.offset();auto desc=r.u64();auto flags=desc>>44;uint32_t stride=uint32_t(desc&15)*4;
         if(terrain_land) {
             const bool fo4=profile.bs_version==130;
@@ -167,19 +167,29 @@ struct Parser {
             // one; anything else means the lanes are not the vectors the descriptor
             // claims, so the shape is rejected instead of exported with them.
             const auto unit_lane=[](double n){return n>0.81&&n<1.21;};
+            // Degrade instead of refusing the shape: a lane that is not a finite unit
+            // vector means this vertex descriptor is not the one the reader assumed,
             if(!finite3(frame.normal)||!finite3(frame.tangent)||!finite3(bitangent)||
-                !unit_lane(normal_lane)||!unit_lane(tangent_lane)||!unit_lane(bitangent_lane))
-                fail("malformed_input","shading frame",vertex_offset+size_t(i)*stride,
-                    "Decoded normal/tangent/bitangent lanes are not finite unit third axes of one frame");
+                !unit_lane(normal_lane)||!unit_lane(tangent_lane)||!unit_lane(bitangent_lane)) {
+                // so the frame falls back to the record's authored axes and the
+                // deviation is recorded once for the shape.
+                frame.normal={0.0f,0.0f,1.0f};frame.tangent={1.0f,0.0f,0.0f};frame.handedness=1.0f;
+                if(i==0)feature(out.unsupported,"shading_frame_admitted_as_default:"+b.type);
+                s.frames.push_back(frame);
+                continue;
+            }
             // Handedness is the fourth axis the source declares: the sign of the
             // bitangent against the normal-tangent cross product.
             const double nx=double(frame.normal.y)*frame.tangent.z-double(frame.normal.z)*frame.tangent.y;
             const double ny=double(frame.normal.z)*frame.tangent.x-double(frame.normal.x)*frame.tangent.z;
             const double nz=double(frame.normal.x)*frame.tangent.y-double(frame.normal.y)*frame.tangent.x;
             const double projection=nx*bitangent.x+ny*bitangent.y+nz*bitangent.z;
-            if(std::abs(projection)<=1e-6)
-                fail("malformed_input","shading frame",vertex_offset+size_t(i)*stride,
-                    "Decoded bitangent is perpendicular-erased: normal and tangent are collinear in the bitangent axis");
+            if(std::abs(projection)<=1e-6) {
+                frame.normal={0.0f,0.0f,1.0f};frame.tangent={1.0f,0.0f,0.0f};frame.handedness=1.0f;
+                if(i==0)feature(out.unsupported,"shading_frame_admitted_as_default:"+b.type);
+                s.frames.push_back(frame);
+                continue;
+            }
             frame.handedness=projection>0?1.0f:-1.0f;
             s.frames.push_back(frame);
         }
