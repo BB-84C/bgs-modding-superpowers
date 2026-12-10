@@ -2,6 +2,8 @@
 #include "bgs_scene/lit_scene.hpp"
 #include <algorithm>
 #include <limits>
+#include <set>
+#include <tuple>
 
 namespace bgs::scene {
 struct LitExportSurfaceRetention {
@@ -30,8 +32,13 @@ struct LitExportLoadStats {
 };
 struct LitExportScene {
     LitScene scene;
+    // Explicit material CDB receipt. Empty outside the starfield adapter domain,
+    // where every surface's own NIF is its single material origin.
     SourceFile cdb_source;
     LitExportLoadStats stats;
+    // True only for the starfield adapter, which is the one domain whose
+    // materials live in a separate CDB instead of the surface NIF.
+    bool explicit_cdb{true};
 };
 LitExportScene load_starfield_lit_scene_for_export(ResourceProvider&, const FileData& cdb,
     std::span<const LitModelSpec>, std::span<const LitInstanceSpec>,
@@ -40,6 +47,13 @@ LitExportScene load_starfield_lit_scene_for_export(ResourceProvider&, const File
 LitExportScene load_starfield_lit_member_scene_for_export(ResourceProvider&, const FileData& cdb,
     std::span<const LitModelSpec>, std::span<const LitInstanceSpec>,
     const LitSceneLimits&, const LitExportLoadPolicy&, uint32_t geometry_block);
+// Non-starfield adapter domains (fallout4, skyrim-se-classic, skyrim-ng): the
+// surface NIF carries both geometry and its embedded material, so there is no
+// separate material source and no per-vertex shading frames yet. game must be
+// one of the non-starfield adapter ids and becomes the LoadedAsset.game identity.
+LitExportScene load_non_starfield_lit_scene_for_export(ResourceProvider&, std::string_view game,
+    std::span<const LitModelSpec>, std::span<const LitInstanceSpec>,
+    const LitSceneLimits&, const LitExportLoadPolicy&);
 struct LitExportSurfaceView {
     const Surface* surface;
     const LitSurfaceInputs* inputs;
@@ -126,12 +140,34 @@ inline void admit_export_mesh_counts(const StarfieldSurfaceMeshCounts& actual,
     // source surfaces. Never replace it with this one mesh and lose that charge.
     budget.pending(std::max(budget.pending_geometry_bytes,bytes));
 }
-using LitExportObjectLoader=LitAsset (*)(ResourceProvider&,std::string_view,const FileData&,
+using LitExportObjectLoader=LitAsset (*)(ResourceProvider&,std::string_view,const FileData*,
     uint32_t,const LitObjectLimits&,LitExportBudgetState&);
-LitAsset load_starfield_lit_object_for_export(ResourceProvider&,std::string_view,const FileData&,
+// The object loaders receive the caller's explicit CDB pointer: null outside the
+// starfield domain, never a second material source for the other adapters.
+LitAsset load_starfield_lit_object_for_export(ResourceProvider&,std::string_view,const FileData*,
     uint32_t,const LitObjectLimits&,LitExportBudgetState&);
-LitScene load_starfield_lit_scene_impl(ResourceProvider&,const FileData&,
+LitAsset load_skyrim_se_classic_lit_object_for_export(ResourceProvider&,std::string_view,const FileData*,
+    uint32_t,const LitObjectLimits&,LitExportBudgetState&);
+LitAsset load_skyrim_ng_lit_object_for_export(ResourceProvider&,std::string_view,const FileData*,
+    uint32_t,const LitObjectLimits&,LitExportBudgetState&);
+LitScene load_starfield_lit_scene_impl(ResourceProvider&,const FileData*,
     std::span<const LitModelSpec>,std::span<const LitInstanceSpec>,const LitSceneLimits&,
     LitExportBudgetState*,LitExportObjectLoader);
+// Shared export-load admission. Every reserves/limits member must be positive;
+// the working-set formula itself lives in LitExportBudgetState::observe.
+inline void validate_export_load_policy(const LitExportLoadPolicy& policy) {
+    if(!policy.max_working_set_estimate_bytes||!policy.working_set_headroom_bytes||!policy.manifest_reserve_bytes||
+        !policy.decode_scratch_reserve_bytes||!policy.max_source_file_bytes)
+        throw Error("invalid_arguments","Export load policy reserves and limits must be positive");
+}
+// Distinct provider bytes of a receipt roster under the export identity rule:
+// physical path, digest and size, never the logical alias.
+inline uint64_t export_source_union_bytes(const std::vector<SourceFile>& files) {
+    std::set<std::tuple<std::filesystem::path,std::string,uint64_t>> seen;
+    uint64_t total{};
+    for(const auto& f:files)
+        if(seen.emplace(f.physical_path,f.sha256,f.size).second)total=export_add(total,f.size);
+    return total;
+}
 } // namespace detail
 } // namespace bgs::scene

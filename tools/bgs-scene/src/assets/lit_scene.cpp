@@ -25,8 +25,10 @@ using PhysicalInput=std::tuple<std::filesystem::path,std::string,uint64_t>;
 // bytes are adopted for each normalized logical path until this request ends.
 class SceneBudget final:public ResourceProvider {
 public:
-    SceneBudget(ResourceProvider& provider,const FileData& cdb,LitScene& scene,detail::LitExportBudgetState* budget)
-        :provider_(provider),scene_(scene),budget_(budget) {account(cdb);}
+    // Null CDB is the non-starfield domain: nothing is charged or receipted for
+    // a separate material source because that domain has none.
+    SceneBudget(ResourceProvider& provider,const FileData* cdb,LitScene& scene,detail::LitExportBudgetState* budget)
+        :provider_(provider),scene_(scene),budget_(budget) {if(cdb)account(*cdb);}
     std::shared_ptr<const FileData> read(std::string_view logical) override {
         const auto path=normalize_logical_path(logical);auto found=files_.find(path);
         if(found!=files_.end())return found->second;
@@ -115,10 +117,13 @@ private:
 }
 } // namespace
 
-LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const FileData& cdb,
+LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const FileData* cdb,
     std::span<const LitModelSpec> models,std::span<const LitInstanceSpec> instances,const LitSceneLimits& limits,
     LitExportBudgetState* budget,LitExportObjectLoader export_loader) {
     validate_lit_scene_request(models,instances,limits); // all declarations before any IO
+    // Only the explicit-export loader arm can run without a CDB; the preview
+    // loaders below still require one.
+    if(!export_loader&&!cdb)throw Error("invalid_arguments","Starfield scene loading requires its explicit CDB receipt");
     LitScene result;result.limits=limits;
     SceneBudget resources(provider,cdb,result,budget); // caller CDB charge once, no copy
     using AssetKey=std::pair<std::string,uint32_t>;
@@ -134,7 +139,7 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
             if(found==assets.end()) {
                 ++result.object_loads;
                 auto asset=export_loader?export_loader(resources,spec.logical_nif,cdb,spec.root_block,limits.object_limits,*budget):
-                    load_starfield_lit_object(resources,spec.logical_nif,cdb,spec.root_block,limits.object_limits);
+                    load_starfield_lit_object(resources,spec.logical_nif,*cdb,spec.root_block,limits.object_limits);
                 resources.account_geometry(asset);
                 found=assets.emplace(key,std::make_shared<const LitAsset>(std::move(asset))).first;
             }
@@ -165,6 +170,6 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
 }
 LitScene load_starfield_lit_scene(ResourceProvider& provider,const FileData& cdb,
     std::span<const LitModelSpec> models,std::span<const LitInstanceSpec> instances,const LitSceneLimits& limits) {
-    return detail::load_starfield_lit_scene_impl(provider,cdb,models,instances,limits,nullptr,nullptr);
+    return detail::load_starfield_lit_scene_impl(provider,&cdb,models,instances,limits,nullptr,nullptr);
 }
 } // namespace bgs::scene

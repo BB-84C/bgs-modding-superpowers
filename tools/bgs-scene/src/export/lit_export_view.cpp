@@ -47,15 +47,25 @@ void uv_owner(const PbrUvProjection& p,const Surface& surface,const LitExportSur
     for(size_t i=0;i<surface.vertices.size();++i)
         uv_values(p.coordinates==PbrUvSet::second?retained.streams->uv2[i]:surface.vertices[i].uv,p.scale,p.offset);
 }
-uint64_t validate_surface(const Surface& s,const LitSurfaceInputs& in,const LitExportSurfaceRetention& r) {
+uint64_t validate_surface(const Surface& s,const LitSurfaceInputs& in,const LitExportSurfaceRetention& r,
+    bool explicit_cdb) {
     lit_assembly::validate_surface_input_arm(in); // original exclusive arm, unchanged
     admit((s.material.root_template=="reference-opaque-two-layer-v1")==bool(in.two_layer),"Export raster template/input arm mismatch");
     const auto n=s.vertices.size();
-    admit(n&&n<=INT32_MAX&&!s.indices.empty()&&s.indices.size()<=INT32_MAX&&s.indices.size()%3==0&&in.frames.size()==n,
-        "Export requires complete int32-domain source geometry and frames");
+    // The non-starfield adapters carry no decoded shading frames yet: an empty
+    // frame list is that domain's honest state, a partial one never qualifies.
+    admit(n&&n<=INT32_MAX&&!s.indices.empty()&&s.indices.size()<=INT32_MAX&&s.indices.size()%3==0&&
+        (in.frames.empty()?!explicit_cdb:in.frames.size()==n),
+        "Export requires complete int32-domain source geometry and complete or absent frames");
     admit(r.mesh_slot==0&&r.streams&&r.uv1_count==n,"Export surface retention/slot/UV1 count is missing or inconsistent");
     source(r.mesh_source);
-    admit(r.mesh_source.logical_path.starts_with("geometries/")&&r.mesh_source.logical_path.ends_with(".mesh"),"Export surface receipt must identify its source mesh");
+    if(explicit_cdb)
+        admit(r.mesh_source.logical_path.starts_with("geometries/")&&r.mesh_source.logical_path.ends_with(".mesh"),"Export surface receipt must identify its source mesh");
+    else
+        // Without an external mesh the surface geometry keeps its own NIF
+        // identity; make_lit_export_view enforces the exact same-source match.
+        admit(r.mesh_source.logical_path.starts_with("meshes/")&&r.mesh_source.logical_path.ends_with(".nif"),
+            "Export surface receipt must identify its own source NIF");
     admit(normalize_logical_path(r.logical_material)==r.logical_material&&r.logical_material.starts_with("materials/")&&r.logical_material.ends_with(".mat"),
         "Export surface requires its normalized logical material");
     const auto& streams=*r.streams;
@@ -91,14 +101,12 @@ static LitExportScene load_export(ResourceProvider& provider,const FileData& cdb
     std::span<const LitModelSpec> models,std::span<const LitInstanceSpec> instances,
     const LitSceneLimits& limits,const LitExportLoadPolicy& policy,std::optional<uint32_t> member) {
     validate_lit_scene_request(models,instances,limits);
-    if(!policy.max_working_set_estimate_bytes||!policy.working_set_headroom_bytes||!policy.manifest_reserve_bytes||
-        !policy.decode_scratch_reserve_bytes||!policy.max_source_file_bytes)
-        throw Error("invalid_arguments","Export load policy reserves and limits must be positive");
-    LitExportScene result;result.cdb_source=cdb.source;
+    detail::validate_export_load_policy(policy);
+    LitExportScene result;result.cdb_source=cdb.source;result.explicit_cdb=true;
     if(member&&(models.size()!=1||instances.size()!=1||instances.front().transform.m!=identity_matrix().m||*member==UINT32_MAX))
         throw Error("invalid_arguments","Member export requires one model and one identity preview placement");
     detail::LitExportBudgetState budget{policy,result.stats};budget.member_block=member;budget.observe();
-    result.scene=detail::load_starfield_lit_scene_impl(provider,cdb,models,instances,limits,
+    result.scene=detail::load_starfield_lit_scene_impl(provider,&cdb,models,instances,limits,
         &budget,detail::load_starfield_lit_object_for_export);
     // Same eligibility checks for a fresh loader result and hand-built owners.
     // The temporary borrowed view does not escape a subsequent result move.
@@ -120,8 +128,14 @@ LitExportScene load_starfield_lit_member_scene_for_export(ResourceProvider& prov
 LitExportView make_lit_export_view(const LitExportScene& owner) {
     const auto& scene=owner.scene;LitExportView view{&owner,{},{},{}};
     view.draws=lit_scene_draw_views(scene); // graph coverage + affine root-once worlds
-    source(owner.cdb_source);
-    admit(contains_source(scene.required_files,owner.cdb_source),"Export scene lacks its explicit CDB receipt");
+    // The domain flag and the receipt must agree: an explicit CDB is indissolubly
+    // tied to the starfield adapter, every other adapter has no CDB at all.
+    admit(owner.explicit_cdb==!owner.cdb_source.logical_path.empty(),
+        "Export scene CDB domain flag disagrees with its material-source receipt");
+    if(owner.explicit_cdb) {
+        source(owner.cdb_source);
+        admit(contains_source(scene.required_files,owner.cdb_source),"Export scene lacks its explicit CDB receipt");
+    }
     const auto input_bytes=source_bytes(scene.required_files);
     admit(input_bytes==scene.unique_input_bytes,"Export scene input bytes disagree with actual source union");
     std::map<const LitAsset*,uint32_t> seen;uint64_t geometry=0,max_input=0,max_geometry=0,max_source=0;
@@ -135,7 +149,11 @@ LitExportView make_lit_export_view(const LitExportScene& owner) {
             admit(asset.export_retention&&asset.export_retention->surfaces.size()==asset.base.surfaces.size(),"Export asset has no complete same-parse retention");
             admit(asset.base.surfaces.size()<=scene.limits.object_limits.max_surfaces,"Export asset surface count exceeds object limit");
             const auto& retained=*asset.export_retention;
-            admit(contains_source(asset.base.required_files,asset.base.nif)&&contains_source(asset.base.required_files,owner.cdb_source),"Export asset NIF/CDB receipts are incomplete");
+            admit(owner.explicit_cdb==(asset.base.game=="starfield"),
+                "Export asset adapter domain disagrees with its scene");
+            admit(contains_source(asset.base.required_files,asset.base.nif)&&
+                (!owner.explicit_cdb||contains_source(asset.base.required_files,owner.cdb_source)),
+                "Export asset NIF/CDB receipts are incomplete");
             for(const auto& f:asset.base.required_files)admit(contains_source(scene.required_files,f),"Export asset source is absent from scene union");
             const auto bytes=source_bytes(asset.base.required_files);
             admit(retained.input_bytes==bytes,"Export object input byte count disagrees with source receipts");
@@ -143,8 +161,15 @@ LitExportView make_lit_export_view(const LitExportScene& owner) {
             for(size_t i=0;i<asset.base.surfaces.size();++i)try {
                 const auto& s=asset.base.surfaces[i];const auto& in=asset.inputs[i];const auto& r=retained.surfaces[i];
                 admit(contains_source(asset.base.required_files,r.mesh_source),"Export mesh receipt absent from asset sources");
-                admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
-                asset_geometry=detail::export_add(asset_geometry,validate_surface(s,in,r));
+                // Single material origin per domain: the explicit CDB on starfield,
+                // the surface's own NIF elsewhere. Both geometry and material are
+                // the same NIF receipt in the second case.
+                if(owner.explicit_cdb)
+                    admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
+                else
+                    admit(same_source(s.material.source,asset.base.nif)&&same_source(r.mesh_source,asset.base.nif),
+                        "Export surface material and geometry sources are not its own NIF");
+                asset_geometry=detail::export_add(asset_geometry,validate_surface(s,in,r,owner.explicit_cdb));
                 av.surfaces.push_back({&s,&in,&r});
             }catch(const Error& e) {
                 throw Error(e.code(),e.what(),Json::Object{{"source_surface_index",i},{"cause",e.context()}});

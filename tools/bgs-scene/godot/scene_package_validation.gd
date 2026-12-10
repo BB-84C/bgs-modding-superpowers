@@ -491,8 +491,11 @@ func _textures_schema() -> bool:
 		var maximum = 1; var side = maxi(w,h)
 		while side > 1:
 			side = maxi(1,side >> 1); maximum += 1
-		if int(t.mip_count) > maximum or (int(t.mip_count) != 1 and int(t.mip_count) != maximum):
-			return fail(p,"unsupported_mip_chain","Only mip0 or complete original tail is supported by standard Image")
+		# A truncated original chain (contiguous prefix from level 0) is a real game
+		# asset shape; the per-level source offsets plus source_eof below still
+		# prove the whole source file is accounted for. No tail level is invented.
+		if int(t.mip_count) > maximum:
+			return fail(p,"unsupported_mip_chain","Mip chain exceeds the original chain length")
 		var decoded = 0; var source_offset = int(t.header_bytes)
 		for level in range(t.mips.size()):
 			var m = t.mips[level]

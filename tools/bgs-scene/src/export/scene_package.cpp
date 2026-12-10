@@ -283,7 +283,12 @@ public:
         require((t->header_bytes==128&&t->dxgi_format==0&&!t->srgb_tagged)||(color&&t->format==TextureFormat::Bc1&&t->header_bytes==148&&t->dxgi_format==72&&t->srgb_tagged),"DDS header identity mismatch","invalid_lit_binding");
         require(t->width&&t->height&&t->width<=16384&&t->height<=16384&&!t->mips.empty(),"Invalid DDS dimensions/mips");
         uint32_t full=1;for(auto d=std::max(t->width,t->height);d>1;d/=2)++full;
-        require(t->mips.size()==1||t->mips.size()==full,"Partial original mip chain is not supported by v1 Image upload","unsupported_mip_chain");
+        // A contiguous prefix of the original chain is admissible: game DDS files
+        // legitimately declare a truncated tail (this asset stops at 2x2), and the
+        // per-level source-offset/EOF checks below still prove byte coverage. A
+        // missing tail level is never synthesized.
+        require(t->mips.size()==1||t->mips.size()<=full,
+            "Mip chain is not a contiguous prefix of the original mip chain","unsupported_mip_chain");
         uint64_t end=t->header_bytes;uint32_t w=t->width,h=t->height;
         for(const auto& m:t->mips) {
             const uint64_t block=t->format==TextureFormat::Rgba8?0:(t->format==TextureFormat::Bc1||t->format==TextureFormat::Bc4Unorm?8:16);
@@ -416,12 +421,14 @@ void Package::prepare() {
     observe(meter,"models",scene.models.size());observe(meter,"instances",scene.instances.size());observe(meter,"draws",scene.draw_sources.size());
     require(view.model_asset_indices.size()==scene.models.size()&&view.draws.size()==scene.draw_sources.size(),"Export view mapping is incomplete");
     for(const auto& s:scene.required_files)(void)source(s);
-    const auto cdb_id=source(loaded.cdb_source);
+    // Only the starfield domain has a separate explicit material source; every
+    // other adapter's surfaces carry their own NIF, so there is no CDB row or id.
+    const auto cdb_id=loaded.explicit_cdb?source(loaded.cdb_source):std::string{};
     uint64_t object_input_peak=0,object_geometry_peak=0;
     for(size_t a=0;a<view.assets.size();++a) {
         const auto& av=view.assets[a];require(av.asset&&av.asset->export_retention,"Export retention missing","invalid_lit_binding");
         const auto& asset=*av.asset;const auto& retained=*asset.export_retention;
-        require(asset.base.game=="starfield"&&retained.surfaces.size()==av.surfaces.size(),"Asset/retention domain mismatch");
+        require(asset.base.game==context.game&&retained.surfaces.size()==av.surfaces.size(),"Asset/retention domain mismatch");
         observe(meter,"object_surfaces",av.surfaces.size());
         logical(asset.base.nif.logical_path,"meshes/",".nif");const auto nif=source(asset.base.nif);
         std::set<std::tuple<fs::path,uint64_t,std::string>> object_sources;uint64_t object_input=0,object_geometry=0;
@@ -433,11 +440,21 @@ void Package::prepare() {
             const auto& sv=av.surfaces[j];require(sv.surface&&sv.inputs&&sv.retained&&sv.retained->streams,"Missing complete typed export surface","invalid_lit_binding");
             const auto& s=*sv.surface;const auto& i=*sv.inputs;const auto& r=*sv.retained;const auto& streams=*r.streams;
             require(r.mesh_slot==0,"Only retained external mesh slot zero is supported","unsupported_feature");
-            logical(r.mesh_source.logical_path,"geometries/",".mesh");logical(r.logical_material,"materials/",".mat");
+            // Mesh-source qualification is domain-specific: starfield addresses an
+            // external mesh file, the NIF-embedded adapters their own NIF.
+            if(loaded.explicit_cdb)logical(r.mesh_source.logical_path,"geometries/",".mesh");
+            else logical(r.mesh_source.logical_path,"meshes/",".nif");
+            logical(r.logical_material,"materials/",".mat");
             const auto mesh=source(r.mesh_source),mat=source(s.material.source);
-            require(mat==cdb_id,"Surface material does not originate in explicit CDB","invalid_lit_binding");
+            // Starfield material data lives in the explicit CDB; every other
+            // adapter's surface material is the same NIF that carries geometry.
+            if(loaded.explicit_cdb)
+                require(mat==cdb_id,"Surface material does not originate in explicit CDB","invalid_lit_binding");
+            else
+                require(mat==nif&&mesh==nif,"Surface material/geometry does not originate in its own NIF","invalid_lit_binding");
             const auto vc=s.vertices.size(),ic=s.indices.size();
-            require(vc>0&&vc<=INT32_MAX&&ic>0&&ic<=INT32_MAX&&ic%3==0&&i.frames.size()==vc,"Invalid source geometry counts");
+            require(vc>0&&vc<=INT32_MAX&&ic>0&&ic<=INT32_MAX&&ic%3==0&&
+                (i.frames.empty()?!loaded.explicit_cdb:i.frames.size()==vc),"Invalid source geometry counts");
             require(r.uv1_count==vc&&r.uv2_count==streams.uv2.size()&&r.color_count==streams.rgba8.size(),"Wire retention counts disagree");
             require((streams.uv2.empty()||streams.uv2.size()==vc)&&(streams.rgba8.empty()||streams.rgba8.size()==vc),"Partial retained stream");
             if(i.two_layer)require(i.surface_streams==r.streams,"Two-layer stream ownership differs from retained stream","invalid_lit_binding");
@@ -454,11 +471,12 @@ void Package::prepare() {
             auto stream=[&](const char* name,uint64_t count,uint64_t stride){
                 geometry[name]=Json::Object{{"file_id",count?Json(sid+"-"+name):Json(nullptr)},{"count",count},{"stride_bytes",stride}};
                 object_geometry=add(object_geometry,mul(count,stride));};
-            stream("vertices",vc,20);stream("frames",vc,28);stream("indices",ic,4);stream("rgba8",streams.rgba8.size(),4);stream("uv2",streams.uv2.size(),8);
+            stream("vertices",vc,20);stream("frames",i.frames.size(),28);stream("indices",ic,4);stream("rgba8",streams.rgba8.size(),4);stream("uv2",streams.uv2.size(),8);
             vertices=add(vertices,vc);indices=add(indices,ic);
             surfaces.push_back(Json::Object{{"surface_id",sid},{"asset_id","a"+std::to_string(a)},{"source_surface_index",j},
                 {"geometry_block",s.block_index},{"mesh_slot",0},{"name",s.name},{"mesh_source_id",mesh},{"logical_material",r.logical_material},
-                {"material_source_id",mat},{"source_world",matrix(s.world)},{"vertex_count",vc},{"index_count",ic},{"geometry",geometry},{"material",material(sv)}});
+                {"material_source_id",loaded.explicit_cdb?Json(mat):Json(nullptr)},{"source_world",matrix(s.world)},
+                {"vertex_count",vc},{"index_count",ic},{"geometry",geometry},{"material",material(sv)}});
         }
         require(object_geometry==retained.geometry_bytes,"Retained object geometry counter mismatch");
         observe(meter,"object_geometry_bytes",object_geometry);object_geometry_peak=std::max(object_geometry_peak,object_geometry);
@@ -466,7 +484,8 @@ void Package::prepare() {
         auto mi=std::find(view.model_asset_indices.begin(),view.model_asset_indices.end(),a);
         require(mi!=view.model_asset_indices.end(),"Unreachable export asset");const auto& spec=scene.models[mi-view.model_asset_indices.begin()].spec;
         require(spec.root_block!=UINT32_MAX,"Root sentinel is not a selection");
-        auto asset_row=Json::Object{{"asset_id","a"+std::to_string(a)},{"nif_source_id",nif},{"cdb_source_id",cdb_id},
+        auto asset_row=Json::Object{{"asset_id","a"+std::to_string(a)},{"nif_source_id",nif},
+            {"cdb_source_id",loaded.explicit_cdb?Json(cdb_id):Json(nullptr)},
             {"root_block",spec.root_block},{"surface_ids",surface_ids_json}};
         if(!retained.original_member_blocks.empty()) {
             const auto& roster=retained.original_member_blocks;
@@ -610,7 +629,7 @@ Json Package::document() {
         {"sources",source_ids.size()},{"files",file_count},{"vertices",vertices},{"indices",indices},
         {"geometry_bytes",geometry_bytes},{"texture_bytes",texture_bytes},{"payload_bytes",add(geometry_bytes,texture_bytes)}};
     return Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"artifact_kind","native_export"},{"dataset_id",context.dataset_id},{"revision",context.revision},
-        {"game","starfield"},{"coordinate_contract","row-major-column-vector-root-once-source-v1"},
+        {"game",context.game},{"coordinate_contract","row-major-column-vector-root-once-source-v1"},
         {"producer",Json::Object{{"executable_sha256",context.producer_executable_sha256},{"source_manifest_sha256",context.producer_source_manifest_sha256}}},
         {"provider",Json::Object{{"scope","frozen-root"},{"root",path_to_utf8(context.frozen_root)}}},
         {"sources",sources},{"assets",assets},{"models",models},{"surfaces",surfaces},{"instances",instances},{"draws",draws},

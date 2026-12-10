@@ -59,7 +59,8 @@ target_link_libraries(bgs_scene_lit_scene_request PUBLIC
     bgs_scene_core bgs_scene_instances bgs_scene_lit_object_limits)
 bgs_scene_native_settings(bgs_scene_lit_scene_request)
 add_library(bgs_scene_lit_scene STATIC src/assets/lit_scene.cpp
-    src/assets/lit_scene_views.cpp src/assets/lit_scene_json.cpp src/export/lit_export_view.cpp)
+    src/assets/lit_scene_views.cpp src/assets/lit_scene_json.cpp src/export/lit_export_view.cpp
+    src/export/non_starfield_scene.cpp)
 target_link_libraries(bgs_scene_lit_scene PUBLIC
     bgs_scene_starfield_lit_preview bgs_scene_lit_scene_request bgs_scene_instances)
 bgs_scene_native_settings(bgs_scene_lit_scene)
