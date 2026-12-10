@@ -4,6 +4,10 @@ const Admission = preload("res://scene_json_admission.gd")
 const MAX_U = 9007199254740991
 const F32_MAX = 3.4028234663852886e38
 const ROLES = ["color", "normal", "roughness", "metalness", "occlusion"]
+## Starfield packages carry CDB materials and complete TBN frames. The other native dialects
+## (FO4 BGSM, TES5 embedded NIF lighting) derive materials inline and have no frame stream, so the
+## consumer supplies flat geometric normals; every other v1 rule is unchanged.
+const GAMES = ["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"]
 const DEFAULTS = {"models":64,"instances":64,"draws":4096,"object_surfaces":4096,
 	"source_file_bytes":536870912,"unique_input_bytes":536870912,"object_input_bytes":536870912,
 	"geometry_bytes":536870912,"object_geometry_bytes":536870912,"textures":4096,
@@ -347,7 +351,7 @@ func _validate(bytes: PackedByteArray) -> bool:
 	scene = admitted.value if admitted.value is Dictionary else {}
 	if not keys(scene,["schema","artifact_kind","dataset_id","revision","game","coordinate_contract","producer","provider","sources","assets","models","surfaces","instances","draws","textures","files","counts","budgets"],"$"):
 		return false
-	if scene.schema != "bgs-scene-cpu-package/v1" or scene.artifact_kind != "native_export" or scene.game != "starfield" or scene.coordinate_contract != "row-major-column-vector-root-once-source-v1":
+	if scene.schema != "bgs-scene-cpu-package/v1" or scene.artifact_kind != "native_export" or not scene.game in GAMES or scene.coordinate_contract != "row-major-column-vector-root-once-source-v1":
 		return fail("$","schema","Unsupported schema/game/coordinate contract or non-native example")
 	if not id(scene.dataset_id,"$/dataset_id") or not uint(scene.revision,1,MAX_U,"$/revision") or not keys(scene.producer,["executable_sha256","source_manifest_sha256"],"$/producer") or not hash_string(scene.producer.executable_sha256,"$/producer/executable_sha256") or not hash_string(scene.producer.source_manifest_sha256,"$/producer/source_manifest_sha256"):
 		return false
@@ -429,6 +433,22 @@ func _use_file(file_id: Variant, layout: String, expected: int, path: String, ex
 	return true
 
 
+func _native_dialect() -> bool:
+	return scene.get("game","") != "starfield"
+
+
+func _cdb_ok(a: Dictionary, path: String) -> bool:
+	if _native_dialect():
+		return a.cdb_source_id == null
+	return _source_kind(a.cdb_source_id,"explicit-cdb","","",path)
+
+
+func _surface_sources_ok(s: Dictionary, a: Dictionary, path: String) -> bool:
+	if _native_dialect():
+		return s.material_source_id == null and s.mesh_source_id == a.nif_source_id
+	return s.material_source_id == a.cdb_source_id and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",path)
+
+
 func _geometry_schema() -> bool:
 	for s in scene.surfaces:
 		var p = "$/surfaces/"+s.surface_id
@@ -441,7 +461,8 @@ func _geometry_schema() -> bool:
 		if not keys(s.geometry,["vertices","frames","indices","rgba8","uv2"],p+"/geometry"):
 			return false
 		var total = 0
-		for row in [["vertices",20,int(s.vertex_count)],["frames",28,int(s.vertex_count)],["indices",4,int(s.index_count)],["rgba8",4,-1],["uv2",8,-1]]:
+		var frames_expect: int = 0 if _native_dialect() else int(s.vertex_count)
+		for row in [["vertices",20,int(s.vertex_count)],["frames",28,frames_expect],["indices",4,int(s.index_count)],["rgba8",4,-1],["uv2",8,-1]]:
 			var stream = s.geometry[row[0]]
 			var q = p+"/geometry/"+row[0]
 			if not keys(stream,["file_id","count","stride_bytes"],q) or not uint(stream.count,0,2147483647,q) or not eq_u(stream.stride_bytes,row[1],q):
@@ -634,14 +655,14 @@ func _graph() -> bool:
 		var p = "$/assets/"+a.asset_id
 		var asset_keys = ["asset_id","nif_source_id","cdb_source_id","root_block","surface_ids"]
 		if a.has("member_selection"): asset_keys.append("member_selection")
-		if not keys(a,asset_keys,p) or not _source_kind(a.nif_source_id,"frozen-root","meshes/",".nif",p) or not _source_kind(a.cdb_source_id,"explicit-cdb","","",p) or not uint(a.root_block,0,4294967294,p) or not a.surface_ids is Array or a.surface_ids.is_empty() or a.surface_ids.size()>4096:
+		if not keys(a,asset_keys,p) or not _cdb_ok(a,p) or not _source_kind(a.nif_source_id,"frozen-root","meshes/",".nif",p) or not uint(a.root_block,0,4294967294,p) or not a.surface_ids is Array or a.surface_ids.is_empty() or a.surface_ids.size()>4096:
 			return fail(p,"asset","Invalid asset/retained membership")
 		for i in range(a.surface_ids.size()):
 			var sid = a.surface_ids[i]
 			if not sid is String or not tables.surfaces.has(sid) or surface_owner.has(sid):
 				return fail(p,"surface_membership","Missing/duplicate surface membership")
 			var s = tables.surfaces[sid]
-			if s.asset_id!=a.asset_id or not eq_u(s.source_surface_index,i,p) or s.material_source_id!=a.cdb_source_id or not _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",p):
+			if s.asset_id!=a.asset_id or not eq_u(s.source_surface_index,i,p) or not _surface_sources_ok(s,a,p):
 				return fail(p,"surface_membership","Surface source/asset/order mismatch")
 			surface_owner[sid] = a.asset_id
 		if a.has("member_selection"):
@@ -811,22 +832,23 @@ func _validate_binary() -> bool:
 	for s in scene.surfaces:
 		var g = s.geometry
 		var v: PackedByteArray = buffers[g.vertices.file_id]
-		var frames: PackedByteArray = buffers[g.frames.file_id]
+		var frames: PackedByteArray = buffers[g.frames.file_id] if int(g.frames.count)>0 else PackedByteArray()
 		for i in range(int(s.vertex_count)):
 			for n in range(5):
 				if not is_finite(v.decode_float(i*20+n*4)): return fail(s.surface_id,"vertex_finite","Nonfinite position/UV1")
-			for n in range(7):
-				if not is_finite(frames.decode_float(i*28+n*4)): return fail(s.surface_id,"frame_finite","Nonfinite frame")
-			var normal = Vector3(frames.decode_float(i*28),frames.decode_float(i*28+4),frames.decode_float(i*28+8))
-			var tangent = Vector3(frames.decode_float(i*28+12),frames.decode_float(i*28+16),frames.decode_float(i*28+20))
-			var sign_value = frames.decode_float(i*28+24)
-			# Double products of original f32 components avoid a false collinearity
-			# verdict from Vector3's f32 squared-length/cross underflow or overflow.
-			var cx=float(normal.y)*float(tangent.z)-float(normal.z)*float(tangent.y)
-			var cy=float(normal.z)*float(tangent.x)-float(normal.x)*float(tangent.z)
-			var cz=float(normal.x)*float(tangent.y)-float(normal.y)*float(tangent.x)
-			if normal==Vector3.ZERO or tangent==Vector3.ZERO or (cx==0.0 and cy==0.0 and cz==0.0) or (sign_value!=1.0 and sign_value!=-1.0):
-				return fail(s.surface_id,"degenerate_tbn","Invalid TBN/sign; no flat substitute")
+			if not frames.is_empty():
+				for n in range(7):
+					if not is_finite(frames.decode_float(i*28+n*4)): return fail(s.surface_id,"frame_finite","Nonfinite frame")
+				var normal = Vector3(frames.decode_float(i*28),frames.decode_float(i*28+4),frames.decode_float(i*28+8))
+				var tangent = Vector3(frames.decode_float(i*28+12),frames.decode_float(i*28+16),frames.decode_float(i*28+20))
+				var sign_value = frames.decode_float(i*28+24)
+				# Double products of original f32 components avoid a false collinearity
+				# verdict from Vector3's f32 squared-length/cross underflow or overflow.
+				var cx=float(normal.y)*float(tangent.z)-float(normal.z)*float(tangent.y)
+				var cy=float(normal.z)*float(tangent.x)-float(normal.x)*float(tangent.z)
+				var cz=float(normal.x)*float(tangent.y)-float(normal.y)*float(tangent.x)
+				if normal==Vector3.ZERO or tangent==Vector3.ZERO or (cx==0.0 and cy==0.0 and cz==0.0) or (sign_value!=1.0 and sign_value!=-1.0):
+					return fail(s.surface_id,"degenerate_tbn","Invalid TBN/sign; no flat substitute")
 			for uv in [g.uv2]:
 				if int(uv.count)>0:
 					var bytes: PackedByteArray = buffers[uv.file_id]
