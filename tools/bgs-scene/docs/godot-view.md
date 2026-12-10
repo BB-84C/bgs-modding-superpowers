@@ -12,8 +12,8 @@ python tools/bgs-scene/scripts/bgs_scene_worker.py view \
   --game starfield|fallout4|skyrim-se-classic|skyrim-ng \
   --xedit-pid <PID> --record <FILE>:<FORMID> [--record ...] \
   --root <FROZEN_ASSET_ROOT> [--cdb <FILE>]  # --cdb 仅 starfield，必填
-  --exporter <bgs-scene-export.exe> \
-  --camera '<one JSON object>'   # 或 --eye/--look-at/--up/--span
+  --exporter <bgs-scene-export.exe> [--diagnostic <bgs-scene.exe>] \
+  [--camera '<one JSON object>']   # 不传则按加载实例的包围盒自动取景
   --out <DIR> \
   --device hardware --adapter-index <N> --device-name "<exact adapter>" \
   [--godot PATH] [--width N --height N --msaa N] [--root-block N] \
