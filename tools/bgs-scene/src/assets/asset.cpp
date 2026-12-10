@@ -55,8 +55,13 @@ Json surface_geometry_to_json(const Surface& s) {
     auto positions=Json::array(),uvs=Json::array(),indices=Json::array();
     for(const auto& v:s.vertices){positions.push_back(vector_json(v.position));uvs.push_back(uv_json(v.uv));}
     for(auto i:s.indices)indices.push_back(i);
+    // Frames are reported by count and handedness split, not dumped: the payload
+    // itself is the export stream, and a per-vertex dump would outweigh the asset.
+    size_t positive=0,negative=0;
+    for(const auto& f:s.frames)(f.handedness>0?positive:negative)++;
     return Json::Object{{"block_index",s.block_index},{"name",s.name},{"world_matrix",matrix_json(s.world)},
         {"vertex_count",s.vertices.size()},{"triangle_count",s.indices.size()/3},{"positions",std::move(positions)},{"uvs",std::move(uvs)},{"indices",std::move(indices)},
+        {"shading_frames",Json::Object{{"count",s.frames.size()},{"handedness_positive",positive},{"handedness_negative",negative}}},
         {"metadata",s.metadata}};
 }
 

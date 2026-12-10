@@ -202,10 +202,7 @@ self-hash: the producer receipt pins its actual final bytes.
 
 Each geometry stream descriptor is `{file_id,count,stride_bytes}`. Missing
 RGBA/UV2 is explicitly `file_id:null,count:0` with its layout stride; no empty
-file, fabricated white stream or UV1 substitution is written. The same applies to
-frames in an adapter domain that has no decoded shading frames: the descriptor
-keeps `stride_bytes:28` and its real zero count, so a consumer sees the absence
-rather than a silently omitted stream.
+file, fabricated white stream or UV1 substitution is written.
 
 | Stream | Little-endian layout | Stride |
 |---|---|---:|
@@ -296,7 +293,7 @@ package with three domain differences, all visible in `scene.json`:
 | `assets[].cdb_source_id` | the explicit CDB source ID | `null` (no separate material source exists) |
 | `surfaces[].material_source_id` | the explicit CDB source ID | `null` |
 | `surfaces[].mesh_source_id` | an external `geometries/*.mesh` source | the asset's own `nif_source_id` |
-| `surfaces[].geometry.frames` | one frame per vertex | `{file_id:null,count:0,stride_bytes:28}` |
+| `surfaces[].geometry.frames` | one frame per vertex | one frame per vertex, decoded from the NIF's own `BSVertexData` |
 
 `--cdb` is rejected (`unsupported_arguments`) for these adapters, `--member-block`
 is a starfield geometry selection and is rejected too, and `--model ... ROOT_BLOCK`
@@ -320,12 +317,24 @@ decoding them (empty `rgba8` stream, `vertex_color_affects_material:false`). Eve
 other reader note stays fatal, so a newly encountered shape property cannot be
 exported by omission.
 
-**Debt to close before this stops being an A fallback:** decode the BS100 packed
-normal/tangent lanes (`nif.cpp` validates their offsets but never decodes them),
-carry them on `Vertex`, and make the frames stream mandatory again for every
-adapter; add the FO4 external-material domain (BGSM/BGEM), which `--game fallout4`
-still refuses at load time with `unsupported_game`; and decide whether BS100 should
-select an external mesh per surface instead of citing its own NIF.
+The NIF reader decodes each surface's shading frames from its own `BSVertexData`
+lanes, so every adapter now exports a complete frame stream: `Normal` is a
+`ByteVector3` followed by the bitangent's Y component, `Tangent` is a
+`ByteVector3` followed by the bitangent's Z component, and the bitangent's X is
+the fourth slot of the position triplet (f32 after a BS100 f32 position, hfloat
+after a half position). Byte lanes map `[0,255]` to `[-1,1]`; the three lanes
+reconstruct one unit axis (`|bitangent|` is checked, not assumed), and
+`handedness` is the sign of that bitangent against `cross(normal, tangent)`.
+Decoded values are passed through unnormalized — they are the source's quantized
+values. A shape whose descriptor carries no normal/tangent pair, or whose decoded
+lanes are not finite unit axes, is refused rather than exported with an invented
+frame.
+
+**Debt to close before this stops being an A fallback:** add the FO4
+external-material domain (BGSM/BGEM), which `--game fallout4` still refuses at load
+time with `unsupported_game`; decode the vertex-color lane instead of declaring
+`vertex_color_affects_material:false`; and decide whether BS100 should select an
+external mesh per surface instead of citing its own NIF.
 
 ### Frozen root contents for a BS100 surface
 

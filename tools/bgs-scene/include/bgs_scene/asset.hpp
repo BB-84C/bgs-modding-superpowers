@@ -10,6 +10,10 @@ struct Vec3 { float x{}, y{}, z{}; };
 struct Mat4 { std::array<float,16> m{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; };
 struct Vertex { Vec3 position; Vec2 uv; };
 static_assert(sizeof(Vertex) == 20);
+// One authored shading frame. Not unit-normalized by the reader: these are the
+// decoded source values, and normal/tangent quantization keeps them within ~1%.
+struct ShadingFrame { Vec3 normal; Vec3 tangent; float handedness{}; };
+static_assert(sizeof(ShadingFrame)==28);
 struct Aabb { Vec3 min{}, max{}; bool valid{}; };
 // Row-major storage, COLUMN vectors. local=T*R*S, world=parent*local.
 Mat4 identity_matrix() noexcept;
@@ -37,6 +41,10 @@ struct Surface {
     uint32_t block_index{}; std::string name; Mat4 world;
     std::vector<Vertex> vertices; std::vector<uint32_t> indices;
     LocalMaterial material; std::shared_ptr<const DdsTexture> diffuse; Json metadata;
+    // Same-parse BSVertexData shading frames, one per vertex. Empty means the
+    // descriptor carried no normal/tangent pair; the geometry is still valid but
+    // any consumer that needs a TBN must refuse rather than invent one.
+    std::vector<ShadingFrame> frames;
 };
 struct LoadedAsset {
     std::string game; SourceFile nif; std::vector<Surface> surfaces;

@@ -453,8 +453,7 @@ void Package::prepare() {
             else
                 require(mat==nif&&mesh==nif,"Surface material/geometry does not originate in its own NIF","invalid_lit_binding");
             const auto vc=s.vertices.size(),ic=s.indices.size();
-            require(vc>0&&vc<=INT32_MAX&&ic>0&&ic<=INT32_MAX&&ic%3==0&&
-                (i.frames.empty()?!loaded.explicit_cdb:i.frames.size()==vc),"Invalid source geometry counts");
+            require(vc>0&&vc<=INT32_MAX&&ic>0&&ic<=INT32_MAX&&ic%3==0&&i.frames.size()==vc,"Invalid source geometry counts");
             require(r.uv1_count==vc&&r.uv2_count==streams.uv2.size()&&r.color_count==streams.rgba8.size(),"Wire retention counts disagree");
             require((streams.uv2.empty()||streams.uv2.size()==vc)&&(streams.rgba8.empty()||streams.rgba8.size()==vc),"Partial retained stream");
             if(i.two_layer)require(i.surface_streams==r.streams,"Two-layer stream ownership differs from retained stream","invalid_lit_binding");
@@ -471,7 +470,7 @@ void Package::prepare() {
             auto stream=[&](const char* name,uint64_t count,uint64_t stride){
                 geometry[name]=Json::Object{{"file_id",count?Json(sid+"-"+name):Json(nullptr)},{"count",count},{"stride_bytes",stride}};
                 object_geometry=add(object_geometry,mul(count,stride));};
-            stream("vertices",vc,20);stream("frames",i.frames.size(),28);stream("indices",ic,4);stream("rgba8",streams.rgba8.size(),4);stream("uv2",streams.uv2.size(),8);
+            stream("vertices",vc,20);stream("frames",vc,28);stream("indices",ic,4);stream("rgba8",streams.rgba8.size(),4);stream("uv2",streams.uv2.size(),8);
             vertices=add(vertices,vc);indices=add(indices,ic);
             surfaces.push_back(Json::Object{{"surface_id",sid},{"asset_id","a"+std::to_string(a)},{"source_surface_index",j},
                 {"geometry_block",s.block_index},{"mesh_slot",0},{"name",s.name},{"mesh_source_id",mesh},{"logical_material",r.logical_material},

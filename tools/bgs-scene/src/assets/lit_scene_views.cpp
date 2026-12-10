@@ -129,12 +129,9 @@ std::vector<LitDrawView> lit_scene_draw_views(const LitScene& scene) {
             validate_world(surface.world,"source.world");
             const auto world=multiply(instance.transform,surface.world);
             validate_world(world,"effective.world");
-            // Shading frames are a starfield-domain input. Declared frames must
-            // still be complete; an adapter that carries none leaves the field
-            // empty instead of inventing per-vertex frames it never decoded.
             if(surface.vertices.empty()||surface.indices.empty()||surface.indices.size()%3||
-                (!input.frames.empty()&&input.frames.size()!=surface.vertices.size()))
-                throw Error("malformed_input","Lit scene surface requires complete triangles and either no declared frames or one per vertex");
+                input.frames.size()!=surface.vertices.size())
+                throw Error("malformed_input","Lit scene surface requires complete triangles and one frame per vertex");
             for(uint32_t index:surface.indices)if(index>=surface.vertices.size())
                 throw Error("index_out_of_range","Lit scene triangle references a missing vertex");
             // Validate actual points before the loader uses these views for bounds
