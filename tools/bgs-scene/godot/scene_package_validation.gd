@@ -13,10 +13,6 @@ const DEFAULTS = {"models":4096,"instances":4096,"draws":65536,"object_surfaces"
 	"geometry_bytes":536870912,"object_geometry_bytes":536870912,"textures":4096,
 	"decoded_texture_bytes":536870912,"decode_scratch_bytes":1048576,"manifest_bytes":16777216,
 	"output_bytes":2147483648,"working_set_estimate_bytes":2147483648,"working_set_headroom_bytes":268435456}
-	"source_file_bytes":536870912,"unique_input_bytes":536870912,"object_input_bytes":536870912,
-	"geometry_bytes":536870912,"object_geometry_bytes":536870912,"textures":4096,
-	"decoded_texture_bytes":536870912,"decode_scratch_bytes":1048576,"manifest_bytes":16777216,
-	"output_bytes":2147483648,"working_set_estimate_bytes":2147483648,"working_set_headroom_bytes":268435456}
 # Qualified source: Godot 4.7.2-stable, commit
 # ed1daf0bf001b61586d9930840f2f1394092c079, drivers/windows/dir_access_windows.cpp
 # https://github.com/godotengine/godot/blob/ed1daf0bf001b61586d9930840f2f1394092c079/drivers/windows/dir_access_windows.cpp#L470-L479
