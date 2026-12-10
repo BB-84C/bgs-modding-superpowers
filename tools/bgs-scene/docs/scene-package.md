@@ -327,6 +327,26 @@ adapter; add the FO4 external-material domain (BGSM/BGEM), which `--game fallout
 still refuses at load time with `unsupported_game`; and decide whether BS100 should
 select an external mesh per surface instead of citing its own NIF.
 
+### Frozen root contents for a BS100 surface
+
+A frozen root only needs the NIF plus every slot-0 diffuse it references; the
+reader fails with `missing_asset` naming the exact logical path otherwise, so one
+absent texture hides the whole NIF's surfaces. Loose files can be taken out of the
+shipped BSAs with the shared `bgs-archive` tool rather than re-implementing an
+archive reader:
+
+```text
+bgs-archive list <DATA>/Skyrim - Textures1.bsa            # find the member
+bgs-archive extract <DATA>/Skyrim - Textures1.bsa --filter "*woodwalkway01.dds" --out <TMP>
+```
+
+A worked set: `commontableround01.nif` + `dresser01.dds` (1 surface, 650 v / 728
+triangles) and `farmbcorner01.nif` + `stonewall01/woodpost02/stonefloor01/
+woodwalkway01.dds` (4 surfaces, 52/280/112/4 vertices), both matching the recorded
+CPU oracle. `farmbcorner01.nif` additionally carries `NIF AlphaProperty dependency`
+and `NiAlphaProperty` notes, so it is inspectable but still refused for export until
+that dependency's semantics are decided.
+
 ## 当前硬件捕获操作（2026-11-14）
 
 本节是当前产品源码的操作入口。后面的 G2A 软件段保留接受时点原文，不再定义
