@@ -101,3 +101,39 @@ footprint), LOD16 tile cut and border stitching. Run it with a project containin
 godot --headless --path <project> --check-only --script res://lod_ring_layer.gd
 godot --headless --path <project> --script res://smoke_lod_ring_layer.gd   -> SMOKE OK
 `
+
+## FO4 exterior frame through the product job (2026-12-10)
+
+`godot/exterior_view.gd` + `bgs_scene_worker.py exterior-view` render a near-LAND block plus a
+scene package of placed objects. Fallout 4 needs no script change: the job is game-agnostic,
+and the FO4 inputs are
+
+| pin | content |
+|---|---|
+| `land` | `terrain.land_layers` document for `Fallout4.esm:0000003C` (Commonwealth) with `gridMin`/`gridMax` and `includeHeight:true`; contract 0.31 returns `height.rows` (33x33 signed bytes) + `offset`, which `LodRingLayer.near_cells_from_land_layers` consumes directly |
+| `package` | the `export-scene-package --game fallout4` result: `scene.json` plus its geometry/texture streams |
+| `terrain_page` | one ground DDS pinned for every LAND layer (see the degradation list) |
+
+`poses[].camera` is y-up Godot space `(x, height, -y)`, the same frame the terrain module draws
+in, while the object tree gets one `-PI/2` X rotation from the package's z-up contract.
+
+Degradations this frame records (both are visible in the receipt):
+
+1. **One ground page for every layer.** The FO4 LTEX -> TXST -> DDS chain is not resolved by the
+   job, so all nine cells share the single pinned page; a real run resolves each
+   `layers[].texture.formId` to its page.
+2. **No LOD4 ring / LOD16 far field.** `LodRingLayer.add_ring` + `cut_mesh_outside` are ready to
+   consume `bgs-scene-lod4-tiles/v1`, but the product has no FO4 LOD-tile input yet: the tiles
+   have to come from `Commonwealth.4.{4,8}.{4,8}.BTR` (the `lod4_to_json.py` conversion used
+   during the artifacts-only phase). Until then the near block ends at a hard edge.
+
+Run (exact shape used for the (7,7) acceptance frame):
+
+```text
+python tools/bgs-scene/scripts/bgs_scene_worker.py exterior-view \
+  --config <job>.json --device-name "NVIDIA GeForce RTX 4090" --adapter-index 1 \
+  --work-root <owned dir> --session-id <id>
+```
+
+The job exits with a receipt (`capture.json`) that pins every input, the device, the terrain and
+object counts, and per-frame PNG bytes/sha256.

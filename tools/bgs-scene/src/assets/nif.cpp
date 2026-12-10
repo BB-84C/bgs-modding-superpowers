@@ -715,6 +715,15 @@ struct Parser {
                     skin_instances.emplace(index,std::array<uint32_t,3>{data,partition,transform});
                     r.skip(r.remaining());(void)bones;
                 }
+                else if(b.type.starts_with("BSSkin::")) {
+                    // FO4 keeps a skinned mesh's geometry inline in the shape and puts the
+                    // bone transforms beside it in BSSkin::Instance / BSSkin::BoneData.
+                    // A static projection draws the authored bind pose, so the block is
+                    // inventoried and named instead of refusing the whole object.
+                    feature(out.unconsumed,std::string("skinned_geometry_admitted_bind_pose:")+b.type+
+                        " at block "+std::to_string(index));
+                    r.skip(r.remaining());
+                }
                 else if(b.type=="BSLightingShaderProperty") {
                     if(profile.embedded_material)classic_shader(r,b,o,index);else shader(r,b,o,index);
                 }

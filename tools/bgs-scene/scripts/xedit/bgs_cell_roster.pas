@@ -15,7 +15,7 @@ var
   { The plugin the targeted CELL lives in. Base records of a stock cell live in the
     same master (Fallout4.esm, Skyrim.esm, ...), so the hardcoded-game lookup this
     script used to do is replaced by the record's own file: one script, any game. }
-  cellPlugin: string;
+  cellFile: IInterface;
 
 procedure Emit(r: IInterface);
 var
@@ -25,7 +25,7 @@ begin
   baseId := IntToHex(GetElementNativeValues(r, 'NAME'), 8);
   model := '';
   if baseId <> '' then begin
-    base := RecordByFormID(FileByName(cellPlugin), StrToInt64('$' + baseId), True);
+    base := RecordByFormID(cellFile, StrToInt64('$' + baseId), True);
     if Assigned(base) then
       model := GetElementEditValues(base, 'Model\MODL');
     if model = '' then
@@ -69,9 +69,9 @@ function Process(aeRecord: IInterface): Integer;
 begin
   Result := 0;
   emitted := 0;
-  cellPlugin := GetFileName(GetFile(aeRecord));
+  cellFile := GetFile(aeRecord);
   AddMessage('ROSTER-BEGIN|' + Signature(aeRecord) + '|' + IntToHex(GetLoadOrderFormID(aeRecord), 8) +
-             '|' + cellPlugin);
+             '|' + GetFileName(cellFile));
   Walk(aeRecord, 0);
   AddMessage('ROSTER-END|' + IntToStr(emitted));
 end;

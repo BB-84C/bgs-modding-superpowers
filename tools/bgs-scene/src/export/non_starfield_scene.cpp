@@ -95,6 +95,15 @@ constexpr std::string_view accepted_notes[]{
     // decal material is drawn as a depth-tested opaque layer. Both are recorded.
     "BGSM bAlphaTest: ",
     "BGSM bDecal: ",
+    // A dissolve/fade BGSM value scales an effect the opaque single-layer arm does not
+    // animate; the draw keeps the authored base colour.
+    "BGSM bDissolveFade: ",
+    // Animation and blend interpolators move a value over time; a still projection keeps
+    // the shape where the NIF places it.
+    "NIF block type NiBlendFloatInterpolator at ",
+    "NIF block type NiBlendBoolInterpolator at ",
+    "NIF block type NiBlendPoint3Interpolator at ",
+    "NIF block type NiBlendTransformInterpolator at ",
     // FO4 object descriptors do not always carry decompressed per-vertex frames/UVs:
     // the export derives a frame from the triangle geometry and a planar UV from the
     // model position, and records exactly which shape needed it.
