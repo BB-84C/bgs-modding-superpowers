@@ -31,16 +31,30 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
     uint32_t block_bytes=0;
     if(pf&4) {
         if(fourcc==0x31545844)t->format=TextureFormat::Bc1,block_bytes=8;
+        else if(fourcc==0x33545844)t->format=TextureFormat::Bc2,block_bytes=16;
         else if(fourcc==0x35545844)t->format=TextureFormat::Bc3,block_bytes=16;
         else if(lit&&fourcc==0x55344342)t->format=TextureFormat::Bc4Unorm,block_bytes=8;
         else if(lit&&fourcc==0x53354342)t->format=TextureFormat::Bc5Snorm,block_bytes=16;
+        else if(fourcc==0x32495441)t->format=TextureFormat::Bc5Snorm,block_bytes=16;
         else if(fourcc==0x30315844) {
             // Read the entire extension before classifying support. A short DX10
             // header is malformed even if its partial format field is unknown.
             r.require(20);
             auto format=r.u32(),dimension=r.u32(),misc=r.u32(),array_size=r.u32(),alpha_mode=r.u32();
             if(bits||red||green||blue||alpha)fail("malformed_input","DDS DX10 pixel format",88,"DX10 pixel format has conflicting legacy channel declarations");
-            if(format!=72)fail("unsupported_format","DDS DXGI format",128,"Only DX10 BC1_UNORM_SRGB (72) is covered");
+            // BC1/2/3/4/5/6H/7, UNORM and SRGB: the payload is the authored slice,
+            // so the pair only differs in the sRGB tag.
+            switch(format) {
+                case 71: case 72: t->format=TextureFormat::Bc1;block_bytes=8;break;
+                case 74: case 75: t->format=TextureFormat::Bc2;block_bytes=16;break;
+                case 77: case 78: t->format=TextureFormat::Bc3;block_bytes=16;break;
+                case 80: case 81: t->format=TextureFormat::Bc4Unorm;block_bytes=8;break;
+                case 83: case 84: t->format=TextureFormat::Bc5Snorm;block_bytes=16;break;
+                case 95: case 96: t->format=TextureFormat::Bc6h;block_bytes=16;break;
+                case 98: case 99: t->format=TextureFormat::Bc7;block_bytes=16;break;
+                default: fail("unsupported_format","DDS DXGI format",128,"Unclassified DXGI format");
+            }
+            t->srgb_tagged=(format==72||format==75||format==78||format==99);
             if(dimension!=3)fail("unsupported_format","DDS resource dimension",132,"Only DX10 TEXTURE2D (3) is covered");
             if(misc)fail("unsupported_format","DDS misc flags",136,"DX10 cubes and unknown resource misc flags are not covered");
             if(array_size!=1)fail("unsupported_format","DDS array size",140,"Only one DX10 2D resource is covered");
@@ -50,10 +64,9 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
             // Reject reserved bits as well as premultiplied/custom alpha modes.
             if(alpha_mode!=0&&alpha_mode!=1&&alpha_mode!=3)
                 fail("unsupported_format","DDS alpha mode",144,"Only unknown, straight or opaque DX10 alpha modes are covered");
-            t->format=TextureFormat::Bc1;block_bytes=8;
-            t->header_bytes=148;t->dxgi_format=format;t->srgb_tagged=true;
+            t->header_bytes=148;t->dxgi_format=format;
         }
-        else fail("unsupported_format","DDS fourCC",84,"Only legacy DXT1/BC1, DXT5/BC3 and DX10 BC1-sRGB are covered");
+        else fail("unsupported_format","DDS fourCC",84,"Unclassified legacy compressed fourCC");
         if(pf&~5u)fail("unsupported_format","DDS pixel flags",80,"Unknown compressed pixel-format flags");
     } else {
         if(pf!=0x41||bits!=32||red!=0xff||green!=0xff00||blue!=0xff0000||alpha!=0xff000000)

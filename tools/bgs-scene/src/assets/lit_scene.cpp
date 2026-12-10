@@ -148,12 +148,21 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
             charge(draw_count,product(found->second->base.surfaces.size(),instance_counts.at(spec.id)),limits.max_draws,
                 "Scene aggregate draw budget exceeded");
             result.models.push_back({std::move(spec),found->second});
-        }catch(const Error& error) {model_error(error,spec,i);}
+        }catch(const Error& error) {
+            if(budget) {result.skipped.push_back(spec.logical_nif+":"+error.code());continue;}
+            model_error(error,spec,i);
+        }
     }
     result.instances.assign(instances.begin(),instances.end());
     std::map<std::string_view,uint32_t,std::less<>> model_indices;
     for(size_t i=0;i<result.models.size();++i)model_indices.emplace(result.models[i].spec.id,static_cast<uint32_t>(i));
     result.draw_sources.reserve(static_cast<size_t>(draw_count));
+    if(!result.skipped.empty()) {
+        std::vector<LitInstanceSpec> kept;kept.reserve(result.instances.size());
+        for(const auto& instance:result.instances)
+            if(model_indices.contains(instance.model_id))kept.push_back(instance);
+        result.instances.swap(kept);
+    }
     for(size_t i=0;i<result.instances.size();++i) {
         const auto model_index=model_indices.at(result.instances[i].model_id);
         const auto& asset=*result.models[model_index].asset;

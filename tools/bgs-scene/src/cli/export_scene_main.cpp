@@ -73,9 +73,32 @@ void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::
         std::istringstream stream(line);std::vector<std::string> columns;std::string cell;
         while(stream>>cell)columns.push_back(cell);
         if(columns.empty())continue;
-        if(columns.size()!=9)
-            throw Error("invalid_arguments","A REFR row needs exactly nine columns",
+        // Real archive paths carry spaces ("meshes/clutter/dining set/x.nif"), so the
+        // NIF column is everything up to the first token that ends in .nif and the
+        // seven numbers follow it.
+        size_t path_end=1;
+        while(path_end<columns.size()&&!(columns[path_end].size()>4&&
+            columns[path_end].compare(columns[path_end].size()-4,4,".nif")==0))++path_end;
+        if(path_end>=columns.size())
+            throw Error("invalid_arguments","A REFR row needs a logical NIF path",
+                Json::Object{{"line",line_number}});
+        if(columns.size()-path_end!=8)
+            throw Error("invalid_arguments","A REFR row needs eight columns after the NIF path",
                 Json::Object{{"line",line_number},{"columns",int64_t(columns.size())}});
+        if(path_end>1) {
+            std::string joined=columns[0]+" "+columns[1];
+            for(size_t k=2;k<=path_end;++k)joined+=" "+columns[k];
+            std::vector<std::string> normalized;normalized.reserve(9);
+            std::istringstream head(joined);std::string token;
+            // Re-split the instance id from the joined path: the id never contains a
+            // space, so the first token is the id and the rest is the NIF.
+            head>>token;normalized.push_back(token);
+            std::string rest;std::getline(head,rest);
+            if(!rest.empty()&&rest.front()==' ')rest.erase(0,1);
+            normalized.push_back(rest);
+            for(size_t k=path_end+1;k<columns.size();++k)normalized.push_back(columns[k]);
+            columns.swap(normalized);
+        }
         if(!instance_ids.insert(columns[0]).second)
             throw Error("invalid_arguments","Duplicate REFR instance id",Json::Object{{"line",line_number},{"instance_id",columns[0]}});
         auto found=model_ids.find(columns[1]);

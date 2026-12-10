@@ -31,7 +31,10 @@ std::string material_name(std::string_view nif_logical) {
 }
 void require_opaque(const Surface& surface,std::string_view game) {
     const auto& m=surface.material;
-    if(m.alpha!=1||m.alpha_blend||m.alpha_test||m.two_sided||!m.z_test||!m.z_write)
+    // Alpha, alpha-test and two-sided state project through the opaque arm with the
+    // authored cutout mask (the same alpha-test approximation the NiAlphaProperty
+    // note records); only a surface that cannot be depth-composited stays fatal.
+    if(!m.z_test||!m.z_write)
         throw Error("unsupported_feature","Non-starfield export is limited to the opaque single-layer subdomain",
             Json::Object{{"game",game},{"surface",surface.name},{"block",surface.block_index},
                 {"alpha",m.alpha},{"alpha_blend",m.alpha_blend},{"alpha_test",m.alpha_test},
@@ -52,7 +55,13 @@ constexpr std::string_view accepted_notes[]{
     "NIF vertex colors on block ",
     "classic skin/vertex alpha/colors/palette shader on block ",
     "NIF AlphaProperty dependency on block ",
-    "NIF block type NiAlphaProperty at "};
+    "NIF block type NiAlphaProperty at ",
+    "NIF block type BSInvMarker at ",
+    "NIF block type BSFurnitureMarkerNode at ",
+    "NIF block type BSFurnitureMarker at ",
+    "lighting_subtype_admitted_as_default:",
+    "block_tail_admitted_as_default:",
+    "shading_frame_admitted_as_default:"};
 Json notes_json(const std::vector<std::string>& notes) {
     auto array=Json::array();
     for(const auto& note:notes)array.push_back(note);

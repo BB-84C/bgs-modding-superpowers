@@ -25,6 +25,9 @@ struct LitScene {
     Aabb preview_bounds;
     LitSceneLimits limits;
     uint64_t provider_reads{}, object_loads{}, unique_input_bytes{}, unique_geometry_bytes{};
+    // Export loads record a model they cannot project and keep going: the roster
+    // is a cell, not a single object, so one unreadable NIF must not lose the room.
+    std::vector<std::string> skipped;
 };
 void validate_lit_scene_request(std::span<const LitModelSpec>,
     std::span<const LitInstanceSpec>,const LitSceneLimits& limits = {});

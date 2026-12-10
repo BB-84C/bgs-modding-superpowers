@@ -22,7 +22,10 @@ Vec3 transform_point(const Mat4& matrix, Vec3 point);
 Mat4 make_nif_transform(Vec3 translation, const std::array<float,9>& rotation, float uniform_scale);
 void expand_bounds(Aabb& bounds, Vec3 point);
 
-enum class TextureFormat { Bc1, Bc3, Rgba8, Bc4Unorm, Bc5Snorm };
+// Every BCn family the reader classifies. UNORM and SRGB variants share a value
+// because the payload is the authored source slice either way; srgb_tagged
+// records which one the file declared.
+enum class TextureFormat { Bc1, Bc2, Bc3, Bc4Unorm, Bc5Snorm, Bc6h, Bc7, Rgba8 };
 struct MipLevel { uint32_t width{}, height{}, row_pitch{}; size_t offset{}, size_bytes{}; };
 struct DdsTexture {
     std::shared_ptr<const FileData> file;

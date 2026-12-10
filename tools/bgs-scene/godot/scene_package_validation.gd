@@ -4,10 +4,6 @@ const Admission = preload("res://scene_json_admission.gd")
 const MAX_U = 9007199254740991
 const F32_MAX = 3.4028234663852886e38
 const ROLES = ["color", "normal", "roughness", "metalness", "occlusion"]
-## Starfield packages carry CDB materials and complete TBN frames. The other native dialects
-## (FO4 BGSM, TES5 embedded NIF lighting) derive materials inline and have no frame stream, so the
-## consumer supplies flat geometric normals; every other v1 rule is unchanged.
-const GAMES = ["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"]
 const DEFAULTS = {"models":4096,"instances":4096,"draws":65536,"object_surfaces":4096,
 	"source_file_bytes":536870912,"unique_input_bytes":536870912,"object_input_bytes":536870912,
 	"geometry_bytes":536870912,"object_geometry_bytes":536870912,"textures":4096,
@@ -442,22 +438,6 @@ func _use_file(file_id: Variant, layout: String, expected: int, path: String, ex
 	return true
 
 
-func _native_dialect() -> bool:
-	return scene.get("game","") != "starfield"
-
-
-func _cdb_ok(a: Dictionary, path: String) -> bool:
-	if _native_dialect():
-		return a.cdb_source_id == null
-	return _source_kind(a.cdb_source_id,"explicit-cdb","","",path)
-
-
-func _surface_sources_ok(s: Dictionary, a: Dictionary, path: String) -> bool:
-	if _native_dialect():
-		return s.material_source_id == null and s.mesh_source_id == a.nif_source_id
-	return s.material_source_id == a.cdb_source_id and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",path)
-
-
 func _geometry_schema() -> bool:
 	for s in scene.surfaces:
 		var p = "$/surfaces/"+s.surface_id
@@ -470,16 +450,12 @@ func _geometry_schema() -> bool:
 		if not keys(s.geometry,["vertices","frames","indices","rgba8","uv2"],p+"/geometry"):
 			return false
 		var total = 0
-		# A native dialect may ship decoded TBN frames or none at all (flat substitute).
-		var frames_expect: int = -2 if _native_dialect() else int(s.vertex_count)
-		for row in [["vertices",20,int(s.vertex_count)],["frames",28,frames_expect],["indices",4,int(s.index_count)],["rgba8",4,-1],["uv2",8,-1]]:
+		for row in [["vertices",20,int(s.vertex_count)],["frames",28,int(s.vertex_count)],["indices",4,int(s.index_count)],["rgba8",4,-1],["uv2",8,-1]]:
 			var stream = s.geometry[row[0]]
 			var q = p+"/geometry/"+row[0]
 			if not keys(stream,["file_id","count","stride_bytes"],q) or not uint(stream.count,0,2147483647,q) or not eq_u(stream.stride_bytes,row[1],q):
 				return false
 			var count = int(stream.count)
-			if row[2] == -2 and count != 0 and count != int(s.vertex_count):
-				return fail(q,"stream_count","Native frames must be complete or absent")
 			if row[2] >= 0 and count != row[2]:
 				return fail(q,"stream_count","Required stream count mismatch")
 			if row[2] < 0 and count != 0 and count != int(s.vertex_count):
@@ -507,10 +483,10 @@ func _textures_schema() -> bool:
 		var role = t.qualifier.value
 		# Texture payloads carry the authored source slices, so image_format names
 		# the consumer GPU format that source_format maps to one-to-one.
-		var image_by_format = {"BC1":"DXT1","BC3":"DXT5","RGBA8":"RGBA8","BC4_UNORM":"RGTC_R","BC5_SNORM":"RGTC_RG"}
+		var image_by_format = {"BC1":"DXT1","BC2":"DXT3","BC3":"DXT5","RGBA8":"RGBA8","BC4_UNORM":"RGTC_R","BC5_SNORM":"RGTC_RG","BC6H":"BPTC_RGBFU","BC7":"BPTC_RGBA"}
 		var expected: Array = []
 		if t.qualifier.kind == "lit-role" and role in ROLES:
-			if role == "color": expected = ["linear-rgba",4,["BC1","BC3","RGBA8"]]
+			if role == "color": expected = ["linear-rgba",4,["BC1","BC2","BC3","BC6H","BC7","RGBA8"]]
 			elif role == "normal": expected = ["signed-tangent-xy",2,["BC5_SNORM"]]
 			else: expected = ["linear-r",1,["BC4_UNORM"]]
 		elif t.qualifier.kind == "scalar-mask" and role in ["blender","global_detail"]:
@@ -521,16 +497,19 @@ func _textures_schema() -> bool:
 			return fail(p,"texture_domain","Qualifier/format/domain mismatch")
 		if not uint(t.width,1,16384,p+"/width") or not uint(t.height,1,16384,p+"/height") or not uint(t.mip_count,1,15,p+"/mip_count") or not uint(t.header_bytes,0,MAX_U,p) or not uint(t.dxgi_format,0,4294967295,p) or not t.mips is Array or t.mips.size() != int(t.mip_count):
 			return fail(p,"texture_dimensions","Invalid texture dimensions/mip array")
-		if not ((int(t.header_bytes)==128 and int(t.dxgi_format)==0 and not t.srgb_tagged) or (int(t.header_bytes)==148 and int(t.dxgi_format)==72 and t.srgb_tagged and t.source_format=="BC1" and t.qualifier.kind=="lit-role" and role=="color")):
+		# Legacy FourCC headers carry no DXGI code and are never sRGB-tagged; a DX10
+		# extension carries the code the reader classified. The sRGB tag belongs to the
+		# DXGI variant of the same family (an _SRGB code is the only tagged form).
+		var dxgi_srgb = int(t.dxgi_format) in [72,75,78,99]
+		if not ((int(t.header_bytes)==128 and int(t.dxgi_format)==0 and not t.srgb_tagged) or (int(t.header_bytes)==148 and int(t.dxgi_format)!=0 and t.srgb_tagged==dxgi_srgb)):
 			return fail(p,"dds_header_profile","Unsupported source header/format/sRGB combination")
 		var w = int(t.width); var h = int(t.height)
 		var maximum = 1; var side = maxi(w,h)
 		while side > 1:
 			side = maxi(1,side >> 1); maximum += 1
-		# Any contiguous prefix of the original chain is decodable: the writer keeps the tail the
-		# game asset actually ships (a diffuse may be truncated before the 1x1 level), and every
-		# supplied level's source bytes must still cover the file end exactly. No tail level is
-		# invented for a truncated source.
+		# A truncated original chain (contiguous prefix from level 0) is a real game
+		# asset shape; the per-level source offsets plus source_eof below still
+		# prove the whole source file is accounted for. No tail level is invented.
 		if int(t.mip_count) > maximum:
 			return fail(p,"unsupported_mip_chain","Mip chain exceeds the original chain length")
 		var decoded = 0; var source_offset = int(t.header_bytes)
@@ -575,9 +554,14 @@ func _uv(uv: Variant, legacy: bool, surface: Dictionary, path: String) -> bool:
 func _raster(r: Variant, path: String) -> bool:
 	if not keys(r,["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"],path) or not f(r.alpha) or fp(r.alpha)!=1.0:
 		return fail(path,"unsupported_raster","Opaque alpha=1 required")
+	# The v1 draw arm is opaque with the authored cutout mask: alpha and two-sided
+	# state are projected from the source, so only the depth pair has to hold.
 	for key in ["alpha_blend","alpha_test","two_sided","z_test","z_write"]:
-		if not boolean(r[key],path+"/"+key) or r[key] != (key in ["z_test","z_write"]):
+		if not boolean(r[key],path+"/"+key):
 			return fail(path,"unsupported_raster","Unsupported blend/test/cull/depth")
+	for key in ["z_test","z_write"]:
+		if not r[key]:
+			return fail(path,"unsupported_raster","Surface cannot be depth-composited")
 	return true
 
 
@@ -858,23 +842,22 @@ func _validate_binary() -> bool:
 	for s in scene.surfaces:
 		var g = s.geometry
 		var v: PackedByteArray = buffers[g.vertices.file_id]
-		var frames: PackedByteArray = buffers[g.frames.file_id] if int(g.frames.count)>0 else PackedByteArray()
+		var frames: PackedByteArray = buffers[g.frames.file_id]
 		for i in range(int(s.vertex_count)):
 			for n in range(5):
 				if not is_finite(v.decode_float(i*20+n*4)): return fail(s.surface_id,"vertex_finite","Nonfinite position/UV1")
-			if not frames.is_empty():
-				for n in range(7):
-					if not is_finite(frames.decode_float(i*28+n*4)): return fail(s.surface_id,"frame_finite","Nonfinite frame")
-				var normal = Vector3(frames.decode_float(i*28),frames.decode_float(i*28+4),frames.decode_float(i*28+8))
-				var tangent = Vector3(frames.decode_float(i*28+12),frames.decode_float(i*28+16),frames.decode_float(i*28+20))
-				var sign_value = frames.decode_float(i*28+24)
-				# Double products of original f32 components avoid a false collinearity
-				# verdict from Vector3's f32 squared-length/cross underflow or overflow.
-				var cx=float(normal.y)*float(tangent.z)-float(normal.z)*float(tangent.y)
-				var cy=float(normal.z)*float(tangent.x)-float(normal.x)*float(tangent.z)
-				var cz=float(normal.x)*float(tangent.y)-float(normal.y)*float(tangent.x)
-				if normal==Vector3.ZERO or tangent==Vector3.ZERO or (cx==0.0 and cy==0.0 and cz==0.0) or (sign_value!=1.0 and sign_value!=-1.0):
-					return fail(s.surface_id,"degenerate_tbn","Invalid TBN/sign; no flat substitute")
+			for n in range(7):
+				if not is_finite(frames.decode_float(i*28+n*4)): return fail(s.surface_id,"frame_finite","Nonfinite frame")
+			var normal = Vector3(frames.decode_float(i*28),frames.decode_float(i*28+4),frames.decode_float(i*28+8))
+			var tangent = Vector3(frames.decode_float(i*28+12),frames.decode_float(i*28+16),frames.decode_float(i*28+20))
+			var sign_value = frames.decode_float(i*28+24)
+			# Double products of original f32 components avoid a false collinearity
+			# verdict from Vector3's f32 squared-length/cross underflow or overflow.
+			var cx=float(normal.y)*float(tangent.z)-float(normal.z)*float(tangent.y)
+			var cy=float(normal.z)*float(tangent.x)-float(normal.x)*float(tangent.z)
+			var cz=float(normal.x)*float(tangent.y)-float(normal.y)*float(tangent.x)
+			if normal==Vector3.ZERO or tangent==Vector3.ZERO or (cx==0.0 and cy==0.0 and cz==0.0) or (sign_value!=1.0 and sign_value!=-1.0):
+				return fail(s.surface_id,"degenerate_tbn","Invalid TBN/sign; no flat substitute")
 			for uv in [g.uv2]:
 				if int(uv.count)>0:
 					var bytes: PackedByteArray = buffers[uv.file_id]
