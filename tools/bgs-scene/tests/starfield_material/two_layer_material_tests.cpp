@@ -117,7 +117,10 @@ void uv_flags_and_atomicity() {
     catch(const Error& error) {require(error.context().dump().find("\"layer_ordinal\":1")!=std::string::npos,"bad second layer lost its source identity");}
     TwoLayerTiny disconnected;disconnected.add(106,disconnected.material,word(0));rejects([&]{two(disconnected);});
     TwoLayerTiny hole;hole.add(100,hole.layer,word(0),1);hole.add(100,hole.layer,word(101),2);rejects([&]{two(hole);});
-    TwoLayerTiny alpha;alpha.has_opacity(true);rejects([&]{two(alpha);});
+    // Owner ruling 2026-12-10: opacity-flagged two-layer materials are admitted and recorded.
+    TwoLayerTiny alpha;alpha.has_opacity(true);auto alpha_two=two(alpha);
+    require(alpha_two.raster.metadata.dump().find("opacity_admitted_as_opaque")!=std::string::npos,
+            "admitted two-layer opacity was not recorded");
     TwoLayerTiny emission;emission.add(100,emission.emissive,word(1,1));rejects([&]{two(emission);});
     TwoLayerTiny controller;controller.add(100,controller.controller,{});rejects([&]{two(controller);});
     TwoLayerTiny directory;auto dir=directory.f.cls("BSBind::DirectoryComponent",{});directory.add(100,dir,{});rejects([&]{two(directory);});
