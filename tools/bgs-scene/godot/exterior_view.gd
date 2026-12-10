@@ -169,7 +169,9 @@ func _load() -> void:
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
-	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
+	var report := []
+	if not bool(_config.get("hide_near_geometry", false)):
+		report = LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
 		"pages": _images.size(), "page_source": _page_source,
@@ -178,6 +180,7 @@ func _load() -> void:
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
+	_apply_debug_colors()
 
 	var package_cfg: Dictionary = _config.get("package", {})
 	if not package_cfg.is_empty():
@@ -266,6 +269,30 @@ func _placeholder_pages(doc: Dictionary, size: int) -> Dictionary:
 ## covers 4x4 cells, its logical name carries cell coordinates that are multiples of 4, and the
 ## tile's source_world matrix scales the 0..4096 local span up by 4. Height comes from local Z;
 ## the Godot frame is y-up, so world Y = local Z * sz and world Z = -(tile Y + local Y * sy).
+## Investigation aid: flat-tint the near ground and/or the ring so a boundary pixel can be
+## attributed to a layer. Inert unless the job config sets debug_near_color/debug_ring_color.
+func _apply_debug_colors() -> void:
+	var near_color = _config.get("debug_near_color")
+	var ring_color = _config.get("debug_ring_color")
+	if near_color == null and ring_color == null:
+		return
+	_tint_subtree(_world, near_color, "NEAR_")
+	_tint_subtree(_world, ring_color, "LOD")
+
+
+func _tint_subtree(node: Node, color, prefix: String) -> void:
+	for child in node.get_children():
+		if color != null and str(child.name).begins_with(prefix) and child is MeshInstance3D:
+			var material: Material = (child as MeshInstance3D).get_surface_override_material(0)
+			if material == null:
+				material = (child as MeshInstance3D).mesh.surface_get_material(0) \
+					if (child as MeshInstance3D).mesh != null else null
+			if material is ShaderMaterial:
+				(material as ShaderMaterial).set_shader_parameter("debug_color",
+					Color(float(color[0]), float(color[1]), float(color[2]), 1.0))
+		_tint_subtree(child, color, prefix)
+
+
 func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	if ring_cfg.is_empty():

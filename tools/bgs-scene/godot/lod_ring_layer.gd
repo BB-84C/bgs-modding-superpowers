@@ -41,6 +41,7 @@ void fragment() {
 const RING_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform vec4 debug_color = vec4(0.0);
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_normal = true;
 uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
@@ -53,6 +54,9 @@ void fragment() {
 		vec3 normal = normalize(vec3(sampled.x, sampled.z, sampled.y));
 		light = ambient + (1.0 - ambient) * max(dot(normal, normalize(sun_direction)), 0.0);
 	}
+	if (debug_color.a > 0.5) {
+		albedo = debug_color.rgb;
+	}
 	ALBEDO = albedo * light;
 }
 """
@@ -60,6 +64,7 @@ void fragment() {
 const NEAR_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform vec4 debug_color = vec4(0.0);
 uniform sampler2D base2_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_normal = false;
@@ -113,6 +118,9 @@ void fragment() {
 	}
 	float light = clamp(0.62 + 0.38 * max(dot(n, normalize(sun_direction)), 0.0), 0.0, 1.0);
 	col *= light;
+	if (debug_color.a > 0.5) {
+		col = debug_color.rgb;
+	}
 	ALBEDO = col;
 }
 """
@@ -328,6 +336,81 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 	return report
 
 
+## Split every triangle edge that lies on the clip rectangle into <=128 BU steps, carrying the
+## UVs and snapping each inserted point to the near LAND height, so the ring boundary follows the
+## near-edge polyline instead of a 2048 BU chord.
+static func _densify_boundary(vertices: PackedVector3Array, uvs: PackedVector2Array,
+		kept: PackedInt32Array, footprint: Array, near_heights: Dictionary,
+		step_bu: float = 128.0) -> Array:
+	var out_vertices := PackedVector3Array()
+	var out_uvs := PackedVector2Array()
+	var out_kept := PackedInt32Array()
+	var bounds := [float(footprint[0]), float(footprint[1]),
+		float(footprint[2]), float(footprint[3])]
+	for i in range(0, kept.size(), 3):
+		var tri := [int(kept[i]), int(kept[i + 1]), int(kept[i + 2])]
+		var best_edge := -1
+		var best_length := 0.0
+		for edge in 3:
+			var a: int = int(tri[edge])
+			var b: int = int(tri[(edge + 1) % 3])
+			var plane := _boundary_plane(vertices[a], bounds)
+			if plane < 0 or plane != _boundary_plane(vertices[b], bounds):
+				continue
+			var length := vertices[a].distance_to(vertices[b])
+			if length > step_bu and length > best_length:
+				best_edge = edge
+				best_length = length
+		if best_edge < 0:
+			_emit_triangle(out_vertices, out_uvs, out_kept, vertices, uvs, tri)
+			continue
+		var a_index: int = int(tri[best_edge])
+		var b_index: int = int(tri[(best_edge + 1) % 3])
+		var c_index: int = int(tri[(best_edge + 2) % 3])
+		var a_pos := vertices[a_index]
+		var b_pos := vertices[b_index]
+		var a_uv := uvs[a_index]
+		var b_uv := uvs[b_index]
+		var count := int(ceilf(best_length / step_bu))
+		var chain: Array = [a_index]
+		for k in range(1, count):
+			var t := float(k) / float(count)
+			var point := a_pos.lerp(b_pos, t)
+			if not near_heights.is_empty():
+				var height := sample_near_height(point.x, point.z, near_heights)
+				if not is_nan(height):
+					point.y = height
+			out_vertices.append(point)
+			out_uvs.append(a_uv.lerp(b_uv, t))
+			chain.append(out_vertices.size() - 1)
+		chain.append(b_index)
+		for k in chain.size() - 1:
+			_emit_triangle(out_vertices, out_uvs, out_kept, vertices, uvs,
+				[int(chain[k]), int(chain[k + 1]), c_index])
+	return [out_vertices, out_uvs, out_kept]
+
+
+static func _boundary_plane(point: Vector3, bounds: Array, tolerance: float = 1.0) -> int:
+	if absf(point.x - float(bounds[0])) <= tolerance:
+		return 0
+	if absf(point.x - float(bounds[1])) <= tolerance:
+		return 1
+	if absf(point.z - float(bounds[2])) <= tolerance:
+		return 2
+	if absf(point.z - float(bounds[3])) <= tolerance:
+		return 3
+	return -1
+
+
+static func _emit_triangle(out_vertices: PackedVector3Array, out_uvs: PackedVector2Array,
+		out_kept: PackedInt32Array, source_vertices: PackedVector3Array,
+		source_uvs: PackedVector2Array, tri: Array) -> void:
+	for index in tri:
+		out_kept.append(out_vertices.size())
+		out_vertices.append(source_vertices[int(index)])
+		out_uvs.append(source_uvs[int(index)])
+
+
 ## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
 ## the near heights (bilinear sample of the 33x33 grids).
 static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {}) -> ArrayMesh:
@@ -363,6 +446,11 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 				continue
 			piece = _clip_polygon(piece, plane, footprint, true)
 			_fan(piece, vertices, uvs, kept)
+	if not near_heights.is_empty() and not footprint.is_empty():
+		var densified: Array = _densify_boundary(vertices, uvs, kept, footprint, near_heights)
+		vertices = densified[0]
+		uvs = densified[1]
+		kept = densified[2]
 	if not near_heights.is_empty():
 		for i in vertices.size():
 			var vertex := vertices[i]
