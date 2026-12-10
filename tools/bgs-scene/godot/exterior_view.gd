@@ -14,20 +14,17 @@ const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
 
 const OBJECT_SHADER := """shader_type spatial;
-render_mode cull_disabled, unshaded;
+render_mode cull_disabled;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D opacity_tex : filter_linear_mipmap, repeat_enable;
-uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float ambient = 0.45;
+uniform sampler2D normal_tex : filter_linear_mipmap, repeat_enable;
 uniform vec2 uv_scale = vec2(1.0, 1.0);
 uniform vec2 uv_offset = vec2(0.0, 0.0);
 uniform bool alpha_cut = false;
 uniform float alpha_threshold = 0.5;
+uniform bool has_normal = false;
+uniform float normal_strength = 1.0;
 uniform vec3 tint = vec3(1.0);
-varying vec3 world_pos;
-void vertex() {
-	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-}
 void fragment() {
 	vec2 uv = vec2(UV) * uv_scale + uv_offset;
 	vec4 sampled = texture(diffuse_tex, uv);
@@ -39,12 +36,19 @@ void fragment() {
 			discard;
 		}
 	}
-	vec3 albedo = sampled.rgb;
-	// The package carries an authored shading frame, but the preview lights from the
-	// geometric face normal so a stale frame cannot black a surface out.
-	vec3 n = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
-	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
-	ALBEDO = albedo * tint * light;
+	// Lit by the scene's sun (DirectionalLight3D). The normal comes from the mesh's authored
+	// frame, perturbed by the package's normal page when one is bound.
+	vec3 n = normalize(NORMAL);
+	vec3 mapped = texture(normal_tex, uv).xyz * 2.0 - 1.0;
+	if (has_normal) {
+		NORMAL_MAP = mix(vec3(0.5, 0.5, 1.0), mapped * 0.5 + 0.5, normal_strength);
+		NORMAL_MAP_DEPTH = 1.0;
+	} else {
+		NORMAL = n;
+	}
+	ALBEDO = sampled.rgb * tint;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
 }
 """
 
@@ -139,10 +143,19 @@ func _build_environment() -> void:
 	env.fog_sky_affect = 0.0
 	world_env.environment = env
 	_world.add_child(world_env)
+	# One afternoon sun for every exterior source: objects, near terrain and the LOD ring all
+	# light from this node, so a job cannot drift into a second light rig.
+	var sun_cfg: Dictionary = _config.get("sun", {})
 	var sun := DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-38.0, -128.0, 0.0)
-	sun.light_energy = float(_config.get("sun_energy", 1.5))
-	sun.light_color = Color(1.0, 0.96, 0.88)
+	var angles: Array = sun_cfg.get("angles", [-38.0, -128.0, 0.0])
+	sun.rotation_degrees = Vector3(float(angles[0]), float(angles[1]), float(angles[2]))
+	sun.light_energy = float(sun_cfg.get("energy", _config.get("sun_energy", 1.5)))
+	var colour: Array = sun_cfg.get("color", [1.0, 0.96, 0.88])
+	sun.light_color = Color(float(colour[0]), float(colour[1]), float(colour[2]))
+	# Shadow reach follows the near block: beyond it the cascade would only cost fill rate.
+	sun.shadow_enabled = bool(sun_cfg.get("shadows", true))
+	sun.directional_shadow_max_distance = float(sun_cfg.get("shadow_distance", 420.0))
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	_world.add_child(sun)
 
 
@@ -653,7 +666,7 @@ func _shoot() -> void:
 ## and draws them with one two-layer shader. Pins are bytes+sha256 like every other input.
 
 const BTD_TERRAIN_SHADER := """shader_type spatial;
-render_mode cull_disabled, unshaded;
+render_mode cull_disabled;
 uniform sampler2D index_tex : filter_nearest;
 uniform sampler2D weight_tex : filter_linear;
 uniform sampler2D tex0 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
@@ -667,8 +680,6 @@ uniform float grid_size = 640.0;
 uniform float world_origin = -200.0;
 uniform float sample_step = 0.78125;
 uniform float tiling = 10.0;
-uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float ambient = 0.45;
 varying vec3 wp;
 vec3 pick(float idx, vec2 uv) {
 	vec3 c = texture(tex0, uv).rgb;
@@ -692,11 +703,14 @@ void fragment() {
 	vec2 uv_tile = native / tiling;
 	vec3 albedo = mix(pick(floor(layers.r * 255.0 + 0.5), uv_tile),
 		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), weight);
-	// Same unshaded model as the object shader: geometric face normal against a fixed sun,
-	// so the viewer needs no light rig for either input.
+	// Lit by the scene's sun like the objects: the terrain no longer carries its own light
+	// direction, so shadows and brightness stay consistent across both inputs.
 	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
-	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
-	ALBEDO = albedo * light;
+	if (dot(n, CAMERA_POSITION_WORLD - wp) < 0.0) { n = -n; }
+	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
+	ALBEDO = albedo;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
 }
 """
 

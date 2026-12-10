@@ -526,7 +526,7 @@ def material_alpha(cdb: Path, material: str) -> dict:
     if not out.get("ok"):
         return {}
     inspection = (out.get("data") or {}).get("inspection") or {}
-    result: dict = {"alpha_test": False, "threshold": 0.5, "opacity": None}
+    result: dict = {"alpha_test": False, "threshold": 0.5, "opacity": None, "normal": None}
     for obj in inspection.get("objects") or []:
         for comp in (obj.get("components") or []):
             if comp.get("class_name") != "BSMaterial::AlphaSettingsComponent":
@@ -539,6 +539,11 @@ def material_alpha(cdb: Path, material: str) -> dict:
                 elif name == "AlphaTestThreshold" and isinstance(value, (int, float)):
                     result["threshold"] = float(value)
     for row in ((inspection.get("derived") or {}).get("textures") or []):
+        if int(row.get("slot", -1)) == 1:
+            path = str(row.get("normalized_path") or "")
+            if path.lower().endswith("_normal.dds"):
+                result["normal"] = path
+            continue
         if int(row.get("slot", -1)) == 2:
             path = str(row.get("normalized_path") or "")
             if path.lower().endswith("_opacity.dds"):
@@ -810,6 +815,12 @@ def recolour_scene(bases_path: Path) -> int:
         if not modl.startswith("meshes/"):
             modl = "meshes/" + modl
         alpha = resolve_alpha_for(modl)
+        normal_name = copy_texture(alpha["normal"]) if alpha.get("normal") else None
+        if normal_name:
+            for draw in rows:
+                row = meshes.get(str(draw.get("mesh")))
+                if row is not None:
+                    row["normal"] = normal_name
         if alpha.get("alpha_test"):
             opacity_name = copy_texture(alpha["opacity"]) if alpha.get("opacity") else None
             for draw in rows:
@@ -1074,6 +1085,10 @@ def main() -> int:
                             mesh_meta[row["mesh"]]["texture"] = tex_name
                         bases_with_texture += 1
                         alpha = _ALPHA_CACHE.get(nif.lower()) or {}
+                        normal_name = ensure_texture(alpha["normal"]) if alpha.get("normal") else None
+                        if normal_name:
+                            for row in draws:
+                                mesh_meta[row["mesh"]]["normal"] = normal_name
                         if alpha.get("alpha_test"):
                             opacity_name = ensure_texture(alpha["opacity"]) if alpha.get("opacity") else None
                             for row in draws:

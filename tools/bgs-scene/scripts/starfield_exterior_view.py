@@ -207,6 +207,8 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
         texture_name = meta.get("texture")
         opacity_id = None
         opacity_name_meta = meta.get("opacity")
+        normal_id = None
+        normal_name_meta = meta.get("normal")
         if texture_name:
             if texture_name not in texture_by_name:
                 info = dds_level_zero(scene / "textures" / texture_name)
@@ -237,6 +239,21 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                     texture_by_name[opacity_name_meta] = ""
             else:
                 opacity_id = texture_by_name[opacity_name_meta] or None
+        if normal_name_meta:
+            if normal_name_meta not in texture_by_name:
+                info = dds_level_zero(scene / "textures" / normal_name_meta)
+                if info is not None:
+                    img_file = add_file("t_%s.bin" % normal_name_meta.replace(".dds", ""), info["bytes"])
+                    normal_id = "tex_%s" % hashlib.sha256(normal_name_meta.encode()).hexdigest()[:16]
+                    textures.append({"texture_id": normal_id, "file_id": img_file,
+                                     "width": info["width"], "height": info["height"],
+                                     "image_format": info["format"],
+                                     "mips": [{"bytes": info["level_zero"]}]})
+                    texture_by_name[normal_name_meta] = normal_id
+                else:
+                    texture_by_name[normal_name_meta] = ""
+            else:
+                normal_id = texture_by_name[normal_name_meta] or None
         constant = meta.get("color")
         alpha_test = bool(meta.get("alpha_test")) and (opacity_id is not None)
         surface_id = "s_%s" % hashlib.sha256(mesh_key.encode()).hexdigest()[:16]
@@ -245,7 +262,8 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
             "geometry": {"vertices": {"file_id": vfile, "count": vcount, "stride_bytes": 20},
                          "indices": {"file_id": ifile, "count": len(indices)}},
             "material": {"bindings": [{"role": "color", "texture_id": texture_id},
-                                      {"role": "opacity", "texture_id": opacity_id}],
+                                      {"role": "opacity", "texture_id": opacity_id},
+                                      {"role": "normal", "texture_id": normal_id}],
                          "raster": {"alpha_test": alpha_test,
                                     "alpha_threshold": float(meta.get("alpha_threshold", 0.5))},
                          "tint": constant,
