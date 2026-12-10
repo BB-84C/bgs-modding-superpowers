@@ -105,6 +105,14 @@ static LitExportScene load_export(ResourceProvider& provider,const FileData& cdb
     detail::LitExportBudgetState budget{policy,result.stats};budget.member_block=member;budget.observe();
     result.scene=detail::load_starfield_lit_scene_impl(provider,&cdb,models,instances,limits,
         &budget,detail::load_starfield_lit_object_for_export);
+    // A roster whose every model was skipped still has to say why: the empty-scene request
+    // check below would otherwise report "lists must both be nonempty", which hides the
+    // recorded skip reasons (same guard the non-starfield loader applies).
+    if(result.scene.models.empty()&&!result.scene.skipped.empty()) {
+        Json::Array notes;for(const auto& s:result.scene.skipped)notes.push_back(s);
+        throw Error("unsupported_feature","Every model in the roster was skipped",
+            Json::Object{{"skipped",std::move(notes)}});
+    }
     // Same eligibility checks for a fresh loader result and hand-built owners.
     // The temporary borrowed view does not escape a subsequent result move.
     (void)make_lit_export_view(result);
@@ -159,13 +167,17 @@ LitExportView make_lit_export_view(const LitExportScene& owner) {
                 const auto& s=asset.base.surfaces[i];const auto& in=asset.inputs[i];const auto& r=retained.surfaces[i];
                 admit(contains_source(asset.base.required_files,r.mesh_source),"Export mesh receipt absent from asset sources");
                 // Single material origin per domain: the explicit CDB on starfield,
-                // the surface's own NIF elsewhere. Both geometry and material are
-                // the same NIF receipt in the second case.
+                // the surface's own NIF otherwise. Fallout 4 is the one native adapter
+                // whose material is a separate local BGSM resolved beside the NIF: that
+                // file is part of this asset's own required sources, so it stays a local
+                // origin and never becomes a foreign/CDB material.
                 if(owner.explicit_cdb)
                     admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
                 else
-                    admit(same_source(s.material.source,asset.base.nif)&&same_source(r.mesh_source,asset.base.nif),
-                        "Export surface material and geometry sources are not its own NIF");
+                    admit(same_source(r.mesh_source,asset.base.nif)&&
+                        (same_source(s.material.source,asset.base.nif)||
+                         contains_source(asset.base.required_files,s.material.source)),
+                        "Export surface material source is neither its NIF nor a resolved local material");
                 asset_geometry=detail::export_add(asset_geometry,validate_surface(s,in,r,owner.explicit_cdb));
                 av.surfaces.push_back({&s,&in,&r});
             }catch(const Error& e) {

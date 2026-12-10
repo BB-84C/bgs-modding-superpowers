@@ -23,6 +23,10 @@ export interface OwnedReceipt {
   ownerToken: string;
   pid: number;
   dataPath?: string;
+  executablePath?: string;
+  nativeMode?: string;
+  createdUtcTicks?: string;
+  launchId?: string;
   mutationConsent?: boolean;
   ready?: boolean;
 }

@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 
 import { createAuditLogger } from "./audit.js";
 import { SessionTable, sessionRefusalSummary, withSessionSelector } from "./session-table.js";
+import { adoptOrphanedOwnedSessions } from "./adoption.js";
 import { reclaimOrphanedOwnedDaemons } from "./reclaim.js";
 import { MCP_ERROR_CODES } from "./types.js";
 import { jsonResult, XeditSessionRuntime } from "./runtime.js";
@@ -58,6 +59,11 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
     type: "boolean" as const,
     description:
       "Starfield only: pass the upstream save-unlock trio (-ItJustWorksTM -ThisIsFine -GiveMeTheRedPill) to xEdit. Default true — required to save small/medium/localized ESMs in SF1 mode. Set false to opt out. Side effects when on: window title shows ItJustWorks[TM] Edition; files.create no longer auto-adds Starfield.esm as master (pass initialMasters explicitly).",
+  },
+  buildRefs: {
+    type: "boolean" as const,
+    description:
+      "Default false. Passes xEdit's -buildrefs so the daemon builds its reference table at startup; without it records.referenced_by refuses with code references_not_built. The build costs startup time on a large load order, so opt in per launch (xedit_start) and use xedit_restart to change it on a live session.",
   },
 };
 
@@ -592,10 +598,30 @@ export async function main(): Promise<void> {
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
   // A restarted MCP process leaves its owned daemons running (they are pinned, not
-  // children). Reclaim the ones our receipts prove, before answering any call.
-  void reclaimOrphanedOwnedDaemons().catch((error) => {
+  // children). Re-adopt the ones our records and receipts prove (same session ids),
+  // then close whatever is left and cannot be adopted, before answering any call.
+  try {
+    const adoption = await adoptOrphanedOwnedSessions((sessionId, daemon, target) => {
+      const runtime = sessions.add(new XeditSessionRuntime({ id: sessionId, audit }));
+      runtime.adopt(daemon, target);
+    });
+    if (adoption.adopted.length > 0) {
+      process.stderr.write(`xedit-mcp adopted ${adoption.adopted.length} owned session(s): ${adoption.adopted.map((row) => `${row.sessionId} pid=${row.pid}`).join(", ")}\n`);
+    }
+    for (const row of adoption.failed) {
+      process.stderr.write(`xedit-mcp adoption failed for ${row.sessionId} pid=${row.pid}: ${row.reason}\n`);
+    }
+    for (const row of adoption.skipped) {
+      process.stderr.write(`xedit-mcp adoption skipped ${row.sessionId}: ${row.reason}\n`);
+    }
+  } catch (error) {
+    process.stderr.write(`xedit-mcp session adoption failed: ${String(error)}\n`);
+  }
+  try {
+    await reclaimOrphanedOwnedDaemons();
+  } catch (error) {
     process.stderr.write(`xedit-mcp orphan reclaim failed: ${String(error)}\n`);
-  });
+  }
 
   await server.connect(new StdioServerTransport());
 }

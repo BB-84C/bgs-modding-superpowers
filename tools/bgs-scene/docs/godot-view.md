@@ -103,3 +103,49 @@ reports every skipped model as <nif>:<code>:<message>; when the message ends wit
 path, iew freezes that path into the asset root and re-exports until no new dependency shows
 up. cell.degraded in the receipt is that ledger, and cell.frozen_dependencies lists what the
 freezer added.
+
+
+## Persistent session and warm path
+
+iew --keep-session is the stable interactive interface: the worker stays alive after the first
+frame and the existing camera, capture, pply-records, status and close subcommands drive
+it with the same --work-root and --session-id. Do not change that contract for performance work.
+
+iew also keeps a content-addressed cache under <work-root>/view-cache:
+
+- mo2-assets/ backs mo2-assets --cache-dir, so repeated MO2 scans are seconds;
+- materialized/<key> reuses a resolved asset root for the same --asset-source and roster;
+- packages/<key> reuses an export for the same exporter, roster, budgets and asset tree;
+- cameras/ and workers/ remember the computed interior camera and a live worker, so a second
+  iew of the same room is a camera + capture (about five seconds) instead of a full start.
+
+iew --reuse-worker opts into that last behaviour: the worker started by the first view is left
+alive, and later views of the same cached package drive it directly. Receipts carry a 	imings
+object with one entry per phase plus cache_hit_* flags.
+
+## Interior defaults, rosters and empty frames
+
+- An interior iew --cell renders with a perspective camera at 75 degrees vertical FOV unless
+  --projection/--fov say otherwise; outside --cell, or with --frame auto, the preview keeps
+  the orthographic default. The preview side file is written through command_start, so the
+  projection only takes effect when start actually receives it (a bug fixed 2026-12-10: earlier
+  frames claimed perspective but were staged without preview.json and rendered orthographic).
+- The roster comes from the daemon's cell.references command (contract 0.31+); the Pascal
+  gs_cell_roster.pas script is only the fallback for older runtimes and the receipt records
+  cell.roster_source. The daemon reports DEGREES (`cell.references`, contract 0.33 marks it `rotationUnit: "degrees"`); the package dialect wants radians, so the worker converts exactly once.
+- An empty or invalid shading frame degrades instead of failing: the worker publishes the frame,
+  sets capture.diagnostic.degraded / diagnostic_degraded with covered/invalid counts and
+  keeps the session alive. A resident session therefore survives edits that move every object out
+  of the camera; callers must read the coverage numbers to tell "nothing in frame" from
+  "renderer broke". Only genuine contract violations (wrong size/revision/PNG bytes) still fail.
+- The cached interior camera is keyed by a CAMERA_LOGIC_VERSION; bump it whenever the framing
+  math changes so warm packages do not replay an old camera.
+## REFR list 单位约定（2026-12-10 定）
+
+`--refr-list` 每行是 `instance_id logical_nif x y z rotx roty rotz scale`，其中**旋转的单位是弧度**。
+
+- 数据源头 `cell.references` 给的是**角度**（契约 0.33 起回复里带 `rotationUnit: "degrees"` 显式标出），
+  所以写 refr-list 的那一步必须把角度转成弧度，**恰好转一次**。
+- exporter 的 `native_placement(Vec3 translation, Vec3 rotation_radians, float scale)` 按弧度直接用，
+  **不做任何单位转换**。漏转 = 所有朝向几乎不转；转两次 = 朝向 ×57.3。
+- `--place-matrix` 走的是十六个已经带好旋转的矩阵元素，不受这条约定影响。

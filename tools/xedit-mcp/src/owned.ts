@@ -11,7 +11,29 @@ import type { StockApproval } from "./targets.js";
 // files stays denied: this mode exists to look at an edited scene, not to publish changes.
 const STOCK_EDIT = new Set(["elements.set_value","elements.set_values","records.create","records.copy_into","records.delete","records.mark_deleted","files.create"]);
 const STOCK_DENY = /(?:^|\.)(?:save|write|flush|backup)(?:$|_)/;
-const STOCK_READ = new Set(["system.ping","system.describe","system.capabilities","session.get_dirty_state","files.list","files.get","files.get_header","files.get_masters","records.find_by_editor_id","records.find_by_form_id","records.get","records.list","records.base_record","records.winning_override","records.conflict_status","records.referenced_by","records.references","records.children","records.master_or_self","records.apply_filter","elements.get","elements.children"]);
+const STOCK_READ = new Set([
+  "system.ping", "system.describe", "system.capabilities", "session.get_dirty_state",
+  "files.list", "files.get", "files.get_header", "files.get_masters",
+  "records.find_by_editor_id", "records.find_by_form_id", "records.get", "records.list",
+  "records.base_record", "records.winning_override", "records.conflict_status",
+  "records.referenced_by", "records.references", "records.children", "records.master_or_self",
+  "records.apply_filter", "elements.get", "elements.children",
+  // Contract 0.30/0.31 read-only commands. They were missing here, so an owned-edit
+  // session refused them as if they were writes and the cell roster fell back to a
+  // Pascal script for no reason.
+  "cell.references", "terrain.land_layers",
+]);
+
+/**
+ * Which commands each Stock route admits. Read-only commands are shared; the editing
+ * route additionally admits in-memory element/record edits, and saving/writing is
+ * denied on both routes.
+ */
+export function ownedCommandAllowed(command: string, mutationConsent: boolean): boolean {
+  if (STOCK_DENY.test(command)) return false;
+  if (STOCK_READ.has(command)) return true;
+  return mutationConsent && STOCK_EDIT.has(command);
+}
 
 export type Residual = "none" | "owned-running" | "unknown";
 interface Owner {
@@ -180,6 +202,36 @@ export function stockOccupancy(dir: string) {
   };
 }
 
+/** Facts an earlier MCP process proved about a daemon it started and still pins. */
+export interface AdoptedOwner {
+  ownerToken: string;
+  clientSessionId: string;
+  pid: number;
+  /** Absolute path of the client receipt (`owner-lifecycle.json`) for this daemon. */
+  receiptPath: string;
+  createdUtcTicks?: string;
+  launchId?: string;
+}
+
+/**
+ * Attach to an owned daemon that is already running and was launched by an earlier
+ * MCP process (identified by its client receipt). The same readiness attestations
+ * run against the live daemon, so an adopted session is exactly as trustworthy as a
+ * freshly launched one; only the launch step is skipped.
+ */
+export async function attachStockOwned(binding: StockApproval, adopted: AdoptedOwner) {
+  const owner: Owner = {
+    token: adopted.ownerToken,
+    sessionId: adopted.clientSessionId,
+    pid: adopted.pid,
+    ticks: adopted.createdUtcTicks ?? "",
+    image: binding.executable,
+    receipt: adopted.receiptPath,
+    launchId: adopted.launchId ?? "",
+  };
+  return stockOwnedCore(binding, owner);
+}
+
 export async function openStockOwned(binding: StockApproval) {
   const token = randomUUID();
   const launched = await run(binding.client, ["process", "launch-owned",
@@ -187,6 +239,7 @@ export async function openStockOwned(binding: StockApproval) {
     "--executable-sha256",binding.executableSha256, "--native-mode",binding.nativeMode, "--data-path", binding.data, "--plugins-file", binding.plugins,
     "--plugins-sha256", binding.pluginsSha256, "--owner-token", token,
     ...(binding.mutationConsent ? ["--mutation-consent"] : []),
+    ...(binding.buildRefs ? ["--build-refs"] : []),
   ], (binding.readyTimeoutSeconds + 30) * 1000,
   { ...process.env, BGS_XEDIT_READY_TIMEOUT_SECONDS: String(binding.readyTimeoutSeconds) });
   const answer = fields(launched.stdout);
@@ -201,9 +254,43 @@ export async function openStockOwned(binding: StockApproval) {
     const status = answer.get("status") ?? "unknown";
     const reason = answer.get("reason");
     const suffix = reason ? ` (${status}: ${reason})` : ` (${status})`;
-    throw new OwnedFailure("Strict native launcher did not confirm owned readiness" + suffix,
+    // A refused start can still leave the editor alive holding the Data directory.
+    // Close it here and name its pid, so a failed launch never becomes an orphan
+    // that no session table knows about.
+    const pidText = answer.get("xedit-pid");
+    const pid = pidText && /^[1-9][0-9]{0,9}$/.test(pidText) ? Number(pidText) : undefined;
+    const reaped = await reapFailedLaunch(binding, token, answer, pid);
+    throw new OwnedFailure("Strict native launcher did not confirm owned readiness" + suffix
+      + (pid === undefined ? "" : ` [xedit pid ${pid} ${reaped}]`),
       answer.get("residual") === "none" ? "none" : owner && answer.get("residual") === "owned-running" ? "owned-running" : "unknown", owner);
   }
+  return stockOwnedCore(binding, owner);
+}
+
+/** Close the editor a failed launch left behind, in the same call, and describe it. */
+async function reapFailedLaunch(
+  binding: StockApproval, token: string, answer: Map<string, string>, pid: number | undefined,
+): Promise<string> {
+  if (pid === undefined) return "was not reported by the launcher, so it could not be reaped";
+  if (answer.get("reaped") === "yes") return "was closed by the launcher";
+  const sessionId = answer.get("session-id");
+  if (!sessionId || !/^xedit-client-[0-9a-f]{32}$/.test(sessionId)) {
+    return "is still running; the launcher reported no session id to close it with";
+  }
+  try {
+    const response = await run(binding.client, ["process", "close-owned", "--owner-token", token,
+      "--session-id", sessionId, "--timeout-seconds", "20",
+    ], 30_000);
+    const fieldsOut = fields(response.stdout);
+    if (response.success && fieldsOut.get("residual") === "none") return "was closed";
+    return `is still running (close-owned reported status ${fieldsOut.get("status") ?? "unknown"}, residual ${fieldsOut.get("residual") ?? "unknown"})`;
+  } catch (error) {
+    return `is still running (close-owned failed: ${String(error).slice(0, 120)})`;
+  }
+}
+
+async function stockOwnedCore(binding: StockApproval, owner: Owner) {
+  const token = owner.token;
   const ownerArgs = ["--owner-token", token, "--session-id", owner.sessionId];
   async function lifecycle(verb: "status-owned" | "close-owned") {
     const closing = verb === "close-owned";
@@ -225,7 +312,7 @@ export async function openStockOwned(binding: StockApproval) {
   };
   const invokeRead = async (call: { command: string; args?: unknown }, capBytes: number): Promise<NativeEnvelope> => {
     if (STOCK_DENY.test(call.command)) return {ok:false,command:call.command,error:{code:"readonly_policy_denied",message:"Owned Stock never saves or writes files"}};
-    if (!STOCK_READ.has(call.command) && !(binding.mutationConsent && STOCK_EDIT.has(call.command))) {
+    if (!ownedCommandAllowed(call.command, binding.mutationConsent)) {
       return {ok:false,command:call.command,error:{code:"readonly_policy_denied",message:binding.mutationConsent
         ? "Owned edit allows only in-memory element/record edits; saving is denied"
         : "Owned Stock allows only explicit read commands"}};

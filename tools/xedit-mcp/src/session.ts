@@ -8,6 +8,16 @@ export interface BuildContextOptions {
   mcpModeActive?: boolean;
 }
 
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function firstBoolean(...values: unknown[]): boolean | undefined {
+  for (const value of values) if (typeof value === "boolean") return value;
+  return undefined;
+}
+
 export async function buildContext(opts: BuildContextOptions): Promise<ToolContext> {
   const { adapter, sessionId } = opts;
 
@@ -38,6 +48,18 @@ export async function buildContext(opts: BuildContextOptions): Promise<ToolConte
     : [];
 
   const supports = (caps.supports ?? {}) as Record<string, unknown>;
+  const startup = recordOf(caps.startup ?? supports.startup);
+  // Contract 0.34 reports the startup reference build as capabilities.startup
+  // .referencesBuilt; older daemons say nothing, and absence must stay distinct
+  // from an explicit false or a -buildrefs launch looks like "not built".
+  const referencesBuilt = firstBoolean(
+    startup?.referencesBuilt,
+    supports.referencesBuilt,
+    startup?.buildRefs,
+  );
+  const referencesSource = startup?.referencesBuilt !== undefined ? "capabilities.startup.referencesBuilt"
+    : supports.referencesBuilt !== undefined ? "capabilities.supports.referencesBuilt"
+    : "not_reported";
 
   const capabilities: CapabilitiesSnapshot = {
     contractVersion: String(caps.contractVersion ?? "unknown"),
@@ -49,6 +71,11 @@ export async function buildContext(opts: BuildContextOptions): Promise<ToolConte
     supports,
     fetchedAt: new Date().toISOString(),
   };
+  if (referencesBuilt !== undefined) {
+    capabilities.referencesBuilt = referencesBuilt;
+    capabilities.referencesSource = referencesSource;
+  }
+  if (supports.buildRefsOption !== undefined) capabilities.buildRefsOption = supports.buildRefsOption === true;
 
   // Consent is advertised by the daemon under the supports tree, but NOT at the
   // top level. xEdit r6 places the same boolean under TWO nested keys (both

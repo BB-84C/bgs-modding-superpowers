@@ -5,6 +5,7 @@ belongs to an owned run directory, not to this suite.
 """
 import hashlib
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -288,6 +289,49 @@ class StageClosureTests(unittest.TestCase):
             self.assertEqual(worker.closure_gaps(Path(folder), ("entry.gd",), "entry.gd"), ["a.gd"])
             with self.assertRaises(worker.WorkerError):
                 worker.stage_project(Path(folder), Path(folder) / "stage", ("entry.gd",))
+
+
+class _RosterPipe:
+    """Just enough of the daemon pipe to page cell.references replies."""
+
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.calls = []
+
+    def call(self, command, payload):
+        self.calls.append((command, dict(payload)))
+        return {"ok": True, "result": self.pages.pop(0)}
+
+
+class CellRosterTests(unittest.TestCase):
+    def test_rotation_is_converted_from_degrees_exactly_once_and_disabled_rows_are_skipped(self):
+        pages = [{"references": [
+            {"formId": "00000001", "base": {"formId": "00000002",
+             "modelLogical": "meshes/a.nif"},
+             "position": {"x": 1.0, "y": 2.0, "z": 3.0},
+             "rotation": {"x": 0.0, "y": 0.0, "z": 90.0}, "scale": 1.0},
+            {"formId": "00000003", "deleted": True, "base": {}, "position": {},
+             "rotation": {"z": 45.0}},
+            {"formId": "00000004", "initiallyDisabled": True, "base": {}, "position": {}},
+        ], "hasMore": False}]
+        pipe = _RosterPipe(pages)
+        rows = worker.read_cell_references(pipe, "Skyrim.esm", "000133C6")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["refr"], "00000001")
+        # cell.references reports degrees; the roster converts to radians exactly once.
+        self.assertEqual(rows[0]["angles"], [0.0, 0.0, math.radians(90.0)])
+        self.assertEqual(pipe.calls[0][1]["offset"], 0)
+
+    def test_paging_follows_has_more_and_the_native_path_is_reported(self):
+        pages = [{"references": [{"formId": "00000001", "base": {"modelLogical": "meshes/a.nif"},
+                                    "position": {}, "rotation": {"z": 10.0}}], "hasMore": True},
+                 {"references": [{"formId": "00000002", "base": {"modelLogical": "meshes/b.nif"},
+                                    "position": {}, "rotation": {"z": 20.0}}], "hasMore": False}]
+        pipe = _RosterPipe(pages)
+        rows, source = worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(source, "cell.references")
+        self.assertEqual([call[1]["offset"] for call in pipe.calls], [0, 1])
 
 
 if __name__ == "__main__":

@@ -74,6 +74,11 @@ var _images: Dictionary = {}
 var _fail_code: int = 0
 var _loaded: bool = false
 var _fail_detail: Dictionary = {}
+var _page_source: String = ""
+var _page_mips: int = 0
+var _page_mipmaps: int = 0
+var _page_normals: Dictionary = {}
+var _normal_pages: int = 0
 
 
 func _initialize() -> void:
@@ -110,6 +115,9 @@ func _initialize() -> void:
 	_viewport.own_world_3d = true
 	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	root.add_child(_viewport)
+	# Agreed light defaults (starfield-world overrides through LodRingLayer.set_scene_light).
+	LodRingLayer.set_scene_light(Vector3(0.42, 0.79, 0.44), Vector3(1.0, 0.97, 0.90),
+		Vector3(0.34, 0.37, 0.42))
 	_world = Node3D.new()
 	_viewport.add_child(_world)
 	_build_environment()
@@ -191,14 +199,23 @@ func _load() -> void:
 		_fail("land_json", 65)
 		return
 	var doc := _normalise_land(land_admitted.value)
-	var pages := _placeholder_pages(doc, int(_config.get("terrain_page_size", 128)))
-	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages)
+	var pages := _resolved_pages(doc, int(_config.get("terrain_page_size", 128)))
+	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages, _page_normals)
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
-	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
+	var report := []
+	if not bool(_config.get("hide_near_geometry", false)):
+		report = LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
 	_terrain_cells = cells
-	_terrain = {"cells": cells.size(), "surfaces": report.size()}
+	_terrain = {"cells": cells.size(), "surfaces": report.size(),
+		"pages": _images.size(), "page_source": _page_source,
+		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips,
+		"normal_pages": _normal_pages}
+	var ring := _load_lod_ring(cells)
+	if not ring.is_empty():
+		_terrain["ring"] = ring
+	_apply_debug_colors()
 
 	var package_cfg: Dictionary = _config.get("package", {})
 	if not package_cfg.is_empty():
@@ -276,6 +293,487 @@ func _placeholder_pages(doc: Dictionary, size: int) -> Dictionary:
 			var texture_row: Dictionary = layer.get("texture", {})
 			if texture_row.has("formId"):
 				pages[str(texture_row.formId)] = page
+	return pages
+
+
+## Far LOD4 ring: one `inspect-land` envelope per terrain tile, clipped to the outside of the
+## near block through LodRingLayer.ring_mesh. Absent `lod_ring` keeps near-only behaviour, so
+## jobs that predate the ring are unchanged.
+##
+## Tile placement facts (measured against the 0.31 LAND rows, median |d| 0 BU): a level-4 tile
+## covers 4x4 cells, its logical name carries cell coordinates that are multiples of 4, and the
+## tile's source_world matrix scales the 0..4096 local span up by 4. Height comes from local Z;
+## the Godot frame is y-up, so world Y = local Z * sz and world Z = -(tile Y + local Y * sy).
+## Investigation aid: flat-tint the near ground and/or the ring so a boundary pixel can be
+## attributed to a layer. Inert unless the job config sets debug_near_color/debug_ring_color.
+func _apply_debug_colors() -> void:
+	var near_color = _config.get("debug_near_color")
+	var ring_color = _config.get("debug_ring_color")
+	if near_color == null and ring_color == null:
+		return
+	_tint_subtree(_world, near_color, "NEAR_")
+	_tint_subtree(_world, ring_color, "LOD")
+
+
+func _tint_subtree(node: Node, color, prefix: String) -> void:
+	for child in node.get_children():
+		if color != null and str(child.name).begins_with(prefix) and child is MeshInstance3D:
+			var material: Material = (child as MeshInstance3D).get_surface_override_material(0)
+			if material == null:
+				material = (child as MeshInstance3D).mesh.surface_get_material(0) \
+					if (child as MeshInstance3D).mesh != null else null
+			if material is ShaderMaterial:
+				(material as ShaderMaterial).set_shader_parameter("debug_color",
+					Color(float(color[0]), float(color[1]), float(color[2]), 1.0))
+		_tint_subtree(child, color, prefix)
+
+
+## Nested LOD ladder: level i is cut outside its `footprint` (the previous level's world rect or,
+## for the finest level, the near block), and its clipped boundary is stitched onto the previous
+## level's outer edge profile so the two heightfields meet without a step.
+func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
+	var ring_cfg: Dictionary = _config.get("lod_ring", {})
+	var levels: Array = ring_cfg.get("levels", [])
+	var loaded_textures := 0
+	var pages_seen: Dictionary = {}
+	for level_cfg in levels:
+		for page in level_cfg.get("textures", []):
+			var name := str(page.get("page", ""))
+			if pages_seen.has(name):
+				continue
+			pages_seen[name] = true
+			if _load_ring_page(page):
+				loaded_textures += 1
+	if _images.has("exterior_neutral_ground"):
+		pass
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
+	var expected := _near_block_rect(near_cells)
+	var skipped: Array = []
+	var level_reports: Array = []
+	var profiles: Array = []
+	var previous_rect: Array = []
+	var previous_native: Array = []
+	var drawn := 0
+	var triangles_in := 0
+	var inside := 0
+	for index in levels.size():
+		var level_cfg: Dictionary = levels[index]
+		var footprint: Array = level_cfg.get("footprint", [])
+		if footprint.size() != 4:
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint}
+			_fail("footprint_degenerate", 65)
+			return {}
+		var ring_rect := [float(footprint[0]), float(footprint[1]),
+			-float(footprint[3]), -float(footprint[2])]
+		if float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
+				or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0:
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint}
+			_fail("footprint_degenerate", 65)
+			return {}
+		if index == 0:
+			if expected.is_empty() or not _rect_matches(ring_rect, expected):
+				_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
+					"near_block_rect": expected}
+				_fail("footprint_degenerate", 65)
+				return {}
+		elif not previous_native.is_empty() and not _rect_matches(ring_rect, previous_native):
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint,
+				"previous_world_rect": previous_native}
+			_fail("levels_mismatch", 65)
+			return {}
+		var tiles := _load_ring_tiles(level_cfg, skipped)
+		if tiles.is_empty():
+			continue
+		var stitch_enabled: bool = bool(ring_cfg.get("stitch_boundary", true))
+		var feather_bu: float = float(ring_cfg.get("feather_bu", 1024.0))
+		var overlap_bu: float = float(ring_cfg.get("overlap_bu", 0.0))
+		if index > 0 and overlap_bu > 0.0:
+			# Keep the coarse level a little inside the finer level's rect: the two surfaces overlap
+			# for `overlap_bu` and the depth buffer decides, so the cut line never shows.
+			ring_rect = [float(ring_rect[0]) + overlap_bu, float(ring_rect[1]) - overlap_bu,
+				float(ring_rect[2]) + overlap_bu, float(ring_rect[3]) - overlap_bu]
+		# The near->finest-level seam is its own switch (stitch_near, default on); the
+		# level-to-level boundaries use `stitch_boundary` or switch to overlap.
+		var stitch_near: bool = bool(ring_cfg.get("stitch_near", true))
+		var stitch_here: bool = stitch_near if index == 0 \
+			else (stitch_enabled and overlap_bu <= 0.0)
+		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
+			near_heights if (index == 0 and stitch_here) else {}, false,
+			profiles if stitch_here else [], feather_bu if stitch_here else 0.0)
+		var level_drawn := 0
+		var level_in := 0
+		var level_inside := 0
+		for row in report:
+			level_drawn += int(row.get("triangles_drawn", 0))
+			level_in += int(row.get("triangles_in", 0))
+			level_inside += int(row.get("triangles_inside", 0))
+		drawn += level_drawn
+		triangles_in += level_in
+		inside += level_inside
+		level_reports.append({"level": int(level_cfg.get("level", 0)),
+			"tiles": tiles.size(), "triangles_in": level_in,
+			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
+			"unified_page": str(level_cfg.get("unified_page", "")),
+			"footprint": footprint})
+		var world_rect: Array = level_cfg.get("world_rect", [])
+		if world_rect.size() == 4:
+			previous_native = world_rect
+			previous_rect = [float(world_rect[0]), float(world_rect[1]),
+				-float(world_rect[3]), -float(world_rect[2])]
+			profiles = LodRingLayer.edge_profiles(tiles, previous_rect)
+		else:
+			previous_native = []
+			profiles = []
+	if inside != 0:
+		_fail_detail = {"triangles_inside": inside}
+		_fail("lod_ring_inside_near_block", 65)
+		return {}
+	var first_footprint: Array = levels[0].get("footprint", []) if not levels.is_empty() else []
+	return {"levels": level_reports, "level_count": level_reports.size(),
+		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
+		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
+		"triangles_inside": inside, "skirt_triangles": 0, "footprint": first_footprint,
+		"skipped": skipped, "stitch": "level-edges"}
+
+
+func _peek_ring_tile_count(levels: Array) -> int:
+	var total := 0
+	for level_cfg in levels:
+		total += (level_cfg.get("tiles", []) as Array).size()
+	return total
+
+
+func _load_ring_page(page: Dictionary) -> bool:
+	var name := str(page.get("name", page.get("page", "")))
+	var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
+	if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
+		return false
+	var image := Image.new()
+	var ok := false
+	var format := str(page.get("format", "")).to_lower()
+	var is_dds := format == "dds" or (format == "" and name.to_lower().ends_with(".dds"))
+	if is_dds:
+		ok = image.load_dds_from_buffer(raw_page) == OK and image.get_width() > 0
+	else:
+		ok = image.load_png_from_buffer(raw_page) == OK and image.get_width() > 0
+	if not ok:
+		return false
+	image.generate_mipmaps()
+	_images[name] = ImageTexture.create_from_image(image)
+	return true
+
+
+func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
+	var fallback_page := "exterior_neutral_ground" if _images.has("exterior_neutral_ground") else ""
+	var unified_page := str(level_cfg.get("unified_page", ""))
+	if not unified_page.is_empty() and not _images.has(unified_page):
+		unified_page = ""
+	var tiles: Dictionary = {}
+	for entry in level_cfg.get("tiles", []):
+		var tile_name := str(entry.get("tile", ""))
+		var origin := _tile_origin(str(entry.get("logical_path", "")))
+		if origin.is_empty():
+			skipped.append("%s:no_origin" % tile_name)
+			continue
+		var raw_tile := _read(str(entry.get("path", "")), int(entry.get("bytes", 0)), 33554432)
+		if raw_tile.is_empty() or _sha(raw_tile) != str(entry.get("sha256", "")):
+			skipped.append("%s:pin" % tile_name)
+			continue
+		var admitted := JsonAdmission.new().admit(raw_tile, 33554432)
+		if not admitted.ok:
+			skipped.append("%s:json" % tile_name)
+			continue
+		var data: Dictionary = admitted.value.get("data", {})
+		var positions: Array = data.get("positions", [])
+		var uvs: Array = data.get("uvs", [])
+		var indices: Array = data.get("indices", [])
+		if positions.is_empty() or indices.is_empty() or uvs.size() != positions.size():
+			skipped.append("%s:geometry" % tile_name)
+			continue
+		var matrix: Array = data.get("source_world_matrix_row_major", [])
+		var sx := 1.0
+		var sy := 1.0
+		var sz := 1.0
+		if matrix.size() == 16:
+			sx = float(matrix[0])
+			sy = float(matrix[5])
+			sz = float(matrix[10])
+		var world: Array = []
+		world.resize(positions.size())
+		for i in positions.size():
+			var p: Array = positions[i]
+			world[i] = [float(origin[0]) + float(p[0]) * sx, float(p[2]) * sz,
+				-(float(origin[1]) + float(p[1]) * sy)]
+		var keys: Array = data.get("texture_keys", [])
+		var diffuse := ""
+		if keys.size() > 0 and keys[0] != null:
+			diffuse = str(keys[0])
+		if not unified_page.is_empty():
+			diffuse = unified_page
+		elif diffuse.is_empty() or not _images.has(diffuse):
+			diffuse = fallback_page
+		var normal := str(entry.get("normal_page", ""))
+		if not normal.is_empty() and not _images.has(normal):
+			normal = ""
+		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
+			"diffuse": diffuse, "normal": normal}
+	if unified_page.is_empty() and not tiles.is_empty():
+		# One page per level: pick the one most of this level's tiles reference, so the level reads
+		# as one continuous surface instead of a grid of tone patches.
+		var counts: Dictionary = {}
+		for name in tiles.keys():
+			var page := str(tiles[name].get("diffuse", ""))
+			counts[page] = int(counts.get(page, 0)) + 1
+		var best := ""
+		var best_count := 0
+		for page in counts.keys():
+			if int(counts[page]) > best_count:
+				best = str(page)
+				best_count = int(counts[page])
+		if not best.is_empty():
+			unified_page = best
+			for name in tiles.keys():
+				tiles[name]["diffuse"] = best
+	level_cfg["unified_page"] = unified_page
+	return tiles
+
+
+func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
+	var ring_cfg: Dictionary = _config.get("lod_ring", {})
+	if ring_cfg.is_empty():
+		return {}
+	if ring_cfg.has("levels"):
+		return _load_lod_ring_levels(near_cells)
+	var loaded_textures := 0
+	for page in ring_cfg.get("textures", []):
+		var name := str(page.get("page", ""))
+		var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
+		if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
+			continue
+		var image := Image.new()
+		var ok := false
+		var format := str(page.get("format", "")).to_lower()
+		var is_dds := format == "dds" or (format == "" and name.to_lower().ends_with(".dds"))
+		if is_dds:
+			ok = image.load_dds_from_buffer(raw_page) == OK and image.get_width() > 0
+		else:
+			ok = image.load_png_from_buffer(raw_page) == OK and image.get_width() > 0
+		if not ok:
+			continue
+		image.generate_mipmaps()
+		_images[name] = ImageTexture.create_from_image(image)
+		loaded_textures += 1
+	var fallback_page := ""
+	if _images.has("exterior_neutral_ground"):
+		fallback_page = "exterior_neutral_ground"
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
+	var footprint: Array = ring_cfg.get("footprint", [])
+	var ring_rect: Array = []
+	if footprint.size() == 4:
+		ring_rect = [float(footprint[0]), float(footprint[1]),
+			-float(footprint[3]), -float(footprint[2])]
+	# The footprint must match the near block's own bounding box. A wrong order (e.g.
+	# [x0, y0, x1, y1] instead of [x_min, x_max, y_min, y_max]) yields a degenerate rect that
+	# silently cuts nothing, so the coarse ring then interleaves with the near ground.
+	var expected := _near_block_rect(near_cells)
+	var degenerate := ring_rect.size() != 4 or float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
+		or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0
+	if degenerate or expected.is_empty() or not _rect_matches(ring_rect, expected):
+		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
+			"near_block_rect": expected}
+		_fail("footprint_degenerate", 65)
+		return {}
+	var tiles: Dictionary = {}
+	var skipped: Array = []
+	for entry in ring_cfg.get("tiles", []):
+		var tile_name := str(entry.get("tile", ""))
+		var origin := _tile_origin(str(entry.get("logical_path", "")))
+		if origin.is_empty():
+			skipped.append("%s:no_origin" % tile_name)
+			continue
+		var raw_tile := _read(str(entry.get("path", "")), int(entry.get("bytes", 0)), 33554432)
+		if raw_tile.is_empty() or _sha(raw_tile) != str(entry.get("sha256", "")):
+			skipped.append("%s:pin" % tile_name)
+			continue
+		var admitted := JsonAdmission.new().admit(raw_tile, 33554432)
+		if not admitted.ok:
+			skipped.append("%s:json" % tile_name)
+			continue
+		var data: Dictionary = admitted.value.get("data", {})
+		var positions: Array = data.get("positions", [])
+		var uvs: Array = data.get("uvs", [])
+		var indices: Array = data.get("indices", [])
+		if positions.is_empty() or indices.is_empty() or uvs.size() != positions.size():
+			skipped.append("%s:geometry" % tile_name)
+			continue
+		var matrix: Array = data.get("source_world_matrix_row_major", [])
+		var sx := 1.0
+		var sy := 1.0
+		var sz := 1.0
+		if matrix.size() == 16:
+			sx = float(matrix[0])
+			sy = float(matrix[5])
+			sz = float(matrix[10])
+		var world: Array = []
+		world.resize(positions.size())
+		for i in positions.size():
+			var p: Array = positions[i]
+			world[i] = [float(origin[0]) + float(p[0]) * sx, float(p[2]) * sz,
+				-(float(origin[1]) + float(p[1]) * sy)]
+		var keys: Array = data.get("texture_keys", [])
+		var diffuse := ""
+		if keys.size() > 0 and keys[0] != null:
+			diffuse = str(keys[0])
+		if diffuse.is_empty() or not _images.has(diffuse):
+			diffuse = fallback_page
+		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
+			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
+	# Downward skirt along the near block edge, textured with the near ground page: it fills the
+	# gap between the 128 BU near-edge polyline and the 2048 BU ring edge (that gap is what showed
+	# the background colour as a line). Hanging below the edge keeps it out of the block interior.
+	var skirt_texture: Texture2D = null
+	for key in near_cells.keys():
+		for surface in near_cells[key].get("surfaces", []):
+			skirt_texture = _images.get(str(surface.get("page", "")), null)
+			if skirt_texture != null:
+				break
+		if skirt_texture != null:
+			break
+	# The skirt (implemented, textured, bevel-shaped) produced no visible change at this camera:
+	# the dark line along the near/ring boundary is not a simple vertical gap. Left disabled and
+	# recorded as the next thing to attack by densifying the ring's clipped inner edge (128 BU
+	# sampling snapped to the near edge polyline).
+	var skirt_triangles := 0
+	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
+	var drawn := 0
+	var triangles_in := 0
+	var inside := 0
+	for row in report:
+		drawn += int(row.get("triangles_drawn", 0))
+		triangles_in += int(row.get("triangles_in", 0))
+		inside += int(row.get("triangles_inside", 0))
+	# The ring is cut around the near block; a surviving triangle means the clip failed.
+	if inside != 0:
+		_fail_detail = {"triangles_inside": inside, "footprint": footprint}
+		_fail("lod_ring_inside_near_block", 65)
+		return {}
+	return {"tiles": report.size(), "tiles_loaded": tiles.size(), "textures": loaded_textures,
+		"triangles_in": triangles_in, "triangles_drawn": drawn, "triangles_inside": inside,
+		"skirt_triangles": skirt_triangles, "footprint": footprint, "skipped": skipped}
+
+
+## "meshes/terrain/tamriel/tamriel.4.8.-12.btr" -> [32768.0, -49152.0], the tile origin in
+## native XY BU. The two trailing numbers are cell coordinates for level-4 tiles.
+## Native [x_min, x_max, y_min, y_max] of the near block, from its "gx,gy" cell keys.
+func _near_block_rect(near_cells: Dictionary) -> Array:
+	var min_x := 1 << 30
+	var max_x := -(1 << 30)
+	var min_y := 1 << 30
+	var max_y := -(1 << 30)
+	for key in near_cells.keys():
+		var parts := str(key).split(",")
+		if parts.size() != 2 or not parts[0].is_valid_int() or not parts[1].is_valid_int():
+			continue
+		min_x = mini(min_x, int(parts[0]))
+		max_x = maxi(max_x, int(parts[0]))
+		min_y = mini(min_y, int(parts[1]))
+		max_y = maxi(max_y, int(parts[1]))
+	if min_x > max_x or min_y > max_y:
+		return []
+	return [min_x * 4096.0, (max_x + 1) * 4096.0, min_y * 4096.0, (max_y + 1) * 4096.0]
+
+
+## Ring rect is [x_min, x_max, z_min, z_max]; expected is native [x_min, x_max, y_min, y_max].
+func _rect_matches(ring_rect: Array, expected: Array) -> bool:
+	if ring_rect.size() != 4 or expected.size() != 4:
+		return false
+	var tolerance := 1.0
+	return absf(float(ring_rect[0]) - float(expected[0])) <= tolerance \
+		and absf(float(ring_rect[1]) - float(expected[1])) <= tolerance \
+		and absf(float(ring_rect[2]) + float(expected[3])) <= tolerance \
+		and absf(float(ring_rect[3]) + float(expected[2])) <= tolerance
+
+
+func _tile_origin(logical: String) -> Array:
+	var parts := logical.get_file().get_basename().split(".")
+	if parts.size() < 3:
+		return []
+	var x := parts[parts.size() - 2]
+	var y := parts[parts.size() - 1]
+	if not x.is_valid_int() or not y.is_valid_int():
+		return []
+	return [float(int(x)) * 4096.0, float(int(y)) * 4096.0]
+func _resolved_pages(doc: Dictionary, size: int) -> Dictionary:
+	## The worker's `terrain-pages` step resolves every LAND layer's LTEX -> TXST -> TX00 -> DDS
+	## and pins the pages under `terrain_pages` ({ltexFormId: {page, path, bytes, sha256}}).
+	## Load each page once and hand its id table to the terrain module; without the pin the
+	## single pinned page behaviour is unchanged, so existing jobs are byte-identical.
+	var pin: Dictionary = _config.get("terrain_pages", {})
+	if pin.is_empty():
+		_page_source = "placeholder"
+		return _placeholder_pages(doc, size)
+	var raw := _read(str(pin.path), int(pin.bytes), 268435456)
+	if raw.is_empty() or _sha(raw) != str(pin.sha256):
+		_fail("terrain_pages_pin", 65)
+		return {}
+	var admitted := JsonAdmission.new().admit(raw, 268435456)
+	if not admitted.ok:
+		_fail("terrain_pages_json", 65)
+		return {}
+	var table: Dictionary = admitted.value
+	if str(table.get("schema", "")) != "bgs-scene-terrain-pages/v1":
+		_fail("terrain_pages_schema", 65)
+		return {}
+	var rows: Dictionary = table.get("pages", {})
+	var pages: Dictionary = {}
+	for key in rows.keys():
+		var row: Dictionary = rows[key]
+		if str(row.get("status", "")) != "resolved":
+			continue
+		var page := str(row.get("page", ""))
+		if page.is_empty():
+			continue
+		if not _images.has(page):
+			var page_path := str(row.get("path", ""))
+			var bytes := FileAccess.get_file_as_bytes(page_path)
+			if page_path.is_empty() or bytes.size() != int(row.get("bytes", 0)):
+				continue
+			var image := Image.new()
+			if image.load_dds_from_buffer(bytes) != OK or image.get_width() <= 0:
+				continue
+			# A served page already carries the authored chain (the worker raises the header to
+			# the full chain); generating again would only rebuild it from level 0 and lose the
+			# authored mips that keep distant ground from shimmering.
+			if image.get_mipmap_count() == 0:
+				image.generate_mipmaps()
+			_page_mips += image.get_mipmap_count()
+			_page_mipmaps += 1
+			_images[page] = ImageTexture.create_from_image(image)
+		# The worker resolves the normal map next to the diffuse (TES5 TXST TX01 / FO4 BGSM
+		# `_n.dds`); load it as its own page so the near shader can steer the sun term.
+		var normal_page := str(row.get("normal_page", ""))
+		var normal_path := str(row.get("normal_path", ""))
+		if not normal_page.is_empty() and not _images.has(normal_page) and not normal_path.is_empty():
+			var normal_bytes := FileAccess.get_file_as_bytes(normal_path)
+			if normal_bytes.size() == int(row.get("normal_bytes", 0)):
+				var normal_image := Image.new()
+				if normal_image.load_dds_from_buffer(normal_bytes) == OK \
+						and normal_image.get_width() > 0:
+					if normal_image.get_mipmap_count() == 0:
+						normal_image.generate_mipmaps()
+					_images[normal_page] = ImageTexture.create_from_image(normal_image)
+					_normal_pages += 1
+		if not normal_page.is_empty() and _images.has(normal_page):
+			_page_normals[str(key)] = normal_page
+		pages[str(key)] = page
+	if pages.is_empty():
+		_page_source = "placeholder (no page resolved)"
+		return _placeholder_pages(doc, size)
+	_page_source = "resolved"
 	return pages
 
 

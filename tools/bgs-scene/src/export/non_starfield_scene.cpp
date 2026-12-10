@@ -9,6 +9,7 @@
 #include "bgs_scene/asset.hpp"
 #include <array>
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,17 @@ void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
 // shape property can never be exported by omission.
 constexpr std::string_view accepted_notes[]{
     "NIF vertex colors on block ",
+    // FO4 roadway/skirt shaders author vertex colours and a shader flag set this
+    // single-layer opaque arm does not evaluate; the draw keeps the authored cutout
+    // (DDS alpha) and the substitution is recorded per block.
+    "NIF skin/vertex alpha/colors/nonopaque shader on block ",
+    // A shader subtype other than the default lighting one (glow/parallax/env-map
+    // authors a second lighting family): the draw keeps the base diffuse arm.
+    "NIF lighting subtype ",
+    // FO4 connection points are crafting/settlement attach sockets, not draw state and
+    // not geometry; the pole sets carry them beside the mesh.
+    "NIF block type BSConnectPoint::Parents at ",
+    "NIF block type BSConnectPoint::Children at ",
     "classic skin/vertex alpha/colors/palette shader on block ",
     "NIF AlphaProperty dependency on block ",
     "NIF block type NiAlphaProperty at ",
@@ -78,6 +90,25 @@ constexpr std::string_view accepted_notes[]{
     // A shape whose shader is not a lighting property has no embedded diffuse; the
     // draw keeps a neutral authored-grey surface instead of losing the object.
     "material_synthesized_default:block ",
+    // FO4 local BGSM draw state this single-layer opaque arm does not evaluate: the
+    // authored alpha-test cutout stays a cutout only in the DDS alpha channel, and a
+    // decal material is drawn as a depth-tested opaque layer. Both are recorded.
+    "BGSM bAlphaTest: ",
+    "BGSM bDecal: ",
+    // A dissolve/fade BGSM value scales an effect the opaque single-layer arm does not
+    // animate; the draw keeps the authored base colour.
+    "BGSM bDissolveFade: ",
+    // Animation and blend interpolators move a value over time; a still projection keeps
+    // the shape where the NIF places it.
+    "NIF block type NiBlendFloatInterpolator at ",
+    "NIF block type NiBlendBoolInterpolator at ",
+    "NIF block type NiBlendPoint3Interpolator at ",
+    "NIF block type NiBlendTransformInterpolator at ",
+    // FO4 object descriptors do not always carry decompressed per-vertex frames/UVs:
+    // the export derives a frame from the triangle geometry and a planar UV from the
+    // model position, and records exactly which shape needed it.
+    "shading_frame_derived_from_geometry:block ",
+    "uv_derived_from_model_xz:block ",
     // An AV object flagged hidden is not drawn by the game either; leaving its
     // subtree out of the draw list is the source semantics.
     "hidden_av_object_not_drawn:block ",
@@ -85,6 +116,13 @@ constexpr std::string_view accepted_notes[]{
     // authored bind pose; bones and weights are not evaluated.
     "NIF skin dependency on block ",
     "skinned_geometry_admitted_bind_pose:block ",
+    "skinned_strip_triangle_count:block ",
+    // A NiAlphaProperty cutout is projected as an alpha test instead of an opaque card.
+    "alpha_test_projected_from_nif:block ",
+    // Trees declare wind animation, premultiplied/screendoor alpha and projected UVs on
+    // their lighting shader. A still draw keeps the authored diffuse and the alpha test;
+    // the animation terms have no meaning in a bind-pose frame.
+    "classic tree animation/premultiplied or screendoor alpha/projected UV on block ",
     // A shape's per-particle stream is not drawn; its static triangles are.
     "particle_geometry_not_drawn:block ",
     "effect_shader_not_drawn:block ",
@@ -167,19 +205,99 @@ void classify(LoadedAsset& base) {
     // the acceptance is a recorded decision rather than a silent removal.
     if(!accepted.empty())base.metadata["export_accepted_approximations"]=notes_json(accepted);
 }
-LitAsset load_bs100_object_impl(ResourceProvider& provider,std::string_view logical_nif,std::string_view game,
+double dot3(const Vec3& a,const Vec3& b) {return double(a.x)*b.x+double(a.y)*b.y+double(a.z)*b.z;}
+Vec3 cross3(const Vec3& a,const Vec3& b) {
+    return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};
+}
+Vec3 scale3(const Vec3& a,double s) {return {float(a.x*s),float(a.y*s),float(a.z*s)};}
+Vec3 add3(const Vec3& a,const Vec3& b) {return {a.x+b.x,a.y+b.y,a.z+b.z};}
+Vec3 sub3(const Vec3& a,const Vec3& b) {return {a.x-b.x,a.y-b.y,a.z-b.z};}
+bool unit3(const Vec3& a) {
+    const auto length=std::sqrt(dot3(a,a));
+    if(!(length>1e-12)||!std::isfinite(length))return false;
+    return true;
+}
+// A surface whose descriptor carries no decompressed normal/tangent lanes still has
+// geometry: FO4 road skirts and other landscape pieces author only the packed frame in
+// the vertex lanes the single-layer projection does not unpack. Derive one frame per
+// vertex from the triangles (area-weighted normal) and from the UV gradient (tangent),
+// then record exactly which block needed it. This replaces a refusal, not a source
+// frame: nothing here claims the authored lanes were read.
+void derive_frames_from_geometry(Surface& surface,LoadedAsset& base,std::string_view game) {
+    const auto n=surface.vertices.size();
+    surface.frames.assign(n,ShadingFrame{});
+    std::vector<double> nx(n,0.0),ny(n,0.0),nz(n,0.0),tx(n,0.0),ty(n,0.0),tz(n,0.0);
+    for(size_t t=0;t+2<surface.indices.size();t+=3) {
+        const auto i0=surface.indices[t],i1=surface.indices[t+1],i2=surface.indices[t+2];
+        if(i0>=n||i1>=n||i2>=n)continue;
+        const auto& p0=surface.vertices[i0].position;const auto& p1=surface.vertices[i1].position;
+        const auto& p2=surface.vertices[i2].position;
+        const auto face=cross3(sub3(p1,p0),sub3(p2,p0));
+        const auto area=std::sqrt(dot3(face,face));
+        if(!(area>1e-12))continue;
+        const auto& u0=surface.vertices[i0].uv;const auto& u1=surface.vertices[i1].uv;
+        const auto& u2=surface.vertices[i2].uv;
+        const double du1=double(u1.x)-u0.x,du2=double(u2.x)-u0.x;
+        const double dv1=double(u1.y)-u0.y,dv2=double(u2.y)-u0.y;
+        const double det=du1*dv2-du2*dv1;
+        const auto e1=sub3(p1,p0),e2=sub3(p2,p0);
+        auto tangent=Vec3{};
+        if(std::abs(det)>1e-12) {
+            // dP/du = (e1*dv2 - e2*dv1)/det
+            tangent=scale3(sub3(scale3(e1,dv2),scale3(e2,dv1)),1.0/det);
+        }
+        for(const auto index:{i0,i1,i2}) {
+            nx[index]+=face.x;ny[index]+=face.y;nz[index]+=face.z;
+            tx[index]+=tangent.x;ty[index]+=tangent.y;tz[index]+=tangent.z;
+        }
+    }
+    for(size_t i=0;i<n;++i) {
+        ShadingFrame frame;
+        Vec3 normal{nx[i],ny[i],nz[i]};
+        if(unit3(normal)) {
+            const auto length=std::sqrt(dot3(normal,normal));
+            normal=scale3(normal,1.0/length);
+        } else {
+            normal={0,0,1};
+        }
+        Vec3 tangent{tx[i],ty[i],tz[i]};
+        // Gram-Schmidt against the normal; a vertex with no usable UV gradient gets the
+        // record axis orthogonal to its normal, which keeps a right-handed basis.
+        tangent=sub3(tangent,scale3(normal,dot3(normal,tangent)));
+        if(unit3(tangent)) {
+            const auto length=std::sqrt(dot3(tangent,tangent));
+            tangent=scale3(tangent,1.0/length);
+        } else {
+            tangent=std::abs(normal.z)<0.9?cross3(normal,Vec3{0,0,1}):cross3(normal,Vec3{1,0,0});
+            const auto length=std::sqrt(dot3(tangent,tangent));
+            tangent=unit3(tangent)?scale3(tangent,1.0/length):Vec3{1,0,0};
+        }
+        frame.normal=normal;frame.tangent=tangent;frame.handedness=1.0f;
+        surface.frames[i]=frame;
+    }
+    base.unconsumed_features.push_back(std::string("shading_frame_derived_from_geometry:block ")+
+        std::to_string(surface.block_index));
+    (void)game;
+}
+// A shape with no UV channel (FO4 road skirts) is textured by world position in the game.
+// The projection has no world position at this layer, so the model XZ plane is used as the
+// planar UV basis and the substitution is recorded per block.
+void derive_planar_uv(Surface& surface,LoadedAsset& base) {
+    for(auto& vertex:surface.vertices)vertex.uv={vertex.position.x/1024.0f,vertex.position.z/1024.0f};
+    base.unconsumed_features.push_back(std::string("uv_derived_from_model_xz:block ")+
+        std::to_string(surface.block_index));
+}
+LitAsset load_nif_object_impl(ResourceProvider& provider,LoadedAsset base,std::string_view game,
     uint32_t root_block,const LitObjectLimits& limits,detail::LitExportBudgetState& budget) {
-    // The BS100 asset reader selects the whole NIF; there is no footer root
+    // The NIF-embedded asset loaders select the whole NIF; there is no footer root
     // selection in this domain yet, so a nonzero root must not silently pass.
     if(root_block!=0)
         throw Error("unsupported_feature","Non-starfield export loads the whole NIF and requires root_block 0",
             Json::Object{{"game",game},{"root_block",root_block}});
-    const auto logical=normalize_logical_path(logical_nif);
-    LoadedAsset base=game=="skyrim-ng"?load_skyrim_ng_asset(provider,logical):load_skyrim_se_classic_asset(provider,logical);
     classify(base);
     if(base.surfaces.empty())
-        throw Error("unsupported_feature","Non-starfield export requires at least one BS100 draw surface",
-            Json::Object{{"game",game},{"logical_nif",logical}});
+        throw Error("unsupported_feature","Non-starfield export requires at least one embedded-material draw surface",
+            Json::Object{{"game",game},{"logical_nif",base.nif.logical_path}});
     if(base.surfaces.size()>limits.max_surfaces)
         throw Error("resource_limit","Object surface count exceeds the object limit",
             Json::Object{{"limit",limits.max_surfaces},{"observed",base.surfaces.size()}});
@@ -194,13 +312,16 @@ LitAsset load_bs100_object_impl(ResourceProvider& provider,std::string_view logi
     for(size_t i=0;i<count;++i) {
         auto& surface=result.base.surfaces[i];
         require_opaque(surface,game,result.base);
-        // Frames are mandatory now that the reader decodes them: a surface whose
-        // descriptor carried no normal/tangent pair has no authored frame, and
-        // inventing one would silently replace the source shading basis.
-        if(surface.frames.size()!=surface.vertices.size())
+        // One frame per vertex is the export contract. A surface whose descriptor carried
+        // the normal/tangent lanes has them from the parser; one that did not (FO4 packs
+        // them into lanes this arm does not unpack) gets a frame derived from its own
+        // geometry, recorded per block, instead of the whole object being refused.
+        if(surface.frames.empty()) derive_frames_from_geometry(surface,result.base,game);
+        else if(surface.frames.size()!=surface.vertices.size())
             throw Error("unsupported_feature","Non-starfield export requires one decoded shading frame per vertex",
                 Json::Object{{"game",game},{"surface",surface.name},{"block",surface.block_index},
                     {"vertices",surface.vertices.size()},{"frames",surface.frames.size()}});
+        if(surface.uv_absent) derive_planar_uv(surface,result.base);
         LitSurfaceInputs input;
         input.frames=surface.frames;
         // surface_streams/two_layer stay null: the legacy single-layer arm is the
@@ -260,12 +381,29 @@ LitAsset load_bs100_object_impl(ResourceProvider& provider,std::string_view logi
 LitAsset detail::load_skyrim_se_classic_lit_object_for_export(ResourceProvider& provider,std::string_view logical_nif,
     const FileData* cdb,uint32_t root_block,const LitObjectLimits& limits,LitExportBudgetState& budget) {
     if(cdb)throw Error("invalid_arguments","Non-starfield object export must not carry an explicit CDB");
-    return load_bs100_object_impl(provider,logical_nif,"skyrim-se-classic",root_block,limits,budget);
+    if(root_block!=0)
+        throw Error("unsupported_feature","Non-starfield export loads the whole NIF and requires root_block 0",
+            Json::Object{{"game","skyrim-se-classic"},{"root_block",root_block}});
+    const auto logical=normalize_logical_path(logical_nif);
+    return load_nif_object_impl(provider,load_skyrim_se_classic_asset(provider,logical),"skyrim-se-classic",root_block,limits,budget);
 }
 LitAsset detail::load_skyrim_ng_lit_object_for_export(ResourceProvider& provider,std::string_view logical_nif,
     const FileData* cdb,uint32_t root_block,const LitObjectLimits& limits,LitExportBudgetState& budget) {
     if(cdb)throw Error("invalid_arguments","Non-starfield object export must not carry an explicit CDB");
-    return load_bs100_object_impl(provider,logical_nif,"skyrim-ng",root_block,limits,budget);
+    if(root_block!=0)
+        throw Error("unsupported_feature","Non-starfield export loads the whole NIF and requires root_block 0",
+            Json::Object{{"game","skyrim-ng"},{"root_block",root_block}});
+    const auto logical=normalize_logical_path(logical_nif);
+    return load_nif_object_impl(provider,load_skyrim_ng_asset(provider,logical),"skyrim-ng",root_block,limits,budget);
+}
+LitAsset detail::load_fo4_lit_object_for_export(ResourceProvider& provider,std::string_view logical_nif,
+    const FileData* cdb,uint32_t root_block,const LitObjectLimits& limits,LitExportBudgetState& budget) {
+    if(cdb)throw Error("invalid_arguments","Non-starfield object export must not carry an explicit CDB");
+    if(root_block!=0)
+        throw Error("unsupported_feature","Non-starfield export loads the whole NIF and requires root_block 0",
+            Json::Object{{"game","fallout4"},{"root_block",root_block}});
+    const auto logical=normalize_logical_path(logical_nif);
+    return load_nif_object_impl(provider,load_fo4_asset(provider,logical),"fallout4",root_block,limits,budget);
 }
 
 LitExportScene load_non_starfield_lit_scene_for_export(ResourceProvider& provider,std::string_view game,
@@ -276,8 +414,9 @@ LitExportScene load_non_starfield_lit_scene_for_export(ResourceProvider& provide
     detail::LitExportObjectLoader loader{};
     if(game=="skyrim-se-classic")loader=&detail::load_skyrim_se_classic_lit_object_for_export;
     else if(game=="skyrim-ng")loader=&detail::load_skyrim_ng_lit_object_for_export;
+    else if(game=="fallout4")loader=&detail::load_fo4_lit_object_for_export;
     else throw Error("unsupported_game","Non-starfield scene export is not wired for this adapter yet",
-        Json::Object{{"game",game},{"wired",Json::Array{"skyrim-se-classic","skyrim-ng"}}});
+        Json::Object{{"game",game},{"wired",Json::Array{"fallout4","skyrim-se-classic","skyrim-ng"}}});
     LitExportScene result;result.explicit_cdb=false;
     detail::LitExportBudgetState budget{policy,result.stats};budget.observe();
     result.scene=detail::load_starfield_lit_scene_impl(provider,nullptr,models,instances,limits,&budget,loader);

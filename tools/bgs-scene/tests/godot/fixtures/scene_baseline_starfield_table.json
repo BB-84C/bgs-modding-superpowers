@@ -1,93 +1,100 @@
 {
-  "schema": "bgs-scene-render-baseline/v1",
-  "game": "starfield",
-  "note": "Starfield BC baseline rebuilt after the BC texture merge. The machine-kit model of the original mixed22 scene cannot be exported any more (its NIF retains 1LayerStandardDecal materials the lit preview does not support), so the pinned scene is the lodge ship table alone: one model, one instance, five draws, twelve BC textures. The export command, the resident worker and the capture must all stay byte-identical.",
-  "dataset_id": "bgs-mixed22-table-bc",
-  "revision": 1,
-  "model": {
-    "model_id": "owned-live-table-model",
-    "logical_nif": "meshes/setdressing/shiptables/shiptable_long_01.nif",
-    "root_block": 0
-  },
-  "instance": {
-    "instance_id": "owned-live-table",
-    "placement": [
-      1.1686382528353079e-08,
-      -0.9799999594688416,
-      0,
-      5,
-      0.9799999594688416,
-      1.1686382528353079e-08,
-      0,
-      -0.033785346895456314,
-      0,
-      0,
-      0.9799999594688416,
-      -0.00728607177734375,
-      0,
-      0,
-      0,
-      1
-    ]
-  },
-  "capture": {
-    "width": 1280,
-    "height": 720,
-    "msaa": 0
-  },
-  "camera": {
-    "eye": [
-      3.5736023427579386,
-      -3.04506928996203,
-      2.5132802880708627
-    ],
-    "look_at": [
-      5.0,
-      -0.03378534689545637,
-      0.3736838022077707
-    ],
-    "up": [
-      0.0,
-      0.0,
-      1.0
-    ],
-    "span": 1.8756071403784853
-  },
-  "expected": {
-    "scene_sha256": "431975c17eec7aa916273611f0543f83d953111c61effd75fdd818ae714da5a6",
-    "scene_bytes": 59654,
-    "scene_counts": {
-      "assets": 1,
-      "draws": 5,
-      "files": 32,
-      "models": 1,
-      "instances": 1,
-      "surfaces": 5,
-      "textures": 12
-    },
-    "raw_sha256": "0d5d7d687c0922772f9aee43a6765b2cdea46cf0ad598e10750ce5aadb8ae540",
-    "png_sha256": "5115a0a6d793dd7aba513191ff0ec85c562f77fee427f61b33ebb628f24547c9",
-    "png_bytes": 39090,
-    "size": [
-      1280,
-      720
-    ]
-  },
-  "environment": [
-    "BGS_SCENE_REGRESSION_WORK",
-    "BGS_SCENE_REGRESSION_ROOT",
-    "BGS_SCENE_REGRESSION_CDB",
-    "BGS_SCENE_EXPORTER",
-    "BGS_SCENE_GODOT"
+ "schema": "bgs-scene-render-baseline/v1",
+ "game": "starfield",
+ "note": "Starfield BC baseline rebuilt after the BC texture merge. The machine-kit model of the original mixed22 scene cannot be exported any more (its NIF retains 1LayerStandardDecal materials the lit preview does not support), so the pinned scene is the lodge ship table alone: one model, one instance, five draws, twelve BC textures. The export command, the resident worker and the capture must all stay byte-identical. Re-pinned 2026-12-10 after the scene-data decoder batch: the frozen fixture root is D:\\RE\\.dsh\\tools\\bgs-scene-fixtures\\starfield-table (root + materialsbeta.cdb).",
+ "dataset_id": "bgs-mixed22-table-bc",
+ "revision": 1,
+ "model": {
+  "model_id": "owned-live-table-model",
+  "logical_nif": "meshes/setdressing/shiptables/shiptable_long_01.nif",
+  "root_block": 0
+ },
+ "instance": {
+  "instance_id": "owned-live-table",
+  "placement": [
+   1.1686382528353079e-08,
+   -0.9799999594688416,
+   0,
+   5,
+   0.9799999594688416,
+   1.1686382528353079e-08,
+   0,
+   -0.033785346895456314,
+   0,
+   0,
+   0.9799999594688416,
+   -0.00728607177734375,
+   0,
+   0,
+   0,
+   1
+  ]
+ },
+ "capture": {
+  "width": 1280,
+  "height": 720,
+  "msaa": 0
+ },
+ "camera": {
+  "eye": [
+   3.5736023427579386,
+   -3.04506928996203,
+   2.5132802880708627
   ],
-  "optional_environment": {
-    "BGS_SCENE_REGRESSION_ARCHIVES": "semicolon separated game BA2 paths used to refreeze a missing geometry dependency",
-    "BGS_SCENE_BGS_ARCHIVE": "bgs-archive executable used with BGS_SCENE_REGRESSION_ARCHIVES",
-    "BGS_SCENE_ADAPTER_INDEX": "GPU ordinal (default 1)",
-    "BGS_SCENE_DEVICE_NAME": "qualified adapter name (default NVIDIA GeForce RTX 4090)"
+  "look_at": [
+   5.0,
+   -0.03378534689545637,
+   0.3736838022077707
+  ],
+  "up": [
+   0.0,
+   0.0,
+   1.0
+  ],
+  "span": 1.8756071403784853
+ },
+ "expected": {
+  "scene_sha256": "7aec5ec01ad7d3b410c4def6ec82583ac5567dd21fbb1b75a186582955338cc8",
+  "scene_bytes": 59644,
+  "scene_counts": {
+   "assets": 1,
+   "draws": 5,
+   "files": 32,
+   "geometry_bytes": 1852856,
+   "indices": 97446,
+   "instances": 1,
+   "models": 1,
+   "payload_bytes": 13037880,
+   "sources": 19,
+   "surfaces": 5,
+   "texture_bytes": 11185024,
+   "textures": 12,
+   "vertices": 28136
   },
-  "source_manifest": {
-    "schema": "bgs-scene-view-manifest/v1",
-    "purpose": "starfield render regression"
-  }
+  "raw_sha256": "0d5d7d687c0922772f9aee43a6765b2cdea46cf0ad598e10750ce5aadb8ae540",
+  "png_sha256": "5115a0a6d793dd7aba513191ff0ec85c562f77fee427f61b33ebb628f24547c9",
+  "png_bytes": 39090,
+  "size": [
+   1280,
+   720
+  ],
+  "exporter_sha256": "d3b2efb69ae62a95e34bd32755045ec16c7aa5217dd6b1c5e2971aca4aeef86d"
+ },
+ "environment": [
+  "BGS_SCENE_REGRESSION_WORK",
+  "BGS_SCENE_REGRESSION_ROOT",
+  "BGS_SCENE_REGRESSION_CDB",
+  "BGS_SCENE_EXPORTER",
+  "BGS_SCENE_GODOT"
+ ],
+ "optional_environment": {
+  "BGS_SCENE_REGRESSION_ARCHIVES": "semicolon separated game BA2 paths used to refreeze a missing geometry dependency",
+  "BGS_SCENE_BGS_ARCHIVE": "bgs-archive executable used with BGS_SCENE_REGRESSION_ARCHIVES",
+  "BGS_SCENE_ADAPTER_INDEX": "GPU ordinal (default 1)",
+  "BGS_SCENE_DEVICE_NAME": "qualified adapter name (default NVIDIA GeForce RTX 4090)"
+ },
+ "source_manifest": {
+  "schema": "bgs-scene-view-manifest/v1",
+  "purpose": "starfield render regression"
+ }
 }
