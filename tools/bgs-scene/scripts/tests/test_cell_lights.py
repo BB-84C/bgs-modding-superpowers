@@ -209,19 +209,43 @@ class CollectTests(unittest.TestCase):
 
 
 class CacheTests(unittest.TestCase):
-    def test_cache_avoids_repeated_reads(self):
+    def test_cache_avoids_rereading_records(self):
+        # Light REFRs are per-instance and deliberately re-read; the record-level cache is
+        # what has to hold, so the second pass must not ask for a LIGH, CELL or LGTM again.
         calls = []
 
         def counting_children(file, form_id, path=""):
-            calls.append((form_id, path))
+            calls.append(form_id)
             return record_tree({**LIGH, **REFR, **CELL})(file, form_id, path)
 
         cache = {}
         cell_lights.collect(CELL_REFS, counting_children, "Skyrim.esm", cache=cache)
-        first = len(calls)
-        cell_lights.collect(CELL_REFS, counting_children, "Skyrim.esm", cache=cache)
-        self.assertEqual(len(calls), first, "second pass must be served from the cache")
+        records_first = [f for f in calls if f in ("00059A93", "000133C6", "000A1196")]
+        self.assertTrue(records_first, "the first pass reads the records")
         self.assertIn("00059A93", cache)
+        self.assertIn("000133C6", cache)
+
+        del calls[:]
+        cell_lights.collect(CELL_REFS, counting_children, "Skyrim.esm", cache=cache)
+        records_second = [f for f in calls if f in ("00059A93", "000133C6", "000A1196")]
+        self.assertEqual(records_second, [], "second pass must serve records from the cache")
+
+    def test_walk_stays_within_the_container_whitelist(self):
+        # Guard against a typo in CONTAINERS silently emptying the walk (an "xccl" for
+        # "xcll" spelling once made every cell light colour come out 0).
+        seen = []
+
+        def counting_children(file, form_id, path=""):
+            seen.append((form_id, path or ""))
+            return record_tree({**LIGH, **REFR, **CELL})(file, form_id, path)
+
+        document = cell_lights.collect(CELL_REFS, counting_children, "Skyrim.esm")
+        self.assertIsNotNone(document["cellLighting"]["local"]["ambient"])
+        self.assertIsNotNone(document["cellLighting"]["local"]["directionalColor"])
+        self.assertIsNotNone(document["cellLighting"]["local"]["fogColorNear"])
+        self.assertLessEqual(len(seen), 40, "the walk must stay near the whitelist size")
+        # the six-way Ambient Colors cube is never entered
+        self.assertFalse([1 for form_id, path in seen if "Ambient Colors" in path])
 
 
     def test_light_radius_on_the_row_skips_the_refr_walk(self):
