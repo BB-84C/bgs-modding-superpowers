@@ -1195,7 +1195,9 @@ def command_roster(args):
                 seen.append(key)
                 row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game)
                 records.append({"file": row["record"]["file"], "formId": row["record"]["formId"],
-                                "signature": row["signature"], "nif": row["nif"]})
+                                "signature": row["signature"], "nif": row["nif"],
+                                "instance_id": "refr-" + row["record"]["formId"][-6:],
+                                "fields": [{"path": field["path"], "bits": field["bits"]} for field in row["fields"]]})
                 if row["nif"] not in nifs:
                     nifs.append(row["nif"])
             payload["kind"] = "records"
