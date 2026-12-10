@@ -26,7 +26,6 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
         if(material_path.empty()) {
             // Texture-set shader admitted by the reader; slot0 diffuse / slot1 normal only.
             if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader]) {
-            if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader]) {
                 // Effect meshes (mist, glow sheets, decal planes) are not a base-colour static
                 // draw; projecting a neutral opaque sheet over the room is worse than leaving
                 // them out, so they are named and dropped.
