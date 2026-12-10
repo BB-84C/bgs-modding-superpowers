@@ -52,11 +52,8 @@ uint64_t validate_surface(const Surface& s,const LitSurfaceInputs& in,const LitE
     lit_assembly::validate_surface_input_arm(in); // original exclusive arm, unchanged
     admit((s.material.root_template=="reference-opaque-two-layer-v1")==bool(in.two_layer),"Export raster template/input arm mismatch");
     const auto n=s.vertices.size();
-    // The non-starfield adapters carry no decoded shading frames yet: an empty
-    // frame list is that domain's honest state, a partial one never qualifies.
-    admit(n&&n<=INT32_MAX&&!s.indices.empty()&&s.indices.size()<=INT32_MAX&&s.indices.size()%3==0&&
-        (in.frames.empty()?!explicit_cdb:in.frames.size()==n),
-        "Export requires complete int32-domain source geometry and complete or absent frames");
+    admit(n&&n<=INT32_MAX&&!s.indices.empty()&&s.indices.size()<=INT32_MAX&&s.indices.size()%3==0&&in.frames.size()==n,
+        "Export requires complete int32-domain source geometry and one shading frame per vertex");
     admit(r.mesh_slot==0&&r.streams&&r.uv1_count==n,"Export surface retention/slot/UV1 count is missing or inconsistent");
     source(r.mesh_source);
     if(explicit_cdb)

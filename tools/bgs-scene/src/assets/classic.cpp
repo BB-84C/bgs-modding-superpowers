@@ -27,6 +27,9 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
         }
         Surface surface;surface.block_index=shape.block;surface.name=shape.name;surface.world=instance.world;
         surface.vertices=shape.vertices;surface.indices=shape.indices;surface.metadata=shape.metadata;
+        // Same-parse BSVertexData frames; empty when the descriptor carried no
+        // normal/tangent pair, which the export path then refuses.
+        surface.frames=shape.frames;
         surface.material=material;surface.diffuse=textures.at(material.diffuse_logical);
         auto probes=Json::array();
         for(const auto& v:surface.vertices) {

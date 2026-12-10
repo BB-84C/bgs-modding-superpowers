@@ -97,9 +97,17 @@ LitAsset load_bs100_object_impl(ResourceProvider& provider,std::string_view logi
     for(size_t i=0;i<count;++i) {
         const auto& surface=result.base.surfaces[i];
         require_opaque(surface,game);
+        // Frames are mandatory now that the reader decodes them: a surface whose
+        // descriptor carried no normal/tangent pair has no authored frame, and
+        // inventing one would silently replace the source shading basis.
+        if(surface.frames.size()!=surface.vertices.size())
+            throw Error("unsupported_feature","Non-starfield export requires one decoded shading frame per vertex",
+                Json::Object{{"game",game},{"surface",surface.name},{"block",surface.block_index},
+                    {"vertices",surface.vertices.size()},{"frames",surface.frames.size()}});
         LitSurfaceInputs input;
-        // frames stay empty and surface_streams/two_layer stay null: the legacy
-        // single-layer arm is the honest description of an embedded material.
+        input.frames=surface.frames;
+        // surface_streams/two_layer stay null: the legacy single-layer arm is the
+        // honest description of an embedded material.
         auto& material=input.material;
         material.base=surface.material; // NIF receipt, shared with the geometry source
         material.normal_strength=1;
@@ -123,8 +131,9 @@ LitAsset load_bs100_object_impl(ResourceProvider& provider,std::string_view logi
         retained.color_count=0;
         retained.streams=std::make_shared<const LitVertexStreams>(); // both streams empty
         geometry=detail::export_add(geometry,detail::export_add(
-            detail::export_product(surface.vertices.size(),sizeof(Vertex)),
-            detail::export_product(surface.indices.size(),sizeof(uint32_t))));
+            detail::export_add(detail::export_product(surface.vertices.size(),sizeof(Vertex)),
+                detail::export_product(surface.indices.size(),sizeof(uint32_t))),
+            detail::export_product(surface.frames.size(),sizeof(ShadingFrame))));
         result.inputs.push_back(std::move(input));
     }
     const auto input_bytes=detail::export_source_union_bytes(result.base.required_files);
@@ -139,7 +148,7 @@ LitAsset load_bs100_object_impl(ResourceProvider& provider,std::string_view logi
     result.evidence=Json::Object{{"mode","non-starfield-embedded-material-export-v1"},{"adapter",game},
         {"material_origin","surface NIF embedded lighting; slot-0 diffuse DDS is the only external texture"},
         {"material_expression","single-layer-v1; unauthored roles are authored constants, not game observations"},
-        {"shading_frames","absent in this slice: BS100 packed normal/tangent lanes are validated but not decoded"},
+        {"shading_frames","decoded from BSVertexData: ByteVector3 normal + Bitangent Y, ByteVector3 tangent + Bitangent Z, Bitangent X in the position triplet's fourth slot; byte lanes map [0,255] to [-1,1] and handedness is the sign of the bitangent against cross(normal,tangent)"},
         {"lighting","default single-layer shading; not a full PBR authoring replacement"},
         {"nif",nif.logical_path},{"surfaces",count}};
     budget.stats.max_object_input_bytes=std::max(budget.stats.max_object_input_bytes,input_bytes);

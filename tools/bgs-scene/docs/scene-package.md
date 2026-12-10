@@ -205,10 +205,7 @@ self-hash: the producer receipt pins its actual final bytes.
 
 Each geometry stream descriptor is `{file_id,count,stride_bytes}`. Missing
 RGBA/UV2 is explicitly `file_id:null,count:0` with its layout stride; no empty
-file, fabricated white stream or UV1 substitution is written. The same applies to
-frames in an adapter domain that has no decoded shading frames: the descriptor
-keeps `stride_bytes:28` and its real zero count, so a consumer sees the absence
-rather than a silently omitted stream.
+file, fabricated white stream or UV1 substitution is written.
 
 | Stream | Little-endian layout | Stride |
 |---|---|---:|
@@ -299,7 +296,7 @@ package with three domain differences, all visible in `scene.json`:
 | `assets[].cdb_source_id` | the explicit CDB source ID | `null` (no separate material source exists) |
 | `surfaces[].material_source_id` | the explicit CDB source ID | `null` |
 | `surfaces[].mesh_source_id` | an external `geometries/*.mesh` source | the asset's own `nif_source_id` |
-| `surfaces[].geometry.frames` | one frame per vertex | `{file_id:null,count:0,stride_bytes:28}` |
+| `surfaces[].geometry.frames` | one frame per vertex | one frame per vertex, decoded from the NIF's own `BSVertexData` |
 
 `--cdb` is rejected (`unsupported_arguments`) for these adapters, `--member-block`
 is a starfield geometry selection and is rejected too, and `--model ... ROOT_BLOCK`
@@ -323,12 +320,54 @@ decoding them (empty `rgba8` stream, `vertex_color_affects_material:false`). Eve
 other reader note stays fatal, so a newly encountered shape property cannot be
 exported by omission.
 
-**Debt to close before this stops being an A fallback:** decode the BS100 packed
-normal/tangent lanes (`nif.cpp` validates their offsets but never decodes them),
-carry them on `Vertex`, and make the frames stream mandatory again for every
-adapter; add the FO4 external-material domain (BGSM/BGEM), which `--game fallout4`
-still refuses at load time with `unsupported_game`; and decide whether BS100 should
-select an external mesh per surface instead of citing its own NIF.
+The NIF reader decodes each surface's shading frames from its own `BSVertexData`
+lanes, so every adapter now exports a complete frame stream: `Normal` is a
+`ByteVector3` followed by the bitangent's Y component, `Tangent` is a
+`ByteVector3` followed by the bitangent's Z component, and the bitangent's X is
+the fourth slot of the position triplet (f32 after a BS100 f32 position, hfloat
+after a half position). Byte lanes map `[0,255]` to `[-1,1]`; the three lanes
+reconstruct one unit axis (`|bitangent|` is checked, not assumed), and
+`handedness` is the sign of that bitangent against `cross(normal, tangent)`.
+Decoded values are passed through unnormalized — they are the source's quantized
+values. A shape whose descriptor carries no normal/tangent pair, or whose decoded
+lanes are not finite unit axes, is refused rather than exported with an invented
+frame.
+
+**Debt to close before this stops being an A fallback:** add the FO4
+external-material domain (BGSM/BGEM), which `--game fallout4` still refuses at load
+time with `unsupported_game`; decode the vertex-color lane instead of declaring
+`vertex_color_affects_material:false`; and decide whether BS100 should select an
+external mesh per surface instead of citing its own NIF.
+
+### Frozen root contents for a BS100 surface
+
+A frozen root only needs the NIF plus every slot-0 diffuse it references; the
+reader fails with `missing_asset` naming the exact logical path otherwise, so one
+absent texture hides the whole NIF's surfaces. Loose files can be taken out of the
+shipped BSAs with the shared `bgs-archive` tool rather than re-implementing an
+archive reader:
+
+```text
+bgs-archive list <DATA>/Skyrim - Textures1.bsa            # find the member
+bgs-archive extract <DATA>/Skyrim - Textures1.bsa --filter "*woodwalkway01.dds" --out <TMP>
+```
+
+A worked set: `commontableround01.nif` + `dresser01.dds` (1 surface, 650 v / 728
+triangles) and `farmbcorner01.nif` + `stonewall01/woodpost02/stonefloor01/
+woodwalkway01.dds` (4 surfaces, 52/280/112/4 vertices), both matching the recorded
+CPU oracle. `farmbcorner01.nif` additionally carries `NIF AlphaProperty dependency`
+and `NiAlphaProperty` notes, so it is inspectable but still refused for export until
+that dependency's semantics are decided.
+
+The same recipe drives the NG line against the 1.7.104 install
+(`B:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data`): the BSAs split by
+kind, so `norextrubblepile03.nif` comes out of `Skyrim - Meshes0.bsa` while its
+three slot-0 diffuses (`ridgedstone05/06`, `rubblepile02`) come out of
+`Skyrim - Textures4.bsa`. That four-surface rock (416 v / 1500 i, 3 textures) is
+the `--game skyrim-ng` smoke: every surface exports a complete frame stream and the
+package validates with `cdb_source_id`/`material_source_id` null. A REFR whose
+`XSCL` subrecord is absent uses the engine default 1.0 for the placement scale — the
+default is not a readback and must be stated as such.
 
 ## 当前硬件捕获操作（2026-11-14）
 

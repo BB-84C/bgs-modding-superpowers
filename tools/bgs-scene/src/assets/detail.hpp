@@ -54,6 +54,10 @@ Json sample_probe(const DdsTexture&,Vec2 source_uv,const LocalMaterial&);
 struct Shape {
     uint32_t block{},shader{no_ref},alpha{no_ref};std::string name;Mat4 local;
     std::vector<Vertex> vertices;std::vector<uint32_t> indices;Json metadata;
+    // BSVertexData shading frames, one per vertex, only when the descriptor
+    // carries both normal and tangent. Empty means the stream was not present,
+    // never "present but dropped": the export path refuses an incomplete roster.
+    std::vector<ShadingFrame> frames;
 };
 struct Nif {
     std::vector<Shape> shapes;

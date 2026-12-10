@@ -8,8 +8,7 @@
 namespace bgs::scene {
 struct LitExportRetention;
 // Actual typed values populated directly from the existing wire parser.
-struct ShadingFrame { Vec3 normal; Vec3 tangent; float handedness{}; };
-static_assert(sizeof(ShadingFrame)==28);
+// ShadingFrame itself lives in asset.hpp so the plain asset reader can carry it.
 struct StarfieldShadingMesh {
     StarfieldMesh mesh;
     std::vector<ShadingFrame> frames;

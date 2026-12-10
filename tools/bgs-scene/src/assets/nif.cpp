@@ -115,23 +115,73 @@ struct Parser {
         uint32_t uv_offset=attr_offset(1),end=position_size+4;
         if(uv_offset!=position_size)fail("unsupported_feature","vertex UV offset",descriptor_offset,"Descriptor does not match the selected dialect's sequential UV encoding");
         auto attrs=Json::object();attrs["uv"]=uv_offset;
+        uint32_t normal_offset=0,tangent_offset=0;
         for(auto [flag,attr,key]:{std::tuple{8u,3u,"normal"},std::tuple{16u,4u,"tangent"},std::tuple{32u,5u,"color"}}) {
-            if(flags&flag){auto off=attr_offset(attr);if(off!=end)fail("unsupported_feature","attribute offset",descriptor_offset,"Descriptor attribute offset disagrees with wire order");attrs[key]=off;end+=4;}
+            if(flags&flag){auto off=attr_offset(attr);if(off!=end)fail("unsupported_feature","attribute offset",descriptor_offset,"Descriptor attribute offset disagrees with wire order");attrs[key]=off;
+                if(flag==8u)normal_offset=off;else if(flag==16u)tangent_offset=off;end+=4;}
             else if(attr_offset(attr))fail("unsupported_feature","absent attribute offset",descriptor_offset,"Offset declared for an absent attribute");
         }
         if(stride!=end)fail("unsupported_feature","vertex stride",descriptor_offset,"Unknown stride or vertex payload");
         if(flags&32)feature(out.unsupported,"NIF vertex colors on block "+std::to_string(index));
+        // BSVertexData shading frames (nif.xml: "Byte fields for normal, tangent
+        // and bitangent map [0, 255] to [-1, 1]"). Each 4-byte lane is a 3-byte
+        // vector plus the Y/Z component of the bitangent:
+        //   normal  = ByteVector3 + Bitangent Y
+        //   tangent = ByteVector3 + Bitangent Z
+        //   Bitangent X is the 4-byte slot after the position triplet (f32 with a
+        //   BS100 f32 position, hfloat with a half position).
+        // B is the third axis of the source frame, not a reconstruction from the
+        // cross product: |B| is checked to stay near one, which is what makes the
+        // three independently stored fields one vector.
+        const bool shading_frames=(flags&8)&&(flags&16);
         auto count_offset=b.offset+r.offset();uint32_t tris=profile.narrow_triangles?r.u16():r.u32();uint16_t vertices=r.u16();uint32_t size=r.u32();
         const auto vertex_bytes=checked_multiply(vertices,stride,"vertices"),index_bytes=checked_multiply(tris,6,"triangles");
         if(!tris||!vertices||vertex_bytes+index_bytes!=size)fail("malformed_input","geometry size",b.offset+r.offset()-4,"Geometry counts/dataSize disagree");
         count(r,tris,6,"triangle count",2000000);r.require(size);
         const auto vertex_offset=b.offset+r.offset();auto raw=r.bytes(vertex_bytes);s.vertices.reserve(vertices);
+        if(shading_frames)s.frames.reserve(vertices);
+        const auto byte_lane=[](uint8_t v){return float(v)*(2.0f/255.0f)-1.0f;};
         for(uint16_t i=0;i<vertices;++i) {
             Reader v(raw.subspan(size_t(i)*stride,stride),"vertex");Vertex value;
             if(f32_position){value.position={v.f32(),v.f32(),v.f32()};}else{value.position={v.f16(),v.f16(),v.f16()};}
             v.seek(uv_offset);value.uv={v.f16(),v.f16()};
             for(auto x:{value.position.x,value.position.y,value.position.z,value.uv.x,value.uv.y})if(!std::isfinite(x))fail("malformed_input","vertex/UV",vertex_offset+size_t(i)*stride,"Nonfinite position or UV");
             s.vertices.push_back(value);
+            if(!shading_frames)continue;
+            const auto* lane=raw.data()+size_t(i)*stride;
+            const auto* nl=lane+normal_offset;const auto* tl=lane+tangent_offset;
+            ShadingFrame frame;
+            // The bitangent slot sits immediately after the position triplet and
+            // before the UV pair, so its type follows the position format.
+            Reader bx(raw.subspan(size_t(i)*stride,stride),"bitangent");
+            bx.seek(position_size-(f32_position?4:2));
+            const float bitangent_x=f32_position?bx.f32():bx.f16();
+            frame.normal={byte_lane(nl[0]),byte_lane(nl[1]),byte_lane(nl[2])};
+            frame.tangent={byte_lane(tl[0]),byte_lane(tl[1]),byte_lane(tl[2])};
+            const Vec3 bitangent{bitangent_x,byte_lane(nl[3]),byte_lane(tl[3])};
+            const auto length_squared=[](Vec3 p){return double(p.x)*p.x+double(p.y)*p.y+double(p.z)*p.z;};
+            const auto finite3=[](Vec3 p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);};
+            const auto normal_lane=length_squared(frame.normal),tangent_lane=length_squared(frame.tangent),
+                bitangent_lane=length_squared(bitangent);
+            // A unit vector quantized to bytes stays within a couple of percent of
+            // one; anything else means the lanes are not the vectors the descriptor
+            // claims, so the shape is rejected instead of exported with them.
+            const auto unit_lane=[](double n){return n>0.81&&n<1.21;};
+            if(!finite3(frame.normal)||!finite3(frame.tangent)||!finite3(bitangent)||
+                !unit_lane(normal_lane)||!unit_lane(tangent_lane)||!unit_lane(bitangent_lane))
+                fail("malformed_input","shading frame",vertex_offset+size_t(i)*stride,
+                    "Decoded normal/tangent/bitangent lanes are not finite unit third axes of one frame");
+            // Handedness is the fourth axis the source declares: the sign of the
+            // bitangent against the normal-tangent cross product.
+            const double nx=double(frame.normal.y)*frame.tangent.z-double(frame.normal.z)*frame.tangent.y;
+            const double ny=double(frame.normal.z)*frame.tangent.x-double(frame.normal.x)*frame.tangent.z;
+            const double nz=double(frame.normal.x)*frame.tangent.y-double(frame.normal.y)*frame.tangent.x;
+            const double projection=nx*bitangent.x+ny*bitangent.y+nz*bitangent.z;
+            if(std::abs(projection)<=1e-6)
+                fail("malformed_input","shading frame",vertex_offset+size_t(i)*stride,
+                    "Decoded bitangent is perpendicular-erased: normal and tangent are collinear in the bitangent axis");
+            frame.handedness=projection>0?1.0f:-1.0f;
+            s.frames.push_back(frame);
         }
         const auto index_offset=b.offset+r.offset();s.indices.reserve(size_t(tris)*3);
         for(size_t i=0;i<size_t(tris)*3;++i){auto v=r.u16();if(v>=vertices)fail("malformed_input","triangle index",b.offset+r.offset()-2,"Triangle index exceeds vertex count");s.indices.push_back(v);}
@@ -140,6 +190,9 @@ struct Parser {
         j["skin_ref"]=skin;j["shader_ref"]=shader;j["alpha_ref"]=alpha;
         j["descriptor"]=Json::Object{{"raw",desc},{"raw_hex",descriptor_hex.str()},{"source_offset",descriptor_offset},{"flags",flags},{"stride",stride},{"full_precision",full},{"forced_full_precision",profile.force_f32},{"position_format",f32_position?"f32x3":"f16x3"},{"uv_format","f16x2"},{"offsets",std::move(attrs)}};
         j["triangle_count_source_offset"]=count_offset;j["triangle_count_storage"]=profile.narrow_triangles?"u16":"u32";
+        if(shading_frames)j["shading_frames"]=Json::Object{{"count",s.frames.size()},
+            {"decode","BSVertexData ByteVector3 normal + Bitangent Y, ByteVector3 tangent + Bitangent Z, Bitangent X in the position triplet's fourth slot; byte lanes map [0,255] to [-1,1]"},
+            {"handedness","sign of the decoded bitangent against cross(normal, tangent)"},{"normalized",false}};
         j["vertex_data_source_offset"]=vertex_offset;j["index_data_source_offset"]=index_offset;
         j["raw_vertex_sha256"]=sha256(raw);j["raw_vertex_bytes_hex"]=hex(raw);j["index_format"]="u16 widened to u32";
         if(profile.particle_tail) {
