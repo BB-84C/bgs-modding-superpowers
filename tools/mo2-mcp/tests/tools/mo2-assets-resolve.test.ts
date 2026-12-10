@@ -58,6 +58,53 @@ describe("mo2_assets_resolve", () => {
     expect(result.error?.code).toBe("sidecar_not_ready");
   });
 
+  it("resolves a batch with archive members when include_archives is set", async () => {
+    const captured: Record<string, unknown> = {};
+    const ctx = await _buildCtx(async (m, p) => {
+      captured.method = m;
+      captured.params = p;
+      return {
+        schema: "mo2-assets-resolve/v1",
+        coverage: "loose_and_archive_members",
+        sources: [
+          {
+            logical: "meshes/clutter/common/commontableround01.nif",
+            winner: { kind: "archive", mod: "<game data>", archive: "Skyrim - Meshes0.bsa", entry: "meshes/clutter/common/commontableround01.nif" },
+            conflict: false,
+          },
+        ],
+        stats: { requested: 1, resolved: 1 },
+        missing: [],
+      };
+    });
+    const tool = getTool("mo2_assets_resolve")!;
+    const result = (await tool.handler(
+      {
+        virtual_paths: ["meshes/clutter/common/commontableround01.nif"],
+        include_archives: true,
+        collect_losers: true,
+      },
+      ctx,
+    )) as { ok: boolean; result: { coverage: string; sources: Array<{ winner: { kind: string; archive: string } }> } };
+
+    expect(captured.method).toBe("assets.resolve_paths");
+    expect((captured.params as { collect_losers: boolean }).collect_losers).toBe(true);
+    expect(result.ok).toBe(true);
+    expect(result.result.coverage).toBe("loose_and_archive_members");
+    expect(result.result.sources[0].winner.archive).toBe("Skyrim - Meshes0.bsa");
+  });
+
+  it("rejects a batch without include_archives instead of silently ignoring it", async () => {
+    const ctx = await _buildCtx(async () => ({}));
+    const tool = getTool("mo2_assets_resolve")!;
+    const result = (await tool.handler({ virtual_paths: ["a.nif"] }, ctx)) as {
+      ok: boolean;
+      error?: { message: string };
+    };
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toMatch(/include_archives/);
+  });
+
   it("delegates to sidecar with virtual_path", async () => {
     const captured: Record<string, unknown> = {};
     const ctx = await _buildCtx(async (m, p) => {
