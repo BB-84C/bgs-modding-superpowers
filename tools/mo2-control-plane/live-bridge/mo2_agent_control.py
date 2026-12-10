@@ -2393,13 +2393,24 @@ def _handle_organizer_startApplication(organizer, pump, payload):
             forced_overwrite,
             ignore_overwrite,
         )
-        if handle == 0:
+        # mobase reports a failed launch as INVALID_HANDLE_VALUE, not as 0. A
+        # 64-bit -1 becomes 18446744073709551615 over JSON, so a caller that
+        # only tests "handle != 0" treats a refused launch as success (seen
+        # against a live organizer on 2026-12-09: ok=true, handle=2**64-1, and
+        # no process was ever created).
+        if not isinstance(handle, int) or isinstance(handle, bool):
             return (
                 "error",
                 ErrorCode.INTERNAL_ERROR,
-                f"startApplication returned 0 (launch failed for '{name_or_path}')",
+                f"startApplication returned {type(handle).__name__} (launch failed for '{name_or_path}')",
             )
-        return ("ok", {"handle": int(handle), "executable": name_or_path})
+        if handle in (0, -1, INVALID_HANDLE_VALUE):
+            return (
+                "error",
+                ErrorCode.INTERNAL_ERROR,
+                f"startApplication returned an invalid handle {handle} (launch failed for '{name_or_path}')",
+            )
+        return ("ok", {"handle": handle, "executable": name_or_path})
 
     try:
         outcome = pump.invoke_blocking(_main, timeout_s=15)
