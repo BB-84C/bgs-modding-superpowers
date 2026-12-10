@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,8 +43,12 @@ class ArchiveMember:
 
 
 def normalize_logical_path(path: str) -> str:
-    """Canonical virtual Data path: lowercase, forward slashes, no `Data/` prefix."""
-    normalized = path.replace("\\", "/")
+    """Canonical virtual Data path: lowercase, forward slashes, no `Data/` prefix.
+
+    Repeated separators are collapsed too: NIF texture strings and hand-written lists
+    both show up with `\\\\` or `//` runs, and they must not create distinct keys.
+    """
+    normalized = re.sub(r"[\\/]+", "/", path)
     while normalized.startswith("/"):
         normalized = normalized[1:]
     if normalized[:5].lower() == "data/":
