@@ -1,21 +1,24 @@
 /**
- * Orphan reclamation for owned xEdit daemons.
+ * Close owned daemons left behind by an earlier MCP process and drop their stale
+ * session records. Safe to call on every start.
  *
- * The owned daemon is a process the MCP started and pinned, not a child of the MCP
- * process: when the MCP server itself is restarted (for example while the toolchain
- * swaps an overlay) the daemon keeps running, keeps the game Data directory
- * occupied, and no session refers to it any more. On startup this module finds such
- * daemons through the two artifacts that prove our identity — the client session
- * receipt (owner token + pinned pid) and the published session record — and closes
- * exactly those, never a daemon we cannot prove we started.
+ * A session record names the MCP host that published it. Several MCP hosts share one
+ * registry (a DSH session plus a probe, two DSH sessions, a scene MCP sibling), so a
+ * host must only ever reclaim what an *earlier, now dead* host left behind: reclaiming
+ * a live host's session would kill the daemon out from under a working agent. Liveness
+ * is the pid plus the published start time — a reused pid must not read as the same
+ * host — and anything that cannot be proven gone is left alone.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { forgetXeditSession, listXeditSessions, registryRoot } from "./session-registry.js";
 import { isPidAlive } from "./runtime.js";
+
+/** Tolerated difference between a recorded host start time and the observed one. */
+const HOST_START_TOLERANCE_MS = 5_000;
 
 export interface OwnedReceipt {
   path: string;
@@ -36,6 +39,44 @@ export interface ReclaimOutcome {
   staleRecords: string[];
   leftAlone: Array<{ sessionId: string; pid: number; reason: string }>;
   failed: Array<{ sessionId: string; pid?: number; reason: string }>;
+}
+
+export interface ReclaimDependencies {
+  /** Observed start time of another pid, or undefined when it cannot be read. */
+  observedStartMs?: (pid: number) => number | undefined;
+}
+
+/** `Get-Process` answers the start time of a pid this process does not own. */
+function observedProcessStartMs(pid: number): number | undefined {
+  try {
+    const done = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
+      `$p = Get-Process -Id ${pid} -ErrorAction Stop; `
+      + `$p.StartTime.ToUniversalTime().ToString('o')`],
+      { encoding: "utf8", windowsHide: true, timeout: 8_000 });
+    if (done.status !== 0 || !done.stdout) return undefined;
+    const started = Date.parse(String(done.stdout).trim());
+    return Number.isFinite(started) ? started : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the MCP host that published `record` is still running.
+ *
+ * Alive pid + matching recorded start time => alive. Alive pid with a *different*
+ * start time => the number was reused, so the owner is gone. Nothing recorded, or a
+ * start time that cannot be read, => treat as alive: refusing to reclaim is cheap,
+ * killing a working session is not.
+ */
+export function hostStillAlive(record: { hostPid?: number; hostStartedAt?: number },
+  deps: ReclaimDependencies = {}): boolean {
+  if (typeof record.hostPid !== "number" || record.hostPid <= 0) return false;
+  if (!isPidAlive(record.hostPid)) return false;
+  if (typeof record.hostStartedAt !== "number" || !Number.isFinite(record.hostStartedAt)) return true;
+  const observed = (deps.observedStartMs ?? observedProcessStartMs)(record.hostPid);
+  if (observed === undefined) return true;
+  return Math.abs(observed - record.hostStartedAt) <= HOST_START_TOLERANCE_MS;
 }
 
 export function clientSessionRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -102,7 +143,8 @@ function logReclaim(outcome: ReclaimOutcome, env: NodeJS.ProcessEnv): void {
  * session records. Safe to call on every start: nothing is touched unless a receipt
  * pins the pid and the pid is still alive.
  */
-export async function reclaimOrphanedOwnedDaemons(env: NodeJS.ProcessEnv = process.env): Promise<ReclaimOutcome> {
+export async function reclaimOrphanedOwnedDaemons(env: NodeJS.ProcessEnv = process.env,
+  deps: ReclaimDependencies = {}): Promise<ReclaimOutcome> {
   const outcome: ReclaimOutcome = { closed: [], staleRecords: [], leftAlone: [], failed: [] };
   const receipts = readOwnedReceipts(env);
   const byPid = new Map<number, OwnedReceipt>();
@@ -110,6 +152,14 @@ export async function reclaimOrphanedOwnedDaemons(env: NodeJS.ProcessEnv = proce
 
   for (const record of listXeditSessions(env)) {
     if (record.hostPid === process.pid) continue;
+    // Another MCP host published this session. Its owner keeps it alive (and an agent may
+    // be using it right now), so it is not ours to close, forget or judge -- only a host
+    // that is provably gone leaves an orphan behind.
+    if (hostStillAlive(record, deps)) {
+      outcome.leftAlone.push({ sessionId: record.sessionId, pid: record.daemonPid,
+        reason: `owned by live MCP host ${record.hostPid}` });
+      continue;
+    }
     if (!isPidAlive(record.daemonPid)) {
       forgetXeditSession(record.sessionId, env);
       outcome.staleRecords.push(record.sessionId);
