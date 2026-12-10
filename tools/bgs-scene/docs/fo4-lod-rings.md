@@ -49,3 +49,55 @@ keep every triangle.
 World-axis tangent frame for the normal map, no VTXT blending, no shadow/AO, and LOD selection
 is footprint-based rather than distance-based. All are recorded as follow-ups in the track
 file.
+
+
+## Inputs: 	errain.land_layers JSON and the height convention
+
+
+ear_cells_from_land_layers(doc, ltex_pages) accepts the document produced by
+	errain.land_layers (WRLD + grid range, one entry per cell) and returns the near-cell
+dictionary dd_near() consumes. Caller-supplied ltex_pages maps LTEX formId to the diffuse
+page name it already resolved.
+
+**VHGT height convention (verified 2026-12-10, mean |d| 14 BU on 81 interior samples against
+the LOD4 tiles):**
+
+`	ext
+base = offset * 8
+row_start = 0
+for r in 0..32:
+    row_start += g[r][0]          # cross-row base
+    acc = row_start
+    for c in 0..32:
+        if c > 0: acc += g[r][c]
+        h[r][c] = base + acc * 8
+`
+
+Rows are Y (south to north), columns are X (west to east). Do not swap or reverse them; other
+variants measured 50-85 BU off. VTXT alpha is sparse per quadrant in a 17x17 grid
+(position = 17*row + col within the quadrant); a quadrant vertex maps 1:1 to one sample.
+
+## Assembly
+
+`	ext
+cells   = LodRingLayer.near_cells_from_land_layers(land_layers_doc, ltex_pages)
+heights = {key: cell.heights for key, cell in cells}     # border stitch input
+LodRingLayer.add_near(parent, cells, textures)                       # near block
+LodRingLayer.add_ring(parent, tiles, footprint, textures, heights)   # LOD4 ring
+LodRingLayer.cut_mesh_outside(lod16_tile_mesh, ring_rect)            # LOD16 tile
+LodRingLayer.sample_near_height(x, z, heights)                       # bilinear helper
+`
+
+cut_mesh_outside must be used instead of hiding the overlapping LOD16 tile: hiding deletes
+ground that is still visible outside the ring and leaves background showing in the frame.
+
+## Smoke test
+
+smoke_lod_ring_layer.gd (artifacts) exercises VHGT decode, land-layer surface construction
+(including a quadrant without an authored base), exact ring cut (no kept vertex inside the
+footprint), LOD16 tile cut and border stitching. Run it with a project containing this module:
+
+`	ext
+godot --headless --path <project> --check-only --script res://lod_ring_layer.gd
+godot --headless --path <project> --script res://smoke_lod_ring_layer.gd   -> SMOKE OK
+`
