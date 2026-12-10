@@ -236,7 +236,7 @@ func _on_diagnostic(value: Dictionary) -> void:
 		"draw_to_capture_us":value.draw_to_capture_us,"scope":"normal red/green shader diagnostic; no diagnostic image published"}
 	_diagnostic_raw_sha256=_v.sha(raw)
 	_diagnostic_quality=value.quality_after.duplicate(true)
-	if bad!=0 or covered==0: _terminal("shader_diagnostic",_error("diagnostic","Invalid visible normal/shader output"),79); return
+	if bad!=0 or covered==0: _terminal("shader_diagnostic",_error("diagnostic","Invalid visible normal/shader output bad=%d covered=%d"%[bad,covered]),79); return
 	_runtime.set_diagnostic(false)
 	# Callback can be invoked after the shared runtime has cleared its single
 	# in-flight flag. Defer the next draw without admitting any next request.
