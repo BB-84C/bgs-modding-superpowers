@@ -175,10 +175,38 @@ def game_for_instance(instance: MO2Instance, override: str | None = None) -> Gam
     )
 
 
+# `<game>.ini` is the live one, `<game>_Default.ini` is MO2's pristine copy of the
+# game's defaults (present in a portable Stock Game even when the live INI is not).
 _GAME_ROOT_INIS = ("Starfield.ini", "Fallout4.ini", "Skyrim.ini", "Fallout.ini")
+_GAME_DEFAULT_INIS = (
+    "Starfield_Default.ini",
+    "Fallout4_Default.ini",
+    "Skyrim_Default.ini",
+    "Fallout_Default.ini",
+)
+# The game also loads `%USERPROFILE%\Documents\My Games\<game>\<game>.ini`; MO2 users
+# often run with profile INIs only, so this is the last INI fallback when the install
+# tree carries no archive list at all (e.g. the Classic `Default` profile).
+_DOCUMENTS_GAME_DIRS = {
+    "Skyrim Special Edition": "Skyrim Special Edition",
+    "Skyrim": "Skyrim",
+    "Fallout4": "Fallout4",
+    "Fallout 4": "Fallout4",
+    "Starfield": "Starfield",
+}
 
 
-def read_profile_archive_lists(profile_dir: Path, game_path: Path | None = None) -> IniArchiveLists:
+def _documents_game_inis(game_name: str | None) -> list[Path]:
+    if not game_name:
+        return []
+    folder = _DOCUMENTS_GAME_DIRS.get(game_name, game_name)
+    base = Path.home() / "Documents" / "My Games" / folder
+    return [base / f"{folder}.ini", base / f"{folder}Custom.ini"]
+
+
+def read_profile_archive_lists(
+    profile_dir: Path, game_path: Path | None = None, game_name: str | None = None
+) -> IniArchiveLists:
     """Union the [Archive] archive lists this profile would load, in load order.
 
     Starfield is the reason this cannot be profile-only: its archive inventory lives
@@ -190,7 +218,7 @@ def read_profile_archive_lists(profile_dir: Path, game_path: Path | None = None)
     """
     ini_paths: list[Path] = []
     if game_path is not None:
-        for name in _GAME_ROOT_INIS:
+        for name in (*_GAME_ROOT_INIS, *_GAME_DEFAULT_INIS):
             candidate = game_path / name
             if candidate.exists():
                 ini_paths.append(candidate)
@@ -198,7 +226,15 @@ def read_profile_archive_lists(profile_dir: Path, game_path: Path | None = None)
     if not ini_paths:
         # Fall back to any *.ini in the profile that has an [Archive] section.
         ini_paths = sorted(profile_dir.glob("*.ini"))
-    return read_archive_lists(ini_paths)
+    lists = read_archive_lists(ini_paths)
+    if not lists.explicit_archives:
+        # Nothing in the install tree or profile enumerated archives: consult the
+        # game's own Documents INI before giving up. MO2 portable installs keep the
+        # game INIs in the profile, so a bare profile (Classic `Default`) lands here.
+        docs_lists = read_archive_lists(_documents_game_inis(game_name))
+        if docs_lists.explicit_archives:
+            return docs_lists
+    return lists
 
 
 @dataclass
@@ -256,7 +292,9 @@ class AssetResolver:
             instance=instance,
             profile=profile_state,
             game=engine_game,
-            ini_lists=read_profile_archive_lists(resolved_profile_dir, instance.game_path),
+            ini_lists=read_profile_archive_lists(
+                resolved_profile_dir, instance.game_path, instance.game_name
+            ),
         )
         archive_reader = reader or BgsArchiveReader()
         reuse = load_index(cache_dir, instance.root, resolved_profile_dir) if use_cache else None
@@ -361,6 +399,83 @@ class AssetResolver:
                         )
             results.append(resolution)
         return results
+
+# --- no-MO2 mode -------------------------------------------------------
+
+    @classmethod
+    def from_data_dir(
+        cls,
+        *,
+        data_dir: Path | str,
+        plugins_file: Path | str | None = None,
+        game: str | None = None,
+        reader: BgsArchiveReader | None = None,
+        cache_dir: Path | None = None,
+        use_cache: bool = True,
+    ) -> "AssetResolver":
+        """Resolve straight from a game `Data` directory, with no MO2 instance.
+
+        This is the "stock session" path: the game's own Data is the whole virtual
+        file system. Archive order comes from the game INI lists when they exist
+        (`<game root>/<game>.ini`, `<game>_Default.ini`, the Documents copy), then any
+        plugin-named archives for the plugins named in `plugins_file`, and finally -
+        when nothing enumerated them - every archive in Data sorted by name. Without
+        an MO2 instance there is no mod layer, so every provider is `<game data>`.
+        """
+        data_path = Path(data_dir)
+        if not data_path.is_dir():
+            raise AssetResolutionError(f"Data directory does not exist: {data_path}")
+        game_root = data_path.parent
+        detected = game or _detect_game_from_data_dir(data_path)
+        instance = _shim_instance(game_root, detected)
+        engine_game = game_for_instance(instance, None)
+        plugins = _read_plugins_file(Path(plugins_file)) if plugins_file else []
+        profile = MO2Profile(
+            profile_dir=data_path,
+            mods_root=data_path,
+            enabled_mods=[],
+            enabled_plugins=plugins,
+        )
+        ini_lists = read_profile_archive_lists(data_path, game_root, detected)
+        archive_sources = _rank_data_dir_archives(
+            data_dir=data_path, game=engine_game, plugins=plugins, ini_lists=ini_lists
+        )
+        archive_reader = reader or BgsArchiveReader()
+        rebuilt = rebuild_index(
+            root=instance.root,
+            profile_dir=data_path,
+            profile=profile,
+            archives=[(source.name, source.path) for source in archive_sources],
+            # In this mode Data itself is the whole virtual file system, so its loose
+            # files are providers too (`Skyrim.esm`, `interface/*.swf`, ...).
+            extra_roots=[(_GAME_DATA_LABEL, -1, data_path)],
+            reader=archive_reader,
+            cache_dir=cache_dir,
+            reuse=load_index(cache_dir, instance.root, data_path) if use_cache else None,
+            force=not use_cache,
+        )
+        if cache_dir is not None and (
+            not rebuilt.stats.hit or rebuilt.stats.mods_rescanned or rebuilt.stats.archives_relisted
+        ):
+            rebuilt.stats.save_seconds = save_index(cache_dir, instance.root, data_path, rebuilt.payload)
+        resolver = cls(
+            instance=instance,
+            profile=profile,
+            game=engine_game,
+            archive_sources=archive_sources,
+            loose_index={
+                logical: [
+                    LooseCandidate(mod=name, mod_priority=priority, path=path)
+                    for name, priority, path in candidates
+                ]
+                for logical, candidates in rebuilt.loose_index.items()
+            },
+            reader=archive_reader,
+            cache_stats=rebuilt.stats,
+        )
+        resolver._member_cache = dict(rebuilt.members)
+        resolver.scratch_dir = cache_dir or (game_root / ".mo2-mcp" / "asset-scratch")
+        return resolver
 
     def materialize(
         self,
@@ -517,6 +632,96 @@ def _game_data_roots(instance: MO2Instance) -> list[tuple[str, int, Path]]:
     if not data_dir.is_dir():
         return []
     return [(GAME_DATA_MOD_LABEL, -1, data_dir)]
+
+
+_DATA_DIR_GAME_MARKERS = (
+    ("Starfield", "Starfield.esm"),
+    ("Fallout 4", "Fallout4.esm"),
+    ("Skyrim Special Edition", "Skyrim.esm"),
+)
+
+
+def _detect_game_from_data_dir(data_dir: Path) -> str:
+    for game_name, marker in _DATA_DIR_GAME_MARKERS:
+        if (data_dir / marker).exists():
+            return game_name
+    if any(child.suffix.lower() == ".ba2" for child in data_dir.iterdir() if child.is_file()):
+        return "Fallout 4"
+    return "Skyrim Special Edition"
+
+
+def _shim_instance(game_root: Path, game_name: str) -> MO2Instance:
+    return MO2Instance(
+        root=game_root,
+        game_name=game_name,
+        game_path=game_root,
+        selected_profile=None,
+        mods_root=game_root / "Data",
+    )
+
+
+def _read_plugins_file(path: Path) -> list[str]:
+    """Plugins from a `plugins.txt`-style file (`*Name.esp` = enabled)."""
+    plugins: list[str] = []
+    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("*"):
+            line = line[1:].strip()
+        if line.lower().endswith((".esm", ".esp", ".esl")):
+            plugins.append(line)
+    return plugins
+
+
+def _rank_data_dir_archives(
+    *, data_dir: Path, game: Game, plugins: list[str], ini_lists: IniArchiveLists
+) -> list[ArchiveSource]:
+    """Archive order for a bare Data directory (no MO2, no mods)."""
+    candidates: dict[str, Path] = {}
+    for path in sorted(data_dir.iterdir()):
+        if path.is_file() and path.suffix.lower() in _ARCHIVE_SUFFIXES:
+            candidates[path.name.lower()] = path
+
+    ordered: list[ArchiveSource] = []
+    ranked: set[str] = set()
+
+    def _push(name: str, origin: str) -> None:
+        key = name.lower()
+        path = candidates.get(key)
+        if path is None or key in ranked:
+            return
+        ordered.append(
+            ArchiveSource(
+                name=path.name, path=path, source_mod=_GAME_DATA_LABEL, rank=len(ordered), origin=origin
+            )
+        )
+        ranked.add(key)
+
+    for listed in ini_lists.explicit_archives:
+        if "*" in listed or "?" in listed:
+            for key in sorted(candidates):
+                if fnmatch.fnmatchcase(key, listed.lower()):
+                    _push(candidates[key].name, "ini")
+            continue
+        _push(listed, "ini")
+
+    attachments = discover_archives_for_plugins(
+        plugins=plugins,
+        candidate_archives=[path.name for path in candidates.values()],
+        game=game,
+    )
+    # Archives the plugin naming convention resolved come after the INI list.
+    for archive_key in sorted(attachments):
+        _push(archive_key, "plugin")
+
+    # Last resort: nothing enumerated the archives (a bare Data tree without game
+    # INIs), so take every archive in name order - the load order is then arbitrary
+    # but resolution still works, and plugin-named ones already ranked above.
+    for key in sorted(candidates):
+        if key not in ranked:
+            _push(candidates[key].name, "data-dir")
+    return ordered
 
 
 def _sha256_of(path: Path) -> str:
