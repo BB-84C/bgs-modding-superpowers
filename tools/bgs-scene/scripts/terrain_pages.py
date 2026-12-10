@@ -41,18 +41,34 @@ def _element_value(children, prefix):
 BGSM_DDS = re.compile(rb'(?i)([\x20-\x7e]{3,200}?\.dds)')
 
 
-def bgsm_diffuse(path):
-    """Slot-0 diffuse of a local BGSM: the first DDS path the material declares."""
+def _bgsm_dds_paths(path):
+    """Every DDS path a local BGSM declares, in file order (diffuse, normal, specular, ...)."""
     try:
         blob = open(path, 'rb').read()
     except OSError:
-        return ''
+        return []
+    out = []
     for match in BGSM_DDS.finditer(blob):
         value = match.group(1).decode('ascii', 'replace').replace(chr(92), '/').lower()
         if not value.startswith('textures/'):
             value = 'textures/' + value
-        return value
-    return ''
+        out.append(value)
+    return out
+
+
+def bgsm_diffuse(path):
+    """Slot-0 diffuse of a local BGSM: the first DDS path the material declares."""
+    paths = _bgsm_dds_paths(path)
+    return paths[0] if paths else ''
+
+
+def bgsm_normal(path):
+    """The BGSM normal map: the DDS whose name ends `_n.dds`, else the second declared path."""
+    paths = _bgsm_dds_paths(path)
+    for value in paths:
+        if value.endswith('_n.dds'):
+            return value
+    return paths[1] if len(paths) > 1 else ''
 
 
 
@@ -207,6 +223,23 @@ def txst_diffuse(caller, pipe, file_name, txst_form):
 
 
 
+def txst_normal(caller, pipe, file_name, txst_form):
+    """Return a texture set's normal map (`TX01 - Normal`, or any `_n.dds` slot)."""
+    children = _children(caller, pipe, txst_form, file_name)
+    rows = [(str((row.get('object') or {}).get('name') or ''), row.get('object') or {})
+            for row in children]
+    for name, obj in rows:
+        if name.startswith('TX01'):
+            text = _row_text(obj)
+            if text:
+                return text
+    for name, obj in rows:
+        text = _row_text(obj)
+        if text.endswith('_n.dds'):
+            return text
+    return ''
+
+
 def normalize_texture(value):
     text = DDS_PATH.search(value) or BGSM_PATH.search(value)
     if not text:
@@ -262,6 +295,7 @@ def resolve_pages(*, caller, pipe, file_name, document, extract, assets_root):
             row['status'] = 'no texture declared'
             pages[ltex_id] = row
             continue
+        material_path = ''
         if logical.endswith('.bgsm'):
             material_path = extract(logical)
             diffuse = bgsm_diffuse(material_path) if material_path else ''
@@ -284,6 +318,22 @@ def resolve_pages(*, caller, pipe, file_name, document, extract, assets_root):
         raw = open(path, 'rb').read()
         page = {'page': page_name(ltex_id, editor), 'path': path, 'bytes': len(raw),
                 'sha256': hashlib.sha256(raw).hexdigest(), 'logical': logical}
+        # Normal map: TES5 TXST `TX01`, or the FO4 BGSM's `_n.dds` slot (BGSM strings are
+        # ordered diffuse, normal, specular).
+        normal_value = txst_normal(caller, pipe, file_name, txst) if txst else ''
+        normal_logical = normalize_texture(normal_value) if normal_value else ''
+        if not normal_logical and row.get('bgsm') and material_path:
+            normal_logical = bgsm_normal(material_path)
+        if normal_logical:
+            normal_source = extract(normal_logical)
+            if normal_source:
+                normal_path = normalise_dds(normal_source)
+                normal_blob = open(normal_path, 'rb').read()
+                page['normal_logical'] = normal_logical
+                page['normal_page'] = str(page['page']) + '_n'
+                page['normal_path'] = normal_path
+                page['normal_bytes'] = len(normal_blob)
+                page['normal_sha256'] = hashlib.sha256(normal_blob).hexdigest()
         resolved[logical] = page
         pages[ltex_id] = dict(row, status='resolved', **page)
     return {'schema': 'bgs-scene-terrain-pages/v1', 'pages': pages}

@@ -47,6 +47,10 @@ void fragment() {
 const NEAR_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool use_normal = false;
+uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
+uniform float normal_strength = 1.0;
 uniform sampler2D layer0_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer1_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer2_tex : source_color, filter_linear_mipmap, repeat_enable;
@@ -70,6 +74,22 @@ void fragment() {
 		col += texture(layer2_tex, uv).rgb * layer_weights.z;
 		col += texture(layer3_tex, uv).rgb * layer_weights.w;
 	}
+	// One sun term for every surface: the geometric normal carries the macro relief (the near
+	// terrain is a heightfield), an authored LAND normal map adds the micro detail. Lighting every
+	// surface the same way keeps quadrant pages from reading as brightness patches.
+	vec3 geo = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+	if (geo.y < 0.0) {
+		geo = -geo;
+	}
+	vec3 n = geo;
+	if (use_normal) {
+		vec3 sampled = texture(normal_tex, uv).rgb * 2.0 - 1.0;
+		vec3 detail = normalize(vec3(sampled.x * normal_strength, max(sampled.y, 0.05),
+			sampled.z * normal_strength));
+		n = normalize(mix(geo, detail, 0.65));
+	}
+	float light = clamp(0.62 + 0.38 * max(dot(n, normalize(sun_direction)), 0.0), 0.0, 1.0);
+	col *= light;
 	ALBEDO = col;
 }
 """
@@ -100,7 +120,8 @@ static func decode_vhgt(rows: Array, offset: float) -> Array:
 ## Build near-cell dictionaries from a `terrain.land_layers` document.
 ## `ltex_pages` maps LTEX formId -> diffuse page name already resolved by the caller; a
 ## quadrant without an authored base falls back to the cell's first base (7,7 lacks Bottom Right).
-static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary) -> Dictionary:
+static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
+		ltex_normals: Dictionary = {}) -> Dictionary:
 	var cells: Dictionary = {}
 	for cell in doc.get("cells", []):
 		var grid: Array = cell.grid
@@ -144,7 +165,8 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary)
 					layer_pages.append(base_page)
 			var span := _quadrant_span(quadrant)
 			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
-				alpha_layers, dense))
+				alpha_layers, dense, str(ltex_normals.get(
+					str(base_by_quadrant[quadrant].texture.formId), ""))))
 		cells["%d,%d" % [gx, gy]] = {"grid": [gx, gy], "heights": heights, "surfaces": surfaces}
 	return cells
 
@@ -158,7 +180,8 @@ static func _quadrant_span(quadrant: int) -> Array:
 
 
 static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Array,
-		base_page: String, layer_pages: Array, alpha_layers: Array, dense: Dictionary) -> Dictionary:
+		base_page: String, layer_pages: Array, alpha_layers: Array, dense: Dictionary,
+		normal_page: String = "") -> Dictionary:
 	var r0 := int(span[0]); var r1 := int(span[1])
 	var c0 := int(span[2]); var c1 := int(span[3])
 	var stride := c1 - c0
@@ -187,13 +210,13 @@ static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Arra
 			indices.append(a + 1)
 			indices.append(a + (stride + 1))
 			indices.append(a + (stride + 1) + 1)
-	return {"quadrant": quadrant, "page": base_page, "layer_pages": layer_pages,
+	return {"quadrant": quadrant, "page": base_page, "normal_page": normal_page, "layer_pages": layer_pages,
 		"positions": positions, "indices": indices, "weights": weights}
 
 
 ## Near LAND block: one mesh per cell quadrant, weights as vertex colours.
 static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
-		tiling_bu: float = 1024.0, use_layers: bool = true) -> Array:
+		tiling_bu: float = 1024.0, use_layers: bool = true, normals: Dictionary = {}) -> Array:
 	var report: Array = []
 	for key in cells.keys():
 		var cell: Dictionary = cells[key]
@@ -230,6 +253,11 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			var material := _material(NEAR_SHADER)
 			var base_page := str(surface.get("page", ""))
 			material.set_shader_parameter("base_tex", textures.get(base_page, null))
+			var normal_page := str(surface.get("normal_page", ""))
+			var normal_texture: Texture2D = textures.get(normal_page, null) \
+				if not normal_page.is_empty() else null
+			material.set_shader_parameter("normal_tex", normal_texture)
+			material.set_shader_parameter("use_normal", normal_texture != null)
 			var layer_pages: Array = surface.get("layer_pages", [])
 			for slot in MAX_ALPHA_LAYERS:
 				var page := str(layer_pages[slot]) if slot < layer_pages.size() else base_page
@@ -290,7 +318,7 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 					# A couple of BU above the near edge: the ring's linear edge can still dip
 					# between the 128 BU near samples, and a hairline of sky shows through. 8 BU
 					# is invisible at these distances and guarantees the ring covers the seam.
-					vertex.y = near_height + 8.0
+					vertex.y = near_height + 64.0
 					vertices[i] = vertex
 	return _mesh_from(vertices, kept, uvs)
 

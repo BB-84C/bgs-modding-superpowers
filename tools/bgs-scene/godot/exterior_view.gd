@@ -63,6 +63,8 @@ var _fail_detail: Dictionary = {}
 var _page_source: String = ""
 var _page_mips: int = 0
 var _page_mipmaps: int = 0
+var _page_normals: Dictionary = {}
+var _normal_pages: int = 0
 
 
 func _initialize() -> void:
@@ -163,7 +165,7 @@ func _load() -> void:
 		return
 	var doc := _normalise_land(land_admitted.value)
 	var pages := _resolved_pages(doc, int(_config.get("terrain_page_size", 128)))
-	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages)
+	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages, _page_normals)
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
@@ -171,7 +173,8 @@ func _load() -> void:
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
 		"pages": _images.size(), "page_source": _page_source,
-		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips}
+		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips,
+		"normal_pages": _normal_pages}
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
@@ -461,6 +464,22 @@ func _resolved_pages(doc: Dictionary, size: int) -> Dictionary:
 			_page_mips += image.get_mipmap_count()
 			_page_mipmaps += 1
 			_images[page] = ImageTexture.create_from_image(image)
+		# The worker resolves the normal map next to the diffuse (TES5 TXST TX01 / FO4 BGSM
+		# `_n.dds`); load it as its own page so the near shader can steer the sun term.
+		var normal_page := str(row.get("normal_page", ""))
+		var normal_path := str(row.get("normal_path", ""))
+		if not normal_page.is_empty() and not _images.has(normal_page) and not normal_path.is_empty():
+			var normal_bytes := FileAccess.get_file_as_bytes(normal_path)
+			if normal_bytes.size() == int(row.get("normal_bytes", 0)):
+				var normal_image := Image.new()
+				if normal_image.load_dds_from_buffer(normal_bytes) == OK \
+						and normal_image.get_width() > 0:
+					if normal_image.get_mipmap_count() == 0:
+						normal_image.generate_mipmaps()
+					_images[normal_page] = ImageTexture.create_from_image(normal_image)
+					_normal_pages += 1
+		if not normal_page.is_empty() and _images.has(normal_page):
+			_page_normals[str(key)] = normal_page
 		pages[str(key)] = page
 	if pages.is_empty():
 		_page_source = "placeholder (no page resolved)"
