@@ -178,3 +178,36 @@ One page-level rule and one degradation:
    mips, and the receipt reports `page_mipmaps` / `page_mips` so the chain is evidenced.
 2. **Unresolved slots stay pinned.** A layer whose slot names neither a DDS nor a readable BGSM
    keeps its `status` and is left to the single-page fallback; the receipt's page count shows it.
+
+## FO4 far ring through the product job (2026-12-10)
+
+scene-data's `_load_lod_ring` (optional `lod_ring` pin, clipped against the near footprint) is
+game-agnostic; FO4 needs only a tile set and its pages:
+
+1. **Tiles come from `bgs-scene-terrain inspect-land`.** `inspect-land --game fallout4 --root
+   <data root> --input meshes/terrain/commonwealth/commonwealth.<level>.<x>.<y>.btr` emits the
+   tile-local positions/uvs/indices, `source_world_matrix_row_major` (whose diagonal is the level
+   scale) and `texture_keys[0]` (the tile's diffuse page). A level-N tile covers N x N cells and
+   its name carries cell coordinates that are multiples of N, which is exactly the origin rule
+   `_load_lod_ring` applies.
+2. **Use one LOD level per ring.** Levels 4/8/16/32 all exist for the Commonwealth. Mixing two
+   levels draws one terrain over the other (the frame blurs), so a single level is used:
+   level 16 (16x16 cells = 65536 BU per tile) with nine tiles reaches 196608 BU from the origin
+   and closes the horizon around the (7,7) block; level 32 reaches 262144 BU but its 4096 BU
+   vertex spacing is too coarse for the first ring.
+3. **Pin each tile and its page by bytes and sha256**, page keyed by the tile's own
+   `texture_keys[0]` string; pages go through the same DDS normaliser as LAND pages.
+4. **Haze closes the last gap.** The ring has a hard edge where its tiles stop; the job's
+   `fog_density` (already a config knob) at 4e-6 fades that edge into the sky without muting the
+   near block.
+
+Receipt (`terrain.ring`): `tiles`, `tiles_loaded`, `textures`, `triangles_in`,
+`triangles_drawn` (the difference is the near-block clip) and `skipped`.
+
+## Starfield skip reasons (fixed while wiring the matrix-file input)
+
+An export whose every model was skipped reported `Explicit scene model and instance lists must
+both be nonempty`, which is the empty-*request* check firing on the loaded scene and hiding the
+recorded causes. The starfield loader now raises `unsupported_feature: Every model in the roster
+was skipped` with the `skipped` array first, matching the non-starfield loader, so a caller sees
+`missing_asset`/parse reasons instead of an empty-list complaint.

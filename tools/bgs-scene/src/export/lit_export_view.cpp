@@ -105,6 +105,14 @@ static LitExportScene load_export(ResourceProvider& provider,const FileData& cdb
     detail::LitExportBudgetState budget{policy,result.stats};budget.member_block=member;budget.observe();
     result.scene=detail::load_starfield_lit_scene_impl(provider,&cdb,models,instances,limits,
         &budget,detail::load_starfield_lit_object_for_export);
+    // A roster whose every model was skipped still has to say why: the empty-scene request
+    // check below would otherwise report "lists must both be nonempty", which hides the
+    // recorded skip reasons (same guard the non-starfield loader applies).
+    if(result.scene.models.empty()&&!result.scene.skipped.empty()) {
+        Json::Array notes;for(const auto& s:result.scene.skipped)notes.push_back(s);
+        throw Error("unsupported_feature","Every model in the roster was skipped",
+            Json::Object{{"skipped",std::move(notes)}});
+    }
     // Same eligibility checks for a fresh loader result and hand-built owners.
     // The temporary borrowed view does not escape a subsequent result move.
     (void)make_lit_export_view(result);
