@@ -431,6 +431,14 @@ def build_startup(layout, scene, capture_pin, device_name, session_id):
     }
 
 
+def write_preview_settings(stage, projection, fov):
+    """Drop the viewer projection next to the staged product; the capture contract stays untouched."""
+    if not projection:
+        return
+    payload = {"projection": projection, "fov": float(fov or 75.0)}
+    (Path(stage) / "preview.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
 def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin):
     return [
         str(godot),
@@ -724,6 +732,7 @@ def command_start(args):
         config_pin = write_new_json(layout["capture_config"], config_value)
         expected_size = (config_value["resolution"]["width"], config_value["resolution"]["height"])
     stage_pins = stage_project(product_root, layout["stage"])
+    write_preview_settings(layout["stage"], getattr(args, "projection", None), getattr(args, "fov", None))
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
     startup_pin = write_new_json(layout["startup"], startup)
     prepare_profile(layout)
@@ -1283,6 +1292,36 @@ def _raster_degradations(scene):
     return rows
 
 
+MO2_ASSETS_ENGINE = Path(r"D:\awesome-bgs-mod-master\tools\mo2-assets-engine\src")
+
+
+def materialize_mo2_assets(source, refr_list, destination):
+    """Resolve the roster's assets through MO2 priority and lay them out as a virtual Data root.
+
+    `source` is `mo2:<instance root>[:<profile>]`; the resolver reads modlist/plugins/BSA/BA2 and
+    writes the winning bytes for every NIF and NIF-referenced texture. This is what makes
+    `scene_view {session, cell}` zero-config: the caller only names the MO2 instance.
+    """
+    raw = source[len("mo2:"):]
+    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
+    if not root:
+        root, profile = raw, "Default"
+    engine = Path(os.environ.get("BGS_MO2_ASSETS_ENGINE", str(MO2_ASSETS_ENGINE)))
+    require(engine.is_dir(), "asset_source", "MO2 asset engine source not found: " + str(engine))
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    argv = [sys.executable, "-B", "-m", "mo2_assets_engine", "resolve-assets",
+            "--root", root, "--profile", profile or "Default",
+            "--paths-file", str(refr_list), "--include-nif-textures",
+            "--materialize", str(destination),
+            "--json-out", str(destination / "resolve.json")]
+    resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
+                              cwd=str(engine))
+    require(resolved.returncode == 0, "asset_source",
+            "MO2 asset resolution failed: " + (resolved.stdout[-1200:] + resolved.stderr[-1200:]))
+    return destination
+
+
 def _skipped_ledger(payload):
     """Skipped-model ledger lines from a success receipt or a fully-skipped error envelope."""
     data = payload.get("data") or {}
@@ -1489,7 +1528,7 @@ def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
             focus_y = center_y + max(hi[1] - lo[1], 1.0) * 0.35
 
     eye = [center_x, center_y, floor_z + 120.0]
-    look_at = [focus_x, focus_y, floor_z + 90.0]
+    look_at = [focus_x, focus_y, floor_z + 150.0]
     distance = max(((look_at[0] - eye[0]) ** 2 + (look_at[1] - eye[1]) ** 2) ** 0.5, 1.0)
     span = 2.0 * distance * math.tan(math.radians(fov_degrees) / 2.0)
     return {"eye": eye, "look_at": look_at, "up": [0.0, 0.0, 1.0],
@@ -1671,6 +1710,12 @@ def command_view(args):
         export_root = asset_mirror
         argv[argv.index("--root") + 1] = str(export_root)
         argv.extend(["--refr-list", str(refr_list)])
+        if getattr(args, "asset_source", None):
+            materialized = layout["work_root"] / (args.session_id + "-materialized")
+            root = materialize_mo2_assets(args.asset_source, refr_list, materialized)
+            export_root = root
+            argv[argv.index("--root") + 1] = str(export_root)
+            cell_view["asset_source"] = str(root)
     for row in read:
         if row["nif"] not in model_ids:
             model_ids[row["nif"]] = _model_id(row["nif"])
@@ -1917,6 +1962,10 @@ def build_parser():
     _add_session_arguments(start)
     _add_launch_arguments(start)
     start.add_argument("--camera", help="initial camera as one JSON object")
+    start.add_argument("--projection", choices=("orthogonal", "perspective"),
+                       help="preview camera projection; orthogonal is the accepted default")
+    start.add_argument("--fov", type=float,
+                       help="perspective vertical field of view in degrees (default 75)")
     start.add_argument("--eye", help="x,y,z (initial camera)")
     start.add_argument("--look-at", dest="look_at", help="x,y,z (initial camera)")
     start.add_argument("--up", help="x,y,z (initial camera, default 0,0,1)")
@@ -1989,6 +2038,12 @@ def build_parser():
     view.add_argument("--diagnostic", type=Path,
                       help="bgs-scene.exe used to discover starfield footer roots and model bounds")
     view.add_argument("--camera", help="one JSON object with eye/look_at/up/span")
+    view.add_argument("--asset-source",
+                      help="mo2:<MO2 instance root>[:<profile>] to resolve the cell's assets from")
+    view.add_argument("--projection", choices=("orthogonal", "perspective"),
+                      help="preview camera projection; orthogonal is the accepted default")
+    view.add_argument("--fov", type=float,
+                      help="perspective vertical field of view in degrees (default 75)")
     view.add_argument("--eye")
     view.add_argument("--look-at", dest="look_at")
     view.add_argument("--up")
