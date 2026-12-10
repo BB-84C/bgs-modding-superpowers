@@ -3114,7 +3114,9 @@ def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config
 
 def run_exterior_job(args, job, layout, godot, product_root):
     """Stage, launch and verify one exterior job; shared by `exterior-view` and `view --worldspace`."""
-    layout["session_dir"].mkdir(parents=True)
+    # A worldspace view creates its session directory (and its chain output) before the job
+    # reaches this point, so this must not insist on creating it fresh.
+    layout["session_dir"].mkdir(parents=True, exist_ok=True)
     output = layout["job"] / "output"
     output.mkdir(parents=True, exist_ok=True)
     staged = dict(job)
