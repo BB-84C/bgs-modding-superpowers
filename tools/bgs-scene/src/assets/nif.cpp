@@ -12,12 +12,25 @@ struct Block { std::string type;size_t offset{},size{}; };
 struct Object {
     bool av{},node{},shape{},hidden{};std::string name;Mat4 local;
     std::vector<uint32_t> children;size_t shape_index{};
+    // The skin binding of a shape lives in the skin block it names, not in the
+    // shape's own bytes, and the block may follow the shape in file order.
+    uint32_t skin_ref{no_ref};
+};
+// How one vertex stream is laid out: shared by the shape's inline data and by a
+// skin partition's vertex buffer so the two decoders cannot drift apart.
+struct VertexLayout {
+    uint32_t stride{},position_size{},uv_offset{},normal_offset{},tangent_offset{};
+    bool f32_position{},shading_frames{};
 };
 struct Parser {
     const FileData& file;Reader header;const NifProfile& profile;
     std::vector<Block> blocks;std::vector<std::string> strings;
     std::vector<Object> objects;std::vector<uint32_t> roots;
     Nif out;Json table=Json::array(),string_table=Json::array(),node_table=Json::array(),shader_table=Json::array();
+    // NiSkinInstance block -> {data, partition, skin transform}; resolved after the
+    // whole block table is read because the skin block can follow its shape.
+    std::map<uint32_t,std::array<uint32_t,3>> skin_instances;
+    std::vector<uint32_t> pending_skinned_shapes;
     struct TextureSet { Json slots,fields;std::string diffuse; };
     std::vector<std::optional<TextureSet>> texture_sets;
     std::vector<uint32_t> inline_texture_refs;
@@ -89,10 +102,70 @@ struct Parser {
         out.metadata=Json::Object{{"file_version","20.2.0.7"},{"user_version",12},{"bs_version",profile.bs_version},{"footer_source_offset",footer},{"export_raw_hex",std::move(exports)},{"groups",std::move(group_table)}};
         objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);
     }
+    // One vertex stream, decoded once for both a shape's inline data and a skin
+    // partition's vertex buffer. Per-shape degradations are recorded by the caller's
+    // type name, so a lane that is not a unit vector falls back to authored axes.
+    void decode_vertices(const uint8_t* raw,uint32_t count,const VertexLayout& layout,std::string_view type,
+        Shape& s,size_t source_offset) {
+        const auto byte_lane=[](uint8_t v){return float(v)*(2.0f/255.0f)-1.0f;};
+        for(uint32_t i=0;i<count;++i) {
+            Reader v(std::span<const uint8_t>(raw+size_t(i)*layout.stride,layout.stride),"vertex");Vertex value;
+            if(layout.f32_position){value.position={v.f32(),v.f32(),v.f32()};}else{value.position={v.f16(),v.f16(),v.f16()};}
+            v.seek(layout.uv_offset);value.uv={v.f16(),v.f16()};
+            for(auto x:{value.position.x,value.position.y,value.position.z,value.uv.x,value.uv.y})if(!std::isfinite(x))fail("malformed_input","vertex/UV",source_offset+size_t(i)*layout.stride,"Nonfinite position or UV");
+            s.vertices.push_back(value);
+            if(!layout.shading_frames)continue;
+            const auto* lane=raw+size_t(i)*layout.stride;
+            const auto* nl=lane+layout.normal_offset;const auto* tl=lane+layout.tangent_offset;
+            ShadingFrame frame;
+            // The bitangent slot sits immediately after the position triplet and
+            // before the UV pair, so its type follows the position format.
+            Reader bx(std::span<const uint8_t>(lane,layout.stride),"bitangent");
+            bx.seek(layout.position_size-(layout.f32_position?4:2));
+            const float bitangent_x=layout.f32_position?bx.f32():bx.f16();
+            frame.normal={byte_lane(nl[0]),byte_lane(nl[1]),byte_lane(nl[2])};
+            frame.tangent={byte_lane(tl[0]),byte_lane(tl[1]),byte_lane(tl[2])};
+            const Vec3 bitangent{bitangent_x,byte_lane(nl[3]),byte_lane(tl[3])};
+            const auto length_squared=[](Vec3 p){return double(p.x)*p.x+double(p.y)*p.y+double(p.z)*p.z;};
+            const auto finite3=[](Vec3 p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);};
+            const auto normal_lane=length_squared(frame.normal),tangent_lane=length_squared(frame.tangent),
+                bitangent_lane=length_squared(bitangent);
+            // A unit vector quantized to bytes stays within a couple of percent of
+            // one; anything else means the lanes are not the vectors the descriptor
+            // claims, so the shape is rejected instead of exported with them.
+            const auto unit_lane=[](double n){return n>0.81&&n<1.21;};
+            // Degrade instead of refusing the shape: a lane that is not a finite unit
+            // vector means this vertex descriptor is not the one the reader assumed,
+            if(!finite3(frame.normal)||!finite3(frame.tangent)||!finite3(bitangent)||
+                !unit_lane(normal_lane)||!unit_lane(tangent_lane)||!unit_lane(bitangent_lane)) {
+                // so the frame falls back to the record's authored axes and the
+                // deviation is recorded once for the shape.
+                frame.normal={0.0f,0.0f,1.0f};frame.tangent={1.0f,0.0f,0.0f};frame.handedness=1.0f;
+                if(i==0)feature(out.unsupported,std::string("shading_frame_admitted_as_default:")+std::string(type));
+                s.frames.push_back(frame);
+                continue;
+            }
+            // Handedness is the fourth axis the source declares: the sign of the
+            // bitangent against the normal-tangent cross product.
+            const double nx=double(frame.normal.y)*frame.tangent.z-double(frame.normal.z)*frame.tangent.y;
+            const double ny=double(frame.normal.z)*frame.tangent.x-double(frame.normal.x)*frame.tangent.z;
+            const double nz=double(frame.normal.x)*frame.tangent.y-double(frame.normal.y)*frame.tangent.x;
+            const double projection=nx*bitangent.x+ny*bitangent.y+nz*bitangent.z;
+            if(std::abs(projection)<=1e-6) {
+                frame.normal={0.0f,0.0f,1.0f};frame.tangent={1.0f,0.0f,0.0f};frame.handedness=1.0f;
+                if(i==0)feature(out.unsupported,std::string("shading_frame_admitted_as_default:")+std::string(type));
+                s.frames.push_back(frame);
+                continue;
+            }
+            frame.handedness=projection>0?1.0f:-1.0f;
+            s.frames.push_back(frame);
+        }
+    }
     void shape(Reader& r,const Block& b,Object& o,uint32_t index,Json j,bool terrain_land=false,bool object_lod=false,bool diagnostic_model=false) {
         o.shape=true;o.shape_index=out.shapes.size();Shape s;s.block=index;s.name=o.name;s.local=o.local;
         auto bounds=Json::array();auto bounds_offset=b.offset+r.offset();for(unsigned k=0;k<4;++k)bounds.push_back(finite(r));
         auto skin=ref(r,b.offset,"skin"),shader=ref(r,b.offset,"shader"),alpha=ref(r,b.offset,"alpha");s.shader=shader;s.alpha=alpha;
+        o.skin_ref=skin;
         if(skin!=no_ref)feature(out.unsupported,"NIF skin dependency on block "+std::to_string(index));
         if(alpha!=no_ref&&!object_lod)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
         if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))feature(out.unsupported,"shader_property_missing_admitted_as_default"); // default opaque material
@@ -139,6 +212,20 @@ struct Parser {
         // three independently stored fields one vector.
         const bool shading_frames=(flags&8)&&(flags&16);
         auto count_offset=b.offset+r.offset();uint32_t tris=profile.narrow_triangles?r.u16():r.u32();uint16_t vertices=r.u16();uint32_t size=r.u32();
+        // A skinned SSE shape keeps its vertex buffer and triangles in the
+        // NiSkinPartition its NiSkinInstance names, and leaves the inline Data Size at
+        // zero. The bind pose is the static projection: bones are not evaluated, so the
+        // resolution is deferred until the whole block table (including that skin
+        // block) has been read.
+        if(!tris&&!vertices&&!size&&skin!=no_ref) {
+            j["block_index"]=index;j["skin_ref"]=skin;j["shader_ref"]=shader;j["alpha_ref"]=alpha;
+            j["descriptor"]=Json::Object{{"raw",desc},{"source_offset",descriptor_offset},{"stride",stride},
+                {"position_format",f32_position?"f32x3":"f16x3"}};
+            j["geometry_origin"]="NiSkinPartition bind pose";
+            s.metadata=std::move(j);out.shapes.push_back(std::move(s));
+            pending_skinned_shapes.push_back(out.shapes.size()-1);
+            return;
+        }
         const auto vertex_bytes=checked_multiply(vertices,stride,"vertices"),index_bytes=checked_multiply(tris,6,"triangles");
         if(!tris||!vertices||vertex_bytes+index_bytes!=size)
             fail("malformed_input","geometry size",b.offset+r.offset()-4,
@@ -148,60 +235,10 @@ struct Parser {
                 std::to_string(vertex_bytes+index_bytes));
         count(r,tris,6,"triangle count",2000000);r.require(size);
         const auto vertex_offset=b.offset+r.offset();auto raw=r.bytes(vertex_bytes);s.vertices.reserve(vertices);
-        if(shading_frames)s.frames.reserve(vertices);
-        const auto byte_lane=[](uint8_t v){return float(v)*(2.0f/255.0f)-1.0f;};
-        for(uint16_t i=0;i<vertices;++i) {
-            Reader v(raw.subspan(size_t(i)*stride,stride),"vertex");Vertex value;
-            if(f32_position){value.position={v.f32(),v.f32(),v.f32()};}else{value.position={v.f16(),v.f16(),v.f16()};}
-            v.seek(uv_offset);value.uv={v.f16(),v.f16()};
-            for(auto x:{value.position.x,value.position.y,value.position.z,value.uv.x,value.uv.y})if(!std::isfinite(x))fail("malformed_input","vertex/UV",vertex_offset+size_t(i)*stride,"Nonfinite position or UV");
-            s.vertices.push_back(value);
-            if(!shading_frames)continue;
-            const auto* lane=raw.data()+size_t(i)*stride;
-            const auto* nl=lane+normal_offset;const auto* tl=lane+tangent_offset;
-            ShadingFrame frame;
-            // The bitangent slot sits immediately after the position triplet and
-            // before the UV pair, so its type follows the position format.
-            Reader bx(raw.subspan(size_t(i)*stride,stride),"bitangent");
-            bx.seek(position_size-(f32_position?4:2));
-            const float bitangent_x=f32_position?bx.f32():bx.f16();
-            frame.normal={byte_lane(nl[0]),byte_lane(nl[1]),byte_lane(nl[2])};
-            frame.tangent={byte_lane(tl[0]),byte_lane(tl[1]),byte_lane(tl[2])};
-            const Vec3 bitangent{bitangent_x,byte_lane(nl[3]),byte_lane(tl[3])};
-            const auto length_squared=[](Vec3 p){return double(p.x)*p.x+double(p.y)*p.y+double(p.z)*p.z;};
-            const auto finite3=[](Vec3 p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);};
-            const auto normal_lane=length_squared(frame.normal),tangent_lane=length_squared(frame.tangent),
-                bitangent_lane=length_squared(bitangent);
-            // A unit vector quantized to bytes stays within a couple of percent of
-            // one; anything else means the lanes are not the vectors the descriptor
-            // claims, so the shape is rejected instead of exported with them.
-            const auto unit_lane=[](double n){return n>0.81&&n<1.21;};
-            // Degrade instead of refusing the shape: a lane that is not a finite unit
-            // vector means this vertex descriptor is not the one the reader assumed,
-            if(!finite3(frame.normal)||!finite3(frame.tangent)||!finite3(bitangent)||
-                !unit_lane(normal_lane)||!unit_lane(tangent_lane)||!unit_lane(bitangent_lane)) {
-                // so the frame falls back to the record's authored axes and the
-                // deviation is recorded once for the shape.
-                frame.normal={0.0f,0.0f,1.0f};frame.tangent={1.0f,0.0f,0.0f};frame.handedness=1.0f;
-                if(i==0)feature(out.unsupported,"shading_frame_admitted_as_default:"+b.type);
-                s.frames.push_back(frame);
-                continue;
-            }
-            // Handedness is the fourth axis the source declares: the sign of the
-            // bitangent against the normal-tangent cross product.
-            const double nx=double(frame.normal.y)*frame.tangent.z-double(frame.normal.z)*frame.tangent.y;
-            const double ny=double(frame.normal.z)*frame.tangent.x-double(frame.normal.x)*frame.tangent.z;
-            const double nz=double(frame.normal.x)*frame.tangent.y-double(frame.normal.y)*frame.tangent.x;
-            const double projection=nx*bitangent.x+ny*bitangent.y+nz*bitangent.z;
-            if(std::abs(projection)<=1e-6) {
-                frame.normal={0.0f,0.0f,1.0f};frame.tangent={1.0f,0.0f,0.0f};frame.handedness=1.0f;
-                if(i==0)feature(out.unsupported,"shading_frame_admitted_as_default:"+b.type);
-                s.frames.push_back(frame);
-                continue;
-            }
-            frame.handedness=projection>0?1.0f:-1.0f;
-            s.frames.push_back(frame);
-        }
+        VertexLayout layout;layout.stride=stride;layout.position_size=position_size;layout.uv_offset=uv_offset;
+        layout.normal_offset=normal_offset;layout.tangent_offset=tangent_offset;layout.f32_position=f32_position;
+        layout.shading_frames=shading_frames;
+        decode_vertices(raw.data(),vertices,layout,b.type,s,vertex_offset);
         const auto index_offset=b.offset+r.offset();s.indices.reserve(size_t(tris)*3);
         for(size_t i=0;i<size_t(tris)*3;++i){auto v=r.u16();if(v>=vertices)fail("malformed_input","triangle index",b.offset+r.offset()-2,"Triangle index exceeds vertex count");s.indices.push_back(v);}
         std::ostringstream descriptor_hex;descriptor_hex<<"0x"<<std::hex<<std::setfill('0')<<std::setw(16)<<desc;
@@ -229,6 +266,72 @@ struct Parser {
             }
         }
         s.metadata=std::move(j);out.shapes.push_back(std::move(s));
+    }
+    // Resolve a deferred skinned shape from the NiSkinPartition its skin block names.
+    // The partition carries the whole vertex buffer plus one entry per submesh; only
+    // positions, UVs, frames and triangles are read, so the shape projects at its
+    // authored bind pose and the decision is recorded per shape.
+    void resolve_skinned_shapes() {
+        for(const auto shape_index:pending_skinned_shapes) {
+            auto& s=out.shapes[shape_index];
+            const auto& o=objects[s.block];
+            const auto binding=skin_instances.find(o.skin_ref);
+            if(binding==skin_instances.end())
+                fail("malformed_input","skinned shape",blocks[s.block].offset,"Skinned shape names no NiSkinInstance block");
+            const auto partition_ref=binding->second[1];
+            if(partition_ref==no_ref||partition_ref>=blocks.size()||blocks[partition_ref].type!="NiSkinPartition")
+                fail("unsupported_feature","skinned partition",blocks[s.block].offset,
+                    "A skinned shape requires the NiSkinPartition its skin instance names");
+            const auto& pb=blocks[partition_ref];
+            Reader r(std::span(file.bytes).subspan(pb.offset,pb.size),"NiSkinPartition");
+            const auto partition_count=r.u32();
+            const auto data_size=r.u32();
+            const auto vertex_size=r.u32();
+            const auto desc=r.u64();
+            const auto flags=desc>>44;
+            const bool f32_position=((flags&1024)!=0)||profile.force_f32;
+            auto attr_offset=[desc](unsigned attr){return uint32_t((desc>>(4*attr+2))&0x3c);};
+            if(!partition_count||!vertex_size||!data_size||data_size%vertex_size)
+                fail("malformed_input","NiSkinPartition",pb.offset,"Partition header is not self-consistent");
+            VertexLayout layout;layout.stride=vertex_size;layout.position_size=f32_position?16:8;
+            layout.uv_offset=attr_offset(1);layout.f32_position=f32_position;
+            layout.shading_frames=(flags&8)&&(flags&16);
+            if(flags&8)layout.normal_offset=attr_offset(3);
+            if(flags&16)layout.tangent_offset=attr_offset(4);
+            if(!layout.shading_frames)
+                feature(out.unsupported,"shading_frame_admitted_as_default:NiSkinPartition");
+            const auto vertex_count=data_size/vertex_size;
+            const auto vertex_offset=size_t(pb.offset)+r.offset();
+            auto raw=r.bytes(data_size);
+            s.vertices.reserve(vertex_count);
+            decode_vertices(raw.data(),vertex_count,layout,"NiSkinPartition",s,vertex_offset);
+            s.indices.clear();
+            uint32_t base_vertex=0;
+            for(uint32_t p=0;p<partition_count;++p) {
+                const auto vertices=r.u16(),triangles=r.u16(),bones=r.u16(),strips=r.u16(),weights=r.u16();
+                r.skip(size_t(bones)*2);
+                const auto has_map=r.u8();
+                std::vector<uint16_t> map;
+                if(has_map) {map.reserve(vertices);for(uint16_t k=0;k<vertices;++k)map.push_back(r.u16());}
+                if(r.u8())r.skip(size_t(vertices)*weights*4);
+                r.skip(size_t(strips)*2);
+                r.u8(); // Has Faces: a partition without faces contributes no triangle
+                if(strips)fail("unsupported_feature","skinned strips",pb.offset,"Strip partitions are not covered");
+                for(size_t k=0;k<size_t(triangles)*3;++k) {
+                    const auto local=r.u16();
+                    const auto mapped=has_map?(local<map.size()?uint32_t(map[local]):UINT32_MAX):
+                        base_vertex+uint32_t(local);
+                    if(mapped>=s.vertices.size())
+                        fail("malformed_input","skinned triangle index",pb.offset,"Partition index exceeds its vertex buffer");
+                    s.indices.push_back(mapped);
+                }
+                if(r.u8())r.skip(size_t(vertices)*weights);
+                r.skip(8);            // the partition's own vertex descriptor (SSE)
+                r.skip(size_t(triangles)*6); // Triangles Copy (SSE)
+                base_vertex+=vertices;
+            }
+            feature(out.unsupported,"skinned_geometry_admitted_bind_pose:block "+std::to_string(s.block));
+        }
     }
     void shader(Reader& r,const Block& b,Object& o,uint32_t index) {
         // BS130 carries shader type BEFORE NiObjectNET Name. A nonempty Name
@@ -342,7 +445,7 @@ struct Parser {
             const auto& b=blocks[index];auto& o=objects[index];Reader r(std::span(file.bytes).subspan(b.offset,b.size),b.type);
             Json entry=Json::Object{{"block_index",index},{"type",b.type},{"source_offset",b.offset},{"size",b.size},{"sha256",sha256(std::span(file.bytes).subspan(b.offset,b.size))}};
             try {
-                if(b.type=="NiNode"||b.type=="BSFadeNode") {
+                if(b.type=="NiNode"||b.type=="BSFadeNode"||b.type=="BSOrderedNode") {
                     o.node=true;auto j=av(r,b,o,index);auto n=r.u32();count(r,n,4,"node children");auto children=Json::array();
                     for(uint32_t k=0;k<n;++k){auto child=ref(r,b.offset,"node child");o.children.push_back(child);children.push_back(child);}
                     if(profile.node_effects) {
@@ -353,8 +456,23 @@ struct Parser {
                     }
                     j["block_index"]=index;j["children"]=std::move(children);node_table.push_back(std::move(j));
                 } else if(b.type=="BSTriShape")shape(r,b,o,index,av(r,b,o,index));
+                else if(b.type=="NiSkinInstance") {
+                    // Data, partition and skin-transform refs plus the bone list; only
+                    // the partition binding is needed for a bind-pose projection.
+                    auto data=ref(r,b.offset,"skin data");auto partition=ref(r,b.offset,"skin partition");
+                    auto transform=ref(r,b.offset,"skin transform");auto bones=r.u32();
+                    skin_instances.emplace(index,std::array<uint32_t,3>{data,partition,transform});
+                    r.skip(r.remaining());(void)bones;
+                }
                 else if(b.type=="BSLightingShaderProperty") {
                     if(profile.embedded_material)classic_shader(r,b,o,index);else shader(r,b,o,index);
+                }
+                else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData") {
+                    // Inert for a static bind-pose projection: a partition's geometry is
+                    // read by resolve_skinned_shapes, the rest is skin weights and
+                    // animation metadata that a still draw never uses.
+                    feature(out.unconsumed,"opaque "+b.type+" block "+std::to_string(index));
+                    r.skip(r.remaining());
                 }
                 else if(b.type=="BSXFlags") {auto key=name(r,b.offset);auto value=r.u32();entry["name"]=key;entry["value"]=value;entry["status"]="unconsumed extra data";}
                 else if(b.type=="BSShaderTextureSet") {
@@ -1009,6 +1127,7 @@ struct Parser {
 }
 Nif read_nif(const FileData& file,NifDialect dialect) {
     Parser p(file,dialect);p.read_table();p.read_blocks();
+    if(!p.pending_skinned_shapes.empty())p.resolve_skinned_shapes();
     if(p.profile.embedded_material)p.resolve_inline_materials();
     p.graph();return std::move(p.out);
 }

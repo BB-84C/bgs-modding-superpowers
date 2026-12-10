@@ -73,6 +73,10 @@ constexpr std::string_view accepted_notes[]{
     // An AV object flagged hidden is not drawn by the game either; leaving its
     // subtree out of the draw list is the source semantics.
     "hidden_av_object_not_drawn:block ",
+    // A skinned shape keeps its geometry in the skin partition and projects at its
+    // authored bind pose; bones and weights are not evaluated.
+    "NIF skin dependency on block ",
+    "skinned_geometry_admitted_bind_pose:block ",
     // Animation and named-data blocks carry motion, glow curves or labels, not a
     // different static pose: the draw keeps the authored transform of every shape it
     // reaches, and the door/flame/lid it would have animated stays where the NIF
