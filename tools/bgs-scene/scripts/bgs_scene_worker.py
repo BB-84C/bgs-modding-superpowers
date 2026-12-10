@@ -1308,8 +1308,6 @@ def _find_key(node, key):
     return None
 
 
-VIEW_CELL_SCRIPT = Path(__file__).resolve().parent / "xedit" / "bgs_cell_roster.pas"
-VIEW_CELL_SCRIPT_ID = "Agent/bgs-cell-roster"
 #: Markers and planes have no visible surface in game; drawing them only adds stray geometry.
 VIEW_MARKER_NIFS = ("markerx.nif", "markerxheading.nif", "markerxh.nif", "blackplane01.nif")
 
@@ -1346,40 +1344,65 @@ def infer_game(pipe, files):
 
 
 def read_cell_roster(pipe, file_name, cell_form):
-    """Run the roster script on one CELL and return its REFR rows."""
-    source = VIEW_CELL_SCRIPT.read_text(encoding="utf-8")
-    _xedit_call(pipe, "scripts.write",
-                {"id": VIEW_CELL_SCRIPT_ID, "source": source, "overwrite": True},
-                "write the cell roster script")
-    result = _xedit_call(pipe, "scripts.run",
-                         {"id": VIEW_CELL_SCRIPT_ID,
-                          "targets": [{"file": file_name, "formId": cell_form, "path": ""}],
-                          "timeoutMs": 180000, "maxStatements": 5000000},
-                         "run the cell roster script")
+    """Read one CELL's visible placements through `cell.references` (contract 0.33).
+
+    The command pages: it reports `total`/`returned`/`hasMore`, so a large cell is walked in
+    bounded slices instead of one huge reply. Rotation arrives in degrees with `unit:"degrees"`
+    on every row; converting here keeps a single unit boundary (degrees on the xEdit wire,
+    radians in the exporter REFR list and the package matrix).
+    """
     rows = []
-    for line in result.get("messages") or []:
-        if not isinstance(line, str) or not line.startswith("ROSTER|"):
-            continue
-        parts = line.split("|")
-        if len(parts) != 7:
-            continue
-        _tag, refr, base, model, position, rotation, scale = parts
-        try:
-            translation = [float(value) for value in position.split()]
-            # The roster script reads the AUTHORED display values, and xEdit shows REFR
-            # DATA rotation in degrees for every native dialect, while the package
-            # contract (package_placement_matrix, the exporter REFR list) takes radians.
-            # Converting here keeps one unit boundary: degrees on the xEdit wire,
-            # radians everywhere downstream.
-            angles = [math.radians(float(value)) for value in rotation.split()]
-            xscale = 1.0 if scale in ("", "-") else float(scale)
-        except ValueError:
-            raise WorkerError("cell_roster", "unreadable roster row: " + line[:160]) from None
-        if len(translation) != 3 or len(angles) != 3 or xscale <= 0:
-            raise WorkerError("cell_roster", "unreadable roster row: " + line[:160])
-        rows.append({"refr": refr, "base": base, "model": model,
-                     "translation": translation, "angles": angles, "scale": xscale})
+    offset = 0
+    page_limit = 2000
+    total = None
+    while True:
+        result = _xedit_call(pipe, "cell.references",
+                             {"file": file_name, "formId": cell_form,
+                              "maxRefs": 100000, "limit": page_limit, "offset": offset},
+                             "read cell references")
+        if str(result.get("rotationUnit") or "").lower() != "degrees":
+            raise WorkerError("cell_roster", "cell.references did not declare rotationUnit=degrees")
+        if total is None:
+            total = int(result.get("total") or 0)
+        references = result.get("references") or []
+        for row in references:
+            if not isinstance(row, dict):
+                continue
+            if row.get("deleted") or row.get("initiallyDisabled"):
+                continue
+            base = row.get("base") or {}
+            model = str(base.get("modelLogical") or base.get("model") or "")
+            if not model:
+                continue
+            # `modelLogical` is lowercase with forward slashes already; keep one canonical form.
+            model = model.replace("\\", "/").lower()
+            if not model.startswith("meshes/"):
+                model = "meshes/" + model
+            position = row.get("position") or {}
+            rotation = row.get("rotation") or {}
+            if not position.get("present", True) or not rotation.get("present", True):
+                continue
+            try:
+                translation = [float(position.get("x", 0.0)), float(position.get("y", 0.0)),
+                               float(position.get("z", 0.0))]
+                angles = [math.radians(float(rotation.get("x", 0.0))),
+                          math.radians(float(rotation.get("y", 0.0))),
+                          math.radians(float(rotation.get("z", 0.0)))]
+                xscale = float(row.get("scale", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                raise WorkerError("cell_roster", "unreadable cell.references row") from None
+            if xscale <= 0:
+                continue
+            refr = str(row.get("formId") or "")
+            rows.append({"refr": refr, "base": str(base.get("formId") or ""), "model": model,
+                         "translation": translation, "angles": angles, "scale": xscale})
+        offset += len(references)
+        if not references or not result.get("hasMore") or (total is not None and offset >= total):
+            break
+        if offset >= 200000:
+            break
     return rows
+
 
 
 def build_cell_scene(rows):
@@ -1403,7 +1426,6 @@ def build_cell_scene(rows):
                           "matrix": package_placement_matrix(row["translation"], row["angles"],
                                                              row["scale"])})
     return models, instances, markers
-
 
 def _raster_degradations(scene):
     """Surfaces the preview projects with a simpler raster state than the package authored.

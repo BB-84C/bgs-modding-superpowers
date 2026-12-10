@@ -284,6 +284,17 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	if footprint.size() == 4:
 		ring_rect = [float(footprint[0]), float(footprint[1]),
 			-float(footprint[3]), -float(footprint[2])]
+	# The footprint must match the near block's own bounding box. A wrong order (e.g.
+	# [x0, y0, x1, y1] instead of [x_min, x_max, y_min, y_max]) yields a degenerate rect that
+	# silently cuts nothing, so the coarse ring then interleaves with the near ground.
+	var expected := _near_block_rect(near_cells)
+	var degenerate := ring_rect.size() != 4 or float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
+		or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0
+	if degenerate or expected.is_empty() or not _rect_matches(ring_rect, expected):
+		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
+			"near_block_rect": expected}
+		_fail("footprint_degenerate", 65)
+		return {}
 	var tiles: Dictionary = {}
 	var skipped: Array = []
 	for entry in ring_cfg.get("tiles", []):
@@ -329,18 +340,59 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 			diffuse = fallback_page
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
+	# The skirt is implemented (LodRingLayer.add_near_skirt) but disabled: with side-facing inward
+	# faces it reads as a wall from inside the block, which is worse than the sliver it hides.
+	var skirt_triangles := 0
 	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
 	var drawn := 0
 	var triangles_in := 0
+	var inside := 0
 	for row in report:
 		drawn += int(row.get("triangles_drawn", 0))
 		triangles_in += int(row.get("triangles_in", 0))
+		inside += int(row.get("triangles_inside", 0))
+	# The ring is cut around the near block; a surviving triangle means the clip failed.
+	if inside != 0:
+		_fail_detail = {"triangles_inside": inside, "footprint": footprint}
+		_fail("lod_ring_inside_near_block", 65)
+		return {}
 	return {"tiles": report.size(), "tiles_loaded": tiles.size(), "textures": loaded_textures,
-		"triangles_in": triangles_in, "triangles_drawn": drawn, "skipped": skipped}
+		"triangles_in": triangles_in, "triangles_drawn": drawn, "triangles_inside": inside,
+		"skirt_triangles": skirt_triangles, "footprint": footprint, "skipped": skipped}
 
 
 ## "meshes/terrain/tamriel/tamriel.4.8.-12.btr" -> [32768.0, -49152.0], the tile origin in
 ## native XY BU. The two trailing numbers are cell coordinates for level-4 tiles.
+## Native [x_min, x_max, y_min, y_max] of the near block, from its "gx,gy" cell keys.
+func _near_block_rect(near_cells: Dictionary) -> Array:
+	var min_x := 1 << 30
+	var max_x := -(1 << 30)
+	var min_y := 1 << 30
+	var max_y := -(1 << 30)
+	for key in near_cells.keys():
+		var parts := str(key).split(",")
+		if parts.size() != 2 or not parts[0].is_valid_int() or not parts[1].is_valid_int():
+			continue
+		min_x = mini(min_x, int(parts[0]))
+		max_x = maxi(max_x, int(parts[0]))
+		min_y = mini(min_y, int(parts[1]))
+		max_y = maxi(max_y, int(parts[1]))
+	if min_x > max_x or min_y > max_y:
+		return []
+	return [min_x * 4096.0, (max_x + 1) * 4096.0, min_y * 4096.0, (max_y + 1) * 4096.0]
+
+
+## Ring rect is [x_min, x_max, z_min, z_max]; expected is native [x_min, x_max, y_min, y_max].
+func _rect_matches(ring_rect: Array, expected: Array) -> bool:
+	if ring_rect.size() != 4 or expected.size() != 4:
+		return false
+	var tolerance := 1.0
+	return absf(float(ring_rect[0]) - float(expected[0])) <= tolerance \
+		and absf(float(ring_rect[1]) - float(expected[1])) <= tolerance \
+		and absf(float(ring_rect[2]) + float(expected[3])) <= tolerance \
+		and absf(float(ring_rect[3]) + float(expected[2])) <= tolerance
+
+
 func _tile_origin(logical: String) -> Array:
 	var parts := logical.get_file().get_basename().split(".")
 	if parts.size() < 3:

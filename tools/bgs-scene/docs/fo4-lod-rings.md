@@ -201,6 +201,39 @@ game-agnostic; FO4 needs only a tile set and its pages:
    `fog_density` (already a config knob) at 4e-6 fades that edge into the sky without muting the
    near block.
 
+## Ring validation and the near/ring seam
+
+`_load_lod_ring` fails the job instead of quietly rendering garbage:
+
+- `footprint_degenerate` when the ring rect is not positive in both axes, or when it does not
+  match the near block's own bounding box (computed from the `"gx,gy"` cell keys). A wrong
+  footprint order used to cut nothing and interleave coarse LOD terrain with the near ground.
+- `lod_ring_inside_near_block` when any clipped ring triangle's centroid falls inside the near
+  footprint; the receipt reports `terrain.ring.triangles_inside` (must be 0).
+
+The seam between the two heightfields is handled by `LodRingLayer.ring_mesh` boundary stitching
+plus `add_near_skirt`:
+
+1. Stitching snaps ring vertices within `STITCH_DISTANCE_BU` of the footprint edge to the near
+   LAND height. `sample_near_height` now clamps the cell lookup into the cells that exist: a ring
+   vertex exactly on the block's *outer* edge falls one cell past the block
+   (`floor(36864/4096) = 9` for cells 6..8), and the old exact-key lookup returned NAN there,
+   leaving precisely the edge that needed stitching unstitched.
+2. `add_near_skirt(parent, near_cells, depth)` hangs a 1200 BU wall down from every near-block
+   edge that has no neighbouring near cell. The near edge is sampled every 128 BU while the ring
+   edge is linear over 2048 BU vertex spacing, so the two polylines can still disagree by a few
+   BU; the skirt covers that sliver. The receipt reports `terrain.ring.skirt_triangles`.
+
+## Cell rosters: `cell.references` instead of the Pascal script
+
+`view --cell` reads placements through the read-only `cell.references` command (contract 0.33)
+instead of a `scripts.run` Pascal roster, so the worker no longer needs a daemon launched with
+scripting consent. The command pages (`total` / `returned` / `hasMore`; `limit` 1..2000,
+`maxRefs` 1..100000) and marks `rotationUnit:"degrees"`; the worker converts degrees to radians
+exactly once at the roster boundary, so the exporter REFR list and the package matrix keep seeing
+radians. Deleted and initially-disabled references are skipped, as are markers and references
+without a model.
+
 ## Near-block footprint of `lod_ring` (units and order)
 
 `LodRingLayer.cut_mesh_outside` reads its rect as **[x_min, x_max, z_min, z_max]** in the
