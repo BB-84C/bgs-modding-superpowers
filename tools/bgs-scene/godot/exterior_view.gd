@@ -51,6 +51,7 @@ var _pose_index: int = 0
 var _wait: int = 0
 var _frames: Array = []
 var _terrain: Dictionary = {}
+var _terrain_source: String = "land_layers"
 var _terrain_cells: Dictionary = {}
 var _objects: Dictionary = {}
 var _textures: Dictionary = {}
@@ -137,6 +138,18 @@ func _build_environment() -> void:
 
 
 func _load() -> void:
+	var terrain_cfg: Dictionary = _config.get("terrain", {})
+	_terrain_source = str(terrain_cfg.get("source", "land_layers"))
+	if _terrain_source == "btd_surface":
+		_terrain = _load_btd_terrain(terrain_cfg)
+		if _fail_code != 0:
+			return
+		var btd_package_cfg: Dictionary = _config.get("package", {})
+		_objects = _load_objects(btd_package_cfg) if not btd_package_cfg.is_empty() else {"instances": 0}
+		_loaded = true
+		_pose_index = 0
+		_begin_pose()
+		return
 	var land_cfg: Dictionary = _config.get("land", {})
 	var land_raw := _read(str(land_cfg.path), int(land_cfg.bytes), 67108864)
 	if land_raw.is_empty() or _sha(land_raw) != str(land_cfg.sha256):
@@ -460,8 +473,14 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 			heights[key] = _terrain_cells[key].heights
 		for instance in instance_min.keys():
 			var values: Array = instance_min[instance]
-			var height := LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
-			offsets[instance] = float(values[0]) - height
+			# Two terrain sources, one shape: the land document samples its own near cells,
+			# the BTD source samples its material/height grid. Neither changes the other.
+			var ground := 0.0
+			if _terrain_source == "btd_surface":
+				ground = _btd_ground_offset(float(values[1]), -float(values[2]))
+			else:
+				ground = LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
+			offsets[instance] = float(values[0]) - ground
 			grounded += 1
 
 	# The package places objects in the game's native frame (z up); the terrain module
@@ -704,6 +723,213 @@ func _shoot() -> void:
 		"sha256": _sha(png), "width": image.get_width(), "height": image.get_height()})
 
 
+## ---- Starfield BTD terrain source -------------------------------------------
+## The second terrain data source behind the same "near terrain" interface: instead of a
+## `terrain.land_layers` document this reads the three files the Starfield exterior builder
+## emits — a BTD-height mesh, a per-sample material index grid and the base-colour pages —
+## and draws them with one two-layer shader. Pins are bytes+sha256 like every other input.
+
+const BTD_TERRAIN_SHADER := """shader_type spatial;
+render_mode cull_disabled, unshaded;
+uniform sampler2D index_tex : filter_nearest;
+uniform sampler2D tex0 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex1 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex2 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex3 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex4 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex5 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex6 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform float grid_size = 640.0;
+uniform float world_origin = -200.0;
+uniform float sample_step = 0.78125;
+uniform float tiling = 10.0;
+uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
+uniform float ambient = 0.45;
+varying vec3 wp;
+vec3 pick(float idx, vec2 uv) {
+	vec3 c = texture(tex0, uv).rgb;
+	if (idx > 0.5) { c = texture(tex1, uv).rgb; }
+	if (idx > 1.5) { c = texture(tex2, uv).rgb; }
+	if (idx > 2.5) { c = texture(tex3, uv).rgb; }
+	if (idx > 3.5) { c = texture(tex4, uv).rgb; }
+	if (idx > 4.5) { c = texture(tex5, uv).rgb; }
+	if (idx > 5.5) { c = texture(tex6, uv).rgb; }
+	return c;
+}
+void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+void fragment() {
+	// Godot Z = -native Y, so the native ground plane is (wp.x, -wp.z).
+	vec2 native = vec2(wp.x, -wp.z);
+	vec2 idx_uv = (native - vec2(world_origin)) / (sample_step * grid_size);
+	vec4 layers = texture(index_tex, idx_uv);
+	vec2 uv_tile = native / tiling;
+	vec3 albedo = mix(pick(floor(layers.r * 255.0 + 0.5), uv_tile),
+		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), layers.b);
+	// Same unshaded model as the object shader: geometric face normal against a fixed sun,
+	// so the viewer needs no light rig for either input.
+	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
+	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
+	ALBEDO = albedo * light;
+}
+"""
+
+var _btd_heights: PackedFloat32Array = PackedFloat32Array()
+var _btd_grid: Dictionary = {}
+
+
+func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
+	var mesh_pin: Dictionary = cfg.get("mesh", {})
+	var index_pin: Dictionary = cfg.get("index", {})
+	var heights_pin: Dictionary = cfg.get("heights", {})
+	var grid: Dictionary = cfg.get("grid", {})
+	var mesh_raw := _pinned(mesh_pin, "btd_mesh")
+	if mesh_raw.is_empty():
+		return {}
+	var index_raw := _pinned(index_pin, "btd_index")
+	if index_raw.is_empty():
+		return {}
+	var heights_raw := _pinned(heights_pin, "btd_heights")
+	if heights_raw.is_empty():
+		return {}
+	var width := int(grid.get("width", 640))
+	var height := int(grid.get("height", 640))
+	if index_raw.size() != width * height * 4 or heights_raw.size() != width * height * 4:
+		_fail("btd_grid_size", 65)
+		return {}
+	# Vertex stream: <u32 vcount><u32 tcount><f32 xyz...><f32 uv...><u32 idx...>, already in
+	# the y-up frame this script works in (the builder emits Godot axes).
+	if mesh_raw.size() < 8:
+		_fail("btd_mesh_size", 65)
+		return {}
+	var vertex_count := mesh_raw.decode_u32(0)
+	# The stream header counts triangles, like the builder's mesh bins; the index array is
+	# three u32 per triangle.
+	var index_count := mesh_raw.decode_u32(4) * 3
+	# The stream is block-oriented, not interleaved: 3 floats of position per vertex, then
+	# 2 floats of UV per vertex, then one u32 per index.
+	var uv_base := 8 + vertex_count * 12
+	var index_base := uv_base + vertex_count * 8
+	var stride := index_base + index_count * 4
+	if vertex_count < 3 or index_count < 3 or mesh_raw.size() < stride:
+		_fail("btd_mesh_size", 65)
+		return {}
+	var positions := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	positions.resize(vertex_count)
+	uvs.resize(vertex_count)
+	for index in vertex_count:
+		var base := 8 + index * 12
+		positions[index] = Vector3(mesh_raw.decode_float(base), mesh_raw.decode_float(base + 4),
+			mesh_raw.decode_float(base + 8))
+		uvs[index] = Vector2(mesh_raw.decode_float(uv_base + index * 8),
+			mesh_raw.decode_float(uv_base + index * 8 + 4))
+	var indices := PackedInt32Array()
+	indices.resize(index_count)
+	for index in index_count:
+		indices[index] = mesh_raw.decode_u32(index_base + index * 4)
+	# Smooth normals by face accumulation: the BTD mesh carries no normal stream.
+	var normals := PackedVector3Array()
+	normals.resize(vertex_count)
+	normals.fill(Vector3.ZERO)
+	for triangle in range(0, index_count - 2, 3):
+		var a := indices[triangle]
+		var b := indices[triangle + 1]
+		var c := indices[triangle + 2]
+		if a >= vertex_count or b >= vertex_count or c >= vertex_count:
+			continue
+		var face := (positions[b] - positions[a]).cross(positions[c] - positions[a])
+		normals[a] += face
+		normals[b] += face
+		normals[c] += face
+	for index in vertex_count:
+		var n := normals[index]
+		normals[index] = n.normalized() if n.length_squared() > 1e-12 else Vector3.UP
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = positions
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var material := ShaderMaterial.new()
+	var shader := Shader.new()
+	shader.code = BTD_TERRAIN_SHADER
+	material.shader = shader
+	var image := Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, index_raw)
+	if image == null or image.is_empty():
+		_fail("btd_index_image", 65)
+		return {}
+	material.set_shader_parameter("index_tex", ImageTexture.create_from_image(image))
+	var pages: Array = cfg.get("materials", [])
+	for slot in mini(pages.size(), 7):
+		var page_raw := _pinned(pages[slot], "btd_material")
+		if page_raw.is_empty():
+			return {}
+		var page := Image.new()
+		if page.load_dds_from_buffer(page_raw) != OK:
+			_fail("btd_material_dds", 65)
+			return {}
+		material.set_shader_parameter("tex%d" % slot, ImageTexture.create_from_image(page))
+	material.set_shader_parameter("grid_size", float(width))
+	material.set_shader_parameter("world_origin", float(grid.get("worldOrigin", -200.0)))
+	material.set_shader_parameter("sample_step", float(grid.get("sampleStep", 0.78125)))
+	material.set_shader_parameter("tiling", float(grid.get("tiling", 10.0)))
+	material.set_shader_parameter("ambient", float(grid.get("ambient", 0.45)))
+	var node := MeshInstance3D.new()
+	node.name = "btd_terrain"
+	node.mesh = mesh
+	node.material_override = material
+	_world.add_child(node)
+	_btd_heights.resize(width * height)
+	for index in width * height:
+		_btd_heights[index] = heights_raw.decode_float(index * 4)
+	_btd_grid = {"width": width, "height": height,
+		"worldOrigin": float(grid.get("worldOrigin", -200.0)),
+		"sampleStep": float(grid.get("sampleStep", 0.78125))}
+	return {"cells": int(grid.get("cells", 25)), "surfaces": 1}
+
+
+## Ground offset for one instance: the BTD surface is a regular grid of native (x, y) samples
+## with the height in native z, sampled bilinearly at the same (x, -y) convention the land path
+## uses so the object grounding code stays one branch.
+func _btd_ground_offset(x: float, y: float) -> float:
+	if _btd_heights.is_empty() or _btd_grid.is_empty():
+		return 0.0
+	var width := int(_btd_grid.width)
+	var height := int(_btd_grid.height)
+	var origin := float(_btd_grid.worldOrigin)
+	var step := float(_btd_grid.sampleStep)
+	var gx := (x - origin) / step
+	var gy := (-y - origin) / step
+	if gx < 0.0 or gy < 0.0 or gx > float(width - 1) or gy > float(height - 1):
+		return 0.0
+	var x0 := int(floor(gx))
+	var y0 := int(floor(gy))
+	var x1 := mini(x0 + 1, width - 1)
+	var y1 := mini(y0 + 1, height - 1)
+	var fx := gx - float(x0)
+	var fy := gy - float(y0)
+	var h00 := _btd_heights[y0 * width + x0]
+	var h10 := _btd_heights[y0 * width + x1]
+	var h01 := _btd_heights[y1 * width + x0]
+	var h11 := _btd_heights[y1 * width + x1]
+	return lerp(lerp(h00, h10, fx), lerp(h01, h11, fx), fy)
+
+
+func _pinned(pin: Dictionary, code: String) -> PackedByteArray:
+	var path := str(pin.get("path", ""))
+	var expected := int(pin.get("bytes", -1))
+	if path.is_empty() or expected < 0:
+		_fail(code + "_pin", 65)
+		return PackedByteArray()
+	var raw := _read(path, expected, 268435456)
+	if raw.is_empty() or _sha(raw) != str(pin.get("sha256", "")):
+		_fail(code + "_pin", 65)
+		return PackedByteArray()
+	return raw
+
+
 func _finish() -> void:
 	var receipt := {"schema": RECEIPT_SCHEMA, "ok": true,
 		"device": {"name": RenderingServer.get_video_adapter_name(),
@@ -712,7 +938,7 @@ func _finish() -> void:
 		"viewport": {"width": int(_config.resolution.width), "height": int(_config.resolution.height)},
 		"terrain": _terrain, "objects": _objects, "frames": _frames,
 		"color_space": "sRGB as read back; no second encoding",
-		"scope": "near LAND from terrain.land_layers plus scene-package objects, one frame per pose"}
+		"scope": "near terrain from the configured source (terrain.land_layers or the Starfield BTD grid) plus scene-package objects, one frame per pose"}
 	var file := FileAccess.open(str(_config.output).path_join("capture.json"), FileAccess.WRITE)
 	file.store_string(JSON.stringify(receipt, " ", false))
 	file.close()

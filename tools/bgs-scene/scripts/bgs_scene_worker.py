@@ -2528,22 +2528,36 @@ def command_exterior_view(args):
             "config schema must be bgs-scene-exterior-view/v1")
     require(str(job.get("device_name")) == args.device_name, "exterior_device",
             f"config device_name != --device-name {args.device_name!r}")
-    pins = []
+    def check_pin(label, pin):
+        path = Path(str(pin["path"]))
+        require(path.is_absolute() and path.is_file(), "exterior_pin", f"{label} pin is not an absolute file")
+        data = read_bounded(path, 268435456)
+        require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
+                "exterior_pin", f"{label} pin does not match the file bytes")
+
     for key in ("land", "package", "terrain_page"):
-        if job.get(key) is not None:
-            pins.append((key, job[key]))
+        pin = job.get(key)
+        if pin is not None:
+            check_pin(key, pin)
+    # TES5 LOD4 far ring: every tile envelope and every page is pinned like the near block.
     ring = job.get("lod_ring")
     if isinstance(ring, dict):
         for entry in ring.get("tiles", []):
-            pins.append((f"lod_ring tile {entry.get('tile', '?')}", entry))
+            check_pin(f"lod_ring tile {entry.get('tile', '?')}", entry)
         for entry in ring.get("textures", []):
-            pins.append((f"lod_ring texture {entry.get('page', '?')}", entry))
-    for key, pin in pins:
-        path = Path(str(pin["path"]))
-        require(path.is_absolute() and path.is_file(), "exterior_pin", f"{key} pin is not an absolute file")
-        data = read_bounded(path, 268435456)
-        require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
-                "exterior_pin", f"{key} pin does not match the file bytes")
+            check_pin(f"lod_ring texture {entry.get('page', '?')}", entry)
+    # The Starfield BTD grid is a second terrain source: {source, mesh, index, heights,
+    # materials[], grid}. Its pins are checked here exactly like the land document so a
+    # stale terrain cannot reach the viewer.
+    terrain = job.get("terrain")
+    if isinstance(terrain, dict):
+        for key in ("mesh", "index", "heights"):
+            pin = terrain.get(key)
+            if isinstance(pin, dict):
+                check_pin("terrain." + key, pin)
+        for index, pin in enumerate(terrain.get("materials") or []):
+            if isinstance(pin, dict):
+                check_pin(f"terrain.materials[{index}]", pin)
     layout["session_dir"].mkdir(parents=True)
     output = layout["job"] / "output"
     output.mkdir(parents=True, exist_ok=True)
