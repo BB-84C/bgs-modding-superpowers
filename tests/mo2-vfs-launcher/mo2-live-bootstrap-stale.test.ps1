@@ -68,6 +68,18 @@ try {
     Remove-Item Env:BGS_XEDIT_MO2_BOOTSTRAP_WAIT_SECONDS -ErrorAction SilentlyContinue
     Assert ($caught -like 'Stale live bootstrap file: status.json (the running MO2*mo_interface.log*') "Expected a republish timeout, got '$caught'"
 
+
+    # 4. No status.json at all while a MO2 at that root is alive: wait, do not throw immediately.
+    $missingRoot = Join-Path $scratch 'missing-instance'
+    $runtimeMissing = Join-Path $missingRoot 'plugins/Mo2AgentControl/bootstrap/runtime'
+    $null = New-Item -ItemType Directory -Path $runtimeMissing -Force
+    Set-Content -LiteralPath (Join-Path $runtimeMissing 'endpoint.json') -Value (@{ schemaVersion = 1; transport = 'named-pipe'; endpoint = 'mo2-control-plane-1234567' } | ConvertTo-Json) -Encoding utf8
+    function Test-Mo2ControlPlaneLiveBootstrapMo2AtRoot { param([string]$Mo2Root) return $true }
+    $env:BGS_XEDIT_MO2_BOOTSTRAP_WAIT_SECONDS = '1'
+    $caught = $null
+    try { $null = Get-Mo2ControlPlaneLiveBootstrapRuntime -LiveRoot $runtimeMissing } catch { $caught = $_.Exception.Message }
+    Remove-Item Env:BGS_XEDIT_MO2_BOOTSTRAP_WAIT_SECONDS -ErrorAction SilentlyContinue
+    Assert ($caught -like 'Stale live bootstrap file: status.json (the running MO2*') "Expected a republish wait for a missing status, got '$caught'"
     Write-Output 'Live-bootstrap stale handling checks passed; no MO2 process was started.'
 }
 finally {

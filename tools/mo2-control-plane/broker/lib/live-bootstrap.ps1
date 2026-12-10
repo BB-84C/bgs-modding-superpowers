@@ -144,7 +144,9 @@ function Get-Mo2ControlPlaneLiveBootstrapRuntime {
         $mo2Root = Get-Mo2ControlPlaneLiveBootstrapMo2Root -RuntimeRoot $runtimeRoot
         $timeoutSeconds = Get-Mo2ControlPlaneLiveBootstrapRepublishTimeout
         $deadline = (Get-Date).AddSeconds($timeoutSeconds)
-        if ($null -eq $status -or -not (Test-Mo2ControlPlaneLiveBootstrapMo2AtRoot -Mo2Root $mo2Root)) {
+        # A missing or mid-write status.json is equally "not published yet"; only refuse
+        # outright when no MO2 at this root could ever publish one.
+        if (-not (Test-Mo2ControlPlaneLiveBootstrapMo2AtRoot -Mo2Root $mo2Root)) {
             throw "Stale live bootstrap file: status.json"
         }
         while ($true) {
