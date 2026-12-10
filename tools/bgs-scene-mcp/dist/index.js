@@ -246,7 +246,10 @@ const TOOL_DEFINITIONS = [
                 out: { type: "string", description: "Absolute directory that receives captured PNGs. Default: a folder inside the session work root, which scene_close deletes — pass this when the image must outlive the session." },
                 worldspace: { type: "string", description: "WRLD form id (e.g. \"0000003C\" for Tamriel): render an exterior cell grid of that worldspace in one call. Also accepted by scene_start." },
                 grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace, e.g. [4, -12, 6, -10]." },
-                ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod4-ring document to attach as the LOD4 ring (produced by the LOD owner, not by this command)." },
+                ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document; the chain builds LOD 4 and 16 bands itself when omitted." },
+                cameraHeight: { type: "number", description: "Exterior overview eye height above the ground in game units (default 750)." },
+                cameraDistance: { type: "number", description: "Exterior overview aim distance in game units (default 2600)." },
+                cameraYaw: { type: "number", description: "Exterior overview bearing in degrees. Default: the least occluded of 0/90/180/270, scored with the room camera view hint." },
                 fov: { type: "number", description: "Exterior camera field of view in degrees (default 70)." },
             },
             required: [],
@@ -326,7 +329,10 @@ const TOOL_DEFINITIONS = [
                 out: { type: "string", description: "Absolute output directory (default under the session work root)." },
                 worldspace: { type: "string", description: "WRLD form id: render an exterior cell grid instead of a record or cell." },
                 grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace." },
-                ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod4-ring document for the LOD4 ring." },
+                ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document for the far ring." },
+                cameraHeight: { type: "number", description: "Exterior overview eye height above the ground in game units (default 750)." },
+                cameraDistance: { type: "number", description: "Exterior overview aim distance in game units (default 2600)." },
+                cameraYaw: { type: "number", description: "Exterior overview bearing in degrees; default picks the least occluded of 0/90/180/270." },
                 fov: { type: "number", description: "Exterior camera field of view in degrees (default 70)." },
                 rootBlock: { type: "number", description: "Explicit NIF footer root block (omitted = auto)." },
                 diagnostic: { type: "string", description: "bgs-scene.exe used to discover Starfield footer roots and model bounds." },
@@ -366,6 +372,14 @@ function exteriorCamera(args) {
     if (typeof args.fov === "number" && Number.isFinite(args.fov))
         return { ...value, fov: args.fov };
     return value;
+}
+/** The exterior overview knobs, forwarded to the worker's own camera selection. */
+function overviewKnobs(args) {
+    const number = (name) => {
+        const value = args[name];
+        return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+    };
+    return { height: number("cameraHeight"), distance: number("cameraDistance"), yaw: number("cameraYaw") };
 }
 function imageEnvelope(pngPath, meta) {
     const raw = readFileSync(pngPath);
@@ -522,7 +536,7 @@ async function main() {
                     game, xeditPid: xsession.daemonPid, worldspace: String(args.worldspace).trim(), grid,
                     ring: typeof args.ring === "string" ? args.ring : undefined, dataDir: xsession.dataPath,
                     exporter: settings.exporter, out: outDir ?? join(workRoot, "out"),
-                    camera: exteriorCamera(args), jobTimeout: settings.jobTimeoutSeconds,
+                    camera: exteriorCamera(args), jobTimeout: settings.jobTimeoutSeconds, ...overviewKnobs(args),
                 });
                 if (!outcome.ok)
                     return failure(name, outcome);
@@ -875,6 +889,7 @@ async function main() {
                 dataDir: wantsWorldspace
                     ? (readXeditSession(xeditSessionId) ?? {}).dataPath
                     : undefined,
+                ...(wantsWorldspace ? overviewKnobs(args) : {}),
                 keepSession: args.keepSession === true,
                 keepPackage: args.keepPackage === true,
             });
