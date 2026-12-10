@@ -1,6 +1,7 @@
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { mkdirSync } from "node:fs";
 import { createAuditLogger } from "./audit.js";
 import { defaultRegistry } from "./rules/registry.js";
 import { xeditSessionTool } from "./tools/session.js";
@@ -182,7 +183,14 @@ export class XeditSessionRuntime {
     notReadyHint = () => lifecycleNotReadyHint(this.state.status, this.daemonRef !== null, this.lastFlush);
     constructor(opts) {
         this.id = opts.id;
-        this.audit = opts.audit;
+        // Every audit row carries the session id so concurrent sessions stay separable.
+        const base = opts.audit;
+        this.audit = {
+            append: (record) => base.append({ ...record, sessionId: this.id }),
+            appendDecision: base.appendDecision
+                ? (decide) => base.appendDecision(() => ({ ...decide(), sessionId: this.id }))
+                : undefined,
+        };
     }
     statusFields() {
         return statusFields(this.state, this.daemonRef, this.lastFlush);
@@ -298,6 +306,10 @@ export class XeditSessionRuntime {
                 let daemon;
                 if (opts.launchMode === "stock-read-only") {
                     const approved = resolveStockApproval(opts, process.env);
+                    // Owned-stock occupancy is a per-session lease: two stock sessions on
+                    // different Data directories must not fight over one latch file.
+                    approved.stateDir = join(approved.stateDir, "sessions", this.id);
+                    mkdirSync(approved.stateDir, { recursive: true });
                     const lease = stockOccupancy(approved.stateDir);
                     if (lease.retained())
                         throw new OwnedFailure(`Owned stock occupancy already retained: ${lease.file}`, "unknown");
@@ -332,7 +344,7 @@ export class XeditSessionRuntime {
                 this.daemonRef = daemon;
                 this.toolset = buildServerToolset({
                     adapter: daemon.adapter,
-                    sessionId: `mcp-${process.pid}-${Date.now()}`,
+                    sessionId: this.id,
                     daemonPid: daemon.pid,
                     getPoseEpoch: () => !this.closing && this.state.status === "ready" &&
                         this.launchGeneration === launchGen && this.daemonRef === daemon && this.state.pid === daemon.pid
@@ -491,7 +503,7 @@ export class XeditSessionRuntime {
                     adapter: current.adapter,
                     tracker: this.pendingSaveTracker,
                     waitForExit: current.waitForExit,
-                    getContext: () => ({ sessionId: `mcp-${process.pid}`, daemonPid: current.pid }),
+                    getContext: () => ({ sessionId: this.id, daemonPid: current.pid }),
                     audit: this.audit,
                     onConfirmedExit: (summary) => {
                         this.lastFlush = summary;
