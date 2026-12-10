@@ -275,7 +275,8 @@ LitAsset load_starfield_lit_object(ResourceProvider& provider,std::string_view l
     return load_object_impl(provider,logical_nif,cdb,root_block,limits,nullptr);
 }
 LitAsset detail::load_starfield_lit_object_for_export(ResourceProvider& provider,std::string_view logical_nif,
-    const FileData& cdb,uint32_t root_block,const LitObjectLimits& limits,LitExportBudgetState& budget) {
-    return load_object_impl(provider,logical_nif,cdb,root_block,limits,&budget);
+    const FileData* cdb,uint32_t root_block,const LitObjectLimits& limits,LitExportBudgetState& budget) {
+    if(!cdb)throw Error("invalid_arguments","Starfield object export requires its explicit CDB receipt");
+    return load_object_impl(provider,logical_nif,*cdb,root_block,limits,&budget);
 }
 } // namespace bgs::scene
