@@ -9,7 +9,7 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     if(!logical.starts_with("meshes/")||!logical.ends_with(".nif"))throw Error("unsupported_format","Requires a meshes/... .nif logical path");
     LoadedAsset result;result.game=game;
     auto source=provider.read(logical);
-    if(!source)throw Error("missing_asset","Resource provider returned no NIF",Json::Object{{"required_dependency",logical}});
+    if(!source)throw Error("missing_asset","Resource provider returned no NIF: "+std::string(logical),Json::Object{{"required_dependency",logical}});
     result.nif=source->source;result.required_files.push_back(source->source);
     auto nif=read_nif(*source,NifDialect::SkyrimSeClassicBs100);
     result.unsupported_features=std::move(nif.unsupported);result.unconsumed_features=std::move(nif.unconsumed);
@@ -21,7 +21,7 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
         if(!textures.contains(material.diffuse_logical)) {
             try {
                 auto file=provider.read(material.diffuse_logical);
-                if(!file)throw Error("missing_asset","Resource provider returned no diffuse");
+                if(!file)throw Error("missing_asset","Resource provider returned no diffuse: "+material.diffuse_logical);
                 auto dds=read_dds(file);result.required_files.push_back(file->source);textures.emplace(material.diffuse_logical,std::move(dds));
             }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"input",logical},{"detail",e.context()}});}
         }

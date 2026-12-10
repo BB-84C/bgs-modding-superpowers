@@ -243,6 +243,17 @@ int wmain(int argc,wchar_t** argv) {
         auto data=Json::Object{{"scene",Json::Object{{"path",path_to_utf8(receipt.scene_path)},{"bytes",receipt.scene_bytes},{"sha256",receipt.scene_sha256}}},
             {"dataset_id",r.context.dataset_id},{"revision",r.context.revision},{"game",r.context.game},
             {"counts",receipt.counts},{"budgets",receipt.budgets},
+        // A cell roster keeps going when one model cannot be projected; the receipt
+        // names every skipped model so the gap is auditable.
+        {"skipped",Json::Array([&]{Json::Array out;for(const auto& s:scene.scene.skipped)out.push_back(s);return out;}())},
+        // A projected model can still have degraded: each admitted note names the NIF
+        // and what the projection approximated, so a degradation is a recorded
+        // decision on the receipt rather than a silent loss.
+        {"accepted_approximations",Json::Array([&]{Json::Array out;
+            for(const auto& model:scene.scene.models)
+                for(const auto& note:model.asset->base.unconsumed_features)
+                    out.push_back(model.spec.logical_nif+":"+note);
+            return out;}())},
             {"scope","CPU-only package publication; Godot adoption/capture not established"}};
         if(!starfield)data["material_origin"]=Json::Object{{"mode","surface-nif-embedded-lighting"},
             {"expression","single-layer-v1"},{"cdb_source_id","absent: this adapter has no separate material source"},
