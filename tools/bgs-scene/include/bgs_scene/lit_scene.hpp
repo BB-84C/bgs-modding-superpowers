@@ -5,7 +5,10 @@ namespace bgs::scene {
 struct LitModelSpec { std::string id, logical_nif; uint32_t root_block{}; };
 struct LitInstanceSpec { std::string id, model_id; Mat4 transform; };
 struct LitSceneLimits {
-    uint32_t max_models{64}, max_instances{64}, max_draws{4096};
+    // A whole CELL is a roster: an interior can reference hundreds of distinct NIFs
+    // and thousands of placements, so the shape of the scene is bounded by the
+    // geometry/texture budgets instead of a small group count.
+    uint32_t max_models{4096}, max_instances{4096}, max_draws{65536};
     uint64_t max_unique_input_bytes{512ULL*1024*1024};
     uint64_t max_unique_geometry_bytes{512ULL*1024*1024};
     LitObjectLimits object_limits;

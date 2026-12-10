@@ -61,7 +61,7 @@ Mat4 native_placement(Vec3 translation,Vec3 rotation_radians,float scale) {
 //   <instance_id> <logical_nif> <x> <y> <z> <rx> <ry> <rz> <scale>
 // The caller keeps the record identity (form id, base object) in its own list; v1
 // instances carry only the placement, which is what the package can describe.
-void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::vector<LitInstanceSpec>& instances) {
+void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::vector<LitInstanceSpec>& instances,uint32_t max_models) {
     std::ifstream input(path,std::ios::binary);
     if(!input)throw Error("io_error","Cannot open the REFR list",Json::Object{{"path",path_to_utf8(path)}});
     std::map<std::string,std::string> model_ids;std::set<std::string> instance_ids;
@@ -80,7 +80,7 @@ void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::
             throw Error("invalid_arguments","Duplicate REFR instance id",Json::Object{{"line",line_number},{"instance_id",columns[0]}});
         auto found=model_ids.find(columns[1]);
         if(found==model_ids.end()) {
-            if(models.size()>=64)throw Error("resource_limit","A CELL list is limited to 64 distinct NIF models");
+            if(models.size()>=max_models)throw Error("resource_limit","A CELL list exceeds the configured distinct-NIF limit",Json::Object{{"limit",int64_t(max_models)}});
             const auto id="m"+std::to_string(models.size());
             LitModelSpec model;model.id=id;model.logical_nif=columns[1];model.root_block=0;
             models.push_back(std::move(model));found=model_ids.emplace(columns[1],id).first;
@@ -120,11 +120,11 @@ Request parse(const std::vector<std::string>& args) {
         const auto flag=args[i];
         auto take=[&]()->const std::string&{if(++i>=args.size())throw Error("invalid_arguments","Missing option value",Json::Object{{"argument",flag}});return args[i];};
         if(flag=="--model") {
-            if(r.models.size()>=64)throw Error("resource_limit","At most 64 model groups");
+            if(r.models.size()>=r.limits.scene.max_models)throw Error("resource_limit","Model groups exceed the configured limit",Json::Object{{"limit",int64_t(r.limits.scene.max_models)}});
             LitModelSpec m;m.id=take();m.logical_nif=take();m.root_block=uint32_t(integer(take(),flag,UINT32_MAX-1,true));r.models.push_back(std::move(m));continue;
         }
         if(flag=="--place-matrix") {
-            if(r.instances.size()>=64)throw Error("resource_limit","At most 64 instance groups");
+            if(r.instances.size()>=r.limits.scene.max_instances)throw Error("resource_limit","Instance groups exceed the configured limit",Json::Object{{"limit",int64_t(r.limits.scene.max_instances)}});
             LitInstanceSpec p;p.id=take();p.model_id=take();for(auto& n:p.transform.m)n=number(take());r.instances.push_back(std::move(p));continue;
         }
         if(flag=="--protected-root"){r.protected_roots.push_back(fs::absolute(path_from_utf8(take())));continue;}
@@ -161,7 +161,7 @@ Request parse(const std::vector<std::string>& args) {
     if(r.refr_list) {
         if(!r.models.empty()||!r.instances.empty())
             throw Error("invalid_arguments","--refr-list cannot be combined with --model/--place-matrix");
-        read_refr_list(*r.refr_list,r.models,r.instances);
+        read_refr_list(*r.refr_list,r.models,r.instances,r.limits.scene.max_models);
     }    // A member selection picks one geometry block out of the CDB-driven external
     // mesh; the NIF-embedded adapters always load their whole NIF.
     if(r.context.game!="starfield"&&r.member_block.has_value())

@@ -25,9 +25,9 @@ void validate_lit_scene_request(std::span<const LitModelSpec> models,
     // Pure validation: no providers, CDB processing, output stages or loaders.
     if(!limits.max_models||limits.max_models>controlled_instance_budget||
         !limits.max_instances||limits.max_instances>controlled_instance_budget||
-        !limits.max_draws||limits.max_draws>preview_surface_budget||
+        !limits.max_draws||limits.max_draws>draw_capacity_budget||
         !limits.max_unique_input_bytes||!limits.max_unique_geometry_bytes)
-        throw Error("invalid_arguments","Scene limits require 1..64 models/instances, 1..4096 draws and positive byte caps",
+        throw Error("invalid_arguments","Scene limits require positive model/instance counts, positive draw capacity and positive byte caps",
             Json::Object{{"max_models",limits.max_models},{"max_instances",limits.max_instances},
                 {"max_draws",limits.max_draws},{"max_unique_input_bytes",limits.max_unique_input_bytes},
                 {"max_unique_geometry_bytes",limits.max_unique_geometry_bytes}});
