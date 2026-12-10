@@ -416,7 +416,7 @@ The latter is ignored development evidence, not distributed product content.
 For the existing native reference only, no dependency downloads or third-party
 runtime are required. This is not a requirement for the Godot product route.
 The native build instructions use an installed CMake 3.27+ and Visual Studio 2022
-developer environment:
+developer environment. The optional `BGS_SCENE_BUILD_STARFIELD_BTD` / `BGS_SCENE_BUILD_FO4_CSG` targets additionally need a complete x64 zlib (headers and import library from one install), so pass `-DZLIB_ROOT=<zlib-prefix>` for those:
 
 ```text
 cmake -S tools/bgs-scene -B <owned-build-dir> -G "Visual Studio 17 2022" -A x64

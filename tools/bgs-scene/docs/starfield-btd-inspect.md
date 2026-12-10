@@ -4,6 +4,16 @@ This optional, CPU-only leaf reads one explicitly selected cell from a frozen ex
 
 Build with `-DBGS_SCENE_BUILD_STARFIELD_BTD=ON` and provide an installed zlib ≥1.2.9 with a compatible host runtime. With this and `BGS_SCENE_BUILD_FO4_CSG` both off (the defaults), CMake does not look for zlib. The existing `bgs-scene-terrain` entry for TES5/FO4 is unchanged.
 
+Headers and import library must come from the same zlib install. A header-only match is rejected: the default search can see a `zlib.h` from a toolchain that ships no import library and then fail with `missing: ZLIB_LIBRARY`. Point CMake at one prefix, in any of these forms (a conda install keeps it under `Library`):
+
+```powershell
+cmake -S tools/bgs-scene -B <owned-build-dir> -G "Visual Studio 17 2022" -A x64 `
+  -DBGS_SCENE_BUILD_STARFIELD_BTD=ON -DZLIB_ROOT="<zlib-prefix>"
+# equivalent: -DBGS_SCENE_ZLIB_ROOT="<zlib-prefix>" or -DCMAKE_PREFIX_PATH="<zlib-prefix>"
+```
+
+Activating an environment that provides zlib (`CONDA_PREFIX`, `CONDA_PREFIX_1`, `VIRTUAL_ENV`) is used as a hint automatically, so its `<prefix>` and `<prefix>\Library` are tried before the default search; configure prints the `zlib <version> from <prefix>` line it settled on. If no complete zlib is found the configure step stops with the exact flags to pass. For a dynamically linked zlib, supply the matched DLL at runtime.
+
 ```powershell
 bgs-scene-btd inspect-btd-cell --root ABSOLUTE_FROZEN_DATA --input terrain/FIXED_WORLD.btd --x 1 --y 0
 ```

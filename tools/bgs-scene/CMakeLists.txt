@@ -83,8 +83,60 @@ bgs_scene_native_settings(bgs-scene)
 option(BGS_SCENE_BUILD_TESTS "Build native core, asset and renderer mechanism tests" ON)
 option(BGS_SCENE_BUILD_FO4_CSG "Build the standalone FO4 CSG range reader (requires zlib)" OFF)
 option(BGS_SCENE_BUILD_STARFIELD_BTD "Build the standalone Starfield BTDB cell reader (requires zlib)" OFF)
+set(BGS_SCENE_ZLIB_ROOT "" CACHE PATH "Optional zlib prefix (headers and library from the same install) for the BTDB/CSG targets")
 if(BGS_SCENE_BUILD_FO4_CSG OR BGS_SCENE_BUILD_STARFIELD_BTD)
-    find_package(ZLIB 1.2.9 REQUIRED)
+    # FindZLIB happily accepts a header-only match (a zlib.h from a toolchain that
+    # ships no import library) and then fails on ZLIB_LIBRARY. Prefer explicit
+    # prefixes: the cache variable, then a conda/venv prefix from the environment,
+    # then the default search. Header and library must come from the same prefix.
+    set(_bgs_zlib_hints "")
+    if(BGS_SCENE_ZLIB_ROOT)
+        list(APPEND _bgs_zlib_hints "${BGS_SCENE_ZLIB_ROOT}")
+    endif()
+    foreach(_bgs_env IN ITEMS CONDA_PREFIX CONDA_PREFIX_1 VIRTUAL_ENV)
+        if(DEFINED ENV{${_bgs_env}} AND NOT "$ENV{${_bgs_env}}" STREQUAL "")
+            list(APPEND _bgs_zlib_hints "$ENV{${_bgs_env}}" "$ENV{${_bgs_env}}/Library")
+        endif()
+    endforeach()
+    if(_bgs_zlib_hints)
+        # ZLIB_ROOT is the variable FindZLIB honours; try each hint on its own so
+        # a partial header-only match cannot shadow a complete install.
+        foreach(_bgs_hint IN LISTS _bgs_zlib_hints)
+            if(ZLIB_FOUND)
+                break()
+            endif()
+            unset(ZLIB_INCLUDE_DIR CACHE)
+            unset(ZLIB_LIBRARY CACHE)
+            unset(ZLIB_LIBRARY_RELEASE CACHE)
+            unset(ZLIB_LIBRARY_DEBUG CACHE)
+            set(ZLIB_ROOT "${_bgs_hint}")
+            find_package(ZLIB 1.2.9 QUIET)
+            if(ZLIB_FOUND)
+                message(STATUS "bgs-scene: zlib ${ZLIB_VERSION_STRING} from ${ZLIB_ROOT} (${ZLIB_LIBRARY})")
+            endif()
+        endforeach()
+        unset(ZLIB_ROOT)
+    endif()
+    if(NOT ZLIB_FOUND)
+        unset(ZLIB_INCLUDE_DIR CACHE)
+        unset(ZLIB_LIBRARY CACHE)
+        unset(ZLIB_LIBRARY_RELEASE CACHE)
+        unset(ZLIB_LIBRARY_DEBUG CACHE)
+        find_package(ZLIB 1.2.9 QUIET)
+        if(ZLIB_FOUND)
+            message(STATUS "bgs-scene: zlib ${ZLIB_VERSION_STRING} at ${ZLIB_LIBRARY}")
+        endif()
+    endif()
+    if(NOT ZLIB_FOUND)
+        message(FATAL_ERROR
+            "bgs-scene: the BTDB/CSG targets need an x64 zlib (>= 1.2.9) with BOTH headers and an import library from the same install. "
+            "A header-only match is rejected. Reconfigure with one of:\n"
+            "  -DZLIB_ROOT=<zlib-prefix>            (e.g. <conda-root>\\Library on a conda install)\n"
+            "  -DBGS_SCENE_ZLIB_ROOT=<zlib-prefix>\n"
+            "  -DCMAKE_PREFIX_PATH=<zlib-prefix>\n"
+            "or activate the environment that provides it (CONDA_PREFIX / VIRTUAL_ENV is used as a hint automatically). "
+            "Set BGS_SCENE_BUILD_STARFIELD_BTD/BGS_SCENE_BUILD_FO4_CSG=OFF to build without zlib.")
+    endif()
 endif()
 if(BGS_SCENE_BUILD_STARFIELD_BTD)
     add_library(bgs_scene_starfield_btd STATIC src/assets/starfield_btd.cpp)
