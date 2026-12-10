@@ -7,7 +7,8 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildWorkerArgv, classifyWorkerFailure, normalizeCamera, parseWorkerStdout, sessionRefusalSummary, SessionTable, withSessionSelector, } from "./worker.js";
-import { isPidAlive, materializeAssetRoot, readRoster, readXeditSession, resolveViewGame, xeditRegistryRoot, } from "./zero-config.js";
+import { isPidAlive, materializeAssetRoot, pruneFrozenCache, readRoster, readXeditSession, resolveViewGame, xeditRegistryRoot, } from "./zero-config.js";
+import { readdirSync as readRegistryDir } from "node:fs";
 const settings = (() => {
     const env = process.env;
     const productRoot = env.BGS_SCENE_PRODUCT_ROOT?.trim()
@@ -296,6 +297,21 @@ async function main() {
     const sessions = new SessionTable();
     const inputs = join(settings.workRoot, "inputs");
     mkdirSync(inputs, { recursive: true });
+    // A closed xEdit session must not keep its materialized assets on disk.
+    const pruneClosedSessions = () => {
+        try {
+            const live = new Set();
+            for (const entry of readRegistryDir(xeditRegistryRoot())) {
+                if (entry.endsWith(".json"))
+                    live.add(entry.slice(0, -5));
+            }
+            pruneFrozenCache(settings.workRoot, live);
+        }
+        catch {
+            // Best effort: a missing registry or a locked directory is retried next call.
+        }
+    };
+    pruneClosedSessions();
     const tools = withSessionSelector(TOOL_DEFINITIONS);
     function sessionRefusal(code, requested) {
         const all = sessions.all();
@@ -458,13 +474,16 @@ async function main() {
                         });
                         const materialized = await materializeAssetRoot({
                             python: settings.python, assetsEngineSrc: settings.assetsEngineSrc,
-                            workRoot, sessionKey: id, game: resolvedGame, session: sessionRecord,
+                            workRoot, cacheRoot: settings.workRoot, sessionKey: id, game: resolvedGame, session: sessionRecord,
                             nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
                         });
                         resolvedRoot = materialized.root;
                         derived = {
                             ...derived,
-                            assets: { root: materialized.root, files: roster.nifs.length, missing: materialized.missing.length, stats: materialized.stats },
+                            assets: {
+                                root: materialized.root, cached: materialized.cached, files: roster.nifs.length,
+                                missing: materialized.missing.length, stats: materialized.stats,
+                            },
                             roster: { kind: roster.cell ? "cell" : "records", nifs: roster.nifs.length },
                         };
                     }
@@ -511,9 +530,11 @@ async function main() {
                 keepPackage: args.keepPackage === true,
             });
             if (!outcome.ok) {
+                pruneClosedSessions();
                 const failed = failure(name, outcome);
                 return derived ? jsonResult({ ok: false, tool: name, code: outcome.code, summary: outcome.message, resolved: derived }, true) : failed;
             }
+            pruneClosedSessions();
             const data = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
             const png = data.png?.path;
             if (typeof png === "string") {
