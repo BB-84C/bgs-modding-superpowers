@@ -512,8 +512,11 @@ func _textures_schema() -> bool:
 		var maximum = 1; var side = maxi(w,h)
 		while side > 1:
 			side = maxi(1,side >> 1); maximum += 1
-		if int(t.mip_count) > maximum or (int(t.mip_count) != 1 and int(t.mip_count) != maximum):
-			return fail(p,"unsupported_mip_chain","Only mip0 or complete original tail is supported by standard Image")
+		# Any contiguous prefix of the original chain is decodable: the writer keeps the tail the
+		# game asset actually ships (a diffuse may be truncated before the 1x1 level), and every
+		# supplied level's source bytes must still cover the file end exactly.
+		if int(t.mip_count) > maximum:
+			return fail(p,"unsupported_mip_chain","Mip chain exceeds the original tail")
 		var decoded = 0; var source_offset = int(t.header_bytes)
 		for level in range(t.mips.size()):
 			var m = t.mips[level]

@@ -308,18 +308,33 @@ func _upload() -> bool:
 		var rd_format = {"RF":RenderingDevice.DATA_FORMAT_R32_SFLOAT,"RGF":RenderingDevice.DATA_FORMAT_R32G32_SFLOAT,"RGBAF":RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT}[t.image_format]
 		if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_float_format",t.image_format)
 		var data: PackedByteArray = _v.buffers[t.file_id]
-		var image = Image.create_from_data(int(t.width),int(t.height),int(t.mip_count)>1,image_format,data)
-		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_mipmap_count()+1!=int(t.mip_count) or image.get_data()!=data: return _v.fail(t.texture_id,"image_upload","Actual Image bytes/format/mips differ")
+		# A source DDS may ship a contiguous prefix of its chain (the game asset itself is
+		# truncated). Godot's Image only builds a complete chain, so a truncated source is
+		# uploaded as level 0 alone: byte-exact, no invented tail levels.
+		var levels_maximal: int = 1
+		var sw: int = int(t.width); var sh: int = int(t.height)
+		while sw>1 or sh>1:
+			sw = maxi(1,sw >> 1); sh = maxi(1,sh >> 1); levels_maximal += 1
+		var truncated: bool = int(t.mip_count) < levels_maximal
+		var upload_mips: int = 1 if truncated else int(t.mip_count)
+		var upload_bytes: PackedByteArray = data
+		if truncated:
+			var channels: int = {"RF":1,"RGF":2,"RGBAF":4}[t.image_format]
+			var level0: int = int(t.width)*int(t.height)*channels*4
+			if data.size() < level0: return _v.fail(t.texture_id,"image_upload","Truncated chain level0 bytes missing")
+			upload_bytes = data.slice(0,level0)
+		var image = Image.create_from_data(int(t.width),int(t.height),upload_mips>1,image_format,upload_bytes)
+		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_mipmap_count()+1!=upload_mips or image.get_data()!=upload_bytes: return _v.fail(t.texture_id,"image_upload","Actual Image bytes/format/mips differ")
 		var texture = ImageTexture.create_from_image(image)
 		if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
 		var rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
 		if not rid.is_valid() or not _rd.texture_is_valid(rid): return _v.fail(t.texture_id,"image_upload","No actual RD texture")
 		var actual = _rd.texture_get_format(rid)
-		if actual.format!=rd_format or actual.width!=int(t.width) or actual.height!=int(t.height) or actual.mipmaps!=int(t.mip_count): return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback")
+		if actual.format!=rd_format or actual.width!=int(t.width) or actual.height!=int(t.height) or actual.mipmaps!=upload_mips: return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback")
 		var uploaded_bytes = _rd.call("texture_get_data",rid,0)
-		if not uploaded_bytes is PackedByteArray or uploaded_bytes!=data: return _v.fail(t.texture_id,"texture_data_readback","Actual RD layer0/all-mip bytes differ or readback unsupported")
+		if not uploaded_bytes is PackedByteArray or uploaded_bytes!=upload_bytes: return _v.fail(t.texture_id,"texture_data_readback","Actual RD layer0/all-mip bytes differ or readback unsupported")
 		_textures[t.texture_id] = texture
-		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"bytes":data.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
+		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"mip_source":"level0-only-truncated-source" if truncated else "file-chain","bytes":upload_bytes.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
 		_v.buffers.erase(t.file_id)
 	return true
 

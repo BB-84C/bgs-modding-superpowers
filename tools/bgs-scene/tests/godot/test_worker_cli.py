@@ -203,6 +203,25 @@ class RecordBatchTests(unittest.TestCase):
         self.assertEqual(matrix, self.BASELINE_MATRIX)
         self.assertEqual(values["XSCL"], 0.9799999594688416)
 
+    def test_native_dialect_reads_the_package_direct_rotation(self):
+        # Skyrim-se-classic table REFR: X -8, Y 595.6452026367188, Z -256, RZ 4.541593551635742 rad.
+        # The exporter emits Rz(theta) directly, so a restored edit reproduces these rows exactly.
+        leaves = [
+            {"path": "DATA\\Position\\X", "bits": "C1000000"},
+            {"path": "DATA\\Position\\Y", "bits": "4414E94B"},
+            {"path": "DATA\\Position\\Z", "bits": "C3800000"},
+            {"path": "DATA\\Rotation\\X", "bits": "00000000"},
+            {"path": "DATA\\Rotation\\Y", "bits": "80000000"},
+            {"path": "DATA\\Rotation\\Z", "bits": "409154BC"},
+            {"path": "XSCL", "bits": "3F800000"},
+        ]
+        _, matrix = worker.record_placement(leaves, "skyrim-se-classic")
+        self.assertEqual(matrix[:3], [-0.16996625065803528, 0.9854499101638794, 0.0])
+        self.assertEqual(matrix[4:7], [-0.9854499101638794, -0.16996625065803528, 0.0])
+        self.assertEqual(matrix[3], -8.0)
+        _, starfield = worker.record_placement(leaves, "starfield")
+        self.assertEqual(starfield[:3], [-0.16996625065803528, -0.9854499101638794, 0.0])
+
     def test_x_only_update_changes_only_the_translation(self):
         edited = [dict(entry) for entry in self.BASELINE]
         edited[0]["bits"] = "40C80000"  # X 5.0 -> 6.25
