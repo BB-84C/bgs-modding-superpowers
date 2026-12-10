@@ -114,7 +114,14 @@ def _dds_chain(width, height, fourcc, dxgi, rgb_bits):
 
 
 def normalise_dds(path):
-    """Flatten a Bethesda DDS to its top mip level so Godot's loader accepts it."""
+    """Declare the full mip chain in a Bethesda DDS so Godot uploads it with mipmaps.
+
+    Godot validates the payload for `dwMipMapCount` levels of the *full* chain and reports
+    `get_mipmap_count() == count - 1`; Bethesda writes the authored (usually one level short)
+    count, so the header is raised to the full chain length and a short payload is padded by
+    repeating the smallest stored level. Returns the patched path, or the original when it
+    already declares the full chain.
+    """
     import struct
     raw = open(path, 'rb').read()
     if not raw.startswith(DDS_MAGIC) or len(raw) < DDS_HEADER:
@@ -127,15 +134,23 @@ def normalise_dds(path):
     if fourcc == b'DX10' and len(raw) >= DDS_HEADER + DDS_DX10:
         dxgi = struct.unpack_from('<I', raw, DDS_HEADER)[0]
     head = DDS_HEADER + (DDS_DX10 if dxgi is not None else 0)
-    base = _dds_level_bytes(width, height, 0, fourcc, dxgi, rgb_bits)
     payload = raw[head:]
-    if mip_count == 1 and len(payload) == base:
+    chain = _dds_chain(width, height, fourcc, dxgi, rgb_bits)
+    want = sum(chain)
+    if mip_count == len(chain) and len(payload) >= want:
         return path
-    if len(payload) < base:
-        return path
-    patched = bytearray(raw[:head]) + bytearray(payload[:base])
-    struct.pack_into('<I', patched, 28, 1)
-    target = path[:-4] + '.baseonly.dds'
+    body = bytearray(payload[:want])
+    if len(body) < want:
+        smallest = chain[-1] or 1
+        tail = payload[len(payload) - smallest:] if len(payload) >= smallest else bytes(payload)
+        while len(body) < want:
+            chunk = tail[:want - len(body)]
+            if not chunk:
+                chunk = bytes(want - len(body))
+            body += chunk
+    patched = bytearray(raw[:head]) + body
+    struct.pack_into('<I', patched, 28, len(chain))
+    target = path[:-4] + '.fullmips.dds'
     with open(target, 'wb') as handle:
         handle.write(patched)
     return target
