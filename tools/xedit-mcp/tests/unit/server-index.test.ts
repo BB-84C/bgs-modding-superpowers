@@ -14,8 +14,10 @@ import { statusFields, TOOL_DEFINITIONS } from "../../src/index.js";
 describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
   test("exposes the stable Batch 1 tool set plus the r6 intent-tool extensions", () => {
     expect(TOOL_DEFINITIONS.map((tool) => tool.name).sort()).toEqual([
+      "xedit_build_references",
       "xedit_call",
       "xedit_create_child_record",
+      "xedit_diff_against_master",
       "xedit_dirty",
       "xedit_find_record",
       "xedit_find_records_by_pattern",
@@ -32,7 +34,7 @@ describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
       "xedit_status",
       "xedit_stop",
     ]);
-    expect(TOOL_DEFINITIONS).toHaveLength(17);
+    expect(TOOL_DEFINITIONS).toHaveLength(19);
   });
 
   test("every tool inputSchema is an object schema with explicit properties (no loose additionalProperties:true escape)", () => {

@@ -45,8 +45,10 @@ describe("MCP server toolset", () => {
     });
     const ts = buildServerToolset({ adapter, sessionId: "test", auditDir: undefined });
     expect(ts.list().sort()).toEqual([
+      "xedit_build_references",
       "xedit_call",
       "xedit_create_child_record",
+      "xedit_diff_against_master",
       "xedit_find_record",
       "xedit_find_records_by_pattern",
       "xedit_inspect_conflicts",

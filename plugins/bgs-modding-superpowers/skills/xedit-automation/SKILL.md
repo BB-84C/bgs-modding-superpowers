@@ -23,6 +23,23 @@ corresponding `system.capabilities.supports.*` key is present.
   `xedit_inspect_conflicts`. These are the W2 (conflict audit) backbone; branch
   to atomic passthrough when W2 needs an r6 response block that no intent tool
   exposes yet.
+- **Verifying your own edits** — `xedit_diff_against_master {file, formId}` (contract
+  0.36+). After changing a record it returns one entry per differing element as
+  `{path, kind, old, new}`, where `path` and the values are exactly what
+  `xedit_call('elements.set_value')` takes, so an entry can be fed straight back to undo
+  the change. The record header is excluded; a non-override answers `isOverride:false`
+  with `diffCount 0`.
+- **Using `records.referenced_by` in a lazy session** — since contract 0.34 the daemon
+  does not build the reverse-reference table at startup. Either launch with
+  `xedit_start({buildRefs:true})` or call `xedit_build_references` on the running
+  session; the latter is BLOCKING (TES5 ~90 s, Starfield ~10 min) and owns a 900 s
+  budget. Without either, the read fails with `references_not_built` instead of
+  returning an empty list.
+- **Lights in one call** — `cell.references` takes `includeLightRadius:true` and reports
+  light data per reference, replacing one `elements.children` walk per light. TES5/FO4
+  give `lightRadius {value, unit:'native BU'}` from XRDS (take `abs`); Starfield also
+  gives `lightData` (XLIG), `areaLight` (XALD) and `baseLight` (DAT2), and its XRDS is
+  NOT a world-unit radius.
 - **Atomic passthrough** — `xedit_call(command, args)`. For any native daemon
   command that does not have an intent tool yet. Still runs the full pipeline
   (validation → state → rules → audit). Use it whenever the intent tools do not

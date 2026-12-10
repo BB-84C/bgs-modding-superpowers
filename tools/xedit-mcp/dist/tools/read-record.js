@@ -52,7 +52,10 @@ async function readPlacement(adapter, baseArgs) {
         position: { x: values[0], y: values[1], z: values[2] },
         rotation: { x: values[3], y: values[4], z: values[5] },
         scale,
-        unit: { position: "game units", rotation: "radians" },
+        // xEdit's angle type converts the stored radians on read, so the daemon reports degrees
+        // (contract 0.33 makes that explicit as rotationUnit). Scene pipelines need radians and must
+        // convert exactly once; this label says what the numbers below actually are.
+        unit: { position: "game units", rotation: "degrees" },
     };
 }
 export function makeReadRecordHandler(opts) {
