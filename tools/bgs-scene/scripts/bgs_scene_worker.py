@@ -1,0 +1,841 @@
+"""T5 persistent Godot worker entry: one background-start command, then file requests.
+
+`start` stages the qualified Godot closure outside the checkout, launches the
+existing development worker as a detached background process, and returns once
+the worker has published `ready.json`. Later invocations (`camera`, `capture`,
+`close`, `status`) drive that same process through the owned-file session wire
+that `scene_session_io.gd` / `scene_control.gd` already own; this module never
+re-implements the wire, the ready/closed schemas or the rejection rules of
+`godot_session.SessionClient`.
+
+The launcher is deliberately thin: it does not claim a Job object, a private
+desktop or a global device qualification, and it never guesses the GPU ordinal
+or adapter name; the caller supplies both and a wrong device is rejected by the
+worker at ready time. Contract: docs/godot-worker-control-contract.md.
+"""
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import godot_session  # noqa: E402  (sibling module; no package install)
+
+SCHEMA_CONTROL = "bgs-scene-worker-control/v1"
+SCHEMA_SESSION = "bgs-scene-godot-session/v1"
+SCHEMA_CAPTURE = "bgs-scene-capture-settings/v1"
+SCHEMA_CONTROL_OP = "bgs-scene-godot-control/v1"
+READY_SCHEMA = "bgs-scene-godot-ready/v1"
+CLOSED_SCHEMA = "bgs-scene-godot-closed/v1"
+
+#: The nine production files the graphical session worker needs (godot-session.md §1).
+CLOSURE = (
+    "project.godot",
+    "scene_worker.gd",
+    "scene_session_io.gd",
+    "scene_control.gd",
+    "scene_runtime.gd",
+    "scene_capture_config.gd",
+    "scene_package_validation.gd",
+    "scene_json_admission.gd",
+    "bgs_preview.gdshader",
+)
+
+DEFAULT_READY_TIMEOUT = 300.0
+DEFAULT_REQUEST_TIMEOUT = 120.0
+DEFAULT_EXIT_TIMEOUT = 60.0
+MAX_SCENE_JSON = 64 * 1024 * 1024
+MAX_FILE = 512 * 1024 * 1024
+DEVICE_KINDS = ("hardware", "software-regression")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_REJECTED = 3
+EXIT_TIMEOUT = 4
+EXIT_PROCESS = 5
+
+
+class WorkerError(ValueError):
+    """Bounded diagnostic: a short code plus one message. Never carries payloads."""
+
+    def __init__(self, code, message, *, exit_code=EXIT_USAGE):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.exit_code = exit_code
+
+
+def require(condition, code, message, exit_code=EXIT_USAGE):
+    if not condition:
+        raise WorkerError(code, message, exit_code=exit_code)
+    return True
+
+
+def sha256(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def ordinary_directory(value):
+    path = Path(godot_session.ordinary_path(value))
+    require(path.is_dir(), "path_type", "existing ordinary directory required")
+    require(path != Path(path.anchor), "ownership", "drive root is not an owned work root")
+    return path
+
+
+def read_bounded(path, cap):
+    with Path(path).open("rb") as stream:
+        raw = stream.read(cap + 1)
+    require(len(raw) <= cap, "file_budget", "file exceeds bounded read")
+    require(bool(raw), "file_empty", "file must not be empty")
+    return raw
+
+
+def read_json(path, cap=16 * 1024 * 1024):
+    return godot_session.strict_json(read_bounded(path, cap))
+
+
+def write_new_json(path, value):
+    path = Path(path)
+    require(not os.path.lexists(path), "path_exists", "refusing to overwrite an existing file")
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    with path.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    require(read_bounded(path, len(raw)) == raw, "publication", "written file readback differs")
+    return pin(path, raw)
+
+
+def write_atomic_json(path, value):
+    path = Path(path)
+    raw = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+    pending = path.with_name("." + path.name + ".pending")
+    with pending.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(pending, path)
+    return path
+
+
+def pin(path, raw=None):
+    path = Path(path)
+    raw = read_bounded(path, MAX_FILE) if raw is None else raw
+    return {"path": str(path), "bytes": len(raw), "sha256": sha256(raw)}
+
+
+def parse_vector(name, value):
+    require(isinstance(value, (list, tuple)) and len(value) == 3, "camera_vector", f"{name} needs three components")
+    out = []
+    for index, component in enumerate(value):
+        require(
+            isinstance(component, (int, float)) and not isinstance(component, bool) and math.isfinite(float(component)),
+            "camera_f32",
+            f"{name}[{index}] must be a finite number",
+        )
+        out.append(float(component))
+    return out
+
+
+def parse_camera(value):
+    """Validate and normalize the wire camera shape (`eye/look_at/up/span`)."""
+    require(isinstance(value, dict), "camera_shape", "camera must be an object")
+    require(set(value) == {"eye", "look_at", "up", "span"}, "camera_keys", "camera needs exactly eye/look_at/up/span")
+    eye = parse_vector("eye", value["eye"])
+    look_at = parse_vector("look_at", value["look_at"])
+    up = parse_vector("up", value["up"])
+    span = value["span"]
+    require(
+        isinstance(span, (int, float)) and not isinstance(span, bool) and math.isfinite(float(span)) and float(span) > 0.0,
+        "camera_span",
+        "span must be a finite positive number",
+    )
+    require(eye != look_at, "camera_degenerate", "eye and look_at must differ")
+    require(up != [0.0, 0.0, 0.0], "camera_up", "up must be nonzero")
+    forward = [look_at[i] - eye[i] for i in range(3)]
+    cross = [
+        forward[1] * up[2] - forward[2] * up[1],
+        forward[2] * up[0] - forward[0] * up[2],
+        forward[0] * up[1] - forward[1] * up[0],
+    ]
+    require(any(component != 0.0 for component in cross), "camera_parallel", "eye/look_at direction must not be parallel to up")
+    return {"eye": eye, "look_at": look_at, "up": up, "span": float(span)}
+
+
+def camera_from_arguments(args):
+    if getattr(args, "camera", None):
+        require(
+            not any(getattr(args, field, None) for field in ("eye", "look_at", "up", "span")),
+            "camera_source",
+            "--camera cannot be combined with --eye/--look-at/--up/--span",
+        )
+        try:
+            value = json.loads(args.camera)
+        except ValueError:
+            raise WorkerError("camera_json", "--camera must be one JSON object") from None
+        return parse_camera(value)
+    fields = {field: getattr(args, field, None) for field in ("eye", "look_at", "up", "span")}
+    if not any(fields.values()):
+        return None
+    require(all(fields[field] is not None for field in ("eye", "look_at", "span")), "camera_arguments", "eye/look_at/span are all required")
+    try:
+        camera = {
+            "eye": [float(part) for part in fields["eye"].split(",")],
+            "look_at": [float(part) for part in fields["look_at"].split(",")],
+            "up": [float(part) for part in (fields["up"] or "0,0,1").split(",")],
+            "span": float(fields["span"]),
+        }
+    except ValueError:
+        raise WorkerError("camera_arguments", "camera vectors must be comma-separated numbers") from None
+    return parse_camera(camera)
+
+
+def build_capture_config(device_kind, width, height, msaa_samples, camera):
+    require(device_kind in DEVICE_KINDS, "device_kind", "device must be hardware or software-regression")
+    if width is None and height is None:
+        width, height = (640, 360) if device_kind == "software-regression" else (2560, 1440)
+    require(width is not None and height is not None, "resolution", "--width and --height go together")
+    require(all(isinstance(size, int) and size >= 1 for size in (width, height)), "resolution", "positive integer resolution required")
+    samples = (0 if device_kind == "software-regression" else 4) if msaa_samples is None else msaa_samples
+    require(samples in (0, 2, 4, 8), "msaa", "msaa_samples must be 0, 2, 4 or 8")
+    value = {
+        "schema": SCHEMA_CAPTURE,
+        "device": {"kind": device_kind},
+        "resolution": {"width": width, "height": height},
+        "antialiasing": {"msaa_samples": samples},
+    }
+    if camera is not None:
+        value["camera"] = parse_camera(camera)
+    return value
+
+
+def _layout_paths(work_root, session_id):
+    root = ordinary_directory(work_root)
+    require(godot_session.identifier(session_id), "session_id", "session id must be a bounded printable string")
+    session = root / session_id
+    return {
+        "work_root": root,
+        "session_dir": session,
+        "stage": session / "stage",
+        "worker": session / "worker",
+        "output": session / "worker",
+        "temp": session / "temp",
+        "profile": session / "profile",
+        "log": session / "godot.log",
+        "stdout": session / "child.stdout.log",
+        "stderr": session / "child.stderr.log",
+        "startup": session / "startup.json",
+        "capture_config": session / "capture-settings.json",
+        "control": session / "control.json",
+        "close": session / "close.json",
+    }
+
+
+def new_session_layout(work_root, session_id):
+    layout = _layout_paths(work_root, session_id)
+    require(not os.path.lexists(layout["session_dir"]), "session_exists", "session directory already exists; use a new session id")
+    return layout
+
+
+def existing_session_layout(work_root, session_id):
+    layout = _layout_paths(work_root, session_id)
+    require(layout["session_dir"].is_dir(), "no_session", "session directory does not exist; run `start` first")
+    require((layout["worker"] / "ready.json").is_file(), "no_session", "session has no ready.json; run `start` first")
+    return layout
+
+
+def stage_project(product_root, stage):
+    source = Path(product_root) / "godot"
+    require(source.is_dir(), "product_root", "product root must contain godot/")
+    stage.mkdir(parents=True)
+    pins = {}
+    for name in CLOSURE:
+        origin = source / name
+        require(origin.is_file(), "dependency", f"missing staged consumer dependency: {name}")
+        shutil.copyfile(origin, stage / name)
+        require(read_bounded(stage / name, MAX_SCENE_JSON) == read_bounded(origin, MAX_SCENE_JSON), "stage", f"stage copy differs: {name}")
+        pins[name] = pin(origin)
+    return pins
+
+
+def load_scene(scene_path):
+    path = Path(godot_session.ordinary_path(scene_path))
+    require(path.is_file(), "scene", "scene package JSON must be an existing file")
+    raw = read_bounded(path, MAX_SCENE_JSON)
+    value = godot_session.strict_json(raw)
+    require(isinstance(value, dict), "scene", "scene package must be an object")
+    require(isinstance(value.get("dataset_id"), str) and value["dataset_id"], "scene", "scene package needs dataset_id")
+    revision = value.get("revision")
+    require(godot_session.integer(revision, 1), "scene", "scene package needs an integral positive revision")
+    return {
+        "pin": {"path": str(path), "bytes": len(raw), "sha256": sha256(raw)},
+        "scene": {"dataset_id": value["dataset_id"], "revision": int(revision), "entry_sha256": sha256(raw)},
+    }
+
+
+def build_startup(layout, scene, capture_pin, device_name, session_id):
+    return {
+        "schema": SCHEMA_SESSION,
+        "session_id": session_id,
+        "scene": scene["pin"],
+        "capture_config": capture_pin,
+        "expected_device_name": device_name,
+        "work_root": str(layout["session_dir"]),
+        "output": str(layout["output"]),
+        "package_limits": {},
+        "control_limits": {},
+    }
+
+
+def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin):
+    return [
+        str(godot),
+        "--path", str(stage),
+        "--rendering-driver", "d3d12",
+        "--rendering-method", "mobile",
+        "--gpu-index", str(adapter_index),
+        "--audio-driver", "Dummy",
+        "--xr-mode", "off",
+        "--accessibility", "disabled",
+        "--disable-render-loop",
+        "--render-thread", "safe",
+        "--script", "res://scene_worker.gd",
+        "--log-file", str(log_path),
+        "--",
+        "--session", str(startup_path),
+        "--session-bytes", str(startup_pin["bytes"]),
+        "--session-sha256", startup_pin["sha256"],
+    ]
+
+
+def child_environment(layout):
+    env = dict(os.environ)
+    for name in ("TEMP", "TMP", "TMPDIR"):
+        env[name] = str(layout["temp"])
+    profile = layout["profile"]
+    env["USERPROFILE"] = str(profile)
+    env["APPDATA"] = str(profile / "AppData" / "Roaming")
+    env["LOCALAPPDATA"] = str(profile / "AppData" / "Local")
+    for name in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        env.pop(name, None)
+    return env
+
+
+def prepare_profile(layout):
+    for directory in (
+        layout["temp"],
+        layout["profile"] / "AppData" / "Local",
+        layout["profile"] / "AppData" / "LocalLow",
+        layout["profile"] / "AppData" / "Roaming",
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def spawn_worker(argv, cwd, env, stdout_path, stderr_path):
+    startupinfo = None
+    flags = 0
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 0  # SW_HIDE
+        flags = subprocess.CREATE_NO_WINDOW
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        process = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            creationflags=flags,
+            startupinfo=startupinfo,
+        )
+    return process
+
+
+def hide_process_windows(pid, timeout=5.0):
+    """Hide the worker's top-level windows; a background session never takes the desktop."""
+    if os.name != "nt":
+        return 0
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    hidden = []
+
+    def callback(hwnd, _):
+        owner = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(owner))
+        if owner.value == pid:
+            user32.ShowWindow(ctypes.c_void_p(hwnd), 0)  # SW_HIDE
+            hidden.append(hwnd)
+        return True
+
+    proc = callback_type(callback)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        user32.EnumWindows(proc, None)
+        if hidden:
+            break
+        time.sleep(0.1)
+    return len(hidden)
+
+
+def _last_lines(path, count=20):
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return lines[-count:]
+
+
+def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, timeout):
+    ready_path = layout["worker"] / "ready.json"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.lexists(ready_path):
+            ready = read_json(ready_path)
+            require(ready.get("schema") == READY_SCHEMA, "ready_schema", "worker ready schema mismatch")
+            require(ready.get("session_id") == layout["session_dir"].name, "ready_identity", "ready record belongs to another session")
+            require(ready.get("scene") == scene, "ready_scene", "ready scene identity differs from the requested package")
+            require(ready.get("startup_pin") == startup_pin, "ready_startup", "ready record pins another startup file")
+            device = ready.get("device")
+            require(isinstance(device, dict), "ready_device", "ready record has no device facts")
+            actual = device.get("name")
+            if actual != expected_device_name:
+                raise WorkerError(
+                    "device_mismatch",
+                    f"worker adopted {actual!r} but {expected_device_name!r} was declared; "
+                    "check --adapter-index/--device-name (no silent fallback)",
+                    exit_code=EXIT_PROCESS,
+                )
+            require(device.get("driver") == "d3d12" and device.get("method") == "mobile", "ready_device", "worker is not D3D12/mobile")
+            require(device.get("render_loop_enabled") is False, "ready_device", "render loop must stay disabled")
+            return ready
+        code = process.poll()
+        if code is not None:
+            raise WorkerError(
+                "process_exited",
+                f"worker exited with {code} before publishing ready; log tail: {_last_lines(layout['log'])}",
+                exit_code=EXIT_PROCESS,
+            )
+        time.sleep(0.2)
+    raise WorkerError(
+        "timeout",
+        f"worker did not publish ready within {timeout:.0f}s; log tail: {_last_lines(layout['log'])}",
+        exit_code=EXIT_TIMEOUT,
+    )
+
+
+def _kernel32():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    return kernel32
+
+
+def process_exit_code(pid, timeout):
+    """Return the real exit code of an owned PID, or None if it is still running or gone."""
+    require(os.name == "nt", "platform", "process exit proof requires Windows")
+    kernel32 = _kernel32()
+    handle = kernel32.OpenProcess(0x00100000 | 0x1000, 0, ctypes.c_ulong(pid))  # SYNCHRONIZE|QUERY_LIMITED
+    if not handle:
+        return None
+    try:
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+        if kernel32.WaitForSingleObject(ctypes.c_void_p(handle), ctypes.c_ulong(int(timeout * 1000))) != 0:
+            return None
+        code = ctypes.c_ulong(0)
+        require(bool(kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))), "process", "cannot read exit code")
+        return int(code.value)
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def pid_alive(pid):
+    if os.name != "nt":
+        return False
+    kernel32 = _kernel32()
+    handle = kernel32.OpenProcess(0x1000, 0, ctypes.c_ulong(pid))  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong(0)
+        if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+            return False
+        return int(code.value) == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def load_control(layout):
+    require(os.path.lexists(layout["control"]), "no_session", "no control.json; run `start` first")
+    control = read_json(layout["control"])
+    require(control.get("schema") == SCHEMA_CONTROL, "control_schema", "control file schema mismatch")
+    require(control.get("session_id") == layout["session_dir"].name, "control_identity", "control file belongs to another session")
+    return control
+
+
+def save_control(layout, control):
+    return write_atomic_json(layout["control"], control)
+
+
+def make_client(control):
+    worker_dir = control.get("worker_dir") or str(Path(control["session_dir"]) / "worker")
+    return godot_session.SessionClient(
+        control["work_root"],
+        worker_dir,
+        control["session_id"],
+        control["scene"],
+        tuple(control["protected_paths"]),
+    )
+
+
+def exchange(control, layout, op, payload, timeout):
+    """Publish one immutable request and wait for its response; persist sequence/revision."""
+    client = make_client(control)
+    sequence = int(control["next_sequence"])
+    request = {
+        "schema": SCHEMA_CONTROL_OP,
+        "session_id": control["session_id"],
+        "sequence": sequence,
+        "request_id": f"{op}-{sequence}-{os.urandom(8).hex()}",
+        "scene": control["scene"],
+        "op": op,
+        "payload": payload,
+    }
+    raw = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    client.submit(raw, sequence)
+    deadline = time.monotonic() + timeout
+    while True:
+        result = client.result(sequence)
+        if result["status"] == "responded":
+            response = result["response"]
+            break
+        if not pid_alive(control["pid"]):
+            raise WorkerError("process_exited", f"worker pid {control['pid']} is gone before response {sequence}", exit_code=EXIT_PROCESS)
+        if time.monotonic() > deadline:
+            raise WorkerError("timeout", f"no response for {op} sequence {sequence} within {timeout:.0f}s", exit_code=EXIT_TIMEOUT)
+        time.sleep(0.1)
+    control["next_sequence"] = int(response["next_sequence"])
+    control["state_revision"] = int(response["state_revision"])
+    control["last"] = {"sequence": sequence, "op": op, "ok": response["ok"], "status": response["status"]}
+    save_control(layout, control)
+    if not response["ok"]:
+        raise WorkerError(
+            "rejected",
+            f"{op} sequence {sequence} rejected: {json.dumps(response['error'], sort_keys=True, ensure_ascii=True)}",
+            exit_code=EXIT_REJECTED,
+        )
+    return response
+
+
+def png_size(raw):
+    require(raw[:8] == PNG_SIGNATURE and len(raw) >= 24, "png", "not a PNG image")
+    return int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+
+
+def verify_capture(response, layout, expected_size):
+    capture = response["result"].get("capture")
+    require(isinstance(capture, dict), "capture_result", "capture response has no capture record")
+    png = capture.get("png")
+    require(isinstance(png, dict) and isinstance(png.get("path"), str), "capture_result", "capture response has no PNG pin")
+    path = layout["worker"] / png["path"]
+    require(path.is_file(), "capture_file", "captured PNG is missing")
+    raw = read_bounded(path, 256 * 1024 * 1024)
+    require(len(raw) == png["bytes"] and sha256(raw) == png["sha256"], "capture_file", "captured PNG bytes differ from its pin")
+    size = png_size(raw)
+    require(size == tuple(capture.get("png_decoded_size", size)), "capture_size", "PNG size differs from decoded size")
+    if expected_size is not None:
+        require(size == tuple(expected_size), "capture_size", f"capture is {size[0]}x{size[1]}, expected {expected_size[0]}x{expected_size[1]}")
+    raw_pin = capture.get("raw") or {}
+    return {"png": str(path), "bytes": len(raw), "sha256": sha256(raw), "size": list(size), "raw_sha256": raw_pin.get("sha256")}
+
+
+def state_camera(response):
+    return (response["result"].get("adopted_state") or {}).get("camera")
+
+
+def command_start(args):
+    layout = new_session_layout(args.work_root, args.session_id)
+    require(args.device in DEVICE_KINDS, "device_kind", "device must be hardware or software-regression")
+    require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter", "--adapter-index must be a non-negative integer")
+    require(bool(args.expected_device_name), "device_name", "--device-name is required")
+    godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
+    require(str(godot) not in ("", ".") and godot.is_file(), "godot", "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
+    product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
+    loaded = load_scene(args.scene)
+    camera = camera_from_arguments(args)
+    layout["session_dir"].mkdir(parents=True)
+    if args.capture_config:
+        config_path = Path(godot_session.ordinary_path(args.capture_config))
+        require(config_path.is_file(), "capture_config", "--capture-config must be an existing file")
+        config_pin = pin(config_path)
+        resolution = read_json(config_path).get("resolution") or {}
+        expected_size = (resolution.get("width"), resolution.get("height")) if resolution else None
+    else:
+        config_value = build_capture_config(args.device, args.width, args.height, args.msaa, camera)
+        config_pin = write_new_json(layout["capture_config"], config_value)
+        expected_size = (config_value["resolution"]["width"], config_value["resolution"]["height"])
+    stage_pins = stage_project(product_root, layout["stage"])
+    startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
+    startup_pin = write_new_json(layout["startup"], startup)
+    prepare_profile(layout)
+    argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin)
+    started = time.time()
+    process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
+    hidden = hide_process_windows(process.pid)
+    try:
+        ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin, args.ready_timeout)
+    except WorkerError:
+        process.kill()
+        raise
+    control = {
+        "schema": SCHEMA_CONTROL,
+        "session_id": args.session_id,
+        "pid": process.pid,
+        "work_root": str(layout["work_root"]),
+        "session_dir": str(layout["session_dir"]),
+        "worker_dir": str(layout["worker"]),
+        "stage": str(layout["stage"]),
+        "product_root": str(product_root),
+        "godot": str(godot),
+        "argv": argv,
+        "hidden_windows": hidden,
+        "adapter_index": args.adapter_index,
+        "expected_device_name": args.expected_device_name,
+        "scene": loaded["scene"],
+        "scene_pin": loaded["pin"],
+        "startup_pin": startup_pin,
+        "capture_config_pin": config_pin,
+        "capture_size": list(expected_size) if expected_size else None,
+        "protected_paths": [str(Path(loaded["pin"]["path"]).parent), str(product_root)],
+        "ready_pin": pin(layout["worker"] / "ready.json"),
+        "ready_device": ready["device"],
+        "state_revision": int(ready["state_revision"]),
+        "next_sequence": int(ready["next_sequence"]),
+        "started_at": started,
+        "stage_pins": stage_pins,
+    }
+    save_control(layout, control)
+    return {
+        "ok": True,
+        "session_id": args.session_id,
+        "pid": process.pid,
+        "session_dir": str(layout["session_dir"]),
+        "stage": str(layout["stage"]),
+        "scene": loaded["scene"],
+        "capture_size": control["capture_size"],
+        "device": ready["device"],
+        "ready_pin": control["ready_pin"],
+        "state_revision": control["state_revision"],
+        "next_sequence": control["next_sequence"],
+        "hidden_windows": hidden,
+        "elapsed_ms": int((time.time() - started) * 1000),
+    }
+
+
+def command_camera(args):
+    layout = existing_session_layout(args.work_root, args.session_id)
+    control = load_control(layout)
+    camera = camera_from_arguments(args)
+    require(camera is not None, "camera_arguments", "camera command needs --camera or --eye/--look-at/--span")
+    response = exchange(control, layout, "state.apply", {"expected_state_revision": int(control["state_revision"]), "camera": camera}, args.timeout)
+    return {
+        "ok": True,
+        "status": "applied",
+        "sequence": int(response["sequence"]),
+        "state_revision": int(response["state_revision"]),
+        "camera": state_camera(response),
+    }
+
+
+def command_capture(args):
+    layout = existing_session_layout(args.work_root, args.session_id)
+    control = load_control(layout)
+    response = exchange(control, layout, "capture", {"expected_state_revision": int(control["state_revision"])}, args.timeout)
+    shot = verify_capture(response, layout, control.get("capture_size"))
+    control["last_capture"] = shot
+    save_control(layout, control)
+    return {"ok": True, "status": "completed", "sequence": int(response["sequence"]), "state_revision": int(response["state_revision"]), **shot}
+
+
+def command_status(args):
+    layout = existing_session_layout(args.work_root, args.session_id)
+    control = load_control(layout)
+    status = make_client(control).status()
+    return {
+        "ok": True,
+        "session_id": control["session_id"],
+        "pid": control["pid"],
+        "alive": pid_alive(control["pid"]),
+        "file_status": status["status"],
+        "scene": control["scene"],
+        "state_revision": int(control["state_revision"]),
+        "next_sequence": int(control["next_sequence"]),
+        "device": control["ready_device"],
+        "ready_state_revision": int(status["ready"]["state_revision"]),
+        "closed": status["closed"] is not None,
+        "last": control.get("last"),
+        "last_capture": control.get("last_capture"),
+    }
+
+
+def command_close(args):
+    layout = existing_session_layout(args.work_root, args.session_id)
+    control = load_control(layout)
+    closed_path = layout["worker"] / "closed.json"
+    if not os.path.lexists(closed_path):
+        exchange(control, layout, "session.close", {}, args.timeout)
+    deadline = time.monotonic() + args.timeout
+    while not os.path.lexists(closed_path):
+        if time.monotonic() > deadline:
+            raise WorkerError("timeout", "session.close published no closed.json", exit_code=EXIT_TIMEOUT)
+        time.sleep(0.1)
+    closed = read_json(closed_path)
+    require(closed.get("schema") == CLOSED_SCHEMA, "closed_schema", "closed record schema mismatch")
+    code = process_exit_code(control["pid"], args.exit_timeout)
+    receipt = {
+        "ok": code == 0,
+        "session_id": control["session_id"],
+        "pid": control["pid"],
+        "exit_code": code,
+        "closed_pin": pin(closed_path),
+        "closed": {
+            "reason": closed.get("reason"),
+            "exit_code_intent": closed.get("exit_code_intent"),
+            "captures": closed.get("captures"),
+            "state_revision": closed.get("state_revision"),
+            "sequence": closed.get("sequence"),
+            "manual_draw_count": closed.get("manual_draw_count"),
+        },
+    }
+    write_atomic_json(layout["close"], receipt)
+    require(code is not None, "process", f"worker pid {control['pid']} still running after close", exit_code=EXIT_PROCESS)
+    require(code == 0, "process", f"worker exited with {code} instead of 0", exit_code=EXIT_PROCESS)
+    return receipt
+
+
+def command_demo(args):
+    layout = new_session_layout(args.work_root, args.session_id)
+    camera_a = parse_camera(json.loads(args.camera_a))
+    camera_b = parse_camera(json.loads(args.camera_b))
+    args.camera = json.dumps(camera_a)
+    started = command_start(args)
+    shots = []
+    try:
+        first = exchange(load_control(layout), layout, "state.apply", {"expected_state_revision": 0, "camera": camera_b}, args.timeout)
+        first_shot = verify_capture(
+            exchange(load_control(layout), layout, "capture", {"expected_state_revision": int(first["state_revision"])}, args.timeout),
+            layout,
+            load_control(layout).get("capture_size"),
+        )
+        shots.append({"label": "camera-b", "apply_sequence": int(first["sequence"]), **first_shot})
+        second = exchange(load_control(layout), layout, "state.apply",
+                          {"expected_state_revision": int(first["state_revision"]), "camera": camera_a}, args.timeout)
+        second_shot = verify_capture(
+            exchange(load_control(layout), layout, "capture", {"expected_state_revision": int(second["state_revision"])}, args.timeout),
+            layout,
+            load_control(layout).get("capture_size"),
+        )
+        shots.append({"label": "camera-a", "apply_sequence": int(second["sequence"]), **second_shot})
+    finally:
+        closed = command_close(args)
+    return {"ok": True, "session_id": args.session_id, "start": started, "shots": shots, "close": closed}
+
+
+def _add_session_arguments(sub, *, start_only=False):
+    sub.add_argument("--work-root", required=True, type=Path, help="existing owned work root")
+    sub.add_argument("--session-id", required=True, help="new session subdirectory name")
+    sub.add_argument("--timeout", type=float, default=DEFAULT_REQUEST_TIMEOUT, help="per-request response budget (s)")
+
+
+def _add_launch_arguments(sub):
+    sub.add_argument("--scene", required=True, type=Path, help="final scene.json package entry")
+    sub.add_argument("--device", required=True, choices=DEVICE_KINDS)
+    sub.add_argument("--adapter-index", required=True, type=int, help="qualified GPU ordinal from a fresh adapter inventory")
+    sub.add_argument("--device-name", required=True, dest="expected_device_name", help="exact qualified adapter name")
+    sub.add_argument("--godot", type=Path, help="qualified Godot GUI executable (else BGS_SCENE_GODOT)")
+    sub.add_argument("--product-root", type=Path, help="product tools/bgs-scene root (default: this checkout)")
+    sub.add_argument("--width", type=int)
+    sub.add_argument("--height", type=int)
+    sub.add_argument("--msaa", type=int)
+    sub.add_argument("--capture-config", type=Path, help="existing capture settings file instead of generating one")
+    sub.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    start = commands.add_parser("start", help="stage sources and launch the worker in the background")
+    _add_session_arguments(start)
+    _add_launch_arguments(start)
+    start.add_argument("--camera", help="initial camera as one JSON object")
+    start.add_argument("--eye", help="x,y,z (initial camera)")
+    start.add_argument("--look-at", dest="look_at", help="x,y,z (initial camera)")
+    start.add_argument("--up", help="x,y,z (initial camera, default 0,0,1)")
+    start.add_argument("--span", help="vertical span (initial camera)")
+
+    camera = commands.add_parser("camera", help="apply one absolute camera to the running worker")
+    _add_session_arguments(camera)
+    camera.add_argument("--camera", help="one JSON object with eye/look_at/up/span")
+    camera.add_argument("--eye")
+    camera.add_argument("--look-at", dest="look_at")
+    camera.add_argument("--up")
+    camera.add_argument("--span")
+
+    capture = commands.add_parser("capture", help="capture one frame of the current worker state")
+    _add_session_arguments(capture)
+
+    status = commands.add_parser("status", help="read session state without changing it")
+    _add_session_arguments(status)
+
+    close = commands.add_parser("close", help="orderly close and prove the process exit code")
+    _add_session_arguments(close)
+    close.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
+
+    demo = commands.add_parser("demo", help="start, capture two cameras and close in one run")
+    _add_session_arguments(demo)
+    _add_launch_arguments(demo)
+    demo.add_argument("--camera-a", required=True, help="initial camera JSON")
+    demo.add_argument("--camera-b", required=True, help="first changed camera JSON")
+    demo.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
+    return parser
+
+
+HANDLERS = {
+    "start": command_start,
+    "camera": command_camera,
+    "capture": command_capture,
+    "status": command_status,
+    "close": command_close,
+    "demo": command_demo,
+}
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        result = HANDLERS[args.command](args)
+    except WorkerError as error:
+        print(json.dumps({"ok": False, "error": str(error), "code": error.code}, ensure_ascii=True), file=sys.stderr)
+        return error.exit_code
+    except godot_session.SessionError as error:
+        print(json.dumps({"ok": False, "error": f"session: {error}", "code": "session"}, ensure_ascii=True), file=sys.stderr)
+        return EXIT_USAGE
+    print(json.dumps(result, ensure_ascii=True, allow_nan=False, sort_keys=True))
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
