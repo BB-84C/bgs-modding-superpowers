@@ -29,7 +29,7 @@ export const permissionCeilingRule = {
         const tool = getTool(toolName);
         if (!tool)
             return null;
-        const required = REQUIRED_BY_TIER[tool.tier];
+        const required = tool.requiredCeiling ?? REQUIRED_BY_TIER[tool.tier];
         const configured = requireBoundContext(ctx).config.permissionCeiling;
         if (CEILING_RANK[configured] >= CEILING_RANK[required])
             return null;

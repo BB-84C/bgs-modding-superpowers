@@ -56,6 +56,13 @@ The game's own `Data` directory participates as the lowest-priority loose provid
 (`<game data>`), so `Skyrim.esm`, `interface/*.swf` and other vanilla files resolve
 too — a mod shipping the same path still wins.
 
+## Resolving assets by MO2 priority
+
+Under an MO2 instance the resolver reproduces the VFS precedence: mod loose files beat
+archive members, and archives load in game-INI order then by plugin attachment, later
+rank winning. `--root <instance> --profile <name>` is the MO2 mode; `--data-dir` is the
+**stock / Data-only mode** (no MO2 at all), documented under "Two modes" below.
+
 ## Two modes
 
 - **MO2 instance**: `--root <instance> [--profile <name>]` — mods, their loose files and
