@@ -103,3 +103,22 @@ reports every skipped model as <nif>:<code>:<message>; when the message ends wit
 path, iew freezes that path into the asset root and re-exports until no new dependency shows
 up. cell.degraded in the receipt is that ledger, and cell.frozen_dependencies lists what the
 freezer added.
+
+
+## Persistent session and warm path
+
+iew --keep-session is the stable interactive interface: the worker stays alive after the first
+frame and the existing camera, capture, pply-records, status and close subcommands drive
+it with the same --work-root and --session-id. Do not change that contract for performance work.
+
+iew also keeps a content-addressed cache under <work-root>/view-cache:
+
+- mo2-assets/ backs mo2-assets --cache-dir, so repeated MO2 scans are seconds;
+- materialized/<key> reuses a resolved asset root for the same --asset-source and roster;
+- packages/<key> reuses an export for the same exporter, roster, budgets and asset tree;
+- cameras/ and workers/ remember the computed interior camera and a live worker, so a second
+  iew of the same room is a camera + capture (about five seconds) instead of a full start.
+
+iew --reuse-worker opts into that last behaviour: the worker started by the first view is left
+alive, and later views of the same cached package drive it directly. Receipts carry a 	imings
+object with one entry per phase plus cache_hit_* flags.
