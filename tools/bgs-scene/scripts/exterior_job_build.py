@@ -141,29 +141,32 @@ def lod_page_logical(worldspace, level, x, y):
 
 
 def build_lod_level(args, out, root, index, level, margin):
-    """One ring band: freeze its BTRs and pages, then let `lod-tiles` produce `lod-tiles.json`.
+    """One ring band: freeze its BTRs, then let `lod-tiles` produce `lod-tiles.json`.
 
-    A tile's page sits beside its BTR under `<dir>/<worldspace>.<level>.<x>.<y>`; freezing by
-    that name keeps the converter's three inputs (BTR, page, frozen root) in one place.
+    The tiles are named explicitly (`--tile X:Y`) instead of by rectangle: the converter
+    only produces what the band needs. Pages come from the game archives: `lod-tiles`
+    extracts and converts them itself (TES5's LOD page DDS is uncompressed and Godot
+    cannot read it straight from DDS, so it ships as PNG).
     """
     x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
-    wanted = []
-    for gx in range(x0, x1 + 1, level):
-        for gy in range(y0, y1 + 1, level):
-            wanted.append(lod_logical(args.worldspace_name, level, gx, gy))
-            wanted.append(lod_page_logical(args.worldspace_name, level, gx, gy))
-    created, stuck = freeze_paths(args, index, root, wanted)
+    coords = [(gx, gy) for gx in range(x0, x1 + 1, level) for gy in range(y0, y1 + 1, level)]
+    created, stuck = freeze_paths(
+        args, index, root, [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
     if stuck:
-        print("ring assets no source carries (level %d): %s" % (level, json.dumps(stuck[:5])), flush=True)
+        print("ring tiles no archive carries (level %d): %s"
+              % (level, json.dumps(stuck[:5])), flush=True)
     target = out / "ring" / ("level%d" % level)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         shutil.rmtree(target)
     argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"), "lod-tiles",
             "--game", args.game, "--worldspace", args.worldspace_name, "--level", str(level),
-            "--x0", str(x0), "--y0", str(y0), "--x1", str(x1), "--y1", str(y1),
             "--root", str(root), "--out", str(target), "--terrain", str(args.terrain),
-            "--json"]
+            "--bgs-archive", str(args.bgs_archive), "--json"]
+    for gx, gy in coords:
+        argv.extend(["--tile", "%d:%d" % (gx, gy)])
+    for archive in GAMES[args.game]["textures"]:
+        argv.extend(["--archive", str(args.data_dir / archive)])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise SystemExit("lod-tiles level %d failed:\n%s\n%s"
