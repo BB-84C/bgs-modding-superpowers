@@ -169,6 +169,11 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
         for(size_t j=0;j<asset.base.surfaces.size();++j)
             result.draw_sources.push_back({model_index,static_cast<uint32_t>(i),static_cast<uint32_t>(j)});
     }
+    // An export roster whose every model was skipped has no draw to describe, and
+    // the view adapter would report that as an empty request instead of the recorded
+    // skip reasons. The export layer turns the ledger into the error; preview loads
+    // cannot reach here empty because every model error is rethrown above.
+    if(result.models.empty()||result.instances.empty())return result;
     // B's typed adapter validates source/instance/draw relationships and composed
     // worlds and borrows arrays. Views are temporary, never stored across moves.
     // source_surface.world already contains the serialized root exactly once.

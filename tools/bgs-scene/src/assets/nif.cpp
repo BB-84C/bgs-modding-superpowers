@@ -140,7 +140,12 @@ struct Parser {
         const bool shading_frames=(flags&8)&&(flags&16);
         auto count_offset=b.offset+r.offset();uint32_t tris=profile.narrow_triangles?r.u16():r.u32();uint16_t vertices=r.u16();uint32_t size=r.u32();
         const auto vertex_bytes=checked_multiply(vertices,stride,"vertices"),index_bytes=checked_multiply(tris,6,"triangles");
-        if(!tris||!vertices||vertex_bytes+index_bytes!=size)fail("malformed_input","geometry size",b.offset+r.offset()-4,"Geometry counts/dataSize disagree");
+        if(!tris||!vertices||vertex_bytes+index_bytes!=size)
+            fail("malformed_input","geometry size",b.offset+r.offset()-4,
+                "Geometry counts/dataSize disagree: type="+b.type+" block_bytes="+std::to_string(b.size)+
+                " triangles="+std::to_string(tris)+" vertices="+std::to_string(vertices)+" stride="+
+                std::to_string(stride)+" declared="+std::to_string(size)+" expected="+
+                std::to_string(vertex_bytes+index_bytes));
         count(r,tris,6,"triangle count",2000000);r.require(size);
         const auto vertex_offset=b.offset+r.offset();auto raw=r.bytes(vertex_bytes);s.vertices.reserve(vertices);
         if(shading_frames)s.frames.reserve(vertices);
