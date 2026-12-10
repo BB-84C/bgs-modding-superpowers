@@ -1,8 +1,10 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  _setProbeRunnerForTests,
   dialogsStateDir,
+  readStartupDiagnostics,
   latestSnapshotPath,
   readBlockingDialogs,
   readDialogEvents,
@@ -17,6 +19,7 @@ const ROOT = "C:\\softwares\\TES Skyrim JL V3\\Mod Organizer 2";
 const ORIGINAL_ENV = process.env.BGS_MO2_DIALOGS_DIR;
 
 afterEach(() => {
+  _setProbeRunnerForTests(null);
   if (ORIGINAL_ENV === undefined) delete process.env.BGS_MO2_DIALOGS_DIR;
   else process.env.BGS_MO2_DIALOGS_DIR = ORIGINAL_ENV;
 });
@@ -135,6 +138,141 @@ describe("mo2 dialog state reader", () => {
     expect(rows).toHaveLength(2);
     expect(rows.map((r) => r.root)).toEqual([ROOT, ROOT]);
     expect(rows.some((r) => r.exception === "other")).toBe(false);
+  });
+
+  it("falls back to probe.ps1 when the watchdog snapshot is stale", async () => {
+    const dir = await makeStateDir();
+    await writeFile(join(dir, "probe.ps1"), "# fake probe\n", "utf8");
+    const snapshot = latestFor({ state: "blocked_by_dialog", startupErrors: [] });
+    const path = latestSnapshotPath(ROOT);
+    await writeFile(path, JSON.stringify(snapshot), "utf8");
+    const old = new Date(Date.now() - 120_000);
+    await utimes(path, old, old);
+    let probed = 0;
+    _setProbeRunnerForTests(async () => {
+      probed += 1;
+      return JSON.stringify({
+        at: new Date().toISOString(),
+        mo2Running: true,
+        root: ROOT,
+        instance: "classic",
+        pid: 777,
+        mainWindowVisible: false,
+        mainWindowTitle: "",
+        dialogs: [
+          {
+            title: "Error",
+            body: "failed to initialize plugin ... mo2_agent_control.py ... NameError: name '__file__' is not defined",
+            buttons: ["OK"],
+            disposition: "dismiss",
+            reason: "single acknowledgement button set (OK)",
+            hwnd: "0x1",
+          },
+        ],
+        startupErrors: [
+          {
+            level: "E",
+            at: "2026-12-10T06:00:34.9170000Z",
+            summary: "failed to initialize plugin ...: Traceback (most recent call last):",
+            plugin: "mo2_agent_control.py",
+            exception: "NameError: name '__file__' is not defined",
+            lines: [],
+          },
+        ],
+      });
+    });
+
+    const diagnostics = await readStartupDiagnostics(ROOT);
+    expect(probed).toBe(1);
+    expect(diagnostics.startupErrors.source).toBe("probe_fallback");
+    expect(diagnostics.startupErrors.probe_used).toBe(true);
+    expect(diagnostics.startupErrors.records[0].exception).toBe("NameError: name '__file__' is not defined");
+    // A dismissible error is not "blocking": the watchdog/launcher answers it.
+    expect(diagnostics.blockingDialogs.dialogs).toEqual([]);
+    expect(diagnostics.startupErrors.hint).toMatch(/old; read live from probe/);
+  });
+
+  it("uses the probe when no snapshot exists at all", async () => {
+    const dir = await makeStateDir();
+    await writeFile(join(dir, "probe.ps1"), "# fake probe\n", "utf8");
+    _setProbeRunnerForTests(async () =>
+      JSON.stringify({
+        mo2Running: true,
+        root: ROOT,
+        pid: 778,
+        mainWindowVisible: false,
+        dialogs: [
+          {
+            title: "Delete mod?",
+            body: "This will delete files.",
+            buttons: ["Yes", "No"],
+            disposition: "blocking",
+            reason: "dialog offers a consequential choice (Yes / No); recorded, not clicked",
+            hwnd: "0x2",
+          },
+        ],
+        startupErrors: [],
+      }),
+    );
+    const diagnostics = await readStartupDiagnostics(ROOT);
+    expect(diagnostics.startupErrors.source).toBe("probe_fallback");
+    expect(diagnostics.startupErrors.state).toBe("starting");
+    expect(diagnostics.blockingDialogs.dialogs.map((d) => d.title)).toEqual(["Delete mod?"]);
+  });
+
+  it("labels a stale snapshot as stale when the probe cannot run", async () => {
+    const dir = await makeStateDir();
+    await writeFile(join(dir, "probe.ps1"), "# fake probe\n", "utf8");
+    const path = latestSnapshotPath(ROOT);
+    await writeFile(path, JSON.stringify(latestFor({ startupErrors: [] })), "utf8");
+    const old = new Date(Date.now() - 300_000);
+    await utimes(path, old, old);
+    _setProbeRunnerForTests(async () => {
+      throw new Error("pwsh exploded");
+    });
+    const diagnostics = await readStartupDiagnostics(ROOT);
+    expect(diagnostics.startupErrors.available).toBe(true);
+    expect(diagnostics.startupErrors.source).toBe("watchdog_stale");
+    expect(diagnostics.startupErrors.hint).toMatch(/pwsh exploded/);
+  });
+
+  it("reports unavailable when neither the snapshot nor the probe works", async () => {
+    const dir = await makeStateDir();
+    await writeFile(join(dir, "probe.ps1"), "# fake probe\n", "utf8");
+    _setProbeRunnerForTests(async () => {
+      throw new Error("no pwsh");
+    });
+    const diagnostics = await readStartupDiagnostics(ROOT);
+    expect(diagnostics.startupErrors.available).toBe(false);
+    expect(diagnostics.startupErrors.source).toBe("unavailable");
+    expect(diagnostics.startupErrors.hint).toMatch(/no pwsh/);
+  });
+
+  it("does not shell out when the watchdog snapshot is fresh", async () => {
+    await makeStateDir();
+    await writeFile(latestSnapshotPath(ROOT), JSON.stringify(latestFor({ startupErrors: [] })), "utf8");
+    let probed = 0;
+    _setProbeRunnerForTests(async () => {
+      probed += 1;
+      return JSON.stringify({ mo2Running: true, dialogs: [], startupErrors: [] });
+    });
+    const diagnostics = await readStartupDiagnostics(ROOT);
+    expect(probed).toBe(0);
+    expect(diagnostics.startupErrors.source).toBe("watchdog");
+  });
+
+  it("uses the watchdog heartbeat for liveness when no MO2 is running", async () => {
+    const dir = await makeStateDir();
+    await writeFile(
+      join(dir, "state", "heartbeat.json"),
+      JSON.stringify({ at: new Date().toISOString(), watcherPid: 1234, intervalSeconds: 2, mo2Pids: [], mo2Roots: [] }),
+      "utf8",
+    );
+    const live = await watcherLiveness();
+    expect(live.running).toBe(true);
+    expect(live.heartbeatAgeSeconds).not.toBeNull();
+    expect(live.heartbeatAgeSeconds!).toBeLessThan(30);
+    expect(live.lastSnapshotAgeSeconds).toBeNull();
   });
 
   it("reports watcher liveness from snapshot freshness", async () => {

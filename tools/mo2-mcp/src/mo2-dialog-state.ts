@@ -17,9 +17,11 @@
  * `slug` = first 12 hex chars of sha256(normalized lowercase instance root),
  * computed identically by `lib.ps1`'s Get-Mo2RootSlug.
  */
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
+import { promisify } from "node:util";
 import { join } from "node:path";
 
 export interface StartupErrorRecord {
@@ -102,12 +104,14 @@ export function dialogsStateDir(): string {
 export function stateFiles(stateDir = dialogsStateDir()): {
   events: string;
   watcherLog: string;
+  heartbeat: string;
   stateDir: string;
 } {
   const state = join(stateDir, "state");
   return {
     events: join(state, "events.jsonl"),
     watcherLog: join(state, "watcher.log"),
+    heartbeat: join(state, "heartbeat.json"),
     stateDir: state,
   };
 }
@@ -148,15 +152,90 @@ export async function readLatestSnapshot(
 }
 
 export interface WatcherLiveness {
-  /** True when a snapshot/log was written recently enough to trust it. */
+  /** True when the watchdog heartbeat (or a fresh snapshot/event) says it is alive. */
   running: boolean;
   lastSnapshotAgeSeconds: number | null;
   lastEventAgeSeconds: number | null;
+  heartbeatAgeSeconds: number | null;
   stateDir: string;
   hint?: string;
 }
 
 const WATCHER_FRESH_SECONDS = 30;
+const PROBE_FRESH_SECONDS = 20;
+
+const execFileP = promisify(execFile);
+
+// --- one-shot probe (probe.ps1) ---------------------------------------------
+//
+// Fallback for a stale/missing watchdog snapshot: the agent still gets a truthful
+// answer instead of an old snapshot. probe.ps1 dot-sources the same lib.ps1 the
+// watchdog uses, so the record/dialog shapes are identical.
+
+export interface ProbeDialog {
+  title: string;
+  body: string;
+  buttons: string[];
+  disposition: "dismiss" | "dismissed" | "dismiss_failed" | "blocking" | string;
+  reason?: string;
+  clickedButton?: string | null;
+  recommendedButton?: string;
+  hwnd?: string;
+  class?: string;
+  source?: string;
+}
+
+export interface ProbeResult {
+  at?: string;
+  mo2Running: boolean;
+  root?: string;
+  instance?: string | null;
+  pid?: number;
+  mainWindowVisible?: boolean;
+  mainWindowTitle?: string;
+  dialogs: ProbeDialog[];
+  startupErrors?: StartupErrorRecord[];
+  logPath?: string;
+  windowStartUtc?: string | null;
+}
+
+export function probeScriptPath(): string {
+  const explicit = process.env.BGS_MO2_DIALOG_PROBE?.trim();
+  if (explicit) return explicit;
+  return join(dialogsStateDir(), "probe.ps1");
+}
+
+type ProbeRunner = (args: string[]) => Promise<string>;
+
+const defaultProbeRunner: ProbeRunner = async (args) => {
+  const { stdout } = await execFileP("pwsh", args, { timeout: 30_000, windowsHide: true });
+  return stdout.toString();
+};
+let probeRunner: ProbeRunner = defaultProbeRunner;
+
+/** Test seam: replace the pwsh invocation with a fake. */
+export function _setProbeRunnerForTests(runner: ProbeRunner | null): void {
+  probeRunner = runner ?? defaultProbeRunner;
+}
+
+export async function runMo2Probe(
+  root: string,
+  opts: { dismiss?: boolean; hwnd?: string } = {},
+): Promise<ProbeResult> {
+  const script = probeScriptPath();
+  if (!existsSync(script)) {
+    throw new Error(
+      `mo2_dialog_probe_missing: ${script} (set BGS_MO2_DIALOG_PROBE or install the team mo2-dialogs watchdog)`,
+    );
+  }
+  const args = ["-NoProfile", "-File", script, "-Root", root, "-Json"];
+  if (opts.dismiss) args.push("-Dismiss");
+  if (opts.hwnd) args.push("-OnlyHwnd", opts.hwnd);
+  const raw = await probeRunner(args);
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error("mo2_dialog_probe_empty: probe returned no JSON");
+  return JSON.parse(trimmed) as ProbeResult;
+}
 
 export async function watcherLiveness(options: {
   stateDir?: string;
@@ -183,13 +262,26 @@ export async function watcherLiveness(options: {
   } catch {
     lastEventAgeSeconds = null;
   }
+  // The heartbeat is the authoritative "watchdog is alive" signal: with no MO2
+  // running it still ticks every couple of seconds, while events/latest only move
+  // when something happens.
+  let heartbeatAgeSeconds: number | null = null;
+  try {
+    const hb = JSON.parse(await readFile(files.heartbeat, "utf8")) as { at?: string; watcherPid?: number };
+    const at = hb.at ? Date.parse(hb.at) : NaN;
+    if (!Number.isNaN(at)) heartbeatAgeSeconds = Math.max(0, Math.round((now.getTime() - at) / 1000));
+  } catch {
+    heartbeatAgeSeconds = null;
+  }
   const running =
+    (heartbeatAgeSeconds !== null && heartbeatAgeSeconds <= WATCHER_FRESH_SECONDS) ||
     (lastSnapshotAgeSeconds !== null && lastSnapshotAgeSeconds <= WATCHER_FRESH_SECONDS) ||
     (lastEventAgeSeconds !== null && lastEventAgeSeconds <= WATCHER_FRESH_SECONDS);
   return {
     running,
     lastSnapshotAgeSeconds,
     lastEventAgeSeconds,
+    heartbeatAgeSeconds,
     stateDir: files.stateDir,
     hint: running
       ? undefined
@@ -231,9 +323,12 @@ export async function readDialogEvents(
   return rows.slice(-Math.max(1, limit));
 }
 
+export type DiagnosticsSource = "watchdog" | "probe_fallback" | "watchdog_stale" | "unavailable";
+
 export interface StartupErrorSummary {
   available: boolean;
-  source: "watchdog" | "unavailable";
+  source: DiagnosticsSource;
+  probe_used: boolean;
   mo2_running: boolean;
   pid: number | null;
   instance: string | null;
@@ -248,54 +343,9 @@ export interface StartupErrorSummary {
   hint?: string;
 }
 
-/** Shaped view of the watchdog's startup-error records for mo2_status. */
-export async function readStartupErrors(
-  root: string,
-  options: { stateDir?: string; now?: Date; maxRecords?: number } = {},
-): Promise<StartupErrorSummary> {
-  const latest = await readLatestSnapshot(root, options);
-  const maxRecords = options.maxRecords ?? 40;
-  if (!latest.available || !latest.snapshot) {
-    return {
-      available: false,
-      source: "unavailable",
-      mo2_running: false,
-      pid: null,
-      instance: null,
-      main_window_visible: false,
-      state: null,
-      window_start_utc: null,
-      log_path: null,
-      snapshot_age_seconds: null,
-      error_count: 0,
-      warning_count: 0,
-      records: [],
-      hint:
-        "no watchdog snapshot for this instance; the machine-level MO2 watcher (scheduled task DSH-Mo2DialogWatcher) has not recorded a run - start it, or call mo2-dialogs\\probe.ps1 for a one-shot read",
-    };
-  }
-  const records = (latest.snapshot.startupErrors ?? []).slice(-maxRecords);
-  const errorCount = records.filter((r) => r.level === "E").length;
-  const warningCount = records.filter((r) => r.level === "W").length;
-  return {
-    available: true,
-    source: "watchdog",
-    mo2_running: !!latest.snapshot.mo2Running,
-    pid: latest.snapshot.pid ?? null,
-    instance: latest.snapshot.instance ?? null,
-    main_window_visible: !!latest.snapshot.mainWindowVisible,
-    state: latest.snapshot.state ?? null,
-    window_start_utc: latest.snapshot.windowStartUtc ?? null,
-    log_path: latest.snapshot.logPath ?? null,
-    snapshot_age_seconds: latest.ageSeconds,
-    error_count: errorCount,
-    warning_count: warningCount,
-    records,
-  };
-}
-
 export interface BlockingDialogsResult {
   available: boolean;
+  probe_used: boolean;
   dialogs: DialogSnapshot[];
   main_window_visible: boolean;
   main_window_title: string | null;
@@ -304,32 +354,195 @@ export interface BlockingDialogsResult {
   hint?: string;
 }
 
-/** Blocking (never auto-clicked) dialogs currently recorded for the instance. */
-export async function readBlockingDialogs(
+export interface StartupDiagnostics {
+  startupErrors: StartupErrorSummary;
+  blockingDialogs: BlockingDialogsResult;
+}
+
+function summarize(
+  records: StartupErrorRecord[],
+  meta: {
+    available: boolean;
+    source: DiagnosticsSource;
+    probeUsed: boolean;
+    mo2Running: boolean;
+    pid: number | null;
+    instance: string | null;
+    mainWindowVisible: boolean;
+    state: string | null;
+    windowStartUtc: string | null;
+    logPath: string | null;
+    snapshotAgeSeconds: number | null;
+    hint?: string;
+  },
+  maxRecords: number,
+): StartupErrorSummary {
+  const bounded = records.slice(-maxRecords);
+  return {
+    available: meta.available,
+    source: meta.source,
+    probe_used: meta.probeUsed,
+    mo2_running: meta.mo2Running,
+    pid: meta.pid,
+    instance: meta.instance,
+    main_window_visible: meta.mainWindowVisible,
+    state: meta.state,
+    window_start_utc: meta.windowStartUtc,
+    log_path: meta.logPath,
+    snapshot_age_seconds: meta.snapshotAgeSeconds,
+    error_count: bounded.filter((r) => r.level === "E").length,
+    warning_count: bounded.filter((r) => r.level === "W").length,
+    records: bounded,
+    ...(meta.hint ? { hint: meta.hint } : {}),
+  };
+}
+
+/**
+ * Startup diagnostics for one instance root.
+ *
+ * Preferred source is the machine-level watchdog snapshot (it also dismisses
+ * dialogs, so it is the single actor). When that snapshot is missing or stale —
+ * watchdog not running, or it was restarted and has not ticked yet — this falls
+ * back to a one-shot `probe.ps1` read so `mo2_status` cannot report yesterday's
+ * dialogs as today's state.
+ */
+export async function readStartupDiagnostics(
   root: string,
-  options: { stateDir?: string; now?: Date } = {},
-): Promise<BlockingDialogsResult> {
+  options: { stateDir?: string; now?: Date; maxRecords?: number } = {},
+): Promise<StartupDiagnostics> {
+  const maxRecords = options.maxRecords ?? 40;
   const latest = await readLatestSnapshot(root, options);
-  if (!latest.available || !latest.snapshot) {
+  const snapshot = latest.snapshot;
+  const fresh = latest.available && latest.ageSeconds !== null && latest.ageSeconds <= PROBE_FRESH_SECONDS;
+
+  const fromSnapshot = (source: DiagnosticsSource, probeUsed: boolean, hint?: string): StartupDiagnostics => {
+    const snap = snapshot as LatestSnapshot;
     return {
+      startupErrors: summarize(snap.startupErrors ?? [], {
+        available: true,
+        source,
+        probeUsed,
+        mo2Running: !!snap.mo2Running,
+        pid: snap.pid ?? null,
+        instance: snap.instance ?? null,
+        mainWindowVisible: !!snap.mainWindowVisible,
+        state: snap.state ?? null,
+        windowStartUtc: snap.windowStartUtc ?? null,
+        logPath: snap.logPath ?? null,
+        snapshotAgeSeconds: latest.ageSeconds,
+        hint,
+      }, maxRecords),
+      blockingDialogs: {
+        available: true,
+        probe_used: probeUsed,
+        dialogs: (snap.dialogs ?? []).filter(
+          (d) => d.disposition === "blocking" || d.disposition === "dismiss_failed",
+        ),
+        main_window_visible: !!snap.mainWindowVisible,
+        main_window_title: snap.mainWindowTitle ?? null,
+        state: snap.state ?? null,
+        snapshot_age_seconds: latest.ageSeconds,
+        ...(hint ? { hint } : {}),
+      },
+    };
+  };
+
+  if (fresh) return fromSnapshot("watchdog", false);
+
+  // Stale or absent: ask the machine directly.
+  let probe: ProbeResult | null = null;
+  let probeError: string | null = null;
+  try {
+    probe = await runMo2Probe(root);
+  } catch (e) {
+    probeError = e instanceof Error ? e.message : String(e);
+  }
+  if (probe) {
+    const hint = latest.available
+      ? `watchdog snapshot was ${latest.ageSeconds}s old; read live from probe.ps1`
+      : "no watchdog snapshot; read live from probe.ps1 (is the DSH-Mo2DialogWatcher task running?)";
+    return {
+      startupErrors: summarize(probe.startupErrors ?? [], {
+        available: true,
+        source: "probe_fallback",
+        probeUsed: true,
+        mo2Running: !!probe.mo2Running,
+        pid: probe.pid ?? null,
+        instance: probe.instance ?? null,
+        mainWindowVisible: !!probe.mainWindowVisible,
+        state: probe.mo2Running ? (probe.mainWindowVisible ? "running" : "starting") : "exited",
+        windowStartUtc: probe.windowStartUtc ?? null,
+        logPath: probe.logPath ?? null,
+        snapshotAgeSeconds: latest.available ? latest.ageSeconds : null,
+        hint,
+      }, maxRecords),
+      blockingDialogs: {
+        available: true,
+        probe_used: true,
+        dialogs: (probe.dialogs ?? []).filter(
+          (d) => d.disposition === "blocking" || d.disposition === "dismiss_failed",
+        ),
+        main_window_visible: !!probe.mainWindowVisible,
+        main_window_title: probe.mainWindowTitle ?? null,
+        state: probe.mo2Running ? (probe.mainWindowVisible ? "running" : "starting") : "exited",
+        snapshot_age_seconds: latest.available ? latest.ageSeconds : null,
+        hint,
+      },
+    };
+  }
+
+  // Probe unavailable too: report the snapshot we have, labelled as stale, so a
+  // caller never mistakes it for current state.
+  if (latest.available && snapshot) {
+    return fromSnapshot(
+      "watchdog_stale",
+      false,
+      `watchdog snapshot is ${latest.ageSeconds}s old and probe.ps1 could not be run (${probeError ?? "unknown error"}); dialogs/errors may be stale`,
+    );
+  }
+  const empty = summarize([], {
+    available: false,
+    source: "unavailable",
+    probeUsed: false,
+    mo2Running: false,
+    pid: null,
+    instance: null,
+    mainWindowVisible: false,
+    state: null,
+    windowStartUtc: null,
+    logPath: null,
+    snapshotAgeSeconds: null,
+    hint:
+      `no watchdog snapshot and probe.ps1 could not be run (${probeError ?? "unknown error"}); ` +
+      "start the DSH-Mo2DialogWatcher task or call mo2-dialogs\\probe.ps1 directly",
+  }, maxRecords);
+  return {
+    startupErrors: empty,
+    blockingDialogs: {
       available: false,
+      probe_used: false,
       dialogs: [],
       main_window_visible: false,
       main_window_title: null,
       state: null,
       snapshot_age_seconds: null,
-      hint: "no watchdog snapshot for this instance (see startupErrors.hint)",
-    };
-  }
-  const dialogs = (latest.snapshot.dialogs ?? []).filter(
-    (d) => d.disposition === "blocking" || d.disposition === "dismiss_failed",
-  );
-  return {
-    available: true,
-    dialogs,
-    main_window_visible: !!latest.snapshot.mainWindowVisible,
-    main_window_title: latest.snapshot.mainWindowTitle ?? null,
-    state: latest.snapshot.state ?? null,
-    snapshot_age_seconds: latest.ageSeconds,
+      hint: empty.hint,
+    },
   };
+}
+
+/** Startup-error view only (kept for callers that do not need the dialogs). */
+export async function readStartupErrors(
+  root: string,
+  options: { stateDir?: string; now?: Date; maxRecords?: number } = {},
+): Promise<StartupErrorSummary> {
+  return (await readStartupDiagnostics(root, options)).startupErrors;
+}
+
+/** Blocking-dialog view only. */
+export async function readBlockingDialogs(
+  root: string,
+  options: { stateDir?: string; now?: Date } = {},
+): Promise<BlockingDialogsResult> {
+  return (await readStartupDiagnostics(root, options)).blockingDialogs;
 }
