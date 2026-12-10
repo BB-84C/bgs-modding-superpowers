@@ -38,12 +38,9 @@ struct Request {
 // the reading every non-starfield record path already uses. Writing it here keeps
 // one formula: rotation = Rz*Ry*Rx written as-is, scale applied, translation in
 // slots 3/7/11, and the final affine must keep a positive determinant.
-// `cell.references` reports REFR rotation in degrees (0..360), and the REFR list copies
-// that verbatim, which is also what the --instance help text means by degrees. The scene
-// package wants radians, so convert exactly once here: a missing conversion multiplies
-// every heading by 57.3 and leaves the objects "almost right".
-// `--refr-list` carries rotation in RADIANS: the worker roster already converts the daemon's
-// degrees exactly once. Converting again here would rotate every object twice.
+// `--refr-list` carries rotation in RADIANS (contract): the worker roster converts the
+// daemon's degrees exactly once when it writes the list. `native_placement` does no unit
+// conversion at all; converting here would rotate every object twice.
 Mat4 native_placement(Vec3 translation,Vec3 rotation_radians,float scale) {
     const auto cx=float(std::cos(double(rotation_radians.x))),sx=float(std::sin(double(rotation_radians.x)));
     const auto cy=float(std::cos(double(rotation_radians.y))),sy=float(std::sin(double(rotation_radians.y)));
