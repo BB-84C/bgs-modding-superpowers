@@ -89,6 +89,7 @@ export function buildWorkerArgv(config, command, extras = {}) {
                     throw new Error("view --worldspace requires grid [x0, y0, x1, y1]");
                 }
                 argv.push(...sessionArgs(config), "--game", extras.game, "--xedit-pid", String(extras.xeditPid), "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
+                argv.push("--exporter", String(extras.exporter));
                 if (extras.ring)
                     argv.push("--ring", extras.ring);
                 if (!extras.assetSource)

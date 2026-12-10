@@ -138,6 +138,7 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
         }
         argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid),
           "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
+        argv.push("--exporter", String(extras.exporter));
         if (extras.ring) argv.push("--ring", extras.ring);
         if (!extras.assetSource) throw new Error("view --worldspace requires an asset source (mo2:<root>[:<profile>] or data:<Data>[|<plugins>])");
         argv.push("--asset-source", extras.assetSource);

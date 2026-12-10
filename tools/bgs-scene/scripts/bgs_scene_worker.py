@@ -2369,6 +2369,7 @@ def command_worldspace_view(args):
     require(exporter.is_file(), "view_exporter", "--exporter must be an existing executable")
     layout = new_session_layout(args.work_root, args.session_id)
     session_dir = layout["session_dir"]
+    session_dir.mkdir(parents=True)
     package_dir = layout["work_root"] / (args.session_id + "-pkg")
     require(not package_dir.exists(), "package_exists", "export directory already exists; use a new session id")
     cache_root = Path(os.environ.get("BGS_SCENE_VIEW_CACHE") or (layout["work_root"] / "view-cache"))
@@ -2424,16 +2425,6 @@ def command_worldspace_view(args):
                                          pipe=pipe, file_name=worldspace_file, pages_dir=session_dir / "pages")
         write_new_json(pages_path, pages)
         timed("terrain")
-        # Package: the objects only; the terrain arrives through the job's `land` pin.
-        aliases = {}
-        if root is not None and not args.asset_source:
-            aliases = cell_asset_mirror(root, layout["work_root"] / (args.session_id + "-root"))
-            export_root = layout["work_root"] / (args.session_id + "-root")
-        else:
-            export_root = root
-        refr_list = layout["work_root"] / (args.session_id + ".refr-list")
-        write_cell_refr_list(refr_list, instances, aliases,
-                             os.environ.get("BGS_SCENE_REFR_LIST_ANGLES", "radians"))
     if args.asset_source:
         roster_digest = _file_digest(refr_list)
         source_key = _cache_key("worldspace-materialize", args.asset_source, roster_digest)
@@ -2450,6 +2441,15 @@ def command_worldspace_view(args):
         export_root = materialized
         timed("assets")
     require(export_root is not None, "view_root", "--worldspace needs --asset-source or a frozen --root")
+    # Package: the objects only; the terrain arrives through the job's `land` pin. The
+    # exporter's REFR list is whitespace separated, so names carrying spaces go through
+    # the same underscore mirror the cell path uses.
+    mirror = layout["work_root"] / (args.session_id + "-root")
+    aliases = cell_asset_mirror(export_root, mirror)
+    export_root = mirror
+    refr_list = layout["work_root"] / (args.session_id + ".refr-list")
+    write_cell_refr_list(refr_list, instances, aliases,
+                         os.environ.get("BGS_SCENE_REFR_LIST_ANGLES", "radians"))
     manifest = layout["work_root"] / (args.session_id + ".manifest.json")
     manifest_value = {
         "schema": SCHEMA_VIEW_MANIFEST,
