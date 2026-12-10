@@ -41,7 +41,8 @@ CI = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
 # ships BC1 through a DX10 header, whose 20 extra bytes must be skipped or every image arrives
 # 20 bytes out of step and refuses to initialise.
 DDS_FOURCC = {b"DXT1": "DXT1", b"DXT3": "DXT3", b"DXT5": "DXT5",
-              b"ATI2": "RGTC_RG", b"BC5U": "RGTC_RG"}
+              b"ATI1": "RGTC_R", b"BC4U": "RGTC_R", b"BC4S": "RGTC_R",
+              b"ATI2": "RGTC_RG", b"BC5U": "RGTC_RG", b"BC5S": "RGTC_RG"}
 DXGI_FORMATS = {71: "DXT1", 72: "DXT1", 74: "DXT3", 75: "DXT3", 77: "DXT5", 78: "DXT5",
                 80: "RGTC_R", 81: "RGTC_R", 83: "RGTC_RG", 84: "RGTC_RG",
                 98: "BPTC_RGBA", 99: "BPTC_RGBA", 28: "RGBA8", 29: "RGBA8"}

@@ -440,7 +440,7 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 	var tint := _material_tint(material_row)
 	# Every value that reaches a shader uniform belongs in the key: sharing one material
 	# between two tints is invisible in code and obvious only in the rendered frame.
-	var key := "%s|%s|%.3f|%s|%.2f|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), threshold,
+	var key := "%s|%s|%.2f|%s|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), threshold,
 		opacity_key, tint.r, tint.g, tint.b]
 	if _material_cache.has(key):
 		return _material_cache[key]
