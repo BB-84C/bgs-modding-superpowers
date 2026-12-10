@@ -12,6 +12,7 @@ var _tables: Dictionary = {}
 var _scene_pin: Dictionary = {}
 var _budget_report: Dictionary = {}
 var _textures: Dictionary = {}
+var _uploaded_mips: Dictionary = {}
 # Compressed payload formats the package may carry. Payload bytes are the
 # authored source slices, so the upload hands them to Godot unchanged.
 const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT3":Image.FORMAT_DXT3,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG,"BPTC_RGBA":Image.FORMAT_BPTC_RGBA,"BPTC_RGBFU":Image.FORMAT_BPTC_RGBFU}
@@ -374,6 +375,7 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	if not uploaded_bytes is PackedByteArray: return _v.fail(t.texture_id,"texture_data_readback","RD readback of a compressed texture is unsupported")
 	if uploaded_bytes!=upload: return _v.fail(t.texture_id,"texture_data_readback","RD compressed bytes differ from the authored source slice")
 	_textures[t.texture_id] = texture
+	_uploaded_mips[t.texture_id] = levels
 	_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
 		"rd_format_enum":actual.format,"mips":levels,"bytes":upload.size(),"source_format":t.source_format,
 		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes)})
@@ -482,7 +484,7 @@ func _material(s: Dictionary) -> ShaderMaterial:
 				bits |= 1 << (i*5+role)
 				var name = "l%d_%s"%[i,ROLES[role]]
 				mat.set_shader_parameter(name,_textures[b.texture_id])
-				mat.set_shader_parameter(name+"_mips",int(_tables.textures[b.texture_id].mip_count))
+				mat.set_shader_parameter(name+"_mips",int(_uploaded_mips.get(b.texture_id,_tables.textures[b.texture_id].mip_count)))
 	if two:
 		var b = src.blender
 		var mask_values = Vector2.ZERO
@@ -513,7 +515,13 @@ func _material(s: Dictionary) -> ShaderMaterial:
 
 
 func _assemble() -> bool:
-	_shader = Shader.new(); _shader.code = FileAccess.get_file_as_string(ProjectSettings.globalize_path("res://bgs_preview.gdshader"))
+	_shader = Shader.new()
+	var shader_source = FileAccess.get_file_as_string(ProjectSettings.globalize_path("res://bgs_preview.gdshader"))
+	# A native interior is authored with many one-sided panels whose inward faces the cell depends on;
+	# the preview projects both faces so a floor or wall is not invisible from the room side.
+	if str(_scene.get("game","starfield")) != "starfield":
+		shader_source = shader_source.replace("render_mode cull_back, depth_draw_opaque;", "render_mode cull_disabled, depth_draw_opaque;")
+	_shader.code = shader_source
 	var names: Array = []
 	for row in _shader.get_shader_uniform_list(): names.append(row.name)
 	for name in ["l0_color","l0_color_mips","blender_mips","detail_mips","diagnostic_normals","two_layer"]:
@@ -532,12 +540,12 @@ func _assemble() -> bool:
 	var world_env = WorldEnvironment.new(); var env = Environment.new()
 	env.background_mode=Environment.BG_COLOR; env.background_color=Color(0,0,0.04)
 	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1)
-	env.ambient_light_energy=0.85 if native_dialect else 0.25
+	env.ambient_light_energy=0.35 if native_dialect else 0.25
 	world_env.environment=env; _world.add_child(world_env)
 	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0)
-	light.light_energy=1.2 if native_dialect else 1.5; _world.add_child(light)
+	light.light_energy=0.8 if native_dialect else 1.5; _world.add_child(light)
 	if native_dialect:
-		_fill_light = DirectionalLight3D.new(); _fill_light.name="CameraFill"; _fill_light.light_energy=1.0
+		_fill_light = DirectionalLight3D.new(); _fill_light.name="CameraFill"; _fill_light.light_energy=0.7
 		_world.add_child(_fill_light)
 	_camera=Camera3D.new(); _camera.projection=Camera3D.PROJECTION_ORTHOGONAL; _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
 	for s in _scene.surfaces:

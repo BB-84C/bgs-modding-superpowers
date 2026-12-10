@@ -14,6 +14,10 @@ struct NifProfile {
 };
 inline constexpr NifProfile fo4_profile{130,4,false,false,false,false,false};
 inline constexpr NifProfile classic_profile{100,3,true,true,true,true,true};
+// Skyrim LE keeps the pre-BS100 layout: geometry lives in a separate NiTriShapeData
+// block and the node effects list is the same. The BS-version field in the stream is
+// what selects this profile, not the caller's game id.
+inline constexpr NifProfile classic_le_profile{83,3,true,true,true,false,true};
 inline constexpr const NifProfile& nif_profile(NifDialect dialect) {
     return dialect==NifDialect::Fo4Bs130?fo4_profile:classic_profile;
 }

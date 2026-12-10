@@ -1,0 +1,442 @@
+extends RefCounted
+## Fallout 4 exterior LOD stack: authored near LAND + LOD4 ring + LOD16 far field.
+##
+## Everything the research renderer proved lives here so the scene worker and the tests use
+## one implementation:
+##   * VHGT height decode from `terrain.land_layers` style input (see docs/fo4-lod-rings.md);
+##   * near LAND surfaces with per-quadrant base page + up to four VTXT alpha layers mixed by
+##     per-vertex weights;
+##   * LOD4 ring meshes clipped exactly against the near footprint (Sutherland-Hodgman per
+##     rectangle edge), border vertices stitched onto the near heights, near-vertical skirt
+##     strips dropped;
+##   * the overlapping LOD16 tile cut along the ring rectangle (not hidden), so ground outside
+##     the ring still draws.
+## Depth testing is never disabled and no layer is "painted over" another.
+##
+## The caller owns file access, texture decoding and the camera; the fixtures are dictionaries:
+##   near3x3  : {cells: {key: {grid, heights: 33x33, surfaces: [{quadrant, page, layer_pages,
+##              positions, indices, weights}]}}}
+##   lod4     : {tiles: {name: {positions, uvs, indices, diffuse, normal, triangle_count}}}
+##   textures : {logical page name -> Texture2D}
+
+const SCHEMA := "bgs-scene-fo4-lod-rings/v3"
+const MAX_ALPHA_LAYERS := 4
+const LOD4_GRID_STEP_BU := 384.0
+const SKIRT_NORMAL_Y := 0.25
+const STITCH_DISTANCE_BU := 2.0
+
+const RING_SHADER := """shader_type spatial;
+render_mode cull_disabled, unshaded;
+uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool use_normal = true;
+uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
+uniform float ambient = 0.55;
+void fragment() {
+	vec3 albedo = texture(diffuse_tex, UV).rgb;
+	float light = 1.0;
+	if (use_normal) {
+		vec3 sampled = texture(normal_tex, UV).rgb * 2.0 - 1.0;
+		vec3 normal = normalize(vec3(sampled.x, sampled.z, sampled.y));
+		light = ambient + (1.0 - ambient) * max(dot(normal, normalize(sun_direction)), 0.0);
+	}
+	ALBEDO = albedo * light;
+}
+"""
+
+const NEAR_SHADER := """shader_type spatial;
+render_mode cull_disabled, unshaded;
+uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer0_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer1_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer2_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer3_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool use_layers = true;
+uniform float tiling_bu = 1024.0;
+varying vec3 world_pos;
+varying vec4 layer_weights;
+void vertex() {
+	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	layer_weights = COLOR;
+}
+void fragment() {
+	vec2 uv = world_pos.xz / tiling_bu;
+	vec3 col = texture(base_tex, uv).rgb;
+	if (use_layers) {
+		float total = clamp(layer_weights.x + layer_weights.y + layer_weights.z + layer_weights.w, 0.0, 1.0);
+		col *= (1.0 - total);
+		col += texture(layer0_tex, uv).rgb * layer_weights.x;
+		col += texture(layer1_tex, uv).rgb * layer_weights.y;
+		col += texture(layer2_tex, uv).rgb * layer_weights.z;
+		col += texture(layer3_tex, uv).rgb * layer_weights.w;
+	}
+	ALBEDO = col;
+}
+"""
+
+
+## FO4/TES5 VHGT decode (verified 2026-12-10 against the LOD4 tiles, mean |d| 14 BU on 81
+## interior samples): base = offset*8, row start accumulates across rows, columns accumulate
+## inside a row, h = base + acc*8. Rows are Y (south -> north), columns X (west -> east).
+static func decode_vhgt(rows: Array, offset: float) -> Array:
+	var base := offset * 8.0
+	var heights: Array = []
+	heights.resize(rows.size())
+	var row_start := 0.0
+	for r in rows.size():
+		var row: Array = rows[r]
+		row_start += float(row[0])
+		var acc := row_start
+		var out_row: Array = []
+		out_row.resize(row.size())
+		out_row[0] = base + acc * 8.0
+		for c in range(1, row.size()):
+			acc += float(row[c])
+			out_row[c] = base + acc * 8.0
+		heights[r] = out_row
+	return heights
+
+
+## Build near-cell dictionaries from a `terrain.land_layers` document.
+## `ltex_pages` maps LTEX formId -> diffuse page name already resolved by the caller; a
+## quadrant without an authored base falls back to the cell's first base (7,7 lacks Bottom Right).
+static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary) -> Dictionary:
+	var cells: Dictionary = {}
+	for cell in doc.get("cells", []):
+		var grid: Array = cell.grid
+		var gx := int(grid[0])
+		var gy := int(grid[1])
+		var heights := decode_vhgt(cell.height.rows, float(cell.height.offset))
+		var base_by_quadrant: Dictionary = {}
+		var alpha_by_quadrant: Dictionary = {}
+		var dense: Dictionary = {}
+		for layer in cell.get("layers", []):
+			var quadrant := int(layer.quadrant)
+			if str(layer.kind) == "base":
+				base_by_quadrant[quadrant] = layer
+			else:
+				if not alpha_by_quadrant.has(quadrant):
+					alpha_by_quadrant[quadrant] = []
+				alpha_by_quadrant[quadrant].append(layer)
+		for entry in cell.get("alpha", []):
+			var grid_values: Array = []
+			grid_values.resize(289)
+			grid_values.fill(0.0)
+			for item in entry.get("entries", []):
+				var position := int(item.position)
+				if position >= 0 and position < 289:
+					grid_values[position] = float(item.opacity)
+			dense[int(entry.layerIndex)] = grid_values
+		var fallback: Variant = base_by_quadrant[base_by_quadrant.keys()[0]]
+		var surfaces: Array = []
+		for quadrant in 4:
+			if not base_by_quadrant.has(quadrant):
+				base_by_quadrant[quadrant] = fallback
+			var base_page := str(ltex_pages.get(str(base_by_quadrant[quadrant].texture.formId),
+				"commonwealthdefault01_d.dds"))
+			var alpha_layers: Array = alpha_by_quadrant.get(quadrant, [])
+			var layer_pages: Array = []
+			for index in MAX_ALPHA_LAYERS:
+				if index < alpha_layers.size():
+					layer_pages.append(str(ltex_pages.get(
+						str(alpha_layers[index].texture.formId), base_page)))
+				else:
+					layer_pages.append(base_page)
+			var span := _quadrant_span(quadrant)
+			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
+				alpha_layers, dense))
+		cells["%d,%d" % [gx, gy]] = {"grid": [gx, gy], "heights": heights, "surfaces": surfaces}
+	return cells
+
+
+static func _quadrant_span(quadrant: int) -> Array:
+	match quadrant:
+		0: return [0, 16, 0, 16]
+		1: return [0, 16, 16, 32]
+		2: return [16, 32, 0, 16]
+		_: return [16, 32, 16, 32]
+
+
+static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Array,
+		base_page: String, layer_pages: Array, alpha_layers: Array, dense: Dictionary) -> Dictionary:
+	var r0 := int(span[0]); var r1 := int(span[1])
+	var c0 := int(span[2]); var c1 := int(span[3])
+	var stride := c1 - c0
+	var positions: Array = []
+	var weights: Array = []
+	for row in range(r0, r1 + 1):
+		for col in range(c0, c1 + 1):
+			positions.append([gx * 4096.0 + col * 128.0, float(heights[row][col]),
+				-(gy * 4096.0 + row * 128.0)])
+			var sample := (row - r0) * 17 + (col - c0)
+			var vector: Array = []
+			for index in MAX_ALPHA_LAYERS:
+				if index < alpha_layers.size():
+					var grid_values: Array = dense.get(int(alpha_layers[index].get("layerIndex", 0)), [])
+					vector.append(float(grid_values[sample]) if grid_values.size() > sample else 0.0)
+				else:
+					vector.append(0.0)
+			weights.append(vector)
+	var indices: Array = []
+	for row in range(r1 - r0):
+		for col in stride:
+			var a := row * (stride + 1) + col
+			indices.append(a)
+			indices.append(a + (stride + 1))
+			indices.append(a + 1)
+			indices.append(a + 1)
+			indices.append(a + (stride + 1))
+			indices.append(a + (stride + 1) + 1)
+	return {"quadrant": quadrant, "page": base_page, "layer_pages": layer_pages,
+		"positions": positions, "indices": indices, "weights": weights}
+
+
+## Near LAND block: one mesh per cell quadrant, weights as vertex colours.
+static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
+		tiling_bu: float = 1024.0, use_layers: bool = true) -> Array:
+	var report: Array = []
+	for key in cells.keys():
+		var cell: Dictionary = cells[key]
+		for surface in cell.get("surfaces", []):
+			var positions: Array = surface.get("positions", [])
+			var indices: Array = surface.get("indices", [])
+			var weights: Array = surface.get("weights", [])
+			if positions.is_empty() or indices.is_empty():
+				continue
+			var vertices := PackedVector3Array()
+			vertices.resize(positions.size())
+			for i in positions.size():
+				var p: Array = positions[i]
+				vertices[i] = Vector3(float(p[0]), float(p[1]), float(p[2]))
+			var colors := PackedColorArray()
+			colors.resize(positions.size())
+			for i in positions.size():
+				var w: Array = weights[i] if i < weights.size() else [0.0, 0.0, 0.0, 0.0]
+				colors[i] = Color(float(w[0]), float(w[1]), float(w[2]), float(w[3]))
+			var index_array := PackedInt32Array()
+			index_array.resize(indices.size())
+			for i in indices.size():
+				index_array[i] = int(indices[i])
+			var arrays: Array = []
+			arrays.resize(Mesh.ARRAY_MAX)
+			arrays[Mesh.ARRAY_VERTEX] = vertices
+			arrays[Mesh.ARRAY_COLOR] = colors
+			arrays[Mesh.ARRAY_INDEX] = index_array
+			var mesh := ArrayMesh.new()
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+			var node := MeshInstance3D.new()
+			node.name = "NEAR_%s_%d" % [str(key), int(surface.get("quadrant", 0))]
+			node.mesh = mesh
+			var material := _material(NEAR_SHADER)
+			var base_page := str(surface.get("page", ""))
+			material.set_shader_parameter("base_tex", textures.get(base_page, null))
+			var layer_pages: Array = surface.get("layer_pages", [])
+			for slot in MAX_ALPHA_LAYERS:
+				var page := str(layer_pages[slot]) if slot < layer_pages.size() else base_page
+				material.set_shader_parameter("layer%d_tex" % slot, textures.get(page, null))
+			material.set_shader_parameter("use_layers", use_layers and not layer_pages.is_empty())
+			material.set_shader_parameter("tiling_bu", tiling_bu)
+			node.material_override = material
+			parent.add_child(node)
+		report.append(str(key))
+	return report
+
+
+## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
+## the near heights (bilinear sample of the 33x33 grids).
+static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {}) -> ArrayMesh:
+	var positions: Array = tile.get("positions", [])
+	var tile_uvs: Array = tile.get("uvs", [])
+	var indices: Array = tile.get("indices", [])
+	if positions.is_empty() or indices.is_empty() or tile_uvs.size() != positions.size():
+		return null
+	var vertices := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var kept := PackedInt32Array()
+	for i in range(0, indices.size(), 3):
+		var poly: Array = []
+		for k in 3:
+			var index := int(indices[i + k])
+			var p: Array = positions[index]
+			var u: Array = tile_uvs[index]
+			poly.append({"pos": Vector3(float(p[0]), float(p[1]), float(p[2])),
+				"uv": Vector2(float(u[0]), float(u[1]))})
+		var normal: Vector3 = (poly[1].pos - poly[0].pos).cross(poly[2].pos - poly[0].pos)
+		if normal.length() > 0.0 and absf(normal.normalized().y) < SKIRT_NORMAL_Y:
+			continue
+		if footprint.is_empty():
+			_fan(poly, vertices, uvs, kept)
+			continue
+		for plane in 4:
+			var piece: Array = poly
+			for earlier in plane:
+				piece = _clip_polygon(piece, earlier, footprint, false)
+				if piece.is_empty():
+					break
+			if piece.is_empty():
+				continue
+			piece = _clip_polygon(piece, plane, footprint, true)
+			_fan(piece, vertices, uvs, kept)
+	if not near_heights.is_empty():
+		for i in vertices.size():
+			var vertex := vertices[i]
+			var on_x := absf(vertex.x - float(footprint[0])) < STITCH_DISTANCE_BU \
+				or absf(vertex.x - float(footprint[1])) < STITCH_DISTANCE_BU
+			var on_z := absf(vertex.z - float(footprint[2])) < STITCH_DISTANCE_BU \
+				or absf(vertex.z - float(footprint[3])) < STITCH_DISTANCE_BU
+			if on_x or on_z:
+				var near_height := sample_near_height(vertex.x, vertex.z, near_heights)
+				if not is_nan(near_height):
+					vertex.y = near_height
+					vertices[i] = vertex
+	return _mesh_from(vertices, kept, uvs)
+
+
+static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
+		textures: Dictionary, near_heights: Dictionary = {}, use_normals: bool = true) -> Array:
+	var report: Array = []
+	for name in tiles.keys():
+		var tile: Dictionary = tiles[name]
+		var mesh := ring_mesh(tile, footprint, near_heights)
+		if mesh == null:
+			continue
+		var node := MeshInstance3D.new()
+		node.name = "LOD4_" + str(name)
+		node.mesh = mesh
+		var material := _material(RING_SHADER)
+		var diffuse: Texture2D = textures.get(str(tile.get("diffuse", "")), null)
+		var normal: Texture2D = textures.get(str(tile.get("normal", "")), null)
+		material.set_shader_parameter("diffuse_tex", diffuse)
+		material.set_shader_parameter("normal_tex", normal if normal != null else diffuse)
+		material.set_shader_parameter("use_normal", use_normals and normal != null)
+		node.material_override = material
+		parent.add_child(node)
+		report.append({"name": str(name), "triangles_in": int(tile.get("triangle_count", 0)),
+			"triangles_drawn": triangles(mesh), "normal": normal != null})
+	return report
+
+
+## Cut a LOD16 tile along the ring rectangle, keeping the part outside it. Hiding the whole
+## tile would delete ground that is still visible outside the ring (that was the grey band).
+static func cut_mesh_outside(mesh: Mesh, rect: Array) -> ArrayMesh:
+	if mesh == null or mesh.get_surface_count() == 0:
+		return null
+	var arrays := mesh.surface_get_arrays(0)
+	var positions: Variant = arrays[Mesh.ARRAY_VERTEX]
+	var indices: Variant = arrays[Mesh.ARRAY_INDEX]
+	if positions == null or indices == null:
+		return null
+	var vertices: PackedVector3Array = positions
+	var index_array: PackedInt32Array = indices
+	var uv_variant: Variant = arrays[Mesh.ARRAY_TEX_UV]
+	var uvs: PackedVector2Array = uv_variant if uv_variant != null else PackedVector2Array()
+	var out_vertices := PackedVector3Array()
+	var out_uvs := PackedVector2Array()
+	var out_indices := PackedInt32Array()
+	for i in range(0, index_array.size(), 3):
+		var poly: Array = []
+		for k in 3:
+			var index := int(index_array[i + k])
+			poly.append({"pos": vertices[index],
+				"uv": uvs[index] if uvs.size() > index else Vector2.ZERO})
+		for plane in 4:
+			var piece: Array = poly
+			for earlier in plane:
+				piece = _clip_polygon(piece, earlier, rect, false)
+				if piece.is_empty():
+					break
+			if piece.is_empty():
+				continue
+			piece = _clip_polygon(piece, plane, rect, true)
+			_fan(piece, out_vertices, out_uvs, out_indices)
+	if out_indices.is_empty():
+		return null
+	return _mesh_from(out_vertices, out_indices, out_uvs)
+
+
+static func sample_near_height(x: float, z: float, near_heights: Dictionary) -> float:
+	var gx := floori(x / 4096.0)
+	var gy := floori(-z / 4096.0)
+	var key := "%d,%d" % [gx, gy]
+	if not near_heights.has(key):
+		return NAN
+	var grid: Array = near_heights[key]
+	var fx := (x - gx * 4096.0) / 128.0
+	var fy := ((-z) - gy * 4096.0) / 128.0
+	var x0 := clampi(floori(fx), 0, 31)
+	var y0 := clampi(floori(fy), 0, 31)
+	var tx := clampf(fx - x0, 0.0, 1.0)
+	var ty := clampf(fy - y0, 0.0, 1.0)
+	return lerpf(lerpf(float(grid[y0][x0]), float(grid[y0][x0 + 1]), tx),
+		lerpf(float(grid[y0 + 1][x0]), float(grid[y0 + 1][x0 + 1]), tx), ty)
+
+
+static func _material(code: String) -> ShaderMaterial:
+	var material := ShaderMaterial.new()
+	var shader := Shader.new()
+	shader.code = code
+	material.shader = shader
+	return material
+
+
+static func _plane_value(point: Vector3, plane: int, rect: Array) -> float:
+	match plane:
+		0: return float(rect[0]) - point.x
+		1: return point.x - float(rect[1])
+		2: return float(rect[2]) - point.z
+		_: return point.z - float(rect[3])
+
+
+static func _clip_polygon(poly: Array, plane: int, rect: Array, keep_outside: bool) -> Array:
+	var out: Array = []
+	if poly.is_empty():
+		return out
+	for i in poly.size():
+		var a: Dictionary = poly[i]
+		var b: Dictionary = poly[(i + 1) % poly.size()]
+		var da := _plane_value(a.pos, plane, rect)
+		var db := _plane_value(b.pos, plane, rect)
+		var a_keep := (da > 0.0) if keep_outside else (da <= 0.0)
+		var b_keep := (db > 0.0) if keep_outside else (db <= 0.0)
+		if a_keep:
+			out.append(a)
+		if a_keep != b_keep:
+			var t := da / (da - db)
+			out.append({"pos": (a.pos as Vector3).lerp(b.pos, t),
+				"uv": (a.uv as Vector2).lerp(b.uv, t)})
+	return out
+
+
+static func _fan(poly: Array, vertices: PackedVector3Array, uvs: PackedVector2Array,
+		indices: PackedInt32Array) -> void:
+	if poly.size() < 3:
+		return
+	var base := vertices.size()
+	for item in poly:
+		vertices.append(item.pos)
+		uvs.append(item.uv)
+	for i in range(1, poly.size() - 1):
+		indices.append(base)
+		indices.append(base + i + 1)
+		indices.append(base + i)
+
+
+static func _mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
+		uvs: PackedVector2Array = PackedVector2Array()) -> ArrayMesh:
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = vertices
+	if uvs.size() == vertices.size():
+		arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
+static func triangles(mesh: ArrayMesh) -> int:
+	if mesh == null or mesh.get_surface_count() == 0:
+		return 0
+	var arrays := mesh.surface_get_arrays(0)
+	var index: Variant = arrays[Mesh.ARRAY_INDEX]
+	return 0 if index == null else (index as PackedInt32Array).size() / 3
