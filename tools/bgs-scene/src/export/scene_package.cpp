@@ -421,7 +421,7 @@ void Package::prepare() {
     for(size_t a=0;a<view.assets.size();++a) {
         const auto& av=view.assets[a];require(av.asset&&av.asset->export_retention,"Export retention missing","invalid_lit_binding");
         const auto& asset=*av.asset;const auto& retained=*asset.export_retention;
-        require(asset.base.game=="starfield"&&retained.surfaces.size()==av.surfaces.size(),"Asset/retention domain mismatch");
+        require(asset.base.game==context.game&&retained.surfaces.size()==av.surfaces.size(),"Asset/retention domain mismatch");
         observe(meter,"object_surfaces",av.surfaces.size());
         logical(asset.base.nif.logical_path,"meshes/",".nif");const auto nif=source(asset.base.nif);
         std::set<std::tuple<fs::path,uint64_t,std::string>> object_sources;uint64_t object_input=0,object_geometry=0;
@@ -610,7 +610,7 @@ Json Package::document() {
         {"sources",source_ids.size()},{"files",file_count},{"vertices",vertices},{"indices",indices},
         {"geometry_bytes",geometry_bytes},{"texture_bytes",texture_bytes},{"payload_bytes",add(geometry_bytes,texture_bytes)}};
     return Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"artifact_kind","native_export"},{"dataset_id",context.dataset_id},{"revision",context.revision},
-        {"game","starfield"},{"coordinate_contract","row-major-column-vector-root-once-source-v1"},
+        {"game",context.game},{"coordinate_contract","row-major-column-vector-root-once-source-v1"},
         {"producer",Json::Object{{"executable_sha256",context.producer_executable_sha256},{"source_manifest_sha256",context.producer_source_manifest_sha256}}},
         {"provider",Json::Object{{"scope","frozen-root"},{"root",path_to_utf8(context.frozen_root)}}},
         {"sources",sources},{"assets",assets},{"models",models},{"surfaces",surfaces},{"instances",instances},{"draws",draws},

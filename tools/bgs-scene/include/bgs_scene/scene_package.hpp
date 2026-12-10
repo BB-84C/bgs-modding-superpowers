@@ -15,6 +15,9 @@ struct ScenePackageLimits {
     uint64_t working_set_headroom_bytes{268435456};
 };
 struct ScenePackageContext {
+    // Adapter id written verbatim into scene.json ("starfield" by default so
+    // existing callers and packages keep their exact bytes).
+    std::string game{"starfield"};
     std::string dataset_id;
     uint64_t revision{};
     std::string producer_executable_sha256, producer_source_manifest_sha256;
