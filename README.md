@@ -29,6 +29,29 @@ Add to the `plugin` array of your `opencode.json`:
 Full instructions: [`.opencode/INSTALL.md`](.opencode/INSTALL.md).
 
 For a project-local vendor install, use `npm install --prefix .opencode/vendor ...` and configure the plugin as `./.opencode/vendor/node_modules/bgs-modding-superpowers`. This path is resolved from the project configuration, so a shared OpenCode server does not depend on its own working directory.
+#### Working from a git checkout (issue #44)
+
+A plain clone carries the built `dist/` of all three MCP servers but no
+`node_modules`, so the servers cannot start until their runtime dependencies
+exist. One command fixes a checkout:
+
+```powershell
+pwsh -File scripts/install-mcp-runtime-deps.ps1
+```
+
+It runs `npm ci --omit=dev --ignore-scripts` in `tools/xedit-mcp`,
+`tools/bgs-kb-mcp` and `tools/mo2-mcp` (no build step: `dist/` is committed).
+Verify that the tree can really serve MCP before pointing a client at it:
+
+```powershell
+pwsh -File scripts/verify-plugin-bundle.ps1
+```
+
+The verify script checks every relative import inside `dist/**/*.js`, every
+declared runtime dependency, and then performs a real MCP `initialize` +
+`tools/list` handshake against each server. Packaging runs the same check:
+`scripts/build-portable-plugin.ps1` refuses to publish a tree that fails it.
+
 
 ### Claude Code
 
