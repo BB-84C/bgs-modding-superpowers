@@ -26,7 +26,7 @@
   Tree that contains tools/<server>/. Default: the repository root.
 
 .PARAMETER Servers
-  Subset of tools/ directories to check. Default: xedit-mcp, bgs-kb-mcp, mo2-mcp.
+  Subset of tools/ directories to check. Default: xedit-mcp, bgs-kb-mcp, mo2-mcp, bgs-scene-mcp.
 
 .PARAMETER TimeoutSeconds
   Per-server handshake budget. Default: 60.
@@ -38,7 +38,7 @@
 #>
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
-    [string[]]$Servers = @('xedit-mcp', 'bgs-kb-mcp', 'mo2-mcp'),
+    [string[]]$Servers = @('xedit-mcp', 'bgs-kb-mcp', 'mo2-mcp', 'bgs-scene-mcp'),
     [ValidateRange(5, 600)][int]$TimeoutSeconds = 60
 )
 
@@ -79,8 +79,11 @@ function Get-DistProblems([string]$ServerDir) {
     }
 
     $jsFiles = @(Get-ChildItem -LiteralPath $distDir -Recurse -File -Filter '*.js')
-    if ($jsFiles.Count -lt 10) {
-        $problems.Add("dist/ has only $($jsFiles.Count) JS file(s); a complete build of these servers is 60+")
+    # Some servers ship a single bundler entry (bgs-scene-mcp: index.js + worker.js)
+    # while the tsc-emitted ones ship dozens of modules, so require the entry point
+    # instead of a file count.
+    if (-not (Test-Path -LiteralPath (Join-Path $distDir 'index.js'))) {
+        $problems.Add("dist/index.js is missing")
     }
 
     $importCount = 0
