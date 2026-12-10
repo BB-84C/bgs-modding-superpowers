@@ -482,3 +482,96 @@ def test_bytearray_values_are_decoded_from_qt_escapes() -> None:
 
     assert _decode_byte_array(r"\xe6\xb5\x8b\xe8\xaf\x95") == "测试"
     assert _decode_byte_array(r"C:\\Games\\Skyrim") == r"C:\Games\Skyrim"
+
+# --- bare profiles and no-MO2 mode -----------------------------------------
+
+
+def test_profile_without_inis_falls_back_to_game_default_ini(tmp_path: Path) -> None:
+    """Classic `Default` has no profile INI; MO2 keeps the game's defaults in the install."""
+    root = tmp_path / "MO2"
+    game = root / "Stock Game" / "Skyrim Special Edition"
+    (game / "Data").mkdir(parents=True)
+    (game / "Data" / "Skyrim - Meshes0.bsa").write_bytes(b"stub")
+    (game / "Data" / "Skyrim - Textures4.bsa").write_bytes(b"stub")
+    (game / "Skyrim_Default.ini").write_text(
+        "[Archive]\n"
+        "sResourceArchiveList=Skyrim - Meshes0.bsa\n"
+        "sResourceArchiveList2=Skyrim - Textures4.bsa\n",
+        encoding="utf-8",
+    )
+    (root / "ModOrganizer.ini").write_text(
+        "[General]\n"
+        "gameName=Skyrim Special Edition\n"
+        f"gamePath=@ByteArray({str(game).replace(chr(92), chr(92) * 2)})\n"
+        "selected_profile=@ByteArray(Default)\n",
+        encoding="utf-8",
+    )
+    profile = root / "profiles" / "Default"
+    profile.mkdir(parents=True)
+    (profile / "modlist.txt").write_text("", encoding="utf-8")
+    (profile / "plugins.txt").write_text("", encoding="utf-8")
+    # No Skyrim.ini / SkyrimCustom.ini at all, like the real Classic Default profile.
+
+    reader = FakeArchiveReader(
+        {
+            "Skyrim - Meshes0.bsa": {"meshes/rubble/rock01.nif": b"NIF"},
+            "Skyrim - Textures4.bsa": {"textures/dungeons/stone05.dds": b"DDS"},
+        }
+    )
+    resolver = AssetResolver.from_instance(root=root, reader=reader)  # type: ignore[arg-type]
+    names = [source.name for source in resolver.archive_sources]
+    assert names == ["Skyrim - Meshes0.bsa", "Skyrim - Textures4.bsa"]
+    resolved = resolver.resolve(["meshes/rubble/rock01.nif", "textures/dungeons/stone05.dds"])
+    assert [item.winner.archive if item.winner else None for item in resolved] == [
+        "Skyrim - Meshes0.bsa",
+        "Skyrim - Textures4.bsa",
+    ]
+
+
+def test_data_dir_mode_resolves_loose_and_archives_without_mo2(tmp_path: Path) -> None:
+    game = tmp_path / "Skyrim Special Edition"
+    data = game / "Data"
+    data.mkdir(parents=True)
+    (data / "Skyrim.esm").write_bytes(b"TES4-ESM")
+    (data / "Update.esm").write_bytes(b"TES4-UPD")
+    (data / "Skyrim - Meshes0.bsa").write_bytes(b"stub")
+    (data / "Unofficial Patch.bsa").write_bytes(b"stub")
+    (game / "Skyrim_Default.ini").write_text(
+        "[Archive]\nsResourceArchiveList=Skyrim - Meshes0.bsa\n", encoding="utf-8"
+    )
+    plugins = tmp_path / "plugins.txt"
+    plugins.write_text("*Unofficial Patch.esp\n", encoding="utf-8")
+
+    reader = FakeArchiveReader(
+        {
+            "Skyrim - Meshes0.bsa": {"meshes/vanilla/rock01.nif": b"NIF"},
+            "Unofficial Patch.bsa": {"meshes/vanilla/rock01.nif": b"NIF-PATCH", "meshes/patched/x.nif": b"X"},
+        }
+    )
+    resolver = AssetResolver.from_data_dir(data_dir=data, plugins_file=plugins, reader=reader)  # type: ignore[arg-type]
+    assert resolver.instance.game_name == "Skyrim Special Edition"
+    names = [source.name for source in resolver.archive_sources]
+    # INI list first, then the plugin-named archive (higher rank).
+    assert names[:2] == ["Skyrim - Meshes0.bsa", "Unofficial Patch.bsa"]
+    loose = resolver.resolve(["Skyrim.esm", "Update.esm"])
+    assert all(item.winner is not None and item.winner.kind == "loose" for item in loose)
+    [patched] = resolver.resolve(["meshes/vanilla/rock01.nif"], collect_losers=True)
+    assert patched.winner is not None
+    assert patched.winner.archive == "Unofficial Patch.bsa"
+    assert len(patched.losers) == 1
+
+
+def test_data_dir_cli_requires_exactly_one_mode(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from mo2_assets_engine.cli.app import app
+
+    runner = CliRunner()
+    neither = runner.invoke(app, ["resolve-assets", "--path", "a.nif"])
+    assert neither.exit_code == 2
+    assert "one of --root or --data-dir is required" in neither.output
+    both = runner.invoke(
+        app, ["resolve-assets", "--root", str(tmp_path), "--data-dir", str(tmp_path), "--path", "a.nif"]
+    )
+    assert both.exit_code == 2
+    assert "use either --root" in both.output
