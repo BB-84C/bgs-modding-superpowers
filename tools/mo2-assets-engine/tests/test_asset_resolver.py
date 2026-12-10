@@ -1,0 +1,272 @@
+"""Offline asset resolution: loose-vs-archive winners, archive load order, materialize."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from mo2_assets_engine.asset_resolver import AssetResolver
+from mo2_assets_engine.bgs_archive import ArchiveMember, normalize_logical_path
+from mo2_assets_engine.cli.app import app
+from mo2_assets_engine.instance import read_instance
+
+runner = CliRunner()
+
+
+class FakeArchiveReader:
+    """Stands in for bgs-archive: members and payloads keyed by archive file name."""
+
+    def __init__(self, archives: dict[str, dict[str, bytes]]) -> None:
+        self.archives = {name.lower(): members for name, members in archives.items()}
+        self.list_calls: list[str] = []
+        self.extract_calls: list[tuple[str, str]] = []
+
+    def list_members(self, archive_path: Path) -> list[ArchiveMember]:
+        name = Path(archive_path).name.lower()
+        self.list_calls.append(name)
+        members = self.archives.get(name, {})
+        return [ArchiveMember(path=member, size=len(payload)) for member, payload in members.items()]
+
+    def extract_member(self, archive_path: Path, logical_path: str, out_dir: Path) -> Path:
+        name = Path(archive_path).name.lower()
+        self.extract_calls.append((name, logical_path))
+        payload = self.archives[name][logical_path]
+        destination = Path(out_dir) / logical_path.replace("/", "\\")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(payload)
+        return destination
+
+
+@pytest.fixture()
+def instance(tmp_path: Path) -> Path:
+    """A portable MO2 instance: 2 stock archives, one plugin-attached archive, 2 mods."""
+    root = tmp_path / "MO2"
+    game_data = root / "game" / "Data"
+    game_data.mkdir(parents=True)
+    for archive in ("Skyrim - Meshes0.bsa", "Skyrim - Textures0.bsa"):
+        (game_data / archive).write_bytes(b"stub")
+    (root / "ModOrganizer.ini").write_text(
+        "[General]\n"
+        "gameName=Skyrim Special Edition\n"
+        f"gamePath=@ByteArray({str(root / 'game').replace(chr(92), chr(92) * 2)})\n"
+        "selected_profile=@ByteArray(Default)\n",
+        encoding="utf-8",
+    )
+
+    profile = root / "profiles" / "Default"
+    profile.mkdir(parents=True)
+    (profile / "modlist.txt").write_text(
+        "# generated\n"
+        "+ModOverrides\n"
+        "+ModPlugin\n",
+        encoding="utf-8",
+    )
+    (profile / "plugins.txt").write_text("*ModPlugin.esp\n", encoding="utf-8")
+    (profile / "Skyrim.ini").write_text(
+        "[Archive]\n"
+        "sResourceArchiveList=Skyrim - Meshes0.bsa\n"
+        "sResourceArchiveList2=Skyrim - Textures0.bsa\n",
+        encoding="utf-8",
+    )
+
+    # ModPlugin ships an archive attached by naming convention to ModPlugin.esp.
+    plugin_mod = root / "mods" / "ModPlugin"
+    plugin_mod.mkdir(parents=True)
+    (plugin_mod / "ModPlugin.esp").write_bytes(b"TES4")
+    (plugin_mod / "ModPlugin.bsa").write_bytes(b"stub")
+
+    # ModOverrides ships loose files only (highest priority).
+    overrides = root / "mods" / "ModOverrides"
+    (overrides / "meshes" / "clutter").mkdir(parents=True)
+    (overrides / "meshes" / "clutter" / "loose_only.nif").write_bytes(b"LOOSE-NIF")
+    (overrides / "textures" / "clutter").mkdir(parents=True)
+    (overrides / "textures" / "clutter" / "loose_beats_archive.dds").write_bytes(b"LOOSE-DDS")
+    return root
+
+
+def _resolver(root: Path, archives: dict[str, dict[str, bytes]] | None = None) -> AssetResolver:
+    default = {
+        "Skyrim - Meshes0.bsa": {
+            "meshes/clutter/commontableround01.nif": b"VANILLA-NIF",
+            "meshes/clutter/shared.nif": b"VANILLA-SHARED",
+        },
+        "Skyrim - Textures0.bsa": {
+            "textures/clutter/common/dresser01.dds": b"VANILLA-DDS",
+            "textures/clutter/loose_beats_archive.dds": b"VANILLA-OVERRIDDEN",
+        },
+        "ModPlugin.bsa": {
+            "meshes/clutter/shared.nif": b"MOD-SHARED",
+        },
+    }
+    reader = FakeArchiveReader(archives if archives is not None else default)
+    return AssetResolver.from_instance(root=root, reader=reader)  # type: ignore[arg-type]
+
+
+def test_instance_ini_bytearray_is_unwrapped(instance: Path) -> None:
+    parsed = read_instance(instance)
+    assert parsed.game_name == "Skyrim Special Edition"
+    assert parsed.game_path == instance / "game"
+    assert parsed.selected_profile == "Default"
+    assert parsed.profile_dir() == instance / "profiles" / "Default"
+
+
+def test_archive_rank_is_ini_then_plugin_load_order(instance: Path) -> None:
+    resolver = _resolver(instance)
+    ranks = [(source.name, source.rank, source.origin) for source in resolver.archive_sources]
+    assert ranks == [
+        ("Skyrim - Meshes0.bsa", 0, "ini"),
+        ("Skyrim - Textures0.bsa", 1, "ini"),
+        ("ModPlugin.bsa", 2, "plugin"),
+    ]
+
+
+def test_archive_member_comes_from_the_ini_listed_archive(instance: Path) -> None:
+    resolver = _resolver(instance)
+    [resolved] = resolver.resolve(["meshes/clutter/commontableround01.nif"])
+    assert resolved.winner is not None
+    assert resolved.winner.kind == "archive"
+    assert resolved.winner.archive == "Skyrim - Meshes0.bsa"
+    assert resolved.winner.mod == "<game data>"
+    assert resolved.winner.size == len(b"VANILLA-NIF")
+
+
+def test_loose_file_beats_archive_entry(instance: Path) -> None:
+    resolver = _resolver(instance)
+    [resolved] = resolver.resolve(["textures/clutter/loose_beats_archive.dds"])
+    assert resolved.winner is not None
+    assert resolved.winner.kind == "loose"
+    assert resolved.winner.mod == "ModOverrides"
+    assert resolved.winner.loose_path is not None
+    assert resolved.winner.loose_path.read_bytes() == b"LOOSE-DDS"
+
+
+def test_later_plugin_attached_archive_wins_over_earlier(instance: Path) -> None:
+    resolver = _resolver(instance)
+    [resolved] = resolver.resolve(["meshes/clutter/shared.nif"])
+    assert resolved.winner is not None
+    assert resolved.winner.kind == "archive"
+    assert resolved.winner.archive == "ModPlugin.bsa"
+    assert resolved.winner.mod == "ModPlugin"
+
+
+def test_collect_losers_reports_both_archives(instance: Path) -> None:
+    resolver = _resolver(instance)
+    [resolved] = resolver.resolve(["meshes/clutter/shared.nif"], collect_losers=True)
+    assert resolved.winner is not None and resolved.winner.archive == "ModPlugin.bsa"
+    assert [loser["archive"] for loser in resolved.losers] == ["Skyrim - Meshes0.bsa"]
+    assert resolved.conflict is True
+
+
+def test_missing_path_is_reported_not_invented(instance: Path) -> None:
+    resolver = _resolver(instance)
+    [resolved] = resolver.resolve(["meshes/does/not/exist.nif"])
+    assert resolved.winner is None
+    assert resolved.resolved is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Meshes\\Clutter\\CommonTableRound01.NIF",
+        "Data/meshes/clutter/commontableround01.nif",
+        "/meshes/clutter/commontableround01.nif",
+    ],
+)
+def test_paths_are_normalized(instance: Path, raw: str) -> None:
+    assert normalize_logical_path(raw) == "meshes/clutter/commontableround01.nif"
+    resolver = _resolver(instance)
+    [resolved] = resolver.resolve([raw])
+    assert resolved.logical == "meshes/clutter/commontableround01.nif"
+    assert resolved.winner is not None
+
+
+def test_materialize_writes_loose_and_archive_bytes(instance: Path, tmp_path: Path) -> None:
+    resolver = _resolver(instance)
+    out_dir = tmp_path / "materialized"
+    resolutions = resolver.resolve(
+        ["textures/clutter/loose_beats_archive.dds", "meshes/clutter/commontableround01.nif"]
+    )
+    resolver.materialize(resolutions, out_dir)
+
+    loose = out_dir / "textures" / "clutter" / "loose_beats_archive.dds"
+    archived = out_dir / "meshes" / "clutter" / "commontableround01.nif"
+    assert loose.read_bytes() == b"LOOSE-DDS"
+    assert archived.read_bytes() == b"VANILLA-NIF"
+    assert resolutions[0].materialized is not None
+    assert resolutions[1].winner is not None and resolutions[1].winner.size == len(b"VANILLA-NIF")
+    assert not (out_dir / ".extract-tmp").exists()
+
+
+def test_stats_count_sources(instance: Path) -> None:
+    resolver = _resolver(instance)
+    resolutions = resolver.resolve(
+        [
+            "textures/clutter/loose_beats_archive.dds",
+            "meshes/clutter/shared.nif",
+            "meshes/nope.nif",
+        ],
+        collect_losers=True,
+    )
+    assert resolver.stats(resolutions) == {
+        "requested": 3,
+        "resolved": 2,
+        "missing": 1,
+        "from_loose": 1,
+        "from_archive": 1,
+        "overridden": 1,
+        "materialized": 0,
+        "errors": 0,
+    }
+
+
+def test_cli_resolve_assets_json_and_materialize(instance: Path, tmp_path: Path) -> None:
+    # The CLI builds its own bgs-archive reader, so point it at a runner-free fake
+    # by injecting through the env-independent constructor patch used in tests.
+    import mo2_assets_engine.asset_resolver as resolver_module
+
+    original = resolver_module.BgsArchiveReader
+    fake = FakeArchiveReader(
+        {
+            "Skyrim - Meshes0.bsa": {"meshes/clutter/commontableround01.nif": b"VANILLA-NIF"},
+            "Skyrim - Textures0.bsa": {},
+            "ModPlugin.bsa": {},
+        }
+    )
+    resolver_module.BgsArchiveReader = lambda *args, **kwargs: fake  # type: ignore[assignment]
+    try:
+        out_dir = tmp_path / "cli-out"
+        result = runner.invoke(
+            app,
+            [
+                "resolve-assets",
+                "--root",
+                str(instance),
+                "--path",
+                "meshes\\clutter\\CommonTableRound01.nif",
+                "--materialize",
+                str(out_dir),
+                "--json-out",
+                str(tmp_path / "report.json"),
+            ],
+        )
+    finally:
+        resolver_module.BgsArchiveReader = original  # type: ignore[assignment]
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["schema"] == "mo2-assets-resolve/v1"
+    assert payload["instance"]["profile"] == "Default"
+    assert payload["instance"]["game"] == "skyrim"
+    assert payload["sources"][0]["winner"]["archive"] == "Skyrim - Meshes0.bsa"
+    assert payload["stats"]["materialized"] == 1
+    assert (out_dir / "meshes" / "clutter" / "commontableround01.nif").read_bytes() == b"VANILLA-NIF"
+    written = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert written["sources"][0]["logical"] == "meshes/clutter/commontableround01.nif"
+
+
+def test_cli_rejects_unknown_game(instance: Path) -> None:
+    result = runner.invoke(app, ["resolve-assets", "--root", str(instance), "--path", "a.nif", "--game", "nope"])
+    assert result.exit_code != 0

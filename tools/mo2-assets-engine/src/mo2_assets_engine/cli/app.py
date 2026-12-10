@@ -4,6 +4,7 @@ Subcommands:
     summary             mod attribution overview
     mod-conflicts NAME  attribution-filtered conflict report
     resolve-file PATH   winner + losers for one VFS path
+    resolve-assets      resolve logical Data paths (loose + BSA/BA2), optionally materialize
     archive-inventory NAME  every BA2/BSA member contributed by a mod
 """
 
@@ -17,6 +18,7 @@ from typing import Annotated, Any
 import typer
 
 from ..archive_order import Game
+from ..asset_resolver import AssetResolutionError, AssetResolver
 from ..conflict_resolver import resolve_tree
 from ..mod_enumerator import enumerate_archive_member_paths
 from ..profile import read_profile
@@ -211,6 +213,102 @@ def archive_inventory(
             typer.echo(f"-- {arc['name']} --")
             for member in arc["members"]:
                 typer.echo(f"  {member}")
+
+
+RESOLVE_SCHEMA = "mo2-assets-resolve/v1"
+
+
+def _collect_paths(paths: list[str] | None, paths_file: Path | None) -> list[str]:
+    collected: list[str] = []
+    for raw in paths or []:
+        collected.extend(part for part in (piece.strip() for piece in raw.split(",")) if part)
+    if paths_file is not None:
+        for line in paths_file.read_text(encoding="utf-8-sig").splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                collected.append(stripped)
+    if not collected:
+        raise typer.BadParameter("nothing to resolve: pass --path and/or --paths-file")
+    return collected
+
+
+@app.command("resolve-assets")
+def resolve_assets(
+    root: Annotated[Path, typer.Option("--root", help="MO2 instance root (contains ModOrganizer.ini)")],
+    profile: Annotated[str | None, typer.Option("--profile", help="profile name (default: selected_profile)")] = None,
+    path_option: Annotated[
+        list[str] | None,
+        typer.Option("--path", help="logical Data path (repeatable; comma-separated accepted)"),
+    ] = None,
+    paths_file: Annotated[Path | None, typer.Option("--paths-file", help="file with one logical path per line")] = None,
+    materialize: Annotated[
+        Path | None,
+        typer.Option("--materialize", help="write the winning bytes under this directory"),
+    ] = None,
+    json_out: Annotated[Path | None, typer.Option("--json-out", help="also write the JSON report here")] = None,
+    frozen_root: Annotated[
+        Path | None,
+        typer.Option("--frozen-root", help="also report whether this frozen root provides each path"),
+    ] = None,
+    game: Annotated[str | None, typer.Option("--game", help="override the game detected from ModOrganizer.ini")] = None,
+    collect_losers: Annotated[
+        bool,
+        typer.Option("--collect-losers", help="enumerate every losing provider (indexes more archives)"),
+    ] = False,
+    output_format: FormatOpt = OutputFormat.JSON,
+) -> None:
+    """Resolve logical Data paths to their winning mod/archive, offline."""
+    logical_paths = _collect_paths(path_option, paths_file)
+    try:
+        resolver = AssetResolver.from_instance(root=root, profile=profile, game=game)
+    except (AssetResolutionError, FileNotFoundError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from error
+
+    resolutions = resolver.resolve(logical_paths, collect_losers=collect_losers)
+    if frozen_root is not None:
+        resolver.frozen_root = frozen_root
+        resolver.compare_frozen_root(resolutions)
+    if materialize is not None:
+        resolver.materialize(resolutions, materialize)
+    elif frozen_root is not None:
+        for resolution in resolutions:
+            resolution.finalize_hashes()
+
+    payload: dict[str, Any] = {
+        "schema": RESOLVE_SCHEMA,
+        "instance": {
+            "root": str(resolver.instance.root),
+            "profile": (profile or resolver.instance.selected_profile or ""),
+            "game": resolver.game.value,
+            "game_path": str(resolver.instance.game_path) if resolver.instance.game_path else None,
+            "mods": len(resolver.profile.enabled_mods),
+            "plugins": len(resolver.profile.enabled_plugins),
+        },
+        "sources": [resolution.to_wire() for resolution in resolutions],
+        "stats": resolver.stats(resolutions),
+        "missing": [resolution.logical for resolution in resolutions if not resolution.resolved],
+    }
+
+    if output_format is OutputFormat.JSON:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        for resolution in resolutions:
+            winner = resolution.winner
+            if winner is None:
+                typer.echo(f"MISSING  {resolution.logical}")
+            elif winner.kind == "archive":
+                typer.echo(f"ARCHIVE  {resolution.logical}  <- {winner.archive} ({winner.mod})")
+            else:
+                typer.echo(f"LOOSE    {resolution.logical}  <- {winner.mod}")
+            if resolution.materialized:
+                typer.echo(f"         materialized {resolution.materialized}")
+            if resolution.error:
+                typer.echo(f"         error {resolution.error}")
+        typer.echo(json.dumps(payload["stats"], sort_keys=True))
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def main() -> None:

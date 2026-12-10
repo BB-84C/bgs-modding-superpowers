@@ -451,3 +451,63 @@ def test_assets_conflicts_path_prefix_unset_unaffected(tmp_path):
 
     result = assets.assets_conflicts({"profile_dir": str(profile)})
     assert result["total_count"] == 0
+
+
+# --- archive-aware resolution (engine resolver, offline) ---------------------
+
+def _portable_instance(tmp_path):
+    """A portable MO2 instance with one loose asset and no archives."""
+    root = tmp_path / "MO2"
+    (root / "game" / "Data").mkdir(parents=True)
+    (root / "ModOrganizer.ini").write_text(
+        "[General]\n"
+        "gameName=Skyrim Special Edition\n"
+        f"gamePath=@ByteArray({str(root / 'game').replace(chr(92), chr(92) * 2)})\n"
+        "selected_profile=@ByteArray(Default)\n",
+        encoding="utf-8",
+    )
+    profile = root / "profiles" / "Default"
+    profile.mkdir(parents=True)
+    (profile / "modlist.txt").write_text("+Replacer\n", encoding="utf-8")
+    (profile / "plugins.txt").write_text("", encoding="utf-8")
+    (profile / "Skyrim.ini").write_text("[Archive]\n", encoding="utf-8")
+    mod = root / "mods" / "Replacer"
+    (mod / "meshes" / "clutter").mkdir(parents=True)
+    (mod / "meshes" / "clutter" / "table.nif").write_bytes(b"NIF-FROM-MOD")
+    return profile
+
+
+def test_assets_resolve_paths_reports_loose_winner_with_bytes(tmp_path):
+    profile = _portable_instance(tmp_path)
+    assets._RESOLVERS.clear()
+    result = assets.assets_resolve_paths(
+        {"profile_dir": str(profile), "paths": ["MESHES\\Clutter\\Table.nif"]}
+    )
+    assert result["coverage"] == "loose_and_archive_members"
+    source = result["sources"][0]
+    assert source["logical"] == "meshes/clutter/table.nif"
+    assert source["winner"]["kind"] == "loose"
+    assert source["winner"]["mod"] == "Replacer"
+    assert source["bytes"] == len(b"NIF-FROM-MOD")
+    assert result["stats"]["from_loose"] == 1
+
+
+def test_assets_materialize_paths_writes_the_winning_bytes(tmp_path):
+    profile = _portable_instance(tmp_path)
+    assets._RESOLVERS.clear()
+    target = tmp_path / "out"
+    result = assets.assets_materialize_paths(
+        {"profile_dir": str(profile), "paths": ["meshes/clutter/table.nif"], "target_dir": str(target)}
+    )
+    written = target / "meshes" / "clutter" / "table.nif"
+    assert written.read_bytes() == b"NIF-FROM-MOD"
+    assert result["stats"]["materialized"] == 1
+    source = result["sources"][0]
+    assert source["materialized"] == str(written)
+    assert source["sha256"] and len(source["sha256"]) == 64
+
+
+def test_assets_materialize_paths_requires_target_dir(tmp_path):
+    profile = _portable_instance(tmp_path)
+    with pytest.raises(ValueError, match="target_dir"):
+        assets.assets_materialize_paths({"profile_dir": str(profile), "paths": ["a.nif"]})

@@ -1,0 +1,493 @@
+"""Resolve virtual Data paths to their winning provider, offline.
+
+The rules mirror what the BGS engine actually loads, in this order:
+
+1. Loose files always beat archive entries. Among loose files the enabled mod with
+   the highest MO2 priority wins (MO2's modlist.txt top = highest).
+2. Otherwise the file comes from an archive. Archives are ranked by load order:
+   the archives listed in the profile's game INIs come first (in the order the INI
+   lists them), then archives attached to enabled plugins by the runtime naming
+   convention (`<Plugin>.bsa`, `<Plugin> - Textures.ba2`, ...) in plugin load
+   order. Later == higher priority, which is how the engine layers archives.
+3. A path contributed by nobody inside the instance is reported as missing; the
+   caller can then decide whether the game itself would have it.
+
+Archive members come from `bgs-archive` (`bgs_archive.BgsArchiveReader`), loose
+files are only read, never modified. No MO2 process is required: everything is
+derived from `ModOrganizer.ini`, `profiles/<name>/modlist.txt`, `plugins.txt` and
+the profile's game INIs.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .archive_ini import IniArchiveLists, read_archive_lists
+from .archive_order import Game, discover_archives_for_plugins
+from .bgs_archive import BgsArchiveReader, normalize_logical_path
+from .instance import MO2Instance, read_instance
+from .mod_enumerator import enumerate_projected_loose_paths
+from .profile import MO2Profile, read_profile
+
+_GAME_BY_NAME = {
+    "skyrim special edition": Game.SKYRIM,
+    "skyrim": Game.SKYRIM,
+    "skyrim se": Game.SKYRIM,
+    "skyrim ae": Game.SKYRIM,
+    "skyrimvr": Game.SKYRIM,
+    "fallout4": Game.FALLOUT4,
+    "fallout 4": Game.FALLOUT4,
+    "fallout4vr": Game.FALLOUT4,
+    "fallout3": Game.FALLOUT3_FNV,
+    "fallout new vegas": Game.FALLOUT3_FNV,
+    "starfield": Game.STARFIELD,
+}
+
+_ARCHIVE_SUFFIXES = (".bsa", ".ba2")
+_PROFILE_INIS = ("Skyrim.ini", "Fallout4.ini", "Fallout4Custom.ini", "Starfield.ini", "Fallout.ini")
+_INI_ARCHIVE_NAMES = (
+    "Skyrim.ini",
+    "SkyrimCustom.ini",
+    "Fallout4.ini",
+    "Fallout4Custom.ini",
+    "Fallout.ini",
+    "FalloutCustom.ini",
+    "StarfieldCustom.ini",
+)
+_GAME_DATA_LABEL = "<game data>"
+
+
+class AssetResolutionError(RuntimeError):
+    """The instance cannot be read, or resolution was asked for something impossible."""
+
+
+@dataclass(frozen=True)
+class ArchiveSource:
+    """An archive the game would load, with the load-order rank it gets."""
+
+    name: str
+    path: Path
+    source_mod: str
+    rank: int
+    origin: str  # "ini" | "plugin"
+
+
+@dataclass(frozen=True)
+class LooseCandidate:
+    mod: str
+    mod_priority: int
+    path: Path
+
+
+@dataclass(frozen=True)
+class AssetWinner:
+    kind: str  # "loose" | "archive"
+    mod: str
+    priority: dict[str, int | str]
+    size: int | None = None
+    loose_path: Path | None = None
+    archive: str | None = None
+    archive_path: Path | None = None
+    entry: str | None = None
+
+    def to_wire(self) -> dict[str, object]:
+        payload: dict[str, object] = {"kind": self.kind, "mod": self.mod, "priority": self.priority}
+        if self.size is not None:
+            payload["size"] = self.size
+        if self.kind == "loose" and self.loose_path is not None:
+            payload["path"] = str(self.loose_path)
+        if self.kind == "archive":
+            payload["archive"] = self.archive
+            payload["entry"] = self.entry
+        return payload
+
+
+@dataclass
+class AssetResolution:
+    logical: str
+    winner: AssetWinner | None
+    losers: list[dict[str, object]] = field(default_factory=list)
+    materialized: str | None = None
+    error: str | None = None
+    sha256: str | None = None
+    bytes: int | None = None
+    frozen_root: dict[str, object] | None = None
+
+    def finalize_hashes(self) -> None:
+        """`bytes`/`sha256` describe the bytes a consumer would actually read."""
+        if self.winner is not None and self.winner.size is not None:
+            self.bytes = self.winner.size
+        target: Path | None = None
+        if self.materialized:
+            target = Path(self.materialized)
+        elif self.winner is not None and self.winner.kind == "loose" and self.winner.loose_path:
+            target = self.winner.loose_path
+        if target is not None and target.is_file():
+            self.bytes = target.stat().st_size
+            self.sha256 = _sha256_of(target)
+
+    @property
+    def resolved(self) -> bool:
+        return self.winner is not None
+
+    @property
+    def conflict(self) -> bool:
+        return self.winner is not None and bool(self.losers)
+
+    def to_wire(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "logical": self.logical,
+            "winner": self.winner.to_wire() if self.winner else None,
+            "losers": self.losers,
+            "conflict": self.conflict,
+        }
+        size = self.bytes if self.bytes is not None else (self.winner.size if self.winner else None)
+        if size is not None:
+            payload["bytes"] = size
+        if self.sha256 is not None:
+            payload["sha256"] = self.sha256
+        if self.materialized is not None:
+            payload["materialized"] = self.materialized
+        if self.frozen_root is not None:
+            payload["frozen_root"] = self.frozen_root
+        if self.error is not None:
+            payload["error"] = self.error
+        return payload
+
+
+def game_for_instance(instance: MO2Instance, override: str | None = None) -> Game:
+    if override:
+        return Game(override)
+    name = (instance.game_name or "").strip().lower()
+    if name in _GAME_BY_NAME:
+        return _GAME_BY_NAME[name]
+    for key, game in _GAME_BY_NAME.items():
+        if name.startswith(key):
+            return game
+    raise AssetResolutionError(
+        f"cannot infer the game for {instance.root} (gameName={instance.game_name!r}); pass --game"
+    )
+
+
+def read_profile_archive_lists(profile_dir: Path) -> IniArchiveLists:
+    """Union every profile-level game INI's [Archive] lists, in file order."""
+    ini_paths = [profile_dir / name for name in _INI_ARCHIVE_NAMES if (profile_dir / name).exists()]
+    if not ini_paths:
+        # Fall back to any *.ini in the profile that has an [Archive] section.
+        ini_paths = sorted(profile_dir.glob("*.ini"))
+    return read_archive_lists(ini_paths)
+
+
+@dataclass
+class AssetResolver:
+    instance: MO2Instance
+    profile: MO2Profile
+    game: Game
+    archive_sources: list[ArchiveSource]
+    loose_index: dict[str, list[LooseCandidate]]
+    reader: BgsArchiveReader
+    _member_cache: dict[str, dict[str, int | None]] = field(default_factory=dict)
+    frozen_root: Path | None = None
+
+    def compare_frozen_root(self, resolutions: list[AssetResolution]) -> None:
+        """Annotate each resolution with whether a frozen root also provides the path."""
+        if self.frozen_root is None:
+            return
+        for resolution in resolutions:
+            candidate = self.frozen_root / resolution.logical
+            if not candidate.is_file():
+                resolution.frozen_root = {"present": False}
+                continue
+            resolution.frozen_root = {
+                "present": True,
+                "path": str(candidate),
+                "bytes": candidate.stat().st_size,
+                "sha256": _sha256_of(candidate),
+                "matches_winner": bool(
+                    resolution.sha256 and resolution.sha256 == _sha256_of(candidate)
+                ),
+            }
+
+    # -- construction ---------------------------------------------------
+    @classmethod
+    def from_instance(
+        cls,
+        *,
+        root: Path | str,
+        profile: str | None = None,
+        profile_dir: Path | None = None,
+        game: str | None = None,
+        reader: BgsArchiveReader | None = None,
+    ) -> "AssetResolver":
+        instance = read_instance(Path(root))
+        resolved_profile_dir = Path(profile_dir) if profile_dir else instance.profile_dir(profile)
+        if not resolved_profile_dir.exists():
+            raise AssetResolutionError(f"profile directory does not exist: {resolved_profile_dir}")
+        profile_state = read_profile(profile_dir=resolved_profile_dir, mods_root=instance.mods_root)
+        engine_game = game_for_instance(instance, game)
+        archive_sources = _rank_archives(
+            instance=instance,
+            profile=profile_state,
+            game=engine_game,
+            ini_lists=read_profile_archive_lists(resolved_profile_dir),
+        )
+        return cls(
+            instance=instance,
+            profile=profile_state,
+            game=engine_game,
+            archive_sources=archive_sources,
+            loose_index=_build_loose_index(profile_state),
+            reader=reader or BgsArchiveReader(),
+        )
+
+    # -- queries --------------------------------------------------------
+    def loose_candidates(self, logical: str) -> list[LooseCandidate]:
+        return self.loose_index.get(normalize_logical_path(logical), [])
+
+    def archive_members(self, source: ArchiveSource) -> dict[str, int | None]:
+        """Member logical path -> uncompressed size, cached per archive file."""
+        key = str(source.path).lower()
+        cached = self._member_cache.get(key)
+        if cached is not None:
+            return cached
+        members = {member.path: member.size for member in self.reader.list_members(source.path)}
+        self._member_cache[key] = members
+        return members
+
+    def resolve(self, logical_paths: list[str], *, collect_losers: bool = False) -> list[AssetResolution]:
+        requested = [normalize_logical_path(path) for path in logical_paths]
+        results: list[AssetResolution] = []
+        # Highest rank first so the first archive that has the member wins.
+        ranked = sorted(self.archive_sources, key=lambda source: source.rank, reverse=True)
+        for logical in requested:
+            resolution = AssetResolution(logical=logical, winner=None)
+            loose = sorted(self.loose_candidates(logical), key=lambda candidate: candidate.mod_priority, reverse=True)
+            if loose:
+                best = loose[0]
+                resolution.winner = AssetWinner(
+                    kind="loose",
+                    mod=best.mod,
+                    priority={"mod_priority": best.mod_priority},
+                    size=_size_of(best.path),
+                    loose_path=best.path,
+                )
+                resolution.losers = [
+                    {"kind": "loose", "mod": other.mod, "priority": {"mod_priority": other.mod_priority}}
+                    for other in loose[1:]
+                ]
+            else:
+                for source in ranked:
+                    try:
+                        members = self.archive_members(source)
+                    except Exception as error:  # noqa: BLE001 - report, do not abort the batch
+                        resolution.error = f"{source.name}: {error}"
+                        continue
+                    if logical not in members:
+                        continue
+                    if resolution.winner is None:
+                        resolution.winner = AssetWinner(
+                            kind="archive",
+                            mod=source.source_mod,
+                            priority={"archive_rank": source.rank, "origin": source.origin},
+                            size=members[logical],
+                            archive=source.name,
+                            archive_path=source.path,
+                            entry=logical,
+                        )
+                        if not collect_losers:
+                            break
+                    else:
+                        resolution.losers.append(
+                            {
+                                "kind": "archive",
+                                "mod": source.source_mod,
+                                "archive": source.name,
+                                "priority": {"archive_rank": source.rank, "origin": source.origin},
+                            }
+                        )
+            results.append(resolution)
+        return results
+
+    def materialize(
+        self,
+        resolutions: list[AssetResolution],
+        out_dir: Path,
+        *,
+        overwrite: bool = False,
+    ) -> list[AssetResolution]:
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        temp_root = out_dir / ".extract-tmp"
+        for resolution in resolutions:
+            winner = resolution.winner
+            if winner is None:
+                continue
+            destination = out_dir / resolution.logical
+            if destination.exists() and not overwrite:
+                resolution.materialized = str(destination)
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if winner.kind == "loose" and winner.loose_path is not None:
+                shutil.copy2(winner.loose_path, destination)
+                resolution.materialized = str(destination)
+                continue
+            if winner.archive_path is None or winner.entry is None:
+                resolution.error = "archive winner without a source path"
+                continue
+            temp_dir = temp_root / resolution.logical.replace("/", "_")
+            try:
+                extracted = self.reader.extract_member(winner.archive_path, winner.entry, temp_dir)
+                shutil.move(str(extracted), destination)
+                resolution.materialized = str(destination)
+                winner_size = destination.stat().st_size
+                resolution.winner = AssetWinner(
+                    kind=winner.kind,
+                    mod=winner.mod,
+                    priority=winner.priority,
+                    size=winner_size,
+                    archive=winner.archive,
+                    archive_path=winner.archive_path,
+                    entry=winner.entry,
+                )
+            except Exception as error:  # noqa: BLE001 - keep going, report per path
+                resolution.error = f"extract failed: {error}"
+            finally:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+        shutil.rmtree(temp_root, ignore_errors=True)
+        for resolution in resolutions:
+            resolution.finalize_hashes()
+        return resolutions
+
+    def stats(self, resolutions: list[AssetResolution]) -> dict[str, int]:
+        return {
+            "requested": len(resolutions),
+            "resolved": sum(1 for item in resolutions if item.resolved),
+            "missing": sum(1 for item in resolutions if not item.resolved),
+            "from_loose": sum(1 for item in resolutions if item.winner and item.winner.kind == "loose"),
+            "from_archive": sum(1 for item in resolutions if item.winner and item.winner.kind == "archive"),
+            "overridden": sum(1 for item in resolutions if item.conflict),
+            "materialized": sum(1 for item in resolutions if item.materialized),
+            "errors": sum(1 for item in resolutions if item.error),
+        }
+
+
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _size_of(path: Path) -> int | None:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _build_loose_index(profile: MO2Profile) -> dict[str, list[LooseCandidate]]:
+    index: dict[str, list[LooseCandidate]] = {}
+    for mod in profile.enabled_mods:
+        if not mod.root.exists():
+            continue
+        for relative in enumerate_projected_loose_paths(mod):
+            index.setdefault(relative, []).append(
+                LooseCandidate(mod=mod.name, mod_priority=mod.priority, path=mod.root / relative)
+            )
+    return index
+
+
+def _rank_archives(
+    *,
+    instance: MO2Instance,
+    profile: MO2Profile,
+    game: Game,
+    ini_lists: IniArchiveLists,
+) -> list[ArchiveSource]:
+    """Order every archive the instance would load, lowest rank first."""
+    candidates: dict[str, tuple[Path, str, int]] = {}
+    data_dir = instance.game_path / "Data" if instance.game_path else None
+    if data_dir and data_dir.exists():
+        for path in sorted(data_dir.iterdir()):
+            if path.is_file() and path.suffix.lower() in _ARCHIVE_SUFFIXES:
+                candidates[path.name.lower()] = (path, _GAME_DATA_LABEL, -1)
+    # A mod shipping an archive of the same name wins as a file over the game's;
+    # go low-to-high priority so the highest-priority mod's path survives.
+    for mod in sorted(profile.enabled_mods, key=lambda item: item.priority):
+        if not mod.root.exists():
+            continue
+        for path in sorted(mod.root.iterdir()):
+            if path.is_file() and path.suffix.lower() in _ARCHIVE_SUFFIXES:
+                candidates[path.name.lower()] = (path, mod.name, mod.priority)
+
+    ordered: list[ArchiveSource] = []
+    ranked_names: dict[str, int] = {}
+
+    def _push(name: str, origin: str) -> None:
+        key = name.lower()
+        entry = candidates.get(key)
+        if entry is None:
+            # INI lists may name archives living in the game's install dir; a
+            # missing one is not an error, it simply contributes nothing.
+            return
+        rank = len(ordered)
+        ordered.append(
+            ArchiveSource(name=name, path=entry[0], source_mod=entry[1], rank=rank, origin=origin)
+        )
+        ranked_names[key] = rank
+
+    for listed in ini_lists.explicit_archives:
+        if "*" in listed or "?" in listed:
+            for key in sorted(candidates):
+                if fnmatch.fnmatchcase(key, listed.lower()) and key not in ranked_names:
+                    _push(candidates[key][0].name, "ini")
+            continue
+        if listed.lower() in ranked_names:
+            continue
+        _push(listed, "ini")
+
+    attachments = discover_archives_for_plugins(
+        plugins=list(profile.enabled_plugins),
+        candidate_archives=[entry[0].name for entry in candidates.values()],
+        game=game,
+    )
+    load_order = {name.lower(): index for index, name in enumerate(profile.enabled_plugins)}
+    attached = sorted(
+        attachments.items(),
+        key=lambda item: (load_order.get(item[1].lower(), 10**6), item[0]),
+    )
+    for archive_key, _plugin in attached:
+        entry = candidates.get(archive_key)
+        if entry is None:
+            continue
+        # A plugin-attached archive loads later than the INI list, so it ranks higher.
+        if archive_key in ranked_names:
+            ranked_names.pop(archive_key)
+            ordered = [source for source in ordered if source.name.lower() != archive_key]
+        rank = len(ordered)
+        ordered.append(
+            ArchiveSource(
+                name=entry[0].name,
+                path=entry[0],
+                source_mod=entry[1],
+                rank=rank,
+                origin="plugin",
+            )
+        )
+        ranked_names[archive_key] = rank
+
+    for position, source in enumerate(ordered):
+        if source.rank != position:
+            ordered[position] = ArchiveSource(
+                name=source.name,
+                path=source.path,
+                source_mod=source.source_mod,
+                rank=position,
+                origin=source.origin,
+            )
+    return ordered
