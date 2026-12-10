@@ -123,6 +123,12 @@ try {
         $script:CapturedLiveRoot = $LiveRoot
         return @{ ok = $true; result = @{ pid = 54321; launch_id = 'process-fixture'; artifacts = @{ backend = 'organizer'; profile = 'Fixture profile' } } }
     }
+    # The MCP binds the session to the launched process identity, so the client now
+    # requires a resolvable observation row for the PID the organizer reported.
+    function Get-XeditClientProcessById {
+        param($ProcessId)
+        return [pscustomobject]@{ ProcessId = [int]$ProcessId; ExecutablePath = $target; CreationDate = [datetime]::UtcNow }
+    }
     $launchArgs = @('--launcher-path', $target, '--game-mode', 'Starfield', '--plugins-file', $callerPlugins, '--mo-profile', 'Fixture profile', '--data-path', 'C:/Game Files/Data', '--i-know-what-im-doing', '1')
     $invocation = Invoke-ProcessLaunchWithOutput $launchArgs
     Assert-True ($invocation.Result -eq 0 -and $script:Readiness.XeditPid -eq 54321 -and $script:Readiness.TimeoutSeconds -eq 900) 'consumer uses the validated native PID and unchanged configured 900-second readiness'
