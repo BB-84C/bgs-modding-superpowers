@@ -78,6 +78,30 @@ vi.mock("../src/mo2-log.js", () => ({
   tailMo2Log: vi.fn(),
 }));
 
+/**
+ * call() re-verifies broker ownership before every newly opened socket: the
+ * endpoint pipe name must encode the PID of a MO2 process rooted at mo2Root.
+ * This fixture is that owned endpoint, so the enrichment path under test is the
+ * only thing a failing call can trip over.
+ */
+const endpointState = vi.hoisted(() => ({
+  pipeName: "mo2-control-plane-4321",
+  rootPids: [4321] as number[],
+  readError: null as Error | null,
+}));
+
+vi.mock("node:fs/promises", () => ({
+  readFile: vi.fn(async () => {
+    if (endpointState.readError) throw endpointState.readError;
+    return JSON.stringify({ endpoint: `\\\\.\\pipe\\${endpointState.pipeName}` });
+  }),
+}));
+vi.mock("../src/detection.js", () => ({
+  listMo2ProcessesAtRoot: vi.fn(async () =>
+    endpointState.rootPids.map((pid) => ({ pid })),
+  ),
+}));
+
 import { PipeClient } from "../src/pipe-client.js";
 import { BrokerEnrichedError } from "../src/broker-error.js";
 import { probeMo2Process } from "../src/mo2-process-state.js";
@@ -96,7 +120,7 @@ function primedClient(): PipeClient {
   // Use Object.assign on a typed cast to set the private fields without
   // mutating the class shape.
   Object.assign(client as unknown as Record<string, unknown>, {
-    pipeName: "mo2-control-plane-test",
+    pipeName: endpointState.pipeName,
     mo2Root: "D:\\mo2-test",
   });
   return client;
@@ -108,6 +132,9 @@ describe("PipeClient.call enrichment", () => {
     mockTail.mockReset();
     netState.mode = "timeout";
     netState.parseErrorBody = "not-json\n";
+    endpointState.pipeName = "mo2-control-plane-4321";
+    endpointState.rootPids = [4321];
+    endpointState.readError = null;
   });
 
   it("rejects synchronously with the existing message when pipe is not discovered (no enrichment)", async () => {
