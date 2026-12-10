@@ -1228,20 +1228,39 @@ def _world_bounds(matrix_rows):
     return {"min": lo, "max": hi}
 
 
-def frame_camera(bounds):
-    """Three-quarter camera that fills 60-80% of the frame with the given world AABB."""
+def frame_camera(bounds, target_fill=1.0):
+    """Three-quarter camera whose projected AABB fills the requested fraction of the frame."""
     if bounds is None:
         return None
     lo, hi = bounds["min"], bounds["max"]
     center = [(lo[i] + hi[i]) / 2.0 for i in range(3)]
-    extent = [hi[i] - lo[i] for i in range(3)]
-    radius = max(extent) / 2.0
-    if not math.isfinite(radius) or radius <= 0:
-        return None
     direction = [-0.36, -0.76, 0.54]
     length = math.sqrt(sum(value * value for value in direction))
-    eye = [center[i] + direction[i] / length * radius * 3.1 for i in range(3)]
-    return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": radius * 2.7}
+    forward = [value / length for value in direction]
+    world_up = [0.0, 0.0, 1.0]
+    dot_up = sum(forward[i] * world_up[i] for i in range(3))
+    cam_up = [world_up[i] - forward[i] * dot_up for i in range(3)]
+    up_length = math.sqrt(sum(value * value for value in cam_up))
+    cam_up = [value / up_length for value in cam_up]
+    cam_right = [forward[1] * cam_up[2] - forward[2] * cam_up[1],
+                 forward[2] * cam_up[0] - forward[0] * cam_up[2],
+                 forward[0] * cam_up[1] - forward[1] * cam_up[0]]
+    half_height = 0.0
+    half_width = 0.0
+    for x in (lo[0], hi[0]):
+        for y in (lo[1], hi[1]):
+            for z in (lo[2], hi[2]):
+                offset = [x - center[0], y - center[1], z - center[2]]
+                half_height = max(half_height, abs(sum(offset[i] * cam_up[i] for i in range(3))))
+                half_width = max(half_width, abs(sum(offset[i] * cam_right[i] for i in range(3))))
+    if not math.isfinite(half_height) or half_height <= 0:
+        return None
+    span = 2.0 * half_height / target_fill
+    if half_width > 0:
+        span = max(span, 2.0 * half_width / 1.0)
+    distance = max(span, max(hi[i] - lo[i] for i in range(3)) * 2.0)
+    eye = [center[i] + forward[i] * distance for i in range(3)]
+    return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": span}
 
 
 def package_world_bounds(scene_path):
@@ -1342,7 +1361,7 @@ def command_view(args):
             block, bounds = _resolve_root_block(diagnostic, args.game, root, row["nif"], args.root_block)
             model_blocks[row["nif"]] = block
             if bounds is not None:
-                model_bounds[model_ids[row["nif"]]] = bounds
+                model_bounds[model_ids[row["nif"]]] = bounds  # reported only
             argv.extend(["--model", model_ids[row["nif"]], row["nif"], str(block)])
         instance_id = "refr-" + row["record"]["formId"][-6:]
         argv.extend(["--place-matrix", instance_id, model_ids[row["nif"]]])
@@ -1354,8 +1373,7 @@ def command_view(args):
     scene = package_dir / "scene.json"
     require(scene.is_file(), "export", "exporter reported success without scene.json")
     if camera is None:
-        world = package_world_bounds(scene)
-        camera = frame_camera(world)
+        camera = frame_camera(package_world_bounds(scene))
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
