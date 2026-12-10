@@ -1427,6 +1427,84 @@ def _raster_degradations(scene):
 MO2_ASSETS_ENGINE = Path(r"D:\awesome-bgs-mod-master\tools\mo2-assets-engine\src")
 
 
+CACHE_SCHEMA = "bgs-scene-view-cache/v1"
+
+
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _tree_digest(root, limit=20000):
+    """Cheap identity of an asset root: every path with its size and mtime."""
+    digest = hashlib.sha256()
+    count = 0
+    for path in sorted(Path(root).rglob("*")):
+        if not path.is_file():
+            continue
+        stat = path.stat()
+        digest.update(("%s|%d|%d\n" % (path.relative_to(root), stat.st_size,
+                                        int(stat.st_mtime))).encode("utf-8"))
+        count += 1
+        if count >= limit:
+            break
+    return digest.hexdigest()
+
+
+def cached_camera(cache_root, key, frame):
+    path = Path(cache_root) / "cameras" / ("%s-%s.json" % (key, frame))
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) and {"eye", "look_at", "up", "span"} <= set(value) else None
+
+
+def remember_camera(cache_root, key, frame, camera):
+    if camera is None:
+        return
+    target = Path(cache_root) / "cameras" / ("%s-%s.json" % (key, frame))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(camera), encoding="utf-8")
+
+
+def live_worker(cache_root, key, work_root):
+    """A worker left alive by an earlier view of the same cached package, if it is still healthy."""
+    record = Path(cache_root) / "workers" / (key + ".json")
+    if not record.is_file():
+        return None
+    try:
+        value = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(value, dict) or not value.get("session_id") or not value.get("pid"):
+        return None
+    layout = _layout_paths(work_root, value["session_id"])
+    if not pid_alive(int(value["pid"])) or not layout["session_dir"].is_dir():
+        return None
+    return value
+
+
+def remember_worker(cache_root, key, started):
+    record = Path(cache_root) / "workers" / (key + ".json")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({"session_id": started["session_id"],
+                                  "pid": int(started["pid"])}), encoding="utf-8")
+
+
+def _cache_key(*parts):
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(repr(part).encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()[:24]
+
+
 def materialize_mo2_assets(source, refr_list, destination):
     """Resolve the roster's assets through MO2 priority and lay them out as a virtual Data root.
 
@@ -1450,6 +1528,9 @@ def materialize_mo2_assets(source, refr_list, destination):
             "--paths-file", str(refr_list), "--include-nif-textures",
             "--materialize", str(destination),
             "--json-out", str(destination / "resolve.json")]
+    cache_dir = os.environ.get("BGS_MO2_ASSETS_CACHE")
+    if cache_dir:
+        argv.extend(["--cache-dir", str(cache_dir)])
     resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
                               cwd=str(engine) if engine.is_dir() else None)
     require(resolved.returncode == 0, "asset_source",
@@ -1705,30 +1786,61 @@ def frame_camera(bounds, target_fill=1.0):
     return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": span}
 
 
+def instance_bounds(instances):
+    """Cheap room extent from REFR placements, for cameras that do not need model extents."""
+    if not instances:
+        return None
+    lo = [min(item["translation"][axis] for item in instances) for axis in range(3)]
+    hi = [max(item["translation"][axis] for item in instances) for axis in range(3)]
+    pad = 256.0
+    return {"min": [value - pad for value in lo], "max": [value + pad for value in hi]}
+
+
 def package_world_bounds(scene_path):
-    """World-space AABB of every drawn surface, using each draw's effective world matrix."""
+    """World-space AABB of every drawn surface, using each draw's effective world matrix.
+
+    Each surface's vertex file is read once and reduced to a local AABB; a shared surface is
+    transformed per draw by its eight corners. Reading the payload per draw made a 1500-draw
+    room spend minutes here, which dominated every cold view.
+    """
     value = read_json(scene_path)
     package_dir = Path(scene_path).parent
     files = {row["file_id"]: row["path"] for row in value.get("files") or []}
     surfaces = {row["surface_id"]: row for row in value.get("surfaces") or []}
+    local_bounds = {}
     lo = [math.inf, math.inf, math.inf]
     hi = [-math.inf, -math.inf, -math.inf]
     for draw in value.get("draws") or []:
-        surface = surfaces.get(draw.get("surface_id"))
+        surface_id = draw.get("surface_id")
+        surface = surfaces.get(surface_id)
         matrix = draw.get("effective_world_source")
         if surface is None or not (isinstance(matrix, list) and len(matrix) == 16):
             continue
-        vertices = (surface.get("geometry") or {}).get("vertices") or {}
-        file_id = vertices.get("file_id")
-        if file_id is None or file_id not in files:
+        if surface_id not in local_bounds:
+            vertices = (surface.get("geometry") or {}).get("vertices") or {}
+            file_id = vertices.get("file_id")
+            if file_id is None or file_id not in files:
+                local_bounds[surface_id] = None
+            else:
+                path = package_dir / files[file_id]
+                raw = read_bounded(path, MAX_FILE) if path.is_file() else b""
+                count = int(vertices.get("count", 0))
+                if count <= 0 or len(raw) < count * 20:
+                    local_bounds[surface_id] = None
+                else:
+                    sx = sy = sz = math.inf
+                    bx = by = bz = -math.inf
+                    for index in range(count):
+                        x, y, z = struct.unpack_from("<3f", raw, index * 20)
+                        sx = min(sx, x); sy = min(sy, y); sz = min(sz, z)
+                        bx = max(bx, x); by = max(by, y); bz = max(bz, z)
+                    local_bounds[surface_id] = ((sx, sy, sz), (bx, by, bz))
+        corners = local_bounds.get(surface_id)
+        if corners is None:
             continue
-        path = package_dir / files[file_id]
-        if not path.is_file():
-            continue
-        raw = read_bounded(path, MAX_FILE)
-        count = int(vertices.get("count", 0))
-        for index in range(count):
-            x, y, z = struct.unpack_from("<3f", raw, index * 20)
+        (sx, sy, sz), (bx, by, bz) = corners
+        for x, y, z in ((sx, sy, sz), (sx, sy, bz), (sx, by, sz), (sx, by, bz),
+                        (bx, sy, sz), (bx, sy, bz), (bx, by, sz), (bx, by, bz)):
             # Row-major rows with column vectors: translation sits at indices 3, 7 and 11.
             wx = matrix[0] * x + matrix[1] * y + matrix[2] * z + matrix[3]
             wy = matrix[4] * x + matrix[5] * y + matrix[6] * z + matrix[7]
@@ -1772,6 +1884,12 @@ def command_view(args):
     require(not package_dir.exists(), "package_exists", "export directory already exists; use a new session id")
     manifest = layout["work_root"] / (args.session_id + ".manifest.json")
     require(not manifest.exists(), "manifest_exists", "view manifest already exists; use a new session id")
+    cache_root = Path(os.environ.get("BGS_SCENE_VIEW_CACHE") or (layout["work_root"] / "view-cache"))
+    cache_root.mkdir(parents=True, exist_ok=True)
+    timings = {"cache_hit_package": False, "cache_hit_materialize": False, "cache_hit_mo2": False}
+    clock0 = time.time()
+    def timed(name):
+        timings[name] = round(time.time() - clock0, 2)
     cell_view = None
     models = {}
     instances = []
@@ -1802,6 +1920,7 @@ def command_view(args):
                          "markers": markers, "models": len(models), "instances": len(instances),
                          "identity": identity.get("object")}
             read = []
+            timed("roster")
         else:
             seen = []
             for file_name, form_id in records:
@@ -1857,8 +1976,27 @@ def command_view(args):
         argv[argv.index("--root") + 1] = str(export_root)
         argv.extend(["--refr-list", str(refr_list)])
         if getattr(args, "asset_source", None):
-            materialized = layout["work_root"] / (args.session_id + "-materialized")
-            root = materialize_mo2_assets(args.asset_source, refr_list, materialized)
+            roster_digest = _file_digest(refr_list)
+            source_key = _cache_key("materialize", args.asset_source, roster_digest)
+            materialized = cache_root / "materialized" / source_key
+            if (materialized / "scene-assets.json").is_file() or any(materialized.rglob("*.nif")):
+                timings["cache_hit_materialize"] = True
+            else:
+                materialized.mkdir(parents=True, exist_ok=True)
+                previous = os.environ.get("BGS_MO2_ASSETS_CACHE")
+                os.environ["BGS_MO2_ASSETS_CACHE"] = str(cache_root / "mo2-assets")
+                try:
+                    root = materialize_mo2_assets(args.asset_source, refr_list, materialized)
+                finally:
+                    if previous is None:
+                        os.environ.pop("BGS_MO2_ASSETS_CACHE", None)
+                    else:
+                        os.environ["BGS_MO2_ASSETS_CACHE"] = previous
+                (materialized / "scene-assets.json").write_text(
+                    json.dumps({"schema": CACHE_SCHEMA, "source": args.asset_source,
+                                "roster": roster_digest}), encoding="utf-8")
+            timings["mo2_assets"] = round(time.time() - clock0, 2)
+            root = materialized
             export_root = root
             argv[argv.index("--root") + 1] = str(export_root)
             cell_view["asset_source"] = str(root)
@@ -1884,47 +2022,77 @@ def command_view(args):
         # The roster export reports every skipped model as `<nif>:<code>:<message>` and a missing
         # dependency appends its logical path, so freeze those paths and re-export until the
         # skipped set stops naming anything new.
-        frozen = set()
-        for _attempt in range(24):
-            shutil.rmtree(package_dir, ignore_errors=True)
-            payload = _exporter_payload(exporter, argv)
-            ledger = _skipped_ledger(payload)
-            paths = [path for path in (_skip_dependency(line) for line in ledger)
-                     if path and not (Path(export_root) / path).is_file()]
-            if payload.get("ok") is True and not paths:
-                skipped = ledger
-                break
-            if not paths:
-                detail = payload.get("error") or payload.get("_stderr") or ""
-                raise WorkerError("export", "exporter failed (%d): %s"
-                                  % (payload["_returncode"], json.dumps(detail)[:800]))
-            if freezer is None:
-                raise WorkerError("export", "the cell needs %s but no --asset-archive was given"
-                                  % paths[0])
-            freezer.ensure(export_root, paths)
-            frozen.update(paths)
-            write_cell_refr_list(refr_list, instances, aliases)
+        # Package cache: identical roster + asset bytes + exporter mean an identical package, so
+        # a second view of the same room must not spend a minute re-exporting it.
+        roster_digest = _file_digest(refr_list)
+        input_key = _cache_key("package", args.game, _file_digest(exporter), roster_digest,
+                               _tree_digest(export_root),
+                               getattr(args, "max_scene_models", None),
+                               getattr(args, "max_scene_instances", None),
+                               getattr(args, "max_scene_draws", None))
+        cached_package = cache_root / "packages" / input_key
+        hit = (cached_package / "scene.json").is_file()
+        timings["cache_hit_package"] = hit
+        skipped = []
+        if hit:
+            package_dir = cached_package
         else:
-            raise WorkerError("export", "the cell kept asking for new assets")
-        for line in skipped:
-            logical, code, detail = _split_skip(line)
-            degraded.append({"logical_nif": logical, "reason": code, "detail": detail[:200],
-                             "instances": sum(1 for item in instances if item["logical"] == logical)})
-        cell_view["degraded"] = degraded
-        cell_view["frozen_dependencies"] = sorted(frozen)
+            cached_package.parent.mkdir(parents=True, exist_ok=True)
+            argv[argv.index("--out") + 1] = str(cached_package)
+            frozen = set()
+            for _attempt in range(24):
+                shutil.rmtree(cached_package, ignore_errors=True)
+                payload = _exporter_payload(exporter, argv)
+                ledger = _skipped_ledger(payload)
+                paths = [path for path in (_skip_dependency(line) for line in ledger)
+                         if path and not (Path(export_root) / path).is_file()]
+                if payload.get("ok") is True and not paths:
+                    skipped = ledger
+                    break
+                if not paths:
+                    detail = payload.get("error") or payload.get("_stderr") or ""
+                    raise WorkerError("export", "exporter failed (%d): %s"
+                                      % (payload["_returncode"], json.dumps(detail)[:800]))
+                if freezer is None:
+                    raise WorkerError("export", "the cell needs %s but no --asset-archive was given"
+                                      % paths[0])
+                freezer.ensure(export_root, paths)
+                frozen.update(paths)
+                write_cell_refr_list(refr_list, instances, aliases)
+            else:
+                raise WorkerError("export", "the cell kept asking for new assets")
+            for line in skipped:
+                logical, code, detail = _split_skip(line)
+                degraded.append({"logical_nif": logical, "reason": code, "detail": detail[:200],
+                                 "instances": sum(1 for item in instances
+                                                  if item["logical"] == logical)})
+            cell_view["degraded"] = degraded
+            cell_view["frozen_dependencies"] = sorted(frozen)
+            package_dir = cached_package
     else:
         _run_exporter(exporter, argv)
+    timings["export"] = round(time.time() - clock0, 2)
     scene = package_dir / "scene.json"
     _scene_document = json.loads(scene.read_text(encoding="utf-8"))
+    timings["scene_read"] = round(time.time() - clock0, 2)
     raster_degraded = _raster_degradations(_scene_document)
     if raster_degraded and cell_view is not None:
         cell_view["raster_degraded"] = raster_degraded
     require(scene.is_file(), "export", "exporter reported success without scene.json")
     if camera is None:
-        bounds = package_world_bounds(scene)
+        camera = cached_camera(cache_root, package_dir.name, args.frame)
+    if camera is None:
+        timings["camera_start"] = round(time.time() - clock0, 2)
         inside = cell_view is not None and args.frame == "interior"
+        # An interior camera only needs the room's extent, and the roster's REFR placements
+        # already carry it; reading every geometry buffer for bounds cost ~100 s on a big cell.
+        bounds = instance_bounds(instances) if inside else None
+        if bounds is None:
+            bounds = package_world_bounds(scene)
         camera = (interior_camera(bounds, instances, room_floor_z(instances)) if inside
                   else frame_camera(bounds))
+        remember_camera(cache_root, package_dir.name, args.frame, camera)
+    timings["camera"] = round(time.time() - clock0, 2)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
@@ -1932,7 +2100,39 @@ def command_view(args):
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)
+    timings["package_ready"] = round(time.time() - clock0, 2)
+    reusable = (live_worker(cache_root, package_dir.name, args.work_root)
+                if getattr(args, "reuse_worker", False) else None)
+    if reusable is not None:
+        reused = reusable["session_id"]
+        try:
+            command_camera(argparse.Namespace(work_root=args.work_root, session_id=reused,
+                                             timeout=args.timeout, camera=json.dumps(camera),
+                                             eye=None, look_at=None, up=None, span=None))
+            shot = command_capture(argparse.Namespace(work_root=args.work_root, session_id=reused,
+                                                      timeout=args.timeout))
+        except WorkerError:
+            reusable = None
+        if reusable is not None:
+            timings["capture"] = round(time.time() - clock0, 2)
+            out_dir = Path(godot_session.ordinary_path(str(args.out)))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            source = _layout_paths(args.work_root, reused)["worker"] / shot["png"]
+            target = out_dir / (args.session_id + "-view.png")
+            shutil.copyfile(source, target)
+            receipt = {"schema": SCHEMA_VIEW, "ok": True, "game": args.game,
+                       "session_id": args.session_id, "reused_worker": reused,
+                       "png": {"path": str(target), "bytes": target.stat().st_size,
+                               "sha256": pin(target)["sha256"], "size": shot.get("size")},
+                       "records": [], "cell": cell_view, "camera": camera,
+                       "timings": dict(timings, total=round(time.time() - clock0, 2))}
+            (out_dir / (args.session_id + "-view.json")).write_text(
+                json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            return receipt
     started = command_start(start_args)
+    timings["worker_start"] = round(time.time() - clock0, 2)
+    if getattr(args, "reuse_worker", False):
+        remember_worker(cache_root, package_dir.name, started)
     shot = None
     closed = None
     try:
@@ -1942,8 +2142,9 @@ def command_view(args):
                                               eye=None, look_at=None, up=None, span=None))
         shot = command_capture(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
                                                   timeout=args.timeout))
+        timings["capture"] = round(time.time() - clock0, 2)
     finally:
-        if not args.keep_session:
+        if not args.keep_session and not getattr(args, "reuse_worker", False):
             closed = command_close(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
                                                       timeout=args.timeout, exit_timeout=args.exit_timeout))
     out_dir = Path(godot_session.ordinary_path(str(args.out)))
@@ -1971,11 +2172,16 @@ def command_view(args):
         "asset_mirror": str(asset_mirror) if asset_mirror is not None else None,
         "camera": camera,
         "worker": {"start": started, "capture": shot, "close": closed},
+        "timings": dict(timings, total=round(time.time() - clock0, 2)),
     }
     (out_dir / (args.session_id + "-view.json")).write_text(
         json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     if not args.keep_package:
-        shutil.rmtree(package_dir, ignore_errors=True)
+        # The cached package is shared by every later view of this room; only the session-local
+        # export directory may be removed here.
+        inside_cache = cache_root in Path(package_dir).parents
+        if not inside_cache:
+            shutil.rmtree(package_dir, ignore_errors=True)
         manifest.unlink(missing_ok=True)
         if asset_mirror is not None:
             shutil.rmtree(asset_mirror, ignore_errors=True)
@@ -2193,6 +2399,8 @@ def build_parser():
     view.add_argument("--camera", help="one JSON object with eye/look_at/up/span")
     view.add_argument("--asset-source",
                       help="mo2:<MO2 instance root>[:<profile>] to resolve the cell's assets from")
+    view.add_argument("--reuse-worker", action="store_true",
+                      help="keep this package's worker alive and reuse it on the next view")
     view.add_argument("--projection", choices=("orthogonal", "perspective"),
                       help="preview camera projection; orthogonal is the accepted default")
     view.add_argument("--fov", type=float,
