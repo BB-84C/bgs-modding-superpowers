@@ -10,7 +10,7 @@ namespace bgs::scene::assets {
 namespace {
 struct Block { std::string type;size_t offset{},size{}; };
 struct Object {
-    bool av{},node{},shape{};std::string name;Mat4 local;
+    bool av{},node{},shape{},hidden{};std::string name;Mat4 local;
     std::vector<uint32_t> children;size_t shape_index{};
 };
 struct Parser {
@@ -52,7 +52,7 @@ struct Parser {
         Vec3 t{finite(r),finite(r),finite(r)};std::array<float,9> rotation{};for(auto& v:rotation)v=finite(r);float scale=finite(r);
         o.local=make_nif_transform(t,rotation,scale);auto collision=ref(r,b.offset,"collision");
         if(collision!=no_ref)feature(out.unconsumed,"opaque collision/physics dependency at block "+std::to_string(collision));
-        if(flags&1)feature(out.unsupported,"NIF hidden AV object on block "+std::to_string(block));
+        if(flags&1)o.hidden=true;
         auto rot=Json::array();for(auto v:rotation)rot.push_back(v);
         j["flags"]=flags;j["collision"]=collision;j["transform"]=Json::Object{{"source_offset",transform_offset},{"translation",vector_json(t)},{"rotation_row_major",std::move(rot)},{"scale",scale},{"local_matrix",matrix_json(o.local)}};
         return j;
@@ -990,6 +990,10 @@ struct Parser {
             if(depth>512)fail("resource_limit","node hierarchy",blocks[i].offset,"Hierarchy exceeds depth budget");
             if(visited[i])fail("unsupported_feature","footer DAG",blocks[i].offset,"Overlapping footer roots require instancing support");visited[i]=true;
             auto& o=objects[i];if(!o.av){feature(out.unsupported,"Non-AV scene child/root "+std::to_string(i));return;}
+            // A hidden AV object is authored as not drawn: skipping it is the source
+            // semantics, not a degradation, so the subtree stays out of the draw list
+            // and the decision is recorded by block.
+            if(o.hidden) {feature(out.unsupported,"hidden_av_object_not_drawn:block "+std::to_string(i));return;}
             auto world=multiply(parent,o.local);if(o.shape)out.instances.push_back({o.shape_index,world});
             for(auto child:o.children)visit(child,world,depth+1);
         };

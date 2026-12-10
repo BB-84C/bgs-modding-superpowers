@@ -67,6 +67,12 @@ constexpr std::string_view accepted_notes[]{
     "shading_frame_admitted_as_default:",
     "vertex_layout_admitted_partial:",
     "shader_property_missing_admitted_as_default",
+    // A shape whose shader is not a lighting property has no embedded diffuse; the
+    // draw keeps a neutral authored-grey surface instead of losing the object.
+    "material_synthesized_default:block ",
+    // An AV object flagged hidden is not drawn by the game either; leaving its
+    // subtree out of the draw list is the source semantics.
+    "hidden_av_object_not_drawn:block ",
     // Animation and named-data blocks carry motion, glow curves or labels, not a
     // different static pose: the draw keeps the authored transform of every shape it
     // reaches, and the door/flame/lid it would have animated stays where the NIF
