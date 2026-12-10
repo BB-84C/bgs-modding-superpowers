@@ -55,7 +55,8 @@ constexpr std::string_view accepted_notes[]{
     "NIF block type NiAlphaProperty at ",
     "NIF block type BSInvMarker at ",
     "NIF block type BSFurnitureMarkerNode at ",
-    "NIF block type BSFurnitureMarker at "};
+    "NIF block type BSFurnitureMarker at ",
+    "lighting_subtype_admitted_as_default:"};
 Json notes_json(const std::vector<std::string>& notes) {
     auto array=Json::array();
     for(const auto& note:notes)array.push_back(note);

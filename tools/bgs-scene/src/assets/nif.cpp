@@ -250,7 +250,11 @@ struct Parser {
                 {"value",n==1?Json(values[0]):std::move(vals)},{"raw_bits",n==1?Json(std::bit_cast<uint32_t>(values[0])):std::move(bits)}});return values;
         };
         auto type=integer("shaderType");auto j=net(r,b.offset,o,index,&fields);
-        if(type!=0)fail("unsupported_feature","classic shader type",b.offset,"Only the default embedded BS100 lighting subtype is covered");
+        // Any BS100 lighting subtype is projected as the default single layer: slot 0
+    // diffuse, slot 1 normal. Extra channels (glow/parallax/envmap/multi-layer)
+    // are not consumed and the subtype is recorded so the evidence names what
+    // was degraded.
+    if(type!=0)feature(out.unsupported,"lighting_subtype_admitted_as_default:"+std::to_string(type));
         LocalMaterial m;m.source=file.source;
         const auto f1=integer("shaderFlags1"),f2=integer("shaderFlags2");
         const auto uv_offset=floats("uvOffset",2),uv_scale=floats("uvScale",2);
