@@ -1,0 +1,62 @@
+{
+  "purpose": "Release smoke for the TES5 exterior path: one 3x3 grid block of Tamriel rendered by exterior-view with resolved terrain pages. Inputs are regenerated on every run (asset root is built from the stock archives and deleted afterwards).",
+  "known_gaps": [
+    "LOD4 ring is accepted by the ring config but never loads: the ring consumes tile *meshes* (bgs-scene-lod4-tiles/v1) and the product has no lod4-to-json converter yet, so every tile reports :no_origin",
+    "ground pages resolve 14/14 LTEX layers, of which the block's alpha actually samples 11",
+    "models skipped at export are usually textures that name an absolute replacer path (never in the stock archives) and are recorded in build.json"
+  ],
+  "invocation": {
+    "builder": "python tools/bgs-scene/scripts/exterior_job_build.py --data-dir <Classic stock Data> --bgs-archive <bgs-archive.exe> --exporter <release>/tools/bgs-scene/bin/bgs-scene-export.exe --terrain <release>/tools/bgs-scene/bin/bgs-scene-terrain.exe --out <run> --xedit-pid <daemon>",
+    "renderer": "python tools/bgs-scene/scripts/bgs_scene_worker.py exterior-view --config <run>/job.json --work-root <run>/work-view --session-id riverwood --device-name 'NVIDIA GeForce RTX 4090' --adapter-index 1 --godot <godot> --product-root <release>/tools/bgs-scene"
+  },
+  "schema": "bgs-scene-exterior-smoke/v1",
+  "expectations": {
+    "objects": "missing == 0",
+    "ground_pages": "page_source == resolved",
+    "frame": "one 1280x720 PNG",
+    "land_cells": 9
+  },
+  "arguments": {
+    "lod_level": 4,
+    "worldspace": "0000003C",
+    "file": "Skyrim.esm",
+    "grid_min": [
+      3,
+      -13
+    ],
+    "grid_max": [
+      5,
+      -11
+    ]
+  },
+  "measured_2026_12_10": {
+    "pages": {
+      "total": 14,
+      "resolved": 14
+    },
+    "roster": {
+      "instances": 1021,
+      "markers": 21,
+      "models": 213,
+      "rows": 1108
+    },
+    "land": {
+      "layers": 203,
+      "cells": 9
+    },
+    "package": {
+      "instances": 621,
+      "models": 154,
+      "bytes": 1703313,
+      "skipped": 59
+    },
+    "render": {
+      "textures": 70,
+      "alpha_cut": 446,
+      "frame_bytes": 1900986,
+      "instances": 1393,
+      "elapsed_s": 30,
+      "grounded": 621
+    }
+  }
+}
