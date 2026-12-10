@@ -1,8 +1,1769 @@
 # Plugin Roadmap
 
+<!-- godot-managed-entry-2026-11-18-accepted-start -->
+## 2026-11-18 有界接受：受管 Godot 源码开发入口
+
+`ACCEPT_BOUNDED_GODOT_MANAGED_DEVELOPER_ENTRY`：普通产品源码现可后台持有既有worker，短CLI返回后继续经原文件协议查询、绝对相机/实例更新、原生捕获、恢复和关闭；无默认session总期限/idle自动退出。Python Job/IOCP/SAME-held与C++native leaf职责保持，不在产品运行时导入RE研究生成链、旧库pin或OpenCode数据库。入口见[开发指南](../../tools/bgs-scene/docs/godot-managed-entry.md)。
+
+同177件冻结SOURCE及新normal target的实际会话完成11操作/5张2560×1440帧：PNG=RAW，基线/相机恢复/全部恢复RAW相同；camera39447、target16235pixels，保守Target联集27072外0/Anchor19902变化0。原消费者分别核来源、retainedchild/native/root/Job/manager witness和outer actor/Job/SAME-held正常退出，独立运行复核建议有界接受；正式画面页在两视口另测25项通过。四文档新增/导航外运行SOURCE未改。
+
+本机接受与[正式五帧页](../../../RE/.opencode/artifacts/bgs-scene-managed-entry-20261117/delivery/index.html)、[范围说明](../../../RE/.opencode/artifacts/bgs-scene-managed-entry-20261117/acceptance.md)、[最终封存回执](../../../RE/.opencode/artifacts/bgs-scene-managed-entry-20261117/final-closeout-receipt.json)相连。seal create及verify-only已实际通过，1064项声明材料；它不替代行为验收。原失败保留，监督层环境依赖未变成产品依赖。完整CELL/world、其它游戏Godot统一资格、安装/MCP/发布仍未完成，S4Complete=false，无commit/push。下方开工段保留历史时点，不再作为当前pending。
+<!-- godot-managed-entry-2026-11-18-accepted-end -->
+
+<!-- godot-managed-entry-2026-11-17-start -->
+## 2026-11-17 开始：受管Godot产品开发入口
+
+当前renderer/worker/client/REFR来源绑定已有各自有界接受，下一片补足仓库独立的受管启动/持有/退出面。保留已证明的Python Job/IOCP/SAME-held与C++child/environment/desktop/device分工，提取普通产品源码，不继承本机研究代码/生成qualification链或冻结core库路径。共享source闭包供产品和测试入口使用，不另抄copy roster。
+
+普通session无固定实验寿命/idleautoexit；caller可显式选择有限执行预算及owned到期处置。现有Godotwire/渲染/数学不改，CPU包/runtime/device为显式输入，不含自动xEditcollector、完整CELL/world/其它游戏或安装注册。当前仅计划与SOURCE开工，尚无本片构建/真实运行/最终接受，S4Complete=false，无commit/push。下方旧接受保留其范围。
+<!-- godot-managed-entry-2026-11-17-end -->
+
+<!-- godot-fresh-xedit-2026-11-16-start -->
+## 2026-11-16 有界接受：新鲜未保存 REFR 数据接入 Godot
+
+主控已接受`ACCEPT_BOUNDED_FRESH_XEDIT_GODOT_INGRESS`。纯来源准备已从旧WARP适配中拆开，保留原身份/raw-f32/矩阵及旧完整输出；调用方将完整当前采集、CPU包/producer/实际ready与显式来源头关联，再以原文件控制wire提交全部选中实例的绝对placement，并核actual采用/捕获。现有worker、packet/math/Pascal未扩展。接口与限制见[REFR接入指南](../../tools/bgs-scene/docs/godot-ref-ingress.md)。
+
+真实Starfield两条选中STAT-base REFR完成基线→未保存位移→原bits恢复，三对2560×1440 PNG/raw、6次manual draw和正常child/root/Job/SAME-held退出闭合。实际变化16235pixels，保守目标范围外0、参照0，baseline/restored raw逐byte相同，14原字段和插件盘字节不变。旧head相对显式current head实际拒绝、未提交；首次租期失败独立保留，未混用其帧补齐成功运行。
+
+这是有界开发接入，不是自动来源新鲜度认证、原子MCP采集、当前VFS winner、完整CELL/world、其它游戏或安装注册API。执行租期是调用方外层配置，不是产品idle timer；无save/flush/restart/清dirty、commit/push或安装发布，S4Complete=false。下方旧pending描述保留其历史时点，不覆盖本段。
+<!-- godot-fresh-xedit-2026-11-16-end -->
+
+<!-- godot-persistent-control-2026-11-16-start -->
+## 2026-11-16 有界接受：Godot 同进程持久文件控制
+
+已由主控接受`ACCEPT_BOUNDED_GODOT_PERSISTENT_CONTROL`，canonical为[本机接受](D:/RE/.opencode/artifacts/bgs-scene-godot-persistent-control-20261115/acceptance.md)。共享runtime供有限CLI/worker两入口复用；纯控制模型、文件IO及单次Python caller分工明确，既有CPU包/材质/根矩阵语义不变。操作见[产品指南](../../tools/bgs-scene/docs/godot-session.md)，展示见[四帧/18请求](D:/RE/.opencode/artifacts/bgs-scene-godot-persistent-control-20261115/delivery/index.html)。
+
+GPU06实际同进程18请求、4对2560×1440 PNG/raw、8draw；相机/绝对目标/恢复/六次拒绝后继续及正常child/root/Job/SAME-held0闭合。目标15716像素变化、保守范围外0/Anchor0；finite新共享SOURCE回归保留旧H baseline/restored。最终CPU08实际控制1492/session223和旧68/703/15/解析/API通过；长名称拒绝诊断encoded-byte修补有真实文件IO及后续查询验证。9/10引擎源不变、模型成功路径保全，最终Source与GPU证据版本分开记录，不虚报补丁后新GPU。
+
+独立whole-change唯一P2已闭合并复审认可；页面原生/fit/4PNG哈希/18记录在两种视口实测，浏览器自有上下文关闭。保持逐拒绝RID/diagnostic raw及native LUID/sample未直接观察、物理frozen-root、跨入口pixel parity未资格化等边界。没有完整产品/全G2接受。
+
+下一阶段为产品侧新鲜xEdit数据接入当前持久面，尚未实施；World、其他游戏Godot与分发安装仍未完成，S4Complete=false。Owner已关闭历史目录事项及AA优化，不再追查/美化；无commit/push/安装/MCP或驱动/桌面输入操作。下方历史记录原文保持，不以其pending覆盖本段。
+<!-- godot-persistent-control-2026-11-16-end -->
+
+<!-- godot-hardware-quality-current-2026-11-14-start -->
+## 2026-11-15 当前有界接受：硬件原生捕获质量
+
+**本片已由主控接受，SOURCE/运行证据、正式画廊UI及任务范围进程收尾已完成。**
+canonical为[H/acceptance.md](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/acceptance.md)，不扩大为整个产品/工程接受。旧G2A软件接受及下方所有历史段落保持原文。
+`S4Complete=false`，T5控制/传输后续再做；产品新鲜xEdit重接、三游戏Godot、完整
+CELL/world、分发安装仍未完成。
+
+当前产品新增纯CaptureConfig，默认hardware 2560x1440/MSAA4；1920x1080有效，
+显式software-regression默认640x360/MSAA0，无自动fallback。采用顺序为CLI >
+pinned JSON文件 > profile > default，各层先严格验证，回执列effective/origins；
+当前CLI传空profile。独立捕获像素/完整输出/额外内存估算在包读取前预检，再按
+设备限制准入；不再保留720p业务上限。viewport原生scale1、FXAA off、TAA false、
+HDR2D false。六产品源＋四GDScript测试共十份SOURCE的stager已实现，非安装启动器，
+不称正常产品MCP/持久IPC已可用。
+
+实际R4 HW1080：1920x1080四对PNG/raw、8draw，17纹理/187mip全payload核对；
+帧1→2相机35,920像素，帧2→3同相机目标10,202，保守投影并集外0；Anchor非背景
+9,603变化0，帧4→1恢复0。该例显式MSAA0，不作AA质量主张。
+实际R4 HW1440：2560x1440九对PNG/raw、12draw，同成员/相机/资源的4/off/4；
+相机65,860、目标18,965，并集外0，Anchor非背景17,358变化0，常规恢复0；
+八个预锁ROI中间覆盖221/0/221，AA颜色和诊断恢复各0。所有PNG实际解码匹配raw。
+有效MSAA4由固定官方源码格式mask/clamp＋所选适配器三格式实际能力＋viewport
+字段观察推导；attachment samples和child LUID没有直接观察，不伪称GPU attachment
+测量、全PBR/滤波保真或性能基线。旧G2A软件结果不被改写成硬件接受。
+
+R4启动前修复只在实验父控：先建立owned USERPROFILE/AppData/Local与LocalLow，
+验证同环境flags0 LocalAppData KnownFolder后才创建引擎。空profile导致的缓存根
+失败不是硬件不支持；ProgramData/AllUsers单轴负例仍保留。旧不安全入口及全局hold
+仍阻挡，仅精确R4实例有例外，不据成功解禁旧入口，不改全局驱动。历史
+`D:/fallout-1-godream-remake` 消失原因未解，没有实际Delete调用或全目录前后基线，
+不能排除本轮间接影响；此前“外部所以无关”的排除已撤回。没有恢复或清理该目录。
+私有桌面/Job/环境重定向不构成完整文件系统隔离，LocalLow真实返回位置未冒称owned。
+
+私有审查入口：[final-review-brief](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/plan/final-review-brief.md)。
+实际读回：[1080p](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/verification/r4-HW1080-env04-main-readback.json)、
+[1440p AA](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/verification/r4-aa-HW1440-quality04-main-readback.json)。
+独立整审与正式canonical浏览器新鲜21项通过，62展示PNG引用尺寸/哈希/加载、自然1:1/fit双轴与48ROI不放大均成立；实际任务范围进程剩余0。正式[画廊](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/delivery/index.html)与[final-closeout.json](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/final-closeout.json)已落盘。
+判读用1080/1440原图和1:1裁切，不用放大的小代理。只读回上述保存工件，不从它们
+推断此刻resident状态。本次只同步中文运行文档，不启动进程/测试/原生工具或MCP，
+不操作Git，不改代码、测试源、源码pin、AGENTS或memory。
+<!-- godot-hardware-quality-current-2026-11-14-end -->
+
+<!-- godot-g2a-construction-2026-11-14-start -->
+## 2026-11-14 - CPU package and Godot consumer implementation in qualification
+
+The bounded internal CPU scene-package exporter, opt-in typed stream retention,
+and standalone Godot importer are implemented in source. They have not yet
+received runtime or product acceptance. Source review required corrections to
+preallocation admission, complete pre-output budgets and managed test recipes.
+The first real build caught a legacy function-address compatibility regression;
+the new admission function now has a distinct name, leaving the old contract
+test unchanged. Failed source and run evidence are retained, not overwritten.
+
+The next gate is a fresh CPU-only build, package readback and actual Godot
+consumption. Persistent control, installation, shipping, other game adapters and
+full CELL/world assembly remain outside this slice. Native WARP stays a frozen
+compatibility reference. No commit/push or release authority is added;
+`S4Complete=false` remains unchanged. Earlier blocks record their own milestones.
+<!-- godot-g2a-construction-2026-11-14-end -->
+
+<!-- godot-g1-accepted-2026-11-14-start -->
+## 2026-11-14 - Bounded fresh unsaved xEdit-to-Godot research loop accepted
+
+G1 is accepted for two owned Starfield REFRs feeding the same Godot process:
+fresh baseline, an unsaved target-position change, and restoration. Three
+post-ACK snapshots contain twenty actual read-only MCP calls each, sixty unique
+calls in total. Four acknowledgements and eight manual draws retain the same
+process and scene; this is not replay of archived input or a restarted worker.
+
+Target Position X follows raw float32 `C0000000 -> BFB33333 -> C0000000`.
+The seven Anchor fields and other six Target fields remain fixed, and all
+fourteen fields restore bit-for-bit. The camera and third instance stay fixed.
+Fresh-baseline frame 2 and restored frame 4 are raw-RGBA identical. The changed
+frame differs at 2,534 of 230,400 pixels, all within the independently projected
+target before/after geometry bounds, with no padding or tolerance. The
+conservative Anchor comparison region has zero changed pixels; these bounds
+do not establish exact silhouette or visibility masks.
+
+The dedicated plugin stays 470 bytes with unchanged SHA-256; no save or flush
+was performed. Values restored, but the recorded editor modified flag and one
+unsaved change remain, with zero pending saves. This is a recorded closeout
+state, not a fresh liveness claim. Rendering remains CPU-only software
+D3D12/Mobile on Godot 4.7.2. No hardware, full-material or full CELL/world
+qualification follows.
+
+The launch-tool repair uses the native MO2 organizer API through bundled MCP
+and checks the actual backend/profile before process creation, with no silent
+fallback or unsupported environment override. The underlying PowerShell/usvfs
+`0xC0000005` failure remains unrepaired; no faulting DLL is claimed.
+
+Godot remains the approved primary route. The G2 product-worker entry plan is
+written and independently reviewed, grounded in the source map and G1 evidence;
+implementation has not started. Its local coordination
+plan is named `2026-11-14-godot-product-worker-entry.md`, not linked as a file in
+this repository. See the [tool README](../../tools/bgs-scene/README.md) and
+[development route](../../tools/bgs-scene/docs/development-route.md).
+The product worker, production IPC, installation, full CELL/world assembly and
+FO4/TES5 Godot adapters remain unimplemented. The existing native CLI remains
+available with D3D11/WARP frozen as reference/regression, not a second engine.
+
+This is bounded research acceptance, not shipping status. Earlier UNMEASURED
+and no-live statements below retain their historical scope; the existing Godot
+decision and all earlier blocks are preserved verbatim. `S4Complete=false`
+remains unchanged. No commit, push, installation or release authority is added.
+<!-- godot-g1-accepted-2026-11-14-end -->
+
+<!-- godot-primary-route-2026-11-13-start -->
+## 2026-11-13 - Godot selected as the primary scene-renderer backend
+
+**Owner decision:** proceed with the Godot route. The product direction is one
+independent Godot worker as the shared main renderer, with retained BGS resource
+parsers, xEdit native in-memory record export, and game-specific material and
+scene adapters. Runtime rendering must not depend on Creation Kit or a game
+process. Independence does not require a handwritten GPU engine, and Godot does
+not itself understand BGS formats.
+
+The existing native CLI remains implemented and available. Its D3D11/WARP
+renderer is frozen as a reference and regression baseline, not a second product
+engine. Do not expand it into a generic engine, add an RHI or build a full shader
+pipeline. Only a bounded, explicitly scoped repair of a reference defect that
+affects validity is an exception. Existing commands and contracts stay intact.
+
+The bounded Godot prototype consumed two actual Starfield assets, six source
+surfaces, three instances, eleven draws and seventeen textures with all eleven
+mip levels. Six frames exercised material-control pixel response, camera and
+one-instance updates, and restoration of the raw baseline. This is CPU-only
+software D3D12 Mobile evidence, not hardware performance or visual-accuracy
+acceptance. Godot 4.7.2 is the qualified prototype baseline, not an automatic
+upgrade policy or a permanent version requirement.
+
+Fresh unsaved xEdit state reaching Godot remains **UNMEASURED**: the attempt
+stopped at a 15-second MO2 state handoff before the 900-second xEdit readiness
+stage. Product-worker promotion, installation, full CELL/world assembly and
+FO4/TES5 Godot adapters are not implemented. Captured JSON and the prototype
+inbox are test-only, not an approved production protocol. No cross-backend WARP
+pixel-match requirement is imposed.
+
+The next sequence is G1 fresh unsaved-state control, G2 product-worker promotion,
+G3 separately qualified game adapters, G4 complex-world assembly, then G5
+packaging. Detailed later plans follow evidence from the preceding stage.
+FO4, TES5 classic, TES5 NG and Starfield remain separately qualified input lines;
+native acceptance does not transfer to Godot. Caches, performance work and binary
+packaging remain deferred. See the [current tool README](../../tools/bgs-scene/README.md)
+and [development route](../../tools/bgs-scene/docs/development-route.md).
+The separate local coordination plan is named
+`2026-11-13-godot-primary-backend-integration.md`; it is not a product-repository
+file or a portable link target.
+
+This block governs current development direction. All older blocks below,
+including markers or headings containing "current", retain their historical
+milestone scope and are not instructions to resume native-engine expansion.
+Their recorded acceptance and restrictions remain unchanged. In particular,
+`S4Complete=false` remains unchanged; route selection is not implementation,
+installation, release or completion approval.
+<!-- godot-primary-route-2026-11-13-end -->
+
+<!-- two-layer-reference-current-start -->
+## Bounded fixed two-layer reference material slice accepted
+
+The bounded typed expression is implemented in the shared geometry pass, retaining
+the existing lighting and legacy single-layer shader/layouts. Its current frozen
+170-file source builds 45 executables and 12 libraries. The 45-root CPU and strict
+material gate has completed: 40 exit-zero roots and five expected typed refusals,
+with explicit natural versus qualified build-telemetry closure. The independent
+four-colour CPU comparison passes its unchanged reference bounds.
+
+The real candidate and archived compatibility asset have a controlled 25-file
+input closure. Header and mip bounds are resource facts, not native sampling or
+asset acceptance. The real zero vertex channel remains a control; nonzero blend
+fixtures and second-layer dependency failures exercise the new path. The small GPU
+run preserves 26 successful captures and one unpublished degenerate-normal refusal.
+Independent comparisons close 23 cases; three nonuniform LINEAR UV ramps remain
+unverified filtering-accuracy observations, not product failures. New independently
+frozen constant-footprint UV ownership probes preserve the production sampler and
+avoid fitting an epsilon. All four pass their independent bounded comparison, with
+full constant-buffer/gate and shader-bytecode joins. The corrected private compiler
+identity helper also closes; neither changes product shaders or rewrites old errors.
+Two distinct real NIF assets and the bounded mixed-scene/atomic-refusal cases are
+qualified. The gate accounts for 35 distinct cases and 36 physical attempts, keeping
+the original failed attempt. Eight current 720p frames complete; all 165 legacy
+non-JSON file pairs are byte-identical and full metadata differences are explained.
+Independent integration review supports the bounded slice. Final gallery/doc proof
+is recorded separately; no release, full-game appearance or general material-graph
+acceptance is claimed.
+Existing alpha, animation, layered-reference-swap and world boundaries remain.
+`S4Complete=false`; commit and installation authority remain absent.
+<!-- two-layer-reference-current-end -->
+
+<!-- empty-controller-static-reference-current-start -->
+## Bounded empty-controller static reference accepted
+
+The private object-reference profile now qualifies exact empty-controller OBJT
+payloads and six-byte zero-field DIFF events. Source events, fresh reference
+defaults and effective semantic snapshots remain separate. Copy/reset precedes
+the derived event; a zero-write DIFF does not turn an unknown default into an
+observed empty value. Strict inspection, selected geometry, base-map projection
+and generic List/null/USER restrictions stay unchanged. This is not game COW,
+constructor-zeroing, nonempty mapping or animation support.
+
+The 154-file source closure was normally built with thirty-seven executable
+targets and twelve archives. Current native controls report 370 codec, 288
+object-material and 566 assembly checks. Independent readback covers three real
+OBJT roots, the actual thirty-four-event ancestry and seven new cases, including
+two genuine rejections. The completed initial queue contains ninety-one roots:
+eighty-seven natural closures and four qualified SDK closures, not ninety-one
+renderer calls. Original failed test and private-CMake runs remain failed.
+
+Fresh strict comparison preserves twenty-seven successes and five rejections;
+735 identity/module-enumeration differences are explained per case without
+deleting audit. Five separate archived-capture 720p renders preserve 165 non-JSON
+file pairs byte-for-byte. Five full frame JSON pairs and five stdout pairs retain
+270 exact metadata differences and fifteen named mappings. The separate CPU
+comparison does not rerun lighting mathematics or establish stronger precision.
+Held exits for the initial queue, frames and CPU comparison are independently
+recorded. Fresh whole-change review and parent freshness support
+ACCEPT_BOUNDED_EMPTY_CONTROLLER_STATIC_REFERENCE, not general material support.
+
+The industrial candidate now reaches a real DetailBlender/two-layer guard and
+still reads no DDS or publishes an asset. Source-only child research and seven
+texture names do not establish blending, finite texture domains or another
+qualified NIF. Existing reference-level layered swaps remain rejected. A later
+material slice must establish the actual resource and evaluation conditions;
+zero vertex channels alone do not authorize skipping a layer.
+
+Source changes remain on the existing feature branch. No commit, push,
+installation, game-data write or xEdit source change is authorized by this slice.
+`S4Complete=false`.
+<!-- empty-controller-static-reference-current-end -->
+
+<!-- starfield-ref-lit-preview-current-start -->
+## 2026-11-11 - Bounded fresh reference to lit preview accepted
+
+`ACCEPT_BOUNDED_FRESH_REF_TO_LIT_PREVIEW` covers fresh editor reference data
+through source validation, exact matrix arguments and actual material-backed
+frames. Unsaved position, noncommuting rotation and explicit scale edits change
+the target reference while a second reference remains unchanged. This is a
+bounded source and behavior result, not full CELL rendering or game fidelity.
+
+The two lit-scene commands accept an additive generic `--place-matrix` input.
+The standard-library Python adapter validates complete captures and returns
+source attribution and exact arguments; it does not call MCP, start the native
+renderer or create its output directory. The metadata template reports identity
+and presence. Seven current-element payloads supply the six raw pose fields and
+explicit scale, preserving negative zero and raw radians without lossy ordinary
+angle getters. Status/session brackets remain non-atomic observations, not
+per-call authentication. Existing typed matrices, source transforms, world/math
+headers, shaders and the shared renderer are not replaced.
+
+The source closure contains 150 files, seven additions and three modifications
+relative to the prior 143-file closure. The command roster remains seventeen,
+with thirty-six executable targets and twelve static libraries. Actual selected
+native-workload evidence comprises 162 legacy roots and ten new reference-frame
+roots: 168 natural closures and four qualified SDK telemetry closures. This
+recipe includes builds and regression work; it is not 172 renderer calls.
+Independent analysis is one separate CPU job, with 59.311 seconds wall time and
+317.297 seconds aggregate job CPU, not GPU timing. Current compatibility covers
+1,362 raw pairs and 137 case-reviewed metadata comparisons; equivalence receipts
+retain `math_recomputed=false` and do not suppress audit fields wholesale.
+
+The official capture retains all twenty-two members, selects one and leaves
+twenty-one unselected, including eight unresolved layered-swap rows. The owned
+fixture has two actual references to the same qualified NIF, ten draws, nineteen
+physical sources and twelve role DDS files. Six snapshots preserve 113 capture
+paths representing thirty-six unique contents. Fresh reload follows actual
+native identities and stable file-relative identities, not a reused load prefix.
+The saved baseline stays byte-identical through the unsaved edits. Position,
+rotation and scale change only three, three and one target payloads respectively;
+all seven anchor payloads remain unchanged.
+
+All five actual 720p SOURCE geometry/pixel comparisons pass. Independent change
+unions contain 22,842, 18,987 and 12,183 pixels, with zero changes outside each
+union in all four buffers. All 14,418 testable anchor pixels remain unchanged.
+Visual observation covers five actual frames; isolated browser checks cover the
+comparison page before its final text update. Final presentation text and its
+post-document verification remain a separate delivery check.
+
+The small rotation HDR residual of 0.23003955 remains a counterexample. Sparse
+S64 probes retain maximum absolute HDR component residuals near 0.000158813 for
+the official view and 0.026606 at an unchanged anchor point in the owned views;
+these are not global error bounds. Tiny signed root components are preserved,
+not rounded to exact identity. The actual root omission/doubling controls lack
+discriminating power. No new shading precision, continuous lighting-integral
+convergence, game PBR fidelity, provider winner or general world geometry is
+accepted.
+
+The first environment failure admitted no native work. The second build failed
+on a test-local const mismatch; SDK qualification correctly refused that failed
+root and owned cleanup reached zero. The narrow compiler and DOS-path fixes do
+not rewrite those failures. The first interrupted save response remains unknown;
+disk evidence and fresh reload establish persistence separately. Final restore
+matches baseline metadata and all fourteen payloads, with no baseline byte
+change. Normal editor shutdown and restoration of the original profile are
+recorded. The dedicated test overlay, baseline backup and two registered Pascal
+tools are intentional retained assets; the larger five-stage mutator was not run.
+This includes test-fixture deployment, not native product installation. An
+inherited optional sidecar INI issue is not rendering-quality evidence and no INI
+was edited. No game/CK launch, original game-data or player-save write, xEdit
+source change, commit, push or distribution occurred. `S4Complete=false`.
+
+The next step is evidence-led reconnaissance of another real model/reference
+appearance. The smallest candidate still has both controller and reference-level
+layered-swap eligibility questions. One additional feature is not promised to
+complete a CELL. Unsupported members remain visible; same-source aliases are not
+additional qualified real assets, and game-specific appearance is not a mandate
+to reproduce each game's PBR pipeline one-to-one.
+<!-- starfield-ref-lit-preview-current-end -->
+
+<!-- authored-lit-instance-scene-current-start -->
+## 2026-11-10 - Bounded authored lit instance scene accepted
+
+The additive scene layer owns immutable complete source assets, explicit model
+and instance identities, caller placements and draw attribution. A borrowed draw
+view carries each effective world without modifying or copying source geometry.
+Existing asset and new scene callers share one admission, camera and lit backend;
+this does not add another renderer or claim GPU hardware instancing.
+
+The accepted real scene contains one complete Starfield BS173 object, three
+caller-preview instances and fifteen draws from five retained source surfaces.
+Nineteen physical resources include twelve DDS files and one shared material
+database. Request and settings validation precedes IO; an unqualified second
+model rejects the entire scene without partial publication. Serialized root
+transforms are consumed once, with placement multiplied by the source world.
+
+Fresh normal builds cover thirty-six executable targets. Actual native evidence
+contains 162 roots: 158 natural closures and four qualified SDK telemetry
+closures. The selected independent CPU evidence comprises fourteen small cases
+under the original reference, thirteen 720p cases under that reference and one
+720p camera case under the corrected reference. A separate nine-scene SOURCE
+mask qualification matches all existing observations. The correction changes
+reference projection, not native frames; the original failed case stays failed.
+Movement and removal preserve all four raw lighting buffers outside their
+original SOURCE change domains. Reordering preserves the raw buffers, identity
+controls match the object path, and 480 prior-consumer raw file pairs remain
+byte-identical. Metadata changes were reviewed per actual case. Visual review
+covers nine views; the comparison page was tested at two viewport sizes.
+
+Sparse probes retain maximum absolute HDR component residuals of 0.04352 in the
+small cases and 0.02937 at 720p, with maximum normal angles of 1.863 and 0.987
+degrees respectively. These are not dismissed as floating-point noise and do
+not establish dense numerical equivalence or converged lighting integration.
+Existing shaders, material restrictions and finite-sampling limits remain in
+force. Synthetic cross-NIF identity controls are not a second qualified real
+asset. The next milestone starts with bounded reconnaissance of actual CELL/REFR
+placement sources and material eligibility, before defining further interfaces.
+This does not accept a generic three-game SceneIR, REFR/world interpretation,
+full CELL rendering or game appearance. No installation, game/CK/xEdit launch,
+commit, push or release was performed. `S4Complete=false`.
+<!-- authored-lit-instance-scene-current-end -->
+
+<!-- authored-lit-object-verification-current-start -->
+## 2026-11-10 — Bounded authored lit retained-object preview accepted
+
+The additive object entry selects an explicit NIF root, qualifies every retained
+static geometry and assembles all material-backed surfaces under one honest NIF
+identity. A batch projection shares one material database. The object-only color
+policy adds authored fileless color and floating-point Multiply/Lerp tint; legacy
+selected policies remain isolated. Controller, skin, alpha and multilayer
+restrictions are not relaxed. Fileless curvature metadata is retained explicitly
+as unconsumed by the reference expression, not declared irrelevant to the game.
+
+Source review and actual whole-object verification now support bounded acceptance.
+The retained object consumes five material-backed surfaces and nineteen physical
+resources, including twelve DDS files. Independent source-derived probes, three
+whole-object 720p controls, explicit private isolation/reverse views and nineteen
+dependency-failure injections cross the real consumer boundary. A failed member
+does not publish a partial object. Previous unlit outputs and selected-lit raw
+files remain byte-identical; process/module and declared constant-buffer/shader
+metadata changes are reviewed per actual case, without deleting audit fields.
+
+The accepted run has 135 fresh roots, with 133 natural closures and two qualified
+private-helper compiler closures. The two main product-build roots are separately
+qualified historical reuse, not repeated compilation. Original protocol failures
+remain failed. A source-reference root omission was corrected without changing
+the product transform or epsilon; the full CPU readback completed as a separate
+bounded analysis job. Visual review covers the complete-object and isolated views.
+
+The original finite-sampling lighting limits and non-game/non-world scope remain
+in force. This is not converged integration, full game-material fidelity, animated
+materials or a complete world scene. No installation, game/CK/xEdit launch,
+commit, push or release was performed. `S4Complete=false`.
+<!-- authored-lit-object-verification-current-end -->
+
+<!-- controlled-lit-material-verification-current-start -->
+## 2026-11-09 — Bounded controlled lit material reference accepted
+
+The additive Starfield lit path now consumes typed shading frames, BC5 signed
+normal maps, BC4 roughness and explicit authored/default scalar bindings. It uses
+a geometry G-buffer and one fullscreen lighting draw, with separate linear HDR,
+normal/roughness, diffuse and specular readbacks. The original unlit path remains
+separate. This is a controlled studio reference, not game lighting or scene-object
+reflection. See the [material contract](../../tools/bgs-scene/docs/lit-material-contract.md).
+
+The first frozen source compiled all 29 executable targets. Its complete legacy
+regression retained the old 27 material inspections, five Controller refusals,
+16 legacy images and 12 surface-span comparisons. Exact per-case process/module
+identity differences were reviewed without removing audit fields. Four new data
+and assembly tests passed; the first lit renderer test failed and remains failed.
+
+The failure exposed an unsupported proxy assertion: hardware pixel-shader
+invocations exceeded the globally padded viewport count despite one submitted
+fullscreen triangle. That counter is not the contractual logical environment
+evaluation count. The corrected revision removes only that upper-counter proxy,
+preserving the budget formula, shaders, sample count and numeric/overdraw tests.
+An isolated diagnostic retains the actual counters; the precise source of every
+extra hardware invocation is not claimed. The corrected source was freshly built
+and verified: complete legacy63 retained its outputs, the six new targets passed,
+and the actual-input small pilot and eleven 720p controls completed. New29 roots
+closed naturally; legacy63 has 62 natural closures and one qualified compiler
+telemetry settlement. Saved same-handle supervisor exits and exact source/input
+pins remain separate from passing response envelopes.
+
+Independent raw-source probes, HDR decomposition, controlled-input invariance,
+all eleven visual frames and the local comparison page support bounded material
+diagnostics. This accepts the specified finite S64 reference estimator, not
+converged continuous environment integration: a selected high-roughness control
+still has approximately 28% component-relative error against a denser independent
+reference. The comparison page states this limitation. No complete model, world
+scene, original game environment or full-PBR fidelity claim is added.
+
+Work remains local to the existing feature branch. No game/CK/xEdit launch,
+installation, commit, push or release was performed. `S4Complete=false`.
+<!-- controlled-lit-material-verification-current-end -->
+
+<!-- starfield-membership-product-current-start -->
+## 2026-11-08 — Native conditional Starfield membership inspection
+
+The local source now provides the additive CPU-only `inspect-membership` command.
+It reads one BS173/175 NIF into an owned typed raw-prefix graph, then derives an
+explicit-footer-root normal-mode membership view. Raw nodes, byte ranges, string
+bytes, references and transform bits remain separate from derived slots, parents,
+detach events and retained membership. See the
+[portable contract](../../tools/bgs-scene/docs/starfield-membership-contract.md).
+
+Actual native CLI captures cover five provider-specific inputs and seventeen
+argument/game rejection requests. Independent readback checks original bytes,
+raw/derived structure and the bounded expected membership sets. Current legacy
+CPU regressions remain green, including the original59 selected-reader checks;
+new graph544, membership113 and parser/wmain354 checks executed directly.
+
+The first final-checker run remains PARTIAL_FAILED because it compared a four-key
+raw source projection with a three-key derived projection as complete dictionaries.
+A separately preserved checker revision validates exact schemas and exact shared
+identity values while retaining physical-file checks; full saved-capture readback
+passes without replacing the failure or rerunning native calls. Fresh whole-change
+review supports bounded product membership, not runtime callback causality.
+
+The old raw/selected preview path, Selected173 restriction, shared matrices and
+other-game sources remain unchanged. BS175 prefix inspection does not imply BS175
+selected rendering. No world/root-RST normalization, material/GPU qualification,
+provider winner, full scene, installation or distribution claim is added.
+
+This remains local feature-branch work, including pre-existing untracked renderer
+source. No commit, push, release, game/CK/xEdit launch or overlay installation was
+performed. Detailed native evidence and the canonical bounded acceptance remain
+in the private coordination artifacts. `S4Complete=false`.
+<!-- starfield-membership-product-current-end -->
+
+<!-- existing-cell-inventory-accepted-start -->
+## 2026-11-06 — Bounded inventory of actual Starfield NIF inputs
+
+The private candidate02 inventory now consumes all21 frozen inputs:11 BS173 base
+NIFs and10 BS175 patch NIFs. A fresh MSVC build,59 selected-reader checks,44
+synthetic cases and the actual21-input collection have separate parent receipts.
+Fresh reviewer `ses_e4e451822ffeEElbHIZJdfxZFg` supports
+`ACCEPT_BOUNDED_INVENTORY`, not full dependency, scene or rendering acceptance.
+Evidence remains in the local
+`../../.opencode/artifacts/bgs-scene-existing-cell-input-calibration/candidate02/`.
+
+The21 versioned inputs expose107 geometry rows,57 distinct LOD0 mesh references
+and32 material references. These are not107 CELL entities or resolved dependencies.
+Ten base/patch pairs show no difference in the selected decoded graph, geometry,
+mesh-slot and material-prefix fields, while file bytes and raw headers differ.
+Opaque-body equivalence, interchangeability and runtime winners remain unproven.
+Marker effect-shader/alpha and other unsupported blocks remain explicit.
+
+The old selected entry remains BS173-only;175 support is private inventory scope.
+Candidate01 failures, old accepted SOURCE/native evidence and worker false flags
+remain unchanged. Parent guards preserved93 SOURCE files and730 protected files
+during execution. This docs round only adds status blocks; business SOURCE was not
+promoted. No game/CK, probe installation, renderer run, commit, push or release
+occurred. `S4Complete=false`; actual mesh/material closure and REFR/world calibration
+continue under the existing-cell plan.
+<!-- existing-cell-inventory-accepted-end -->
+
 > **Harness status (2026-07-29):** The local prototype harness was destroyed by an unattributed operation and will not be rebuilt. All `.artifacts/mo2` paths and instructions below are **DEFUNCT**. Testing now uses externally-configured Starfield or Fallout 4 MO2 instances; machine-specific details and the forensic record are private.
 
 This roadmap is the compact control panel for the plugin. It carries scope, workflow coverage, and current sequencing without duplicating the larger design set.
+
+<!-- real-cell-current-start -->
+## 2026-11-05 — Real self-owned CELL unsaved edits reach independent selected preview
+
+A new ESM/interior CELL/STAT/two Temporary REFRs were created, saved and freshly
+reloaded in actual Starfield xEdit/MO2. Only A.X and scale then changed in memory;
+an actual CELL-only export drove two independent renderer frames. This is a bounded
+real-plugin loop, not the old S5 constructor fixture or a fixed caller layout.
+Full CELL/world/production/three-game rendering remains incomplete. The [current canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/real-cell-unsaved-20261105/acceptance.md)
+adopts `ACCEPT_REAL_CELL_BOUNDED_UNSAVED_TO_SELECTED_PREVIEW` after fresh ACCEPT from
+`ses_e5493de57ffeOUP7FvmJ68KDOw` and the parent's actual independent recheck.
+
+The691-byte baseline retains H0 before/after unsaved edits, after rendering and after
+final discard. Creation FullIDs03→fresh02 are linked by explicit native file-local01
+lineage, not masked prefixes or altered creation receipts. Old75040 flush remains
+partial/outcome unknown with later exit separately evidenced;76544 clean stop is
+separate from73888 actual data. Final73888 had only this file dirty/pending0, then
+explicit force discard without save/flush returned not_started. Abandonment is not
+durability and no absent risk field is invented.
+
+Of24 float slots, exactly2 change and22 stay byte-identical: A.X -1→-2 and scale1.25→2.
+Getter JSON retains actual RoundToEx semantics, not substituted control numbers.
+Both frames were rendered after the edit from before/after packet snapshots using
+one jointly derived camera, not an earlier game screenshot. Two targets exit0;
+driver OS exit remains `NOT_OBSERVED`. All5520 changed pixels lie inside A's predicted
+bound union, with0 changes outside; B's region is byte-identical. The observer sees
+two separate subjects, left moving/enlarging and right stable, without obvious
+clipping; dark detail is unclear. Camera invariance comes from matrices, not black background.
+
+Current MODL was actually read and used as input, but this round did not run alias
+switching. Assets are frozen S5 fixture-root copies, with read-only CDB reference,
+not MO2 asset-winner/BA2/full-NIF coverage. Only two self-owned REFRs, one selected
+geometry block7/slot0, zero rotation, source-unit mapping and controlled camera close.
+The [independent report](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/real-cell-unsaved-20261105/real-cell-independent-verifier-01/report.zh-CN.md)
+and [actual parent receipt](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/real-cell-unsaved-20261105/real-cell-independent-verifier-01/parent-recheck-01/run-output/parent-recheck-receipt.json)
+cover242 inputs,10 checks and24 counterfactuals. Checker and wrapper actually exit0;
+six original verifier files retain their SHAs. Retrospective save/edit envelope
+transcriptions do not backfill the original verifier's missing-save-envelope limit.
+All failures, duplicate calls, v1–v6 false flags and ancestor evidence remain unchanged.
+
+MO2 PID6388 intentionally remains in the test profile. The mod is active but the ESM
+is inactive in disk plugins.txt; xEdit used a private pluginsFile. This is not a
+claim of runtime plugin enablement. The baseline/mod,43,211,227-byte cache, private
+script library and P files are intentionally retained; no deletion request or
+ShipTest restoration is introduced. Final captured physical checks find no matching
+target in Game Data/overwrite. This docs lane does not query or control that state.
+
+`S4Complete=false`. Strict read-only/atomic snapshots, public production API/full CELL,
+full NIF/whole weapon, world units/Euler, multiple assets/materials/lighting, FO4/TES5,
+three-game integration and performance remain open. Next meaningful goals are an
+existing small CELL, actual asset winners, multiple models/full geometry and coordinate
+conventions, to be scoped from new evidence rather than implemented or frozen here.
+The [new docs handoff](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/real-cell-unsaved-20261105/docs-closeout-01/HANDOFF.md)
+and [parent docs receipt](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/real-cell-unsaved-20261105/docs-closeout-01/post-docs-main.json)
+separate worker checks from actual parent execution: read an existing receipt
+without replay/overwrite; only absence requires the new file-only parent CLI.
+No old S5/verifier rerun, source/native/build/render/process/live/Git mutation or
+cleanup occurs here. Existing branches/HEADs and all dirty work stay protected.
+<!-- real-cell-current-end -->
+
+## Historical S5 acceptance (original current block retained below)
+
+<!-- s5-meta-current-start -->
+## 2026-11-04 — Native current metadata actually drives the controlled preview
+
+The asset-preview prototype and X1–X4 results remain. In the isolated SF1 fixture,
+current model/scale metadata survives ordinary unsaved edits and complete primary
+SDK source release as owned data, then actually drives the independent two-instance
+renderer preview. That metadata-to-controlled-preview link now works. Full real-place
+unsaved edits are still not connected to complete scene pictures, and this is not a
+production read-only API or REFR/world conversion. The [current canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s5-meta-acceptance.md)
+adopts `ACCEPT_S5_BOUNDED_NATIVE_METADATA_TO_CONTROLLED_PREVIEW` from reviewer
+`ses_e5795fad0ffe0quQedZDBRz1F6`.
+
+File-visible base A resolves to global effective C, which is outside B's masters.
+C's ordinary unsaved Model edit changes the actual renderer --input path. The alias
+has identical NIF bytes, so it tests path consumption, not changed geometry. Explicit
+scale1.25→2 enlarges the left projected instance by about1.6; the right missing XSCL/
+GetScale False/out1 remains distinct from preview policy1. Caller translation/zeroEuler
+and fixed camera are not REFR world units or transforms. Actual argv/metadata are
+camera authority; the black background alone is not. Left visual center may move
+with scaling about the source origin and is not claimed fixed.
+
+Two actual WARP1280×720 frames show two separated subjects, left larger/right stable,
+with no obvious clipping or flying geometry; dark detail remains uncertain. The
+separate observer does not certify game/material/full-NIF fidelity. Positive getters
+allow ordinary cache materialization while preserving effective content. Missing NAME
+Init really repairs content to NAME0, so ordinary getters cannot be called production
+read-only. Constructed six-byte header ownership is SOURCE-bound, with only the
+initialized four-byte actual signature observed; it is not an allocation probe or
+generic Span waiver. Lifecycle covers13 primary objects/3 owned Close pairs, not
+OS handles or full heap. Group containment is observed; type6/9/CELL800 labels stay
+SOURCE-derived. Serialization order combines sealed SOURCE and actual events, not
+a new timed hook. DefineSF1/nested callbacks are locally R-/C+, outer scopes R+/C+.
+
+Keep populations separate:5 canonical BDS=3FAILED+2Success; current Q6 has4 fresh
+strict-complete native captures, while old Q5 has4 historical captures (3 old passes,
+1 partial failure). Renderer has3 actual calls:1 original missing-parent preflight
+failure plus2 successful, independently reviewed one-shot compensation calls using
+the original requests/output paths, yielding2 frames. No automatic retry, alternate
+route, native rerun or historical status backfill occurs. Driver/BDS OS exit remains
+`NOT_OBSERVED`; actual target exits do not establish those exits.
+
+The [independent SUMMARY](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s5-meta-independent-readback-20261104-gamma01/SUMMARY.md)
+and [actual parent recheck](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s5-meta-independent-readback-20261104-gamma01/parent-main-recheck-01.json)
+record2598 input/23 output files,91 controls (12 positive/79 rejected),11 families
+and4 unittest methods. The parent actually ran exit0/ALL_DECLARED_FILE_CHECKS_MATCH;
+canonicalAcceptance=false is the executor boundary, not a denial of that invocation.
+SOURCE134/protected2287/rendererSOURCE90/SDK9 are overlapping named scopes, not an
+additive unique or hermetic/full-host closure.
+
+`S4Complete=false`. Production read-only entry, real-place/world/REFR units/Euler,
+multiple assets/geometry/materials/full NIF/whole weapon, FO4/TES5, three-game pictures
+and performance remain unaccepted. Next is deciding the production read seam and
+consistency/minimal-place inputs from the observed Init repair risk, not treating
+the prototype as production or caller-preview space as game space. This docs lane
+creates no new design/API/plan/source. The [new docs handoff](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s5-meta-docs-closeout-20261104-gamma01/HANDOFF.md)
+and [parent docs receipt](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s5-meta-docs-closeout-20261104-gamma01/post-docs-main.json)
+are role-separated: read an existing receipt without replay/overwrite; only absence
+requires the parent's new file CLI. Worker checks are not parent PASS or semantic
+acceptance. Old failures/source flags/quals/raw/plans/seals and owner-closed field
+state stay unchanged; no native/render/process/live/Git/cleanup occurs in this lane.
+<!-- s5-meta-current-end -->
+
+## Historical X4 acceptance (original current block retained below)
+
+<!-- s4-x4-current-start -->
+## 2026-11-04 — Bounded source topology and place-membership consumption accepted
+
+The asset-preview prototype and plain/compressed/sequential-edit results remain.
+The data outlet now selects each effective object from three contributing plugins,
+while preserving moved-out, deleted and unresolved sources under provider permutation.
+Real-place unsaved edits are still not connected to independent renderer pictures.
+This is bounded source-selection evidence, not a shipped scene service or frozen API.
+The [current canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x4-acceptance.md)
+adopts `ACCEPT_S4_X4_BOUNDED_SOURCE_TOPOLOGY_CONSUMPTION` from reviewer
+`ses_e5a1eae28ffejTT1GlnayqVHlz`; X1/X2/X3 remain historical dependencies.
+
+X4 has **12 unique native runs = 4 snapshots + 8 defaults**, including four default
+pairs, with no calibration. There are8 attempts and32 samples. Four original snapshot
+states remain RAW_CHECKED_NOT_ACCEPTED and eight defaults remain FAILED. All targets
+exit0 with empty stderr/RETURNED/no DTO exception; driver-own OS exit is still
+`NOT_OBSERVED`. Only the strict reader's default counter25 derivation changes: sum
+the two member winners' checked header dataSize values (116 in this capture, not a
+constant). Snapshot counter25 stays0. No other counter, FAILED or exception is waived.
+
+The two member rows are interleaved at DTO indices0/3, with moved-out/deleted blank
+rows and an extra unresolved tail row retained. Tail FieldsComplete=true does not
+override DiscoveryComplete/Complete=false. All three file graphs are observed, not
+only owner plus masters. Each raw source order and wire is checked before cross-provider
+projection of complete typed sources; original hashes may differ. Active registry
+counts17/19, not capacity19, determine release before encoding the same owned DTO.
+This does not establish release of all GRUPs or allocator objects.
+
+The [V4 summary](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x4-independent-readback-20261104-gamma01/SUMMARY.md)
+and [actual parent recheck](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x4-independent-readback-20261104-gamma01/parent-main-recheck-01.json)
+cover12 actuals,16 comparisons/16 provenance checks and95 explicit controls (6 positive,
+89 negative). The1445 inputs and24 outputs are file counts. The parent actually ran
+the recheck with exit0; canonicalAcceptance=false is the executor's responsibility
+boundary, not a denial of the parent's invocation. Current67/sourceUsed194/build40
+(31 SDK DCUs,9 link OBJs)/oldInput719 are separate bounded protection scopes, not Q3
+counts or full compiler closure/whole heap. Original source/worker false flags and
+all old plans/qual/raw/seals/canonicals remain unchanged.
+
+`S4Complete=false`. Partial/light/medium/injection, subset/unsupplied winners,
+persistent or warm/mixed topology, public handler/full diagnostics, real-place/327,
+production loader, three-game pictures and performance remain open. Default master/group
+facts, ABI/normal namespace/nonpartial recipes remain source-bound. Old profile FAILs
+and the owner-closed field are not probed or restored. BDS displayed a CE window but
+had exited when acknowledgment was attempted; no WM_COMMAND was sent this round.
+This is not a window-free or session-wide focus claim.
+
+Next is evidence gathering on REFR-to-base-to-model, scale/spatial units and the public
+current-data entry needed for a minimal real place. No new design/API/source/plan is
+created in this docs lane. The [new docs handoff](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x4-docs-closeout-20261104-gamma01/HANDOFF.md)
+and [parent docs receipt](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x4-docs-closeout-20261104-gamma01/post-docs-main.json)
+separate worker file checks from the parent's actual invocation: read an existing
+receipt without replay/overwrite; only absence requires the new parent CLI. No
+native/V4 recheck, process/live/Git/cleanup operations or parent PASS are produced here.
+<!-- s4-x4-current-end -->
+
+## Historical X3 acceptance (original current block retained below)
+
+<!-- s4-x3-current-start -->
+## 2026-11-03 — Bounded current consumption after sequential move and rotation accepted
+
+The asset-preview prototype exists. The data-outlet prototype has plain, compressed,
+and this slice's owned/plain sequential X-then-Z coverage. Real-place unsaved edits
+are still not connected to renderer pictures. Two objects now retain both edits in
+their current six slots, instead of combining a new position with an old rotation.
+This is a bounded data-correctness result, not a shipped scene service or renderer feature.
+The [current canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x3-acceptance.md)
+adopts `ACCEPT_S4_X3_BOUNDED_MIXED_CURRENT_READSET_CONSUMPTION` from reviewer
+`ses_e5b30972cffel17hQ518yIIxgM`; X1/X2 remain valid historical dependencies.
+
+Each row receives normal typed Double X then Z setters. DATA owns24B and the former
+X leaf owns0; the first five current leaves borrow their own DATA slices, while Z
+owns a separate4B. Old DATA-tail Z is not current Z. The permitted DATA ancestor
+state does not relax selected-leaf/vector/exact-declaration/CIE qualification.
+Z getter is deliberately unobserved, with no invented90/0/NULL or extra DATA lookup.
+Ten bindings are released before the original encoder consumes the same owned DTO.
+Output-budget rejection publishes a second not_checked row; old-payload rejection
+retains the second helper's completed work but publishes only the first DTO row.
+Nonpeak costs sum and four peaks use max, without refund/reset or forced saturation.
+
+X3 has **7 unique native runs = 6 business/default + 1 fresh calibration**.
+The two default runs form one pair within the6. There are10 attempts and40 samples.
+All seven original states remain RAW_CHECKED_NOT_ACCEPTED; native exits are0 with
+empty stderr, while driver-own OS exit remains `NOT_OBSERVED`. X1/X2 matrices are
+not replayed or counted again, and original FAILED evidence stays unchanged.
+The [V3 summary](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x3-independent-readback-20261103-gamma01/SUMMARY.md)
+and [actual parent recheck](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x3-independent-readback-20261103-gamma01/parent-main-recheck-01.json)
+cover7 actuals,12 provenance checks and94 controls:84 rejected,10 accepted. The1181
+inputs and25 outputs are file counts. The parent actually ran the recheck with exit0;
+the fixed executor disclaimer describes the verifier program, not its invoker.
+
+Current67,402 bounded source-used files and41 actual build refs (31 SDK DCUs,
+9 link OBJs,1 Math SOURCE) remain separate preservation scopes, not full compiler
+closure/heap/CPU proof. Numeric callback/digits identity and ABI/MXCSR premises stay
+source-bound. The two BDS CE notices were visible; only owned WM_COMMAND was posted,
+with no keyboard/mouse/focus/activation API. Both immediate foreground endpoints
+were266396, not CE windows, but this does not prove an entirely windowless build or
+unchanged focus throughout the session. Old profile FAILs and the owner-closed field
+are not probed or restored, and old plans/qual/raw/seals/canonicals remain untouched.
+
+`S4Complete=false`. Only this owned/plain two-row mixed case and its stated failure
+paths/default compatibility close. Mixed-by-compressed, identity topology/namespace,
+public handler/full diagnostics, remaining negatives, full B/whole3F, real-place/327,
+production loader, three-game pictures and performance remain open. Next is source
+reconnaissance/planning for identity and public data entry needed by a minimal real
+place loop, not more unrelated numeric/test infrastructure or a frozen API/layout/protocol.
+The [new docs handoff](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x3-docs-closeout-20261103-gamma01/HANDOFF.md)
+and [parent docs receipt](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x3-docs-closeout-20261103-gamma01/post-docs-main.json)
+provide the file-check boundary. Read an existing receipt without replay/overwrite;
+only absence requires the parent's new CLI invocation. Worker checks are not parent
+PASS or semantic acceptance. This docs lane runs no source/native/GUI/process/Git operations.
+<!-- s4-x3-current-end -->
+
+## Historical X2 acceptance (original current block retained below)
+
+<!-- s4-x2-current-start -->
+## 2026-11-03 — Bounded compressed two-object consumption accepted
+
+The asset-preview prototype exists. The batch data outlet now covers two plain or
+compressed objects and their normal unsaved changes within the isolated experiments.
+Real-place assembly and xEdit unsaved-edit-to-renderer-picture integration are still
+not connected. This is data-representation coverage, not a shipped renderer feature.
+The [current canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x2-acceptance.md)
+adopts `ACCEPT_S4_X2_BOUNDED_COMPRESSED_READSET_CONSUMPTION` from reviewer
+`ses_e5c4cf37affeJgb8WRpTr7cKlg`; X1 remains an accepted historical dependency.
+
+Cold compressed records use the actual codec. Normal warm edits use each current
+X leaf and that record's MR backing, not old file bytes. A second helper rejected
+by the combined codec quota gate publishes six not_checked fields while preserving
+the first six copied fields and already registered work. Ten bindings are released
+before the original encoder consumes the same owned DTO. Codec observations are
+not charged twice; nonpeak costs accumulate and peaks use max, without reset/refund.
+
+X2 has **12 unique native runs = 10 business/default + 2 fresh calibrations**.
+The four default runs form two pairs within the10. There are16 attempts and64 samples.
+All original states remain RAW_CHECKED_NOT_ACCEPTED; native exits are0 with empty
+stderr, while driver-own OS exit remains `NOT_OBSERVED`. X1's26 runs are neither
+reaudited nor added to X2, and its three original FAILED results remain unchanged.
+The [V2 summary](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x2-independent-readback-20261103-gamma01/SUMMARY.md)
+and [actual parent recheck](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x2-independent-readback-20261103-gamma01/parent-main-recheck-01.json)
+cover12 actuals,17 provenance checks and78 controls:63 rejected and15 accepted.
+The1064 inputs and23 outputs are file counts. The parent actually ran the recheck
+with exit0; the program's fixed worker disclaimer does not identify its invoker.
+
+`S4Complete=false`. Full B/whole3F, mixed-second-leaf/DATA coalescing, identity
+topology, public handler/full diagnostics, real-place/327/field coverage, production
+loader, three-game picture integration and performance remain open. Capture strict
+decoding and frozen SOURCE are not new native EOF/cleanup or codec-fault/OOM
+observations. ABI/MXCSR, private state, full compiler closure and whole heap remain
+source-bound or unknown. Current67 and201 source-used files, old plans/qual/raw/seals
+and canonicals are protected. Old profile FAILs and the owner-closed field are not
+probed or restored. The two BDS CE notices were visible with their own foreground;
+only owned WM_COMMAND was posted, without keyboard/mouse/focus APIs. This does not
+establish a windowless or focus-unaffected build.
+
+Next: cover current values after mixed edits using these actual results, then address
+identity and public entry gaps needed for a minimal real-place loop. No implementation
+details or public API/DTO/profile are frozen here. The [new docs handoff](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x2-docs-closeout-20261103-gamma01/HANDOFF.md)
+and [parent docs receipt](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x2-docs-closeout-20261103-gamma01/post-docs-main.json)
+provide the file-check boundary. Read an existing parent receipt; never overwrite or
+rerun it. Only absence calls for the parent's new CLI invocation. A worker self-check
+is not parent PASS or semantic acceptance. No source, native, process, GUI, Git or
+production operations occur in this docs lane.
+<!-- s4-x2-current-end -->
+
+## Historical X1 acceptance (the original current block below is retained as history)
+
+<!-- s4-x1-current-start -->
+## 2026-11-03 — Bounded two-row plain readset consumption accepted
+
+The asset-preview prototype exists. The batch data outlet has advanced, but full scene
+assembly and xEdit unsaved-edit-to-picture integration are not connected. This slice
+adds data-consumption evidence, not a renderer feature or production integration.
+The [canonical acceptance](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x1-acceptance.md)
+adopts `ACCEPT_S4_X1_BOUNDED_TWO_ROW_PLAIN_READSET_CONSUMPTION` from reviewer
+`ses_e5cd04653ffe5Sz5y482VnVP3C`, after the parent's actual exit0 recheck.
+
+There are **26 unique native runs = 24 business/default + 2 fresh calibrations**.
+The four default runs form two pairs within the24, not extra executions. The plain
+cold and normal owned Position.X=1.25/2.5 setups consume two current winners in one
+acquire. Ten typed bindings are released before encoding the same owned DTO;
+42 attempts have168 samples. Cumulative exact/minus, peak-max and post-helper
+work receipts preserve the first published prefix when the second row cannot publish.
+Default pairs retain normal nonempty two-member compatibility. Native exits are0
+with empty stderr; driver-own OS exit remains `NOT_OBSERVED`.
+
+The [final independent entry](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x1-independent-readback-20261103-gamma01/SUMMARY-RECHECK-CORRECTION.md)
+and [actual parent recheck](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x1-independent-readback-20261103-gamma01/parent-main-recheck-01.json)
+cover26 actuals and105 checks:77 rejected,28 accepted. The1309 inputs and30 outputs
+are file counts. Q's three owned FAILED/normal_setter_readback and three mapped
+RAW_CHECKED_NOT_ACCEPTED terminals remain unchanged. E's additional20 actuals remain
+DERIVED_RAW_CHECKED_NOT_ACCEPTED. Exact derived getter-number interpretation preserves
+stored Single bits; it changes no Pascal/helper/collector/encoder. The v1 set-repr RED
+is preserved; v2 stabilizes only typed string-set diagnostics, not data or counters.
+
+`S4Complete=false`. Full B, whole3F, production loader, renderer connection, real327,
+three-game unsaved-to-picture coverage and performance remain open. Cumulative and
+peak targets close only within this plain two-row domain, not all20 catalog families.
+Compressed/mixed, identity topology, other helper budgets, sidecar/OOM and full
+handler/diagnostics need later evidence and have no frozen implementation. No public
+API/DTO/profile or9M-pins benefit is accepted. Current67 and195 source-used files,
+sealed detailed plans and original evidence remain protected; full compiler closure
+is not claimed. Old profile FAILs and the owner-closed field state are not probed or restored.
+
+Next: derive the next small source-coverage plan from accepted facts, toward a real
+location and its unsaved edits reaching the renderer. No Phase4 or production work
+starts here. The [new docs handoff](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-x1-docs-closeout-20261103-gamma01/HANDOFF.md)
+uses `PARENT_POSTDOCS_PENDING` only as the worker-delivery marker; current parent status
+comes from the actual adjacent `post-docs-main.json`. Read an existing receipt instead
+of rerunning or overwriting it. Worker file checks do not assert parent PASS. No source,
+Tests, installed/profile/Game/MO2, process or Git operations occur in this docs lane.
+<!-- s4-x1-current-end -->
+
+## Historical 2026-11-03 — S4 owned-readset pilot accepted for SOURCE extension only
+
+The [pilot canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s4-pilot-acceptance.md)
+records ACCEPT_S4_PILOT_OWNED_READSET_CONSUMPTION_FOR_EXTENSION, adopted after
+same-object review `ses_e60459c53ffeAzzrMKhaoqSTiO`. S1/S2/S3A/S3B remain accepted.
+**S4Complete=false; the full B study and production renderer connection remain open.**
+
+The r6 SOURCE manifest `2ea26548…` binds qualified candidate `cb214b8e…` and baseline
+`36d62543…`. Both are controlled shadow stages with shared fixture instrumentation,
+not shipping binaries. Six native exits are zero with empty stderr. Five original
+terminals remain PILOT_READBACK_ONLY/intent0; the warm snapshot remains FAILED/intent1
+with exact execution-bound derived readback. Its missing readback/setup are not
+fabricated. Every driver-own actual exit remains NOT_OBSERVED.
+
+Two snapshots consume winner-file1 bytes for target-file0: cold stored bits and warm
+X=1.25 from its current owned4B, with five siblings from the winner file. The independent
+source-holding frame returns before eight binding destructors and two file closes
+are checked, then the original encoder consumes owned data. Mapped has24 events,
+owned22; this is not a full-heap or allocator-free measurement. Two fresh default pairs
+have real nonempty members and legitimate six unsupported fields, equal semantic and
+non-time accounting, and per-run provisional timing consistency without fresh-time equality.
+
+Independent raw-audit-05/case-readback-02 cover six actuals and two pairs. Calibration
+has66 checks (8 positive,58 negative); the axis exact-ID checker false-green RED and
+the corrected full reread remain preserved. The original parent-main-recheck-01 passed,
+with no changed files in1034 input/36 output seals. This docs pass does not replay it.
+CIE auxiliary roles do not grant selected-payload qualification; uncaptured private
+fields/groupheader spans remain source-bound or unknown. The17-dimensional ledger
+is established for pilot positives, not the20 design-only extension families.
+
+Next: derive and review an extension SOURCE plan from these facts, then obtain fresh
+SOURCE/build qualification, executions and independent acceptance. Compressed/mixed,
+multi-override/namespace, payload-partial, budget-negative, full diagnostics/handler and
+other declared gaps are not automatically runnable. No public API/DTO/profile is frozen,
+no original contract scope is reduced, and no production, real327, field or performance
+acceptance follows. Old r5 release failure and all earlier evidence remain unchanged;
+current67/main Win32, installed tools, profile/Data and owner-closed field state stay untouched.
+
+## Historical 2026-11-02 — S3B accepted; S4 was not yet implemented
+
+The [S3B canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s3b-acceptance.md)
+accepts the bound r5 shadow helper following same-object semantic review
+`ses_e62daaaa1ffesAT9E2bpOg5DaQ`. S1/S2/S3A remain accepted. Gamma03's final operation
+completed with actual exit0; independent full-audit-02 reread all 161 actual runs
+and 80 business pairs, with no check failures and 56 passing test methods.
+
+Keep 160 ordinary nine-file/intent0 terminals separate from one fixed eight-file,
+intent1 original FAILED execution with independent derived proof. No missing
+readback was fabricated, and driver-own actual exit remains NOT_OBSERVED for all
+runs. Candidate results are 36 copied, 3 partial with five slots each, 31 unsupported,
+8 not_checked and 2 missing: 231 business copied slots, plus six calibration slots.
+Forty common failures emit zero copied slots. Legacy has 79 normally completed
+pairs and one equal exception, not 80 normal successes. Real nonempty index hits,
+budget and flags cases retain their distinct denominators.
+
+Two real opaque pointer-distance inequalities preserve their typed original values;
+this is not full raw equality. The fixed source-class execution stops earlier at
+source_member_identity and does not prove the later class guard was reached. Ten
+nil/ignore direct raw-witness gaps remain source-bound. Progress/sizeCallback,
+unknown55, full closure and whole-heap claims remain limited. Earlier FAILED/HOLD
+and operation exit1 records are not rewritten.
+
+This acceptance only releases S4's input dependency. Next is a reviewed concrete
+shadow owned-readset consumption plan, then implementation and default-compatibility
+E2E. S4 is neither implemented nor accepted, public API/DTO/profile decisions stay
+open, and producer-to-renderer integration is not established. No production, real327,
+field or performance acceptance follows. Parent seal recheck passed for 2121 input
+and 13 output files; the owner-closed xEdit/removed HD state and old profile FAILs
+are untouched. This round changes only private docs and owned evidence, not Git or code.
+
+## 2026-11-02 — Historical S3A characterization acceptance
+
+The [S3A canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s3a-acceptance.md)
+records ACCEPT_S3A_BOUNDED_NATIVE_WARM_STORAGE_CHARACTERIZATION from same-object
+reviewer `ses_e63f1ebd6ffeCwbL6DNlO5leOr`. The r4 evidence covers 16 fresh runs and
+68 frames, not an implemented or accepted warm snapshot helper. S1/S2 acceptance
+remains intact. Parent recheck02 passed for 1525 inputs and 146 outputs.
+
+A normal single-leaf edit owns 4B while siblings borrow file/mrDataStorage and the
+unexpanded vector remains coherent; ancestors are invalid. Preparing mixed's second
+normal path first coalesces DATA into owned24B and clears the former position leaf's
+array. The second edit then owns a new 4B rotation leaf while the other five borrow
+DATA. This is not two independent owned leaves. Fixed Double90 yields DA0FC93F via
+the typed RoundToEx path, supported by source-body probe and independent IEEE
+derivation, not direct original compiled-call/MXCSR/Core-ABI observation. No engine
+change, epsilon or hardcoded answer was used.
+
+Independent complete checks cover four old-reader false-greens in this actual batch.
+Future S3B must carry current-member completeness, declaration parent/source and
+logical-owner checks with counterfactuals. The no-header-setter condition is scoped
+to this batch, not a universal future file-backed-header rule. The 33 discriminating
+records include an expected-unchanged final-poison control, not 33 rejections.
+Local destructor/observation limits, driver-own exit NOT_OBSERVED and unwired
+progress remain. Old r3 reader FAILED is preserved outside the r4 denominator.
+
+S3B is concrete source investigation and plan drafting only; no implementation or
+new contract is authored here. S4/whole3F, real-327, performance, field and production
+acceptance remain open. The sealed original S3A plan, calibration, qualified code,
+raw and older proofs are not edited. The owner-closed xEdit/deleted HD state is not
+queried or restored; prior profile FAILs remain independent of that action.
+
+## 2026-11-02 — Completed S2 cold acceptance record
+
+The [S2 canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s2-acceptance.md)
+records ACCEPT_S2_BOUNDED_COLD_TARGET_SNAPSHOT after same-object SOURCE and semantic
+review. S1 acceptance remains intact. The accepted r5 EXE is 167005cf…; the final
+matrix has 238 passed and zero other states. Those selectors cover 64 case IDs and
+27 owner-window byte values, with 112 registered/126 synthetic and 119 mapped/119
+owned. Results are 54 copied, 4 missing, 148 unsupported, 28 not_checked and 4 controls;
+2142 snapshots are separate evidence, not extra native cases.
+
+Three limits travel with acceptance. The original reader missed forged mapped
+ownedArrayBytes; independent checks confirmed all real mapped values were zero and
+rejected the mutation. Keep the qualified reader unchanged; future S3/consumer
+verification must carry that check and negative control. Progress was not wired to
+runtime events, and sizeCallback lacks a positive control; their non-use is a
+source-bound conclusion. Four controls each produced 113 events across eight
+categories, not eight events or complete SF1 callback calibration. Native child
+exit0 is observed; the driver process's own exit remains NOT_OBSERVED.
+
+The controller's parent-recheck-01 passed for 7363 sealed inputs (including
+preservation-only files) and 187 outputs. Source66/stage74/unit55/SDK39 names in 30
+physical files/link9/inherited70 are distinct sets, not full compiler closure.
+Earlier r2/r3 compiler failures, r4 four passes plus one control failure, the reserved
+hold at 53 and the 202-to-210 shell anomaly remain historical, outside the r5 denominator.
+
+S3 is source investigation and plan refinement only; it is not implemented. S4 and
+the whole phase are incomplete. No warm unsaved-overlay, real-327, performance,
+production integration or field acceptance is claimed. The owner-closed xEdit and
+removed HD state are not probed/restored; earlier profile FAILs stay independent.
+Current production code, qualified code/raw, canonical records and original seals
+are not modified by this documentation closeout.
+
+## 2026-11-02 — Historical r3 first-build checkpoint, not the current result
+
+S1 bounded acceptance remains unchanged. Reviewer `ses_e656406fdffe2bJcZh2Tsj34H2`
+approved the S2 plan and r2 SOURCE_FOR_BUILD. The real r2 first compile failed at
+TargetS2Observe.pas(30), E2029, because initialization was missing before finalization.
+The failed err and trailing LF warning remain original; this repair is not an LF,
+root-ABI or algorithm change.
+
+The [S2 report](../../../RE/scene-renderer/.superpowers/sdd/target-snapshot-s2-report.md)
+already owns the r3 source handoff and is not edited here. The controller checked
+the exact two-line initialization/S2Events:=nil repair, leaving finalization Free
+unchanged. Current66 and inherited S1 bytes remain within that source protection
+scope. The 32 offline passes and 64-case/238-selector catalog are not native runs.
+
+Under the [execution plan](../../../RE/scene-renderer/docs/superpowers/plans/2026-11-01-target-data-snapshot-isolated-execution.md),
+r3's first canonical BDS start is candidate-9269dd5e8ce7447f80fad747dc454eda,
+PID31728/creation134380801055185780. The controller acknowledged CE by exact identity.
+This checkpoint binds STARTED_NOT_QUALIFIED only. This worker neither queries the
+process nor reads later build results; qualification and runtime evidence belong
+to the controller's subsequent update.
+
+There is no S2 native/pilot acceptance or S3/S4 result. Historical S1 plan-review
+documentation remains valid for its original time and is not rewritten. No product
+integration, installation, API/version freeze or qualification relaxation follows.
+The owner-closed xEdit/deleted HD state remains untouched; earlier profile FAILs,
+KC negatives and ancestry exclusions are preserved, not attributed to that action.
+
+## 2026-11-02 — Historical S1 acceptance; S2 plan review at that checkpoint
+
+The controller's [S1 acceptance](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/s1-acceptance.md)
+records ACCEPT_S1_BOUNDED_FOR_COLD_SNAPSHOT after native execution and independent
+review. Seventeen legacy cases ran on each of two stages derived from the same
+inputs; 31 strict cases ran on candidate. This is 65 executions and 48 unique
+cases. The independent 2407 initial checks plus 605 supplemental checks total
+3012, with 79 negative controls and 114 raw snapshots. These are different units.
+
+Candidate legacy actually used shared span/advance/effectiveXXXX calculation.
+XXXX removal/rejection order, 24/6, 20/6 and 16/8 header windows, and defined old
+codec tolerance were preserved. Strict END/output-length/input-consumption checks
+and first-error/cleanup classification remain separate from legacy tolerance.
+Lifetime evidence is source-scope only, without extra destructor/heap probes;
+some inputs come from sealed source catalogs and zero-side-effect evidence is
+limited to selected observations. The actual selected/additional input union is
+63, with stages 68/70 and bindings 47/49, not full compiler/runtime closure.
+
+The [execution plan](../../../RE/scene-renderer/docs/superpowers/plans/2026-11-01-target-data-snapshot-isolated-execution.md)
+now points to [S2 plan review](../../../RE/scene-renderer/.superpowers/sdd/target-snapshot-s2-brief.md).
+At this checkpoint S2 is not implemented; its in-review brief is not edited or
+awaited by this worker. The controller binds subsequent approval and current-state
+updates separately. S1 does not prove mapped cold backing, full scan/DATA uniqueness,
+six-field copies, S3 warm unsaved overlays, real-327 readability or performance.
+Neither the phase nor the three-game scene exit is complete. No API/version freeze,
+qualification relaxation, product integration or installation follows.
+
+The existing B experiment authorization and SDD choice stand. Current source/tests,
+installed tools and profile/Data stay untouched. KC negatives, ancestry exclusions
+and the historical profile FAILs remain. The owner-closed xEdit and deleted HD
+Overhaul are not restored or probed; old ready/PID records are historical only.
+
+## 2026-11-01 — Historical B authorization and initial plan preparation
+
+The [controller proposal](../../../RE/scene-renderer/docs/superpowers/specs/2026-11-01-constrained-target-data-snapshot-proposal.md)
+and [source map](../../../RE/scene-renderer/.superpowers/sdd/target-snapshot-source-map.md)
+are not edited by this worker; the proposal's approval section belongs to the
+controller and is a mutable owner document, not a source-drift guard. Review
+`ses_e686c6765ffeSZQJ63c4h1sTtG` recommended B after four incorporated clarifications.
+The owner subsequently answered "好，继续" to entering the bounded isolated native
+experiment, excluding production integration, tool replacement and xEdit/MO2 startup.
+The [new authorization record](../../../RE/.opencode/artifacts/bgs-scene-p3f-target-read/experiment-baseline-20261101-gamma-01/authorization.json)
+preserves the exact parent-supplied exchange. B semantics and isolated experimentation
+are now authorized; implementation and native acceptance have not occurred.
+A per-eager-member precheck cannot prevent earlier cache writes before a later
+failure; a complete two-phase eager design has broader scope.
+
+B proposes shared Core-only pure framing and strict inflate, a proven current
+warm overlay, and owned copies of the six stored f32 fields. It must not Init the
+record, attach children, execute strings/display getters/AfterLoad/normalizers, introduce another
+plugin parser, or fall back to disk. Target-bit success does not certify the whole
+record or relax requirements on other scene data. Provable unsaved overlays belong
+to this target-bit contract. Unrelated required members are neither filled nor an automatic rejection
+of provable DATA, and existing display/write normalizers alone do not disqualify it.
+Ordinary owned single-leaf edits and mixed storage are mandatory positive cases;
+compressed cold is mandatory for eventual acceptance. None has been tested for B.
+
+Whole-window/compression/framing/uniqueness/layout failure commits no copied fields.
+After shared prerequisites pass, an independent warm-leaf failure may yield partial
+results. Budget-unchecked is not missing; unchecked record-required membership is
+not a checked-empty MissingMembers list. Legacy defined tolerance stays unchanged
+by the new strict policy. There is no new API/DTO/version freeze, performance claim,
+real-327 readability proof, or complete three-game scene claim.
+
+The [KC controller postdocs result](../../../RE/.opencode/artifacts/bgs-scene-p3f-kc/docs-closeout-20261101-gamma-01/post-docs-main.json)
+already passed and is not queued again or reused as a B test. The old design-main
+ownerApproval=false remains its historical original, not rewritten after this grant.
+The current step is a small baseline and opening documentation while the controller
+prepares the execution plan. Source, review and runtime gates remain independent;
+the established SDD workflow does not need another owner question. This grant does
+not authorize current production/original Tests changes, installed/profile/Data writes,
+production integration/deployment or shared lifecycle actions. The user-closed xEdit
+and removed HD Overhaul remain untouched, with no new H0 or live query. Earlier
+profile-content FAILs remain independent of that external action. Whole phase 3F
+stays open; public README/API/contracts and all existing dirty/untracked work stay
+untouched. Parent-provided branch/HEAD remains `feat/bgs-scene-phase2b-fo4@74d705a3`;
+this documentation worker performs no Git action.
+
+## 2026-11-01 — Completed KC research closeout; no production eligibility
+
+The [KC canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f-kc/acceptance.md)
+records the controller-named ACCEPT_BOUNDED_KC_RESEARCH_WITH_NEGATIVE_RESULTS,
+not a fabricated verbatim oracle label. The 19 unique business scenarios are
+16 synthetic plus three registered across six runs: a failed 12/16 bundle prefix,
+a registered 3/3 run, and four fresh selected 1/1 runs. This is not a full single
+bundle pass or cumulative-global-state equivalence. The 1966 structural checks,
+34 detected controls and 493 preserved inputs do not make negative results safe.
+
+Eighteen business graphs closed ownership; the embedded-NUL case did not. Its
+definition48/47/live1, quarantine and process exit1 remain. Invalid UTF8 closed
+with exit0 but exercised extra getters/progress and cached hex fallback. Neither
+is a basis for general KC eligibility. Synthetic private NAME ownership is a
+scaffold, not equivalent to the production cache; registered definitions bypass it.
+
+Production source, tests, guard/width, installed tools and public APIs are unchanged.
+The user closed xEdit and removed HD Overhaul; do not query/restart or restore that
+state, and do not attribute the earlier profile-content FAILs to it. The whole
+phase remains open. KC controller post-docs readback has passed; do not rerun it.
+The new current proposal is above. KC acceptance authorizes neither B implementation
+nor production work or a public README update.
+
+## 2026-10-31 — Historical KC plan review dependency
+
+The controller has written the [exact KC side-effect plan](../../../RE/scene-renderer/docs/superpowers/plans/2026-10-31-readset-kc-native-qualification-experiment.md).
+Independent plan review is in progress: it is not approved, implemented, built
+or executed. The proposed experiment is shadow-only; production source, existing
+tests, installed tools, profile/Data and renderer remain outside its write scope.
+No qualification relaxation or claim about all remaining DATA fields follows.
+
+The controller already ran ancestry post-docs v2 successfully and closed its
+exact appended note, canonical SHA2e3eed…. The old v1 FAIL remains historical,
+not queued for rerun. Non-adoption/non-deployment, unknown native exit and the
+diagnostic canonical27d222… with its two profile-content FAILs remain unchanged;
+the whole phase stays open.
+
+Starting branch/HEAD comes from the parent's fresh Git readback:
+`feat/bgs-scene-phase2b-fo4@74d705a3fa7793fd289b5b65ea77f8a27b7cb0ec`.
+The dirty roadmap and untracked renderer are preserved. The worker made no Git
+or target action. The small KC baseline hashes nine named source/project files,
+not a full source/runtime tree. The next gate is the outstanding plan review,
+not a presumed implementation result or a new release.
+
+## 2026-10-31 — Historical ancestry equivalence; no production adoption
+
+The [ancestry canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f/ancestry-experiment-acceptance.md)
+accepts bounded fixture equivalence only. Its 6912 checks include hashes and
+metadata, not 6912 experiments. The 201 samples comprise 196 from 98 fresh AB/BA
+pairs, one derived-budget baseline and four same-graph mutations; eight local walk
+boundaries, 199 graph releases and 529 balanced entry/anchor observations are separate.
+
+**Do not adopt, integrate into the default collector or deploy this candidate.**
+Memo was slower in 54 pairs, faster in 44; summed acquisition was 36.6187ms baseline
+versus 37.7280ms memo. Actual walks fell by 556 without reducing pins or either scan;
+all-miss full-7 stayed 64->64 and slower. No Lodge-scale or stable benchmark benefit
+is established. Work stayed in an artifact shadow package with 63 selected inputs,
+53 explicit units and 71 stage files, not a full closure. Product/renderer source
+and installed components were not changed. Native exitCode remains null/unknown.
+
+The original helper accepted 13/23 malformed synthetic streams; independent strict
+parsing rejected all and found no such defect in the real 402 streams. Use the
+strict path as format authority. Preserved audit-01 false positives are not product
+bugs. Diagnostic Task1/2/4 post-docs is complete, with profile-content FAILs retained.
+Group-tree closure is still unimplemented. Cost and exact Keep Case safety require
+a new narrow plan; neither guard relaxation nor production optimization follows.
+No public API/README update is needed. The parent owns fresh live-process status;
+old PIDs are not future health evidence. The whole phase stays open.
+
+## 2026-10-31 — Historical live semantics and profile-content protection failure
+
+**PROFILE_CONTENT_UNCHANGED: FAIL.** The selected ShipTest plugins list changed
+4748->4900 bytes and load order 4811->4963 bytes, both +152 with different hashes.
+Five other files changed metadata only. The writer is UNKNOWN and the before
+snapshot has no raw text. Do not invent a line diff, roll back the profile, or
+claim the entire environment remained read-only. Launch-time refresh is supported
+as an explanation, not attributed to an exact writer.
+
+The controller's [live canonical](../../../RE/.opencode/artifacts/bgs-scene-p3f/live-diagnostics-acceptance.md)
+records ACCEPT_LIVE_DIAGNOSTIC_SEMANTICS_BOUNDED_WITH_EXCLUSIONS from the original
+reviewer. Mechanical verification is complete: the run's
+`live-readback-gamma-unique/verification-v2.json` and `summary-v2.md` report
+2479 checks, 2477 PASS and two profile-content FAILs, exit 1. Diagnostic semantics
+pass without making the environment green. The earlier local 2579 is not this
+count. Controller post-documentation readback remains pending; Task3 and the whole
+phase stay open.
+
+The user authorized backup/replacement with 41ed…/0.26 and then explicitly chose
+ShipTest after the running organizer's active profile was read back. MO249740
+was not switched or restarted. MCP and the PowerShell plugins-source/clone use
+ShipTest, but the organizer backend relies on its active profile, not a forced
+switch from the outer payload. Normalized clone equality is not VFS equivalence.
+Daemon56184 reports 0.26, 188 files, no consent and final dirty/unsaved/pending zero;
+it is intentionally retained. These facts do not erase profile-file changes.
+
+Five full acquisitions retain 7680 members, 327 materialization refusals and 1962
+unsupported fields. All first-refusal contexts are EDID/TwbStringKCDef/
+custom_definition_class. Seven groups contain 2289 events, not damaged records;
+four samples per group leave 2261 events without sample representation. Counts,
+groups and context are complete, samples are capped. One-byte/one-group/partial/
+strict/default regressions were exercised. The reported old semantic hash is not
+an independent full-DTO rehash, profile equivalence or performance gain.
+
+The new canonical capture has 31 tool-normalized receipts (29 completed, two
+errors), retaining state_violation, invalid_request and upstream truncation.
+It supplements the old26 capture's missing start part without overwriting it.
+459 resource samples cover 465.875 seconds of measurement, not startup; whole-
+process CPU88.734375s/private8.081GiB/RSS11.340GiB are not incremental costs.
+Sampler4524 stopped cooperatively and was observed absent; short-lived60616 is
+unexplained and daemon56184 remains intentional persistent state.
+
+The controller has recorded mechanical v2 in the canonical entry. Next is the
+bounded post-documentation readback. A local, unsubmitted investigation draft remains at
+`.opencode/artifacts/bgs-scene-p3f/mo2-launch-profile-persistence-investigation-draft.md`
+covering writer attribution and requested-versus-active-profile provenance. No
+issue was filed, service fixed or profile restored. Task3 optimizations remain
+source candidates. Public0.26 documentation does not update the MCP digest,
+configuration or vendor install. This documentation lane makes no target/Git action.
+
+## 2026-10-31 — Historical candidate: local acceptance complete, shipping then uninstalled
+
+The [canonical local gate](../../../RE/.opencode/artifacts/bgs-scene-p3f/diagnostics-local-acceptance.md)
+now records ACCEPT_LOCAL_DIAGNOSTIC_INTEGRATION_BOUNDED from the original reviewer
+`ses_e71e4597effeHczOrRTe4J3VfK`. The original verifier
+`ses_e75be243effeF61XpdL88V8LNY` completed 2579/2579 checks (2232 main + 347 parser)
+and detected nine memory-only negative controls. The 241 artifacts comprise 197
+JSON, 40 netstrings and four texts, with 54 native and four transport wire records.
+Native nine groups and one transport scenario/four calls passed with empty stderr.
+This is local integration, not shipping/MainForm, live327 classification or whole3F.
+The unretained oversized native JSON still has only self-reported observedBytes;
+callback/dirty assertions do not become a complete runtime trace. Valid preboot
+test outputs were reused, not rebuilt or discarded after the interruption.
+
+A normal shipping candidate is now qualified at xEdit's
+`readset-diagnostics/product-build-run-20261031-065804678/qualified-product-stage/`:
+56461141 bytes, SHA256 `41ed63666ddb4d61251c8ba885671c85a4ba378f8bf80eff235dbcdc75542067`,
+AMD64 GUI LiteDebug/Win64 with normal defines, no WB macros/test paths/doubles or
+forced range/assert flags. Its 402 selected inputs are not a full closure. The
+current project was restored byte-exactly to saved Win32; the other 401 inputs
+match, while the frozen AT_BUILD project remains Win64. The candidate has not
+been executed or installed. Installed 011567f6… still provides 0.25.
+
+The [candidate handoff](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-product-candidate-handoff.md)
+names the next permission boundary. The controller still needs to present and
+obtain explicit permission for backing up the current installation, replacing it
+with the named candidate and starting read-only through the same MO2/profile.
+Reboot or the user's MO2 startup is not that grant; no request has yet been made.
+Future authorized startup must recheck the 900-second budget/9–11-minute cold-start
+protection, without force kill, plugin/profile/Data edits, mutation consent,
+RedPill or MO2 restart. The controller's latest 07:11:25 UTC observation retains
+MO249740 and no active old builder/sampler; xEdit MCP is not_started. No stale
+lease or force clearing is inferred.
+
+Task3 ancestry/group/per-call NearestCell ideas remain unimplemented candidates.
+The renderer and public contracts are unchanged. This documentation update does
+not deploy, run or publish the candidate, change source/Git, or close the whole
+phase; old 3E acceptance and new local/build proofs remain immutable.
+
+## 2026-10-31 — Historical recovery: execution complete, independent review then pending
+
+The [reboot recovery report](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-reboot-recovery-report.md)
+and [current handoff](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-current-handoff.md)
+supersede the preboot pending-build state. Windows booted at 06:00:33.500 UTC;
+the controller recovery anchor is 1793427034769. The cause is unknown, not assigned
+to a GPU or supplier. The original builder resumed under its existing ID and
+verified the persisted successful build without rebuilding or losing source work.
+The original reviewer `ses_e71e4597effeHczOrRTe4J3VfK` also resumed under the same ID
+and returned APPROVE_SOURCE_FOR_TESTS.
+
+The isolated integration executable 17969cbd… was already built before reboot,
+at 18:37:04 UTC on October 30. Postboot qualification and execution under
+`execution-postboot-20261031-062712536` produced nine native PASS groups and one
+transport scenario containing four calls, both exit 0 with empty stderr and no
+retry. Native evidence contains 54 wire responses/229 files; transport contains
+four responses/12 files. The selected315 belong within guard462; execution's
+463 observations add the installed executable. Independent runtime/semantic and
+mechanical reviews resumed under their original IDs and are still pending. These
+execution results are not whole-3F acceptance or a product release.
+
+Both foreground endpoints were 67008, owned by explorer.exe PID14652/WorkerW.
+This postboot desktop differs from the old Warp observation without invalidating
+the results; no focus restoration was attempted. Old xEdit23648/BDS51596 and other
+preboot identities are gone, and xEdit MCP is not_started. The user started the new
+MO2 PID49740 at 06:10:53.323974 UTC. The controller rebound the same root/profile,
+restoring pipeConnected and sidecarReady without editing the profile or launching
+MO2 again. No stale-force clearing occurred after this boot.
+
+Installed 011567f6… remains 0.25 and the shipping project remains Win32. Local
+development0.26 is not a shipping build, deployment or new Lodge classification.
+The renderer is unchanged; Task3 group/per-call NearestCell candidates remain
+unimplemented. New installation/startup/lifecycle permission is not inferred from
+Windows reboot or the user's MO2 start. Future authorized launches must recheck
+the 900-second readiness budget and expected 9–11-minute cold-start protection.
+Frozen 3E acceptance and seals remain unchanged. This lane edits documentation
+only; the next gate belongs to the controller's independent reviews.
+
+## 2026-10-30 — Historical preboot dependency: Core/pure accepted; integration result then unread
+
+The [local acceptance entry](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-core-local-acceptance.md)
+records actual context20+17, Core23, SF1 eight groups with 203 definitions, Host10,
+Measurement native9/envelope4, and pure10 executions, all exit 0 with empty stderr.
+Independent acceptance is limited to rejection context and pure owned summaries;
+pure success does not prove native, JSON or wire integration. CASE trace lines are
+not independent test counts. The [corrigendum](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-core-observation-corrigendum.md)
+explains the default-unmeasured FALSE fields on context stdout line 611 without
+rewriting raw logs. SF1 foreground changed 330070 to 66366 with unknown cause and
+no restoration; Host10's own unchanged observations do not cover that run.
+
+Task2B source is written, with five existing source/entry changes and four new
+integration test files at static snapshot `9b403615ced64e1bac7d9102f195efcb`.
+At the controller handoff, its first build `diag-integration-build-run-20261030-183226289`
+was in progress under owned BDS51596; the controller handled one identified CE
+notice at 18:37. No build outcome, new integration PASS or source-review verdict
+is claimed here. Development code says 0.26; installed 011567f6… still provides
+0.25. This documentation lane does not query or control those processes.
+
+The [discovery follow-up](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-cell-discovery-followup.md)
+retains unresolved lossy-ID, injection-closure and global-completeness obligations.
+Group-tree and per-call exact-container NearestCell reuse are unimplemented
+candidates, not selected production optimizations. The latter must preserve the
+original logical ancestry budget and per-record counters, clear before fields
+and winner handling, and leave winner traversal uncached. Neither has performance
+proof, and no cross-call cache, revision or TTL has been selected.
+
+The renderer is unchanged. Current source identities now include Task1/2A/2B
+deltas; the old 401-current-input equality was an earlier baseline, not a current
+claim. Frozen 3E acceptance1326bf40… and its post-docs evidence remain historical
+and unchanged. Product deployment/shared lifecycle still require new permission;
+there are no new Lodge samples, public API documentation, installed capabilities
+or renderer acceptance. The [current handoff](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-current-handoff.md)
+names the controller's next build/source-review gate. Existing branches and dirty
+work are preserved; this update performs no source, build, Git or lifecycle action.
+
+## 2026-10-30 — Historical start: 3F plan then under independent review
+
+The [3F plan](../../../RE/scene-renderer/docs/superpowers/plans/2026-10-30-phase-3f-diagnostics-and-cell-discovery.md),
+[source map](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-source-map.md) and
+[new handoff](../../../RE/scene-renderer/.superpowers/sdd/readset-3f-current-handoff.md)
+describe source reconnaissance and proposed work, not approved implementation.
+Independent plan review is active. There is no new implementation, build, Lodge
+sample, renderer integration or installed capability. Proposed diagnostic schema
+and policy values are agent choices, not an owner-frozen public contract.
+
+The canonical 3E acceptance and post-docs closure are already complete, with final
+acceptance SHA256 `1326bf40fdfa1f3402cacd98757d3b807d860c795309ad815aa101d619a74351`.
+Old pending instructions and handoffs are historical, not new work. The fresh 3F
+baseline matched 401 current inputs, 401 frozen copies, 928 fixed evidence files
+and 15 documents. These four mutable-spine edits are an explicit later phase
+documentation delta; old reports and seals remain unchanged and historical.
+
+Upstream Task1 proposes primitive first-failure rule/class/known-member context
+from existing static qualification, without SDK/display callbacks or relaxed
+guards. Task2 proposes optional bounded owned summaries, separating materialization
+rows from field occurrences and preserving existing encoding/hash behavior.
+Task3 is an isolated group-tree plus exact-source-closure experiment: there is no
+existing global group-label index, and complete owned equivalence and benefit must
+be demonstrated before any production switch. Full scan remains the reference.
+Repeated cold reads are consistent with last-container-reference release and
+Reset, not evidence that DontCache controls that lifecycle. No persistent index,
+cache or TTL has been selected.
+
+The controller reports post-anchor metadata-only status PID23648 and responsive
+health; this is not a new dirty read, record acquisition, product run or future
+liveness guarantee. Installed 011567f6… and the saved Win32 project remain protected.
+Task4 requires a separately authorized deployment/lifecycle window after local
+qualification and review; the completed 3E grant does not authorize another one.
+The renderer remains an unchanged downstream consumer pending these upstream
+results. Branch `feat/bgs-scene-phase2b-fo4` at
+`74d705a3fa7793fd289b5b65ea77f8a27b7cb0ec` and all existing untracked renderer work
+are preserved. No source, tooling, vendor, build, Git or process action accompanies
+this documentation update.
+
+## 2026-10-30 — Closed baseline: bounded live calibration accepted with exclusions
+
+The sole current [3E acceptance entry](../../../RE/.opencode/artifacts/bgs-scene-p3e/acceptance.md)
+uses the controller's `ACCEPT_WITH_EXCLUSIONS` label. The fresh runtime review is
+summarized separately, not quoted as a fabricated verdict string. Deployment and
+the specifically authorized read-only launch are complete; earlier pending
+permission entries below are historical. **The controller completed post-docs
+verification**, and `verification-after-main-close.json` checked the subsequent
+two completion notes. This lane does not rerun or rewrite that historical proof.
+
+The measured Starfield population has 188 files and 59 commands. All 41 receipts
+remain (34 completed, seven error), including state.error text and lifecycle risk.
+Four full discoveries each found 7,680 logical members from 8,206 physical matches,
+but fields were incomplete: 44,118 copied and 1,962 unsupported. The derived
+7,353/327 row split is not a row-by-row cause audit; only one failed sample is
+classified and the other 326 causes remain unclassified. No legacy fallback is
+implied. Every repeat still reported 7,680 cold records, not a hot payload cache.
+
+Each pass scanned 10,005,178 records twice (prepass and pin pass separately), with
+9,023,666 candidates. Acquisition took 19,452/18,712/19,872/18,213 ms and encoding
+297/298/294/295 ms. Reported 3,477,889/3,477,679-byte native encodings lack retained
+raw buffers for independent rehash. These are tool-normalized receipts, not full
+row or native-wire exports.
+
+Resources cover 851 samples/15 minutes and only the first two full acquisitions;
+three later measurement calls lack resource coverage. Observed process peaks are
+not extra acquisition heap. Fixed-scope H1 content passed with the explicit MO2
+INI metadata exception; raw H1's 188-command label is corrected in a separate
+corrigendum to 188 files/59 commands. The authorized dead-state force cleanup and
+its unavailable-dirty-probe risk remain reported. The new read-only daemon is
+intentionally retained; MO2 was not restarted.
+
+This milestone is not full-field export, live unsaved-edit support, renderer or
+three-game completion. Next 3F planning starts with source diagnostics for field
+refusals and acquisition costs, not a predetermined cache/paging API. No source,
+vendor, release, commit/push/PR or untracked-renderer cleanup occurs in this round.
+
+## 2026-10-30 — Historical checkpoint: product qualified, permission then pending
+
+The [current local acceptance entry](../../../RE/.opencode/artifacts/bgs-scene-p3e/local-integration-acceptance.md)
+now records the resolved DFM disposition and the new qualified shipping candidate.
+The owner answered that they had not saved and approved the recommended recovery.
+Only known DFM layout deltas were restored; Pascal EOL and the project BOM/three
+references were preserved. The original producer remains unknown. This ruling
+does not grant tool replacement or lifecycle permission.
+
+- Candidate qualification is in the xEdit checkout's
+  `.opencode/artifacts/readset-measurement/product-build-run-20261030-032044819/qualified-product-stage/candidate-qualification.json`.
+  The executable is 56,413,895 bytes, AMD64 PE32+, SHA256
+  `011567f6e95bca998d5518f7b51f818d2b0add0f6a827684b45eb842044083b1`.
+  Normal shipping LiteDebug/Win64 succeeded in 40.7 seconds, without WB test macros,
+  test-double paths or forced range/assert overrides. The 401 selected inputs are
+  not a full dependency closure. It has not been executed or deployed.
+- After freezing the candidate, the project default was restored to the saved
+  Win32 reference byte-for-byte; the other 400 current inputs remained unchanged.
+  Build snapshots retain their Win64 identity. The earlier 4cd2 output stays
+  unqualified historical evidence and must not be reused as this candidate.
+- At the controller's latest read-only observation, cached xEdit status still
+  said ready/PID53724, but health was unresponsive with that PID not running and
+  OS inspection found no SF1Edit64.exe, xEdit.exe or PID53724. MO2 itself was healthy (PID67232, reported
+  creation 2026-10-23 02:17:55), bound to Starfield/BB84自用2 with broker and sidecar
+  ready. This is an observation cutoff, not a future liveness guarantee or native
+  wire capture. **Do not follow the health hint to restart MO2.**
+- The installed tool remains 73931d..., unchanged. The controller must obtain new
+  permission to protect the old executable, replace it with the named candidate,
+  clear only the stale state for the confirmed absent PID, and launch read-only
+  through the same MO2/profile/Data with owned T/B/O, DontCache/nobuildrefs and no
+  mutation consent/RedPill. No start/stop/restart/save/flush/force has been performed.
+  The DFM answer is not authorization for those actions.
+
+Task1/2 and Task3 remain locally accepted only; live MainForm/Lodge and whole-3E
+acceptance are still outstanding. The [current handoff](../../../RE/scene-renderer/.superpowers/sdd/readset-measurement-current-handoff.md)
+defines the permission gate. Earlier drift records and dated waiting instructions
+below are historical; no source, public docs, README, vendor or release is changed
+by this coordination update.
+
+## 2026-10-30 — Historical checkpoint: product qualification paused on unattributed drift
+
+**Current consumer dependency:** [local integration acceptance](../../../RE/.opencode/artifacts/bgs-scene-p3e/local-integration-acceptance.md)
+records Task1/2 plus Task3 LOCAL ONLY. Fresh independent review
+`ses_e7563df55ffeLIHulhUJ1DXIsn` accepted `ACCEPT_MEASUREMENT_LOCAL_INTEGRATION_BOUNDED`.
+This is not whole-3E completion, production MainForm execution, live Lodge or deployment.
+
+- The qualified test executable `5c3ceadc32af22205c42918f385b520ad1db0a984e867b0285e961a0770102e5`
+  ran native nine/envelope four groups with exit 0 and empty stderr. Independent
+  readback passed 2,441 checks and detected 70 in-memory counterfactuals over 243
+  raw files (17 native, 226 envelope; 237 JSON and six typed netstring encodings).
+  The 310-input build scope is not a full dependency closure.
+- First-Wire raw encoding is now bound to that same call. Separate reacquisition
+  retains its 19-to-18 visit-counter changes, with stable semantic content and no
+  metric normalization. Two callback strings retain only 240 of 274 characters;
+  mutation/free assertions were reached without additional raw state after every
+  step. The observer is test-only, not a shipping sink. Earlier real parser and
+  fixture/proof failures remain in their historical records.
+- A separate normal shipping LiteDebug/Win64 build succeeded in 46.9 seconds,
+  with no test macros. Its 56,413,885-byte output has SHA256
+  `4cd26cb7d4656527b3fc9accf0ac8a2691bcf70d638bf5bf09c766d48a26d426`.
+  **It is UNQUALIFIED and has no candidate stage**: a later qualification found
+  398 matching inputs and three changed files after an earlier 401-match reading.
+  The form DFM has real height/layout and Explicit-property changes, its Pascal
+  file matches only after line-ending normalization, and the project gained a
+  BOM and three DCCReferences. The producer of these changes is unknown.
+- The main xEdit project default is **still Win64, not restored**. Preserve its
+  AS-FOUND and before snapshots while the controller asks whether the owner
+  manually saved the form/project. No Save/No/Cancel click or retrospective undo
+  is authorized by this record. The Confirm window's full content was not read;
+  the later unavailable BDS process does not identify who closed or saved it.
+- The installed Starfield tool remains the earlier `73931d...` binary, untouched
+  and not launched by this round. No MCP/shared lifecycle, renderer, installation,
+  public API release or commit/push follows. Future deployment/restart still needs
+  fresh permission after provenance/disposition and product qualification.
+
+The [current handoff](../../../RE/scene-renderer/.superpowers/sdd/readset-measurement-current-handoff.md)
+identifies the concrete owner question and preserved evidence. This is a real
+provenance/permission boundary, not a new imaginary phase gate. Historical
+acceptance seals, source-only reports and old failures retain their original scope.
+
+## 2026-10-29 — Consumer-data 3E execution gate approves Task 3 source integration
+
+**Current dependency:** the [execution review](../../../RE/scene-renderer/.superpowers/sdd/readset-host-execution-review.md)
+records fresh independent GPT review `ses_e7626fdf8ffehAFaQmPPqwVFHe` with
+**APPROVE_FOR_TASK3** and no prerequisite blocking finding. This permits compact
+measurement source integration, not Task 3 implementation acceptance, a finished
+3E phase or a deployed product. The new implementer is doing source work; no new
+Task 3 build/run is claimed here.
+
+The three actual stages are under the xEdit checkout's `.opencode/artifacts/readset-host/`:
+
+- Core23: `core-run-20261029-151554960/test-stage-20261029-152200006/`, ten prior
+  groups plus eight native-cold and five collector groups.
+- Host10: `host-run-20261029-170901840/test-stage-20261029-172241000/`, real hidden
+  VCL/VT, Jobs/script guard, shared message lock and self-free RTL thread cases,
+  distinguished from doubles. The production MainForm was not instantiated.
+- SF1 eight groups: `sf1-callback-run-20261029-223411308/test-stage-20261029-224037795/`,
+  203 production definitions, eight PASS, exit 0, empty stderr and unchanged
+  foreground HWND 330070. The executable SHA256 is
+  `09735d55b1b930709b824737c2b33fcd60bd833af922da46e26c57e26c487de8`.
+
+The SF1 range-check exception covers DefineSF1 implementation **including nested
+runtime callbacks (R-)**. Core/parser/guard/tests retain R+/C+; this is not an
+all-runtime R+ claim. E2010 was resolved solely by a dpr anonymous adapter passing
+the original Exception/Pointer without weakening assertions. F2046, D- and the
+old E2010 are retained historical failures, not current blockers. Declared
+40/54/41-input snapshots are not full dependency closures.
+
+Actual loader, production MainForm/WaitForm/ServeLoop pipe integration, product
+build/deployment and live Lodge remain unproven. SF1 memory fixtures are not real
+game-plugin loading. Cold/warm cost, actual side effects, measurement encoding
+and envelope bounds still need evidence; accounted/planned bytes are not heap
+peak. No renderer change, public API/release, installation or push is claimed.
+Shared tool updates/restarts still require fresh permission.
+
+[3D canonical acceptance](../../../RE/.opencode/artifacts/bgs-scene-p3d/acceptance.md)
+already closes its post-docs work through `closeout/post-docs-20261029-gamma-01/`.
+Earlier dated pending sections below retain their historical meaning, not a new
+todo. Only this local consumer coordination entry changes; public contract docs,
+README, vendor/portable files and the implementer's own reports remain untouched.
+
+## 2026-10-29 — Consumer-data 3D internal experiment accepted, not deployed
+
+**Current consumer dependency:** [3D canonical acceptance](../../../RE/.opencode/artifacts/bgs-scene-p3d/acceptance.md)
+and its independent review record accept `ACCEPT_OWNED_READSET_INTERNAL_EXPERIMENT_BOUNDED`.
+This is an executed internal collector and real Core constructed-memory harness,
+not a shipping API, real plugin loader, live VCL transaction or renderer feature.
+It supersedes the dated source/build-pending checkpoints below without rewriting
+their failed logs. 3B post-docs is already closed; **3D post-docs remains PENDING**.
+
+- The qualified Win64 prototype ran all five prior and five new groups with zero
+  failures, exit 0 and empty stderr. Scope entry/leave counts are 167/167; all
+  five new groups passed native-registry preservation. The feature build binds
+  22 files, not a full dependency closure, and retains 44 compiler warnings.
+- The native tiny graph has five files, 19 visits, 15 pinned candidates, 13
+  physical matches and nine selected IDs: seven members, one deleted and one
+  moved out. It copied 36 fields with six missing, totaling 144 payload bytes.
+  The 4,293-byte owned accounting is not heap usage. The 4,127-byte provisional
+  encoding includes measurements; its separate semantic digest excludes them.
+  Raw encoding was not retained, so no independent digest recomputation or
+  Lodge-performance conclusion follows from that digest or the 0-ms timings.
+- Tested cases include headerless contribution with a real TES4 header,
+  candidate pinning, native partial-winner/clear-flag behavior, target isolation,
+  alias rejection and owned data surviving source changes/release. Host admission
+  and locking are doubles; the real VCL facade is not connected. Off-main-thread
+  rejection is source-only; complex master mappings and live plugin parsing remain
+  unproven. This does not establish live snapshot consistency.
+- Build-time source identity is two Core test-only deltas plus 15 frozen prior
+  dependencies and five readset files. The authorized post-build README append is
+  documentation-only: current comparison must separate 21 unchanged non-Markdown
+  files from that README delta, and 14 frozen old code/build files from the old
+  frozen README. The old e85 build remains unqualified after unknown-actor XML
+  drift; the ce31 project was admitted through a fresh baseline/build, not an
+  altered historical hash.
+- The installed 0.24 tool and intentionally retained read-only session are not
+  this prototype. No new verb, contract/version, renderer, deployment or vendor/
+  portable change is claimed. Existing uncommitted/untracked work is preserved;
+  no commit/push/PR/release. The controller's two exact ReadSetTests.err/res ignore
+  entries are generated-file hygiene only, not compiler behavior.
+- After post-docs reconciliation, the next dependency is actual host-admission
+  source investigation and a read-only loaded-graph calibration design. Real
+  unsaved/concurrent state, complete Lodge acquisition cost and transport size
+  remain unmeasured. Public API, paging and TTL decisions are not justified yet.
+  Runtime updates/restarts or fixture edits require fresh permission, not the
+  earlier 3B grant.
+
+The [current plan](../../../RE/scene-renderer/docs/superpowers/plans/2026-10-28-phase-3d-owned-readset-experiment.md),
+[actual readback](../../../RE/scene-renderer/.superpowers/sdd/owned-readset-readback-report.md)
+and [MD closeout](../../../RE/scene-renderer/.superpowers/sdd/owned-readset-closeout-report.md)
+are private coordination pointers; earlier milestones retain their own scope.
+
+## 2026-10-29 — Consumer-data 3C accepted; 3D internal prototype pending build
+
+**Current consumer dependency:** [3C investigation acceptance](../../../RE/.opencode/artifacts/bgs-scene-p3c/acceptance.md)
+is `ACCEPT_CELL_READSET_RECON_BOUNDED`, not a new collection API or complete scene.
+The [3D internal experiment plan](../../../RE/scene-renderer/docs/superpowers/plans/2026-10-28-phase-3d-owned-readset-experiment.md)
+and [implementation handoff](../../../RE/scene-renderer/.superpowers/sdd/owned-readset-implementation-report.md)
+now govern the next work. These are local coordination links. This entry
+overrides earlier current/pending directions without rewriting historical text:
+[3B canonical acceptance](../../../RE/.opencode/artifacts/bgs-scene-p3b/acceptance.md)
+already records its completed post-docs checks; do not reopen them.
+
+- The 3C population has 38 tool-normalized receipts (36 parent, two child), zero
+  business failures and three retained business-truncated responses. Six CELL
+  headers and nine nonempty groups total 8,219 mixed-signature physical child
+  occurrences, including overrides. This is neither a unique REFR count nor a
+  fully retrieved membership. A filter over the other 182 loaded files returned
+  zero matching REFRs with truncated=false for that parent/file set only, not a
+  global absence claim.
+- [Source findings](../../../RE/scene-renderer/.superpowers/sdd/cell-readset-source-findings.md),
+  [runtime findings](../../../RE/scene-renderer/.superpowers/sdd/cell-readset-runtime-findings.md)
+  and [readback](../../../RE/scene-renderer/.superpowers/sdd/cell-readset-readback-report.md)
+  establish why header-chain-only discovery is insufficient: native headerless
+  groups can load, legacy lookup can fall back, and main-thread execution can
+  pump messages while a loader writes in the background. Candidate pinning,
+  exact full-ID/file/signature checks, native ancestry and winner containment,
+  plus qualified non-pumping acquisition are requirements, not yet live guarantees.
+- 3D currently supplies internal helper/test source only. Two initial review P2
+  findings have source fixes: unrelated load-order records no longer populate
+  target rows/owned accounting, and an independent real-native partial-tail
+  fixture tests winner behavior. The first ReadSet BDS build FAILED at compiler
+  checks; the controller reports the corrected-source build in progress at this
+  handoff. No successful new build, executed suite or 3D acceptance is claimed.
+- The new delta to the old Core is confined to `WB_READSET_TESTS` paths; the
+  implementation handoff records 16 other prior dependencies unchanged. This
+  does not invalidate the frozen accepted 3B executable. The retained read-only
+  session/tool is untouched; no new deployment, lifecycle action or live-operation
+  permission follows from the prototype. Existing renderer/untracked work stays
+  intact, with no new shipping command, capability, vendor/portable update,
+  commit/push/PR or release.
+- The controller must run and review the internal native fixtures before closing
+  3D. Real host admission, unsaved edits and complete Lodge acquisition cost remain
+  unmeasured. Group totals and the separate file-filter duration cannot stand in
+  for full owned-copy time/size. Public integration, paging and retention/schema
+  choices wait for measured evidence; no new protocol is fixed by this entry.
+
+## 2026-10-28 — Consumer-data 3B bounded precise-leaf acceptance
+
+**Current consumer dependency:** xEdit development contract `0.24` has bounded
+Starfield Win64 read-only runtime acceptance, `ACCEPT_PRECISE_LEAF_READ_BOUNDED`.
+The [sole local 3B acceptance entry](../../../RE/.opencode/artifacts/bgs-scene-p3b/acceptance.md)
+and [closeout report](../../../RE/scene-renderer/.superpowers/sdd/value-details-closeout-report.md)
+supersede the earlier proposal/pending state below. These are private local
+coordination links, not distributed product content. Historical milestones keep
+their original evidence and meanings.
+
+- Actual capture: 47 tool-normalized receipts, 41 completed and six errors
+  retained; 12 distinct live f32 leaves plus one repeat, a complete model string
+  (50 decoded UTF-8 bytes / 51 payload bytes), and four exact default-response
+  comparisons. This is not 47 successful precise reads or native wire evidence.
+- Five standalone groups passed on Win64. The finite-f64 17-digit UCRT backend
+  has standalone evidence only, not a live plugin-field test. Build qualification
+  covers 17 feature source/test/README files, not the full dependency closure.
+- The qualified xEdit tool was backed up/replaced under the scoped authorization;
+  the accepted read-only session remains intentionally persistent. Fixed-set H1
+  accounted for the tool and two expected source changes, with no unexplained
+  differences in its named scope. It is not full-VFS or transient-write proof.
+- No live f64, long inline string, unsaved-edit readback, other-game/platform,
+  CELL participant union or atomic snapshot acceptance is claimed. The renderer
+  remains the previously accepted controlled-instance preview, with no new
+  renderer code, frame, installation, vendor update, commit/push/PR or release.
+  Existing untracked renderer work is preserved.
+- Post-documentation mechanical verification is **PENDING** with the controller.
+  After it, plan CELL participants, per-reference winner/canonical identity and
+  consistent-read evidence from the accepted findings. Do not invent the next
+  SceneIR/IPC/snapshot interface or rebuild the already accepted asset renderer.
+
+## 2026-10-28 — Consumer-data 3A read-only research accepted (historical checkpoint)
+
+**State:** Cross-project 3A has accepted real Starfield CELL/REFR relationship, owner/winner/base/model and display-value evidence through existing xEdit MCP reads. This is research for a future consumer data boundary, not a renderer scene feature, lossless export, new getter flag or data-plane completion. The renderer's accepted runtime capability remains the bounded controlled-instance preview below; its executable and metrics are unchanged. xEdit contract `0.23`, product code/build/version and published capabilities are unchanged by this research.
+
+- The final capture has 48 persisted tool receipts: 45 completed and three errors retained, not 48 successful record-data reads. Offline readback records 966 assertions, including 118 semantic checks with seven counterfactuals; 42 exact selectors cover the receipts and 206 evidence inputs remained stable. These are tool-normalized records, not native wire or an atomic database snapshot.
+- A winning CELL header does not supply the complete child collection. Master and winner subgroup contents differ, and two selected participants do not establish a merged all-participant set. Source-asset identity and placement identity can be distinguished in actual records, but request file, response owner, canonical origin and file-order identifiers must remain separate. Missing scale is not an observed stored default, and display floats or one short model-path comparison do not prove raw bits or arbitrary long-string fidelity.
+- Physical identity evidence is limited to the recorded H1 window and named inputs, not all Data bytes, VFS winners or memory consistency. Only session metadata was appended after that window. Capture also encountered an implicit-Git-update wrapper before switching to the official executable directly; stable HEAD/ref observations do not establish zero Git metadata writes for the whole task. The deviation and unresolved historical environment/write-before evidence remain recorded privately, without rollback or global configuration changes.
+- A bounded lossless-leaf getter extension remains a proposal. Before any potentially side-effecting getter, source review must establish stable definition/span and non-mutating call paths; dynamic reparsing/defaulting is not excused by a later dirty check or mutation consent. No SceneIR/IPC, CELL union or snapshot contract is frozen. Tool backup/update and restart of the intentionally retained read-only session require separate owner operation permission; no such lifecycle action is performed by this documentation closeout.
+
+The [sole local 3A acceptance entry](../../../RE/.opencode/artifacts/bgs-scene-p3a/acceptance.md) and [local closeout report](../../../RE/scene-renderer/.superpowers/sdd/cell-readonly-closeout-report.md) link the exact research evidence and permission gate. They are ignored local coordination/evidence, not distributed product content. Earlier implementation milestones retain their original scopes and identities.
+
+## 2026-10-27 — Qualified controlled asset-instance preview
+
+**State:** Bounded controlled-instance code/runtime acceptance and existing representative 720p observation are complete on FO4, classic, NG and Starfield selected input lines. This repeats one loaded source in caller preview coordinates, not multiple assets, a CELL/world provider, game-scene semantics, a free perspective camera, SceneIR/IPC or an installed service. Seal records and current record status live only in the ignored local evidence index. Work remains uncommitted, uninstalled and unpublished; no commit/push/PR/portable/release is claimed.
+
+- Run `i-eed2996e6c41` pins executable SHA-256 `72a2dd017cd4c9a22dc44a0eb008ae09863bb560ca559eb7d07cb78e9cdd15a2` and source-checkpoint SHA-256 `957b2b48f9d203e476a171571ef9cb3315db49a6e7b64bb46a66ca0acce0565d`. New suites have 225 calls/36 frames: FO4/classic/NG each 55 calls (12 positive, 43 negative), Starfield 60 (12 positive, 48 negative). Old no-group suites contribute 225 calls/25 frames on the same executable. Total is 450 actual suite calls/61 frames; 35 outer stages, eight qualification calls and 19 canonical core stages are separate.
+- Typed source identity and placement identity are separate; each flattened Surface maps to instance index/ID and source Surface/world. The loader runs once, CPU arrays are copied and texture pointers shared, without GPU instancing or upload caching. Source, placement and composed worlds are finite affine with positive finite determinants. Placement is caller-space `T*Rz*Ry*Rx*S` with degrees, not BGS Euler/REFR/world units. Shared 512-MiB/4096-Surface constants enforce admission before expansion; backend algorithms/shader/front/sampler/camera remain unchanged.
+- Four-line runtime checks cover isolated right-placement T/R/S with unchanged left regions, tested reorder equality, removal without residue and near-first/far-second depth with distinct expected colors. Existing FO4 and Starfield original-material views each contain two complete separated subjects without obvious scatter or clipping; dark Starfield fine detail is not resolved. Independent code/module/runtime review returned **APPROVE**, not a broader scene/fidelity ruling.
+- The eight-command roster, three asset games and separate Starfield selected mapping remain unchanged. Only explicit eight-value `--instance` groups activate new fields on the four asset/selected inspect/render commands. Omitting the flag preserves old behavior; `controlled_instances` adds the four-line/64-placement sub-capability. Source scope remains separate, including Starfield's checked selected-only/no-whole-weapon boundary.
+- Next is actual CELL/REFR typed memory readout and unsaved consistency evidence, driven by the now-observed placement/source consumer requirements. Exhaustive Starfield materials or whole-weapon rendering are not prerequisites; no new data-plane/SceneIR/IPC contract is assumed before that evidence.
+
+The [controlled-instances plan](superpowers/plans/2026-10-27-bgs-scene-controlled-instances.md), [contract](../../tools/bgs-scene/docs/controlled-instances-contract.md) and [sole current local acceptance index](../../.opencode/artifacts/bgs-scene-inst/acceptance.md) provide scope and record identities. The index is ignored local evidence, not distributed content. Earlier milestones below retain their original executable identities and acceptance scope.
+
+## 2026-10-27 — Historical controlled-instance planning checkpoint
+
+**Planning-time state (superseded by the accepted milestone above):** A CPU asset-to-placement seam is being added for repeated placements of
+one supported source asset. The renderer already has multiple Surfaces and depth;
+this work adds instance identity, placement and source attribution, not SceneIR,
+IPC, CELL/REFR semantics or GPU instancing. Existing command rosters and default
+requests remain unchanged. No new instance image or implementation acceptance is
+claimed yet. Existing four raw inputs suffice; no new extraction or CDB copy.
+
+The [controlled-instances plan](superpowers/plans/2026-10-27-bgs-scene-controlled-instances.md)
+and [contract](../../tools/bgs-scene/docs/controlled-instances-contract.md) define
+the bounded input, matrix/resource guards and actual per-input acceptance.
+Feature work remains uncommitted, uninstalled and unpublished.
+
+## 2026-10-27 — Qualified Starfield selected-base-map preview
+
+**State:** Selected-preview runtime acceptance is complete, independently reviewed and observed, with pre- and post-documentation mechanical checks complete. The post-documentation record passed 243 checks with unchanged non-Markdown code, protected inputs and prior evidence. This accepts `checked-reference-base-map-v1` on `selected-geometry-only`, not a whole weapon, PBR, game-image fidelity, world scene or installed/portable/MCP product. No commit, push, PR, installation or release is claimed.
+
+- Accepted run `f-b0aaefcee13348ea` pins executable SHA-256 `16d2515d60ca02074cecbbb6cb8ecbf85725b674f0d8a572c3e791f95f05ba60` and source-checkpoint SHA-256 `4688a30105e4d1648bda2ece7449b1a69115f60270750badad91929bde3fbd72`. Same-executable suites contain 225 actual calls: selected 41 + CPU 70 + FO4 39 + classic 37 + NG 38. There are 25 frames (six selected, 19 old-adapter regressions); 28 outer stages are not extra CLI calls. The NG lower-mip control remains checked.
+- Required geometry-block selection, recorded mesh slot, unique static NIF-root path, actual external mesh/material binding and one uncopied external CDB drive the preview. Typed RGB-gate/tint/UV/constructor checks justify a base-map reduction; DX10 format 72 supplies observed sRGB authority. The common WARP/HLSL/CCW backend remains unchanged. Other draws stay unselected and raw source-degenerate indices remain present.
+- Independent review returned `ACCEPT_STARFIELD_SELECTED_BASEMAP_CLOSED_LOOP` for the fresh full run after fixes to material structural-copy timing, mixed parent-frontier handling and duplicate camera-angle arguments. The old `f-8375...` failure is preserved as diagnostic, not combined with current evidence. Existing 720p original/checker-camera observations show coherent complete geometry without obvious scatter or clipping; dark detail and engine fidelity remain outside their verdict.
+- Pre-documentation record `pre-docs-4fa916f6ee1f4f8f` covers the current 79-source-file baseline, private helpers, original inputs, frame/source identities and Job/root readbacks. This Markdown-only round does not replace its immutable observations or predict its successor. The controller must create a post-docs record and reconcile only docs drift; any non-Markdown source/helper change remains a failure.
+
+The [current local acceptance index](../../.opencode/artifacts/bgs-scene-sf-p/acceptance.md) is the sole current status entry, linking runtime review, observation and the pre-docs record; it is ignored local evidence, not distributed content. The [selected plan](superpowers/plans/2026-10-27-bgs-scene-starfield-selected-preview.md) and [contract](../../tools/bgs-scene/docs/starfield-selected-preview-contract.md) state the accepted subset. Earlier dated entries below are historical checkpoints and keep their own SHA/scope, not current-executable endorsements.
+
+## 2026-10-27 — Historical selected-preview planning checkpoint
+
+**Planning-time state (superseded by the accepted milestone above):** The bounded selected-geometry plan and typed module contract are prepared. No Starfield frame or new executable has been accepted. Native BS173 binding, checked reference-baseMap projection and DX10 BC1-sRGB reading are the next isolated implementation surfaces; existing asset adapters and backend behavior remain unchanged. Work stays on the current uncommitted feature branch, without publication or installation.
+
+The [selected-preview plan](superpowers/plans/2026-10-27-bgs-scene-starfield-selected-preview.md) and [module contract](../../tools/bgs-scene/docs/starfield-selected-preview-contract.md) define explicit block/slot selection, typed runtime state, guarded material reduction, input protection and same-executable regression. Independent plan review approved that limited approach, not its future runtime results. The dated accepted inspection milestone below retains its executable identity and evidence.
+
+## 2026-10-27 — Qualified Starfield native CPU inspection
+
+**State:** Native `inspect-material` and `inspect-mesh` have closed the bounded Starfield raw-input inspection loop. They return `data.inspection`, native process evidence and `graphics_device_created=false`, with zero Starfield frames. Asset `games` remains FO4/classic/NG; Starfield asset binding/rendering is still planned. The older dated milestones and their executable SHA values below are unchanged. Work remains uncommitted, unpushed, uninstalled and unpublished, without PR/release or package acceptance.
+
+- Run `t-bb5cde877e644ea9` passed/complete with executable SHA-256 `afdb29c05a5cd30d188fea932a8856b47afebcafa1b0ceb7a13817bed244d7fa`, unchanged code, protected inputs, fixtures and roots. Its new Starfield suite has 70 actual native calls spanning caps/help, compatibility, raw/control inputs, typed failures and Unicode exe-only relocation. The same executable passed FO4 39 + classic 37 + NG 38 = 114 old-asset calls with 19 PNG/raw-equal frames and the 10,005-sample mip control. Total: 184 actual suite calls, not 184 material inspections.
+- Material readback binds the new CLI envelope to original CDB and independent field evidence: 36 objects, 86 events, 548 tokens, 253 leaf values/origins, 399 history entries and a 15-node/14-link typed graph with 13 paths/two replacements. Lookup uses the full three-word identity and source schema dynamically; source-order inheritance and raw null/zero/local/inherited/constructor-derived authority remain distinct. Selected unsupported semantics fail explicitly; this is not all-CDB, JSON override, prior-database, VFS-winner or complete shader evaluation.
+- The actual 49,176-byte static mesh retains 2,083 positions/UVs, 5,253 indices, 1,751 triangles, 24 sections and 28 meshlet/cull entries. Double-calculated quantized positions are stored in f32, with original half UVs and packed attributes retained. Five source-coordinate degenerate faces remain indexed; only two are exactly zero-area after f32 rounding. No NIF/world binding, animation, LOD selection or engine-unit conversion is accepted.
+- Two separate core-only static libraries preserve generic Vertex/Surface and renderer/HLSL/CCW/DDS behavior. Explicit physical files are guarded reads, not game discovery, copied CDBs or predecoded JSON inputs. New commands have strict per-command flags and no `--out`; legacy repeated `--json` remains idempotent. Specific mesh error codes remain visible. All actual suites retain owned-Job identity and zero-active accounting.
+- The old NG executable's unknown-command result is the real red. A separate initial C2440 file-ownership build failure is retained as an implementation error, not counted as that red; shared ownership avoids copying the large CDB. Fresh independent review returned `ACCEPT_STARFIELD_NATIVE_INSPECTION_CLOSED_LOOP` after code and actual envelope/source/readback checks. No Starfield observer or screenshot result exists or is needed for this CPU-only stage.
+- The controller owns the separate mechanical and final post-documentation audit; no future checks or result are presumed here. Next is a separately planned native Starfield NIF/selected-geometry binding, necessary base-map consumption, DX10 BC1-sRGB and first honestly scoped render. This milestone implements none of that later drawing work.
+
+The [Starfield inspection plan and selected local evidence](superpowers/plans/2026-10-27-bgs-scene-starfield-inspection.md#selected-local-evidence) identify the current executable, suite, actual envelopes and three regression sets. Links are ignored local evidence, not distributed content. Product runtime has no Python/reference-decoder, CK or game dependency; source/binary acceptance is not installed/portable/MCP/scene or full-format acceptance.
+
+## 2026-10-27 — Qualified NG input and three-set native acceptance
+
+**State:** Limited local NG acceptance is complete. CLI input lines are `fallout4`, `skyrim-se-classic` and `skyrim-ng`: two games, three explicitly selected input lines. Starfield alone remains planned. The FO4 and classic milestones below retain their historical executable/evidence identities. Work is uncommitted, uninstalled and unpublished; this is not portable/MCP/scene completion or a release.
+
+- Full run `t-8f3a678963994fdb` uses executable SHA-256 `19204bae7f14bb198cd710f09eff84877e5b50d3a323c88995e99fe8a15719eb`. Same-executable sets have FO4 39 calls (8 positive + 31 negative), classic 37 (8 + 29) and NG 38 (9 + 29), totaling 114. Six/six/seven frames give 19 PNG/raw matches, with source fields, sidecars, typed failures, protected paths, Unicode exe-only relocation, WARP, zero product windows and final zero-active Job ledgers. Source, fixtures and root inventories remain unchanged.
+- NG selection shares the classic BS100 implementation but preserves the requested `asset.game`; it is a caller source declaration plus independent qualification, not installed-version detection. For the measured object only, its 1,408-byte NIF matches classic, while 15,489 actual DDS bytes differ in mips 1..5. NG uses its own DDS. Generic DTOs, parser/DDS behavior, renderer, CCW, UV and camera algorithms are unchanged.
+- An owned raw-DDS control changes only mips 1..5 to constant magenta (173,687 changed bytes), preserving header/outer mips and all geometry/material/camera/draw invariants. Guarded orthographic projected-UV samples select 10,005 points, all checked and changed to `[255, 0, 255, 255]`. This supports lower-mip consumption, not exact GPU LOD or complete BC1 trilinear fidelity. Original black texels stay valid; checker controls establish coverage. The 65,564-pixel classic/NG original difference is observation, not this causal proof.
+- Independent review returned `ACCEPT_NG_TRIPLE_CLOSED_LOOP`. The observer saw a complete moss-textured box in the NG original and an approximately same-outline/size/position magenta control. The latter is a deliberate intervention, not a damaged source asset; neither view is a CK/game fidelity comparison.
+- The first long-layout attempt failed on a 262-unit sidecar path with Win32 I/O error 3 and completed owned cleanup. A shorter private layout with pre-launch UTF-16 preflight (maximum 237/limit 239) allowed a fresh three-set rerun with zero product-code differences. This is not a native long-output fix. No shared tool, permission, ETW or native-subsystem change was made.
+- The retained initial mechanical record predates this documentation pass. The controller owns the next post-documentation record; no future result is presumed. Starfield needs its own material/geometry qualification and plan. All NG assets, full shaders, mirrors, arbitrary long output paths, full-game fidelity, world/cell assembly, installation and distribution remain outside this acceptance.
+
+The [NG plan and selected local evidence](superpowers/plans/2026-10-27-bgs-scene-ng-native.md#selected-local-evidence) link the actual full run, its three sets and initial closeout. Evidence is local and ignored, not distributed with the product. Product runtime has no CK, game, Python or reference-decoder dependency.
+
+## 2026-10-27 — Qualified classic adapter and dual-fixture acceptance
+
+**State:** `tools/bgs-scene` now has locally accepted `fallout4` and `skyrim-se-classic` static adapters. One selected native executable passed both raw fixtures. Work remains uncommitted, uninstalled and unpublished. The FO4 entry below is retained as its historical milestone, not relabeled with this executable. The controller's separate post-documentation mechanical audit is not reported as complete here.
+
+- The selected dual run is `dual-1722ea2e24f84c48bd8b7d1af42dc43e`, executable SHA-256 `98ada876ba05e914a1171fab312a523574b10b3567661bbb04b8e11f1a7b0d2b`. FO4 has 39 native calls (eight positive, 31 negative); classic has 37 (eight positive, 29 negative). All 76 are reconciled in the two command records. Each game has six PNG/raw-equal frames, raw sidecar readback, UV/TRS/camera interventions, typed failures, protected paths and exe-only Unicode relocation under a system-only PATH. Sources and drive-root inventories are unchanged.
+- Classic retains one shape, 24 vertices and all 12 triangles, consuming only its NIF and diffuse DDS. BS100 has its own header/count/position/effect/particle-tail profile, separate from FO4 BS130. Default lighting state and all nine texture slots come from the NIF; `material.source` is the NIF, and the empty root-template field records absence in BS100, not BGSM inheritance. Nonempty effects/particles are unsupported; missing payload remains malformed. The actual ten-mip BC1 chain ending at 2x2 is valid.
+- WARP, target-space CCW, camera/UV algorithms and generic DTOs are unchanged; only warning wording is neutralized across adapters. Classic's independent default source-front split is six/six. Checker controls establish 10,079 interior coverage samples, 8,139 color samples and 6,384 changed UV samples. Original black texels are valid. PNG/raw equality is exact, but neither distinct RGB counts nor these controls establish all-pixel original BC1 trilinear fidelity.
+- Fresh independent review returned `ACCEPT_CLASSIC_DUAL_FIXTURE_CLOSED_LOOP`. The observer saw a complete moss-textured cube top and two sides in the original and relocated 720p views without obvious scatter or clipping. Those views share a camera; the camera intervention is a checker control, not a visually reviewed real-texture camera comparison or a CK/game comparison.
+- A harness race was corrected: a console companion could appear after resume and disappear before post-exit inspection. Live `NEW` identity capture with retained handles now reconciles historical identities against cumulative Job totals and terminal zero-active evidence. Unknown or unobserved identities still fail; Job containment stays in place. Eight lifecycle and eight existing identity cases plus a native capabilities probe passed. This is a recorded harness result, not a pending mechanical-audit verdict.
+- Skyrim NG follows, then Starfield, each with its own raw qualification. Full lighting, all BS100 variants, negative-determinant mirrors, particles, world/cell assembly, MCP/scene integration, installation and portable distribution are not accepted by this slice. No CK, game or Python process is a product runtime dependency.
+
+The [classic plan and selected local evidence](superpowers/plans/2026-10-27-bgs-scene-classic-native.md#selected-local-evidence) identify the dual run and both verification records. Linked evidence is local and ignored, not part of the distributed product.
+
+## 2026-10-27 — Local native FO4 static-asset preview
+
+**State:** `tools/bgs-scene` has a locally accepted native Windows static-asset vertical slice, with documentation and post-documentation evidence reconciliation completed. It is uncommitted, uninstalled and unpublished. The next construction step is adapter planning from this evidence. This entry is separate from the older Issue #33 work below.
+
+- The qualified legacy-FO4 NIF/BGSM/diffuse chain is decoded natively and retains both shapes, 68 vertices and all 32 triangles. The preview uses D3D11 WARP with zero product windows. Exe-only relocation was exercised without CK, a game process, Python or developer-tree dependencies at product runtime. Python remains test-only.
+- The linked-asset command record has 39 native invocations: eight positive and 31 negative. Source hashes remain unchanged. All six PNGs match their raw RGBA outputs; camera, transform, checker and UV interventions were checked against projected geometry and sampled pixels.
+- Source-front correctness is now checked against raw packed normals and index cross products, not renderer winding metadata. All 32 triangles align with those normals. The selected view has 16 front-facing and 16 back-facing triangles, with back-face culling preserving the complete decoded model. The corrected target-space counterclockwise policy shows both main walls without reversing raw indices or UV or disabling single-sided culling. Independent review accepted the source-front closed loop; 720p observer checks are visual corroboration, not engine comparisons.
+- The old clockwise `ef40...` render/oracle result is superseded for render correctness. Its evidence remains unchanged, and valid CPU/raw-count observations are retained. Two separate earlier WinError 5 harness failures were classified and repaired in the private harness, not counted as native product failures. The selected closeout records 82 checks with no defects, 48 recorded process IDs absent and an unchanged 56-entry drive-root inventory.
+- Scope stays at `base-color-local-v1`: static NIF 20.2.0.7/User12/BS130, local opaque BGSMv2 and supported legacy diffuse DDS. Full lighting/root inheritance, negative-determinant mirrors, world/cell assembly and CK/game-image fidelity are not validated. Skyrim classic, Skyrim NG and Starfield are still planned, in that follow-up order; this is not three-game completion, MCP integration or release readiness.
+
+The [native FO4 plan and selected local evidence](superpowers/plans/2026-10-26-bgs-scene-fo4-native.md#selected-local-evidence) pin the accepted executable, run, verification and independent closeout. Subsequent adapter plans must use their own source evidence rather than inherit FO4 layout or backend assumptions.
 
 ## Mission
 
@@ -1943,3 +3704,198 @@ Real-world workflow round on BB84's `D:\Starfield MO2\` instance — a live 393-
 - **BB84 Starfield workstream formally migrated to `D:\Starfield MO2`**: real 施工 sessions now open that workspace directly; this repo returns to pure plugin/tool development. Moved: 6 artifact trees (bb84-starfield-audit-2026-06-24/-25, bb84-starfield-conflicts, bb84-starfield-lane3-audit, bb84-starfield-lane3-preflight, meta-recovery-5-empty-annotations; ~244 MB / 8642 files), 6 project memory files (20/46/47/48/48/49), and all Starfield operational sections of AGENTS.md (rewritten as `D:\Starfield MO2\AGENTS.md` router). Dev-repo AGENTS.md keeps a migration pointer + the tool-dev-facing residue (Mutation UX doctrine, xEdit daemon gotchas worth upstreaming, wiki-mirror KB-paraphrase policy).
 - **Now known**: `D:\Starfield MO2\opencode.json` xedit env had a stale `BGS_XEDIT_LAUNCHER_PATH` (xEdit64.exe -> SF1Edit64.exe) and a pinned minimal `BGS_XEDIT_PLUGINS_FILE` (removed; defaults to active profile). Suspected GBK-encoding of the profile value turned out to be a console display artifact — file codepoints were already correct UTF-8.
 - **Later phases**: mo2-mcp issue #22 (send_plugin_to/send_mod_to live-apply silent no-op + rename offline-path broker desync) is the open tool-dev item feeding back from the migrated workstream; fix lands here, verification happens in the Starfield workspace.
+
+
+<!-- starfield-diagnostic-scene-accepted-start -->
+## 2026-11-08 — Bounded multi-model static diagnostic scene accepted
+
+The additive `inspect-diagnostic-scene` and `render-diagnostic-scene` commands now
+assemble every retained static external slot-0 geometry from explicitly declared
+Starfield models into a typed multi-source scene. The Surface-span renderer
+shares the existing backend without fabricating a single aggregate NIF identity.
+Generated valid DDS colors are an explicit diagnostic resource, not a fallback
+or a claim about authored materials. File-root transforms are included once
+beneath caller preview placements; no engine-world or REFR convention is implied.
+
+Actual evidence covers 21 BS173/175 inputs, 40 unique business verification
+positions, and eight real frames. The mixed frame contains four model declarations,
+three nonempty models and 15 draws, with 18 provider reads and 14 mesh decodes.
+Independent byte-level readback verifies source attribution, transforms, original
+mesh data, sidecars, generated DDS and PNG/RGBA correspondence. Movement/removal
+isolation, order invariance and camera effects pass. Sixteen prior PNG/RGBA pairs
+remain byte-identical; twelve wrapper/span pairs and both unequal-depth submission
+orders pass. A fresh independent review supports this bounded diagnostic path.
+
+The 25 build/regression roots all exited successfully and their Jobs reached
+verified zero and closed. Twenty-three completed naturally; two compiler steps
+retain their separately documented, identified telemetry settlement. An original
+Job-observation failure remains preserved, with only the final four rejection
+positions repeated in a new owned run. Saved metadata comparison was corrected
+through a strict versioned readback of process identities and observed DLL-order
+permutations, without dropping whole audit fields or rewriting product outputs.
+
+Authored materials/textures, engine appearance, world placement, visibility/LOD,
+full CELL assembly, animation, performance and complete three-game delivery are
+not qualified here. No game/CK/xEdit launch, installation, commit, push or release
+was performed. This remains local feature-branch work; `S4Complete=false`.
+<!-- starfield-diagnostic-scene-accepted-end -->
+
+
+<!-- starfield-material-directory-accepted-start -->
+## 2026-11-09 — Bounded material inputs and opaque directory metadata accepted
+
+The material module now admits one qualified DirectoryComponent envelope as
+recognized reference-application metadata. Structural base copying and component
+insertion still occur before payload classification. Source-bound opaque markers
+retain schemas, root/auxiliary ranges, raw bytes and history; they are not decoded
+USER/Map values, authored nulls, constructor defaults or source-ignored events.
+Generic controllers and other required unsupported semantics still reject.
+
+Actual evidence covers 50 original DDS files within an explicitly bounded
+archive universe, 189 controlled replay/profile checks, four real-CDB module
+qualifications, and a rebuilt 720p single-geometry real-CDB/DDS preview. The old
+27 complete successful material inspections remain identical. Five other public
+queries still reject the next ControllerComponent dependency; they are not
+promoted to successful materials, and the public-output qualification flag stays
+false. Direct module qualification does not prove completed real-CDB Replay.
+
+The junction test fixture now normalizes its target copy before constructing NT
+substitute and print names. Production filesystem behavior and rejection
+assertions remain unchanged; both work-root slash spellings pass actual tests.
+The full 63-step recipe preserves sixteen prior PNG/RGBA pairs, twelve span
+comparisons, source-front/depth controls and exact output-bound audit checks.
+Sixty-one process trees complete naturally; two compiler steps retain explicitly
+qualified owned-telemetry settlement. Earlier lifecycle and fixture failures are
+preserved separately, not rewritten as success.
+
+This does not qualify full authored/PBR scenes, controller evaluation, runtime
+visibility/LOD, world placement, complete game fidelity or three-game delivery.
+No game/CK/xEdit launch, installation, commit, push or release was performed.
+Current local construction remains on the existing feature branch;
+`S4Complete=false`.
+<!-- starfield-material-directory-accepted-end -->
+
+
+### 2026-11-09 — Appearance limitation of the near-white base-color example
+
+The selected aluminum example is not evidence that the complete model has its
+authored material appearance. The actual source albedo is near-white and low
+contrast; the frame contains only one selected geometry and computes no normal,
+roughness, metallic, AO, lighting or reflection response. Existing colored and
+gray controls show no universal bleaching, but the full per-fragment UV/LOD/filter
+color path remains unverified independently. Keep the white frame as bounded
+resource-binding/base-color evidence, not as a finished material-effect exhibit.
+No source texture, original frame or renderer was changed for this diagnosis.
+
+<!-- godot-g2a-evidence-checkpoint-2026-11-14-start -->
+## 2026-11-14 - G2A CPU package and real Godot capture evidence checkpoint
+
+**Final bounded acceptance pending.** This appended checkpoint supersedes the
+earlier G2A entry block's runtime-unmeasured status only for the results below.
+All preceding blocks retain their exact historical bytes and milestone scope.
+The CPU exporter and finite Godot consumer exist in product source; full G2,
+persistent control/IPC, installation and shipping are not complete.
+
+The separate `bgs-scene-export export-scene-package` target publishes internal
+`bgs-scene-cpu-package/v1` from the existing typed Starfield loaders. The CPU-only
+dependency path does not link the frozen D3D11/WARP renderer. Opt-in retention
+preserves raw attribute ownership without changing legacy single-layer stream
+or color semantics. The finite Godot consumer consumes the package rather than
+old WARP outputs, research source paths or a session database. Source authority
+remains qualified physical frozen-root/CDB, not current MO2 VFS or winner proof.
+
+Recorded CPU05 evidence built 13 targets and completed 17 planned root operations
+with exit zero: 15 natural completions and two qualified owned SDK-telemetry
+settlements. Retention/package/real-wire admission reported 203/73/45 checks.
+The actual exporter PE imported only bcrypt and KERNEL32; this is static evidence,
+not proof of no dynamic module loads or cache initialization. Preserved failures
+remain failures; later runs are not retroactive success receipts.
+
+The actual mixed CPU package contains 2 assets, 6 shared surfaces, 3 instances,
+11 draws, 17 purpose-qualified textures and 187 original mips. Payload bytes total
+192,017,280 across 41 files; scene.json is 84,191 bytes. Godot03 consumed that
+pinned package on standard Windows Godot 4.7.2 software D3D12/Mobile, with full
+Image/RD mip/payload readback and four 640x360 PNG/raw pairs. Camera change altered
+3,909 pixels, absolute target placement 1,180, and raw restoration zero. Independent
+target projection bounded the placement changes inside a conservative 1,699-pixel
+union; the isolated 1,267-pixel Anchor region changed zero pixels. These are not
+silhouette or visibility proofs. Total consumer time was 9,396,669 microseconds,
+load/validate/upload 7,304,508 microseconds, OS peak working set 642,859,008 bytes;
+none is GPU timing or a hardware baseline.
+
+Remaining03 independently checked 17 real texture comparisons / 187 mips /
+47,535,434 components against the existing CPU decoder/probe with zero mismatch,
+plus an owned-copy one-mismatch negative at exit 3. This is not an independent
+codec or GPU sampler. Four frozen WARP mechanism suites passed, with 125 saved
+metadata records and 12 wrapper/view byte-identity pairs; WARP remains a reference,
+not a package/consumer runtime dependency.
+
+The generated typed alternate-chain supplement (color 4x2/3 mips, normal
+1x1/1 mip, two purpose masks 4x4/3 mips) still needs actual GPU capture in this
+checkpoint, followed by final whole-change acceptance. It is synthetic and does
+not qualify another real-game asset or real nonzero UV2. Do not infer all-game
+Godot, full CELL/world, complete game PBR or hardware qualification.
+
+Portable developer entry: [scene-package guide](../../tools/bgs-scene/docs/scene-package.md),
+[README](../../tools/bgs-scene/README.md) and
+[development route](../../tools/bgs-scene/docs/development-route.md). The guide
+defines explicit owned build/work/output/protection paths, caller/default budgets,
+typed sidecars and the finite four-frame invocation. After the controller's final
+bounded acceptance, update current status and append its exact verdict and residual
+scope; do not rewrite this checkpoint or claim full G2. This documentation round
+starts no runtime, installs nothing and grants no Git/release authority.
+`S4Complete=false` remains unchanged.
+<!-- godot-g2a-evidence-checkpoint-2026-11-14-end -->
+
+<!-- godot-g2a-accepted-2026-11-14-start -->
+## 2026-11-14 - Bounded G2A CPU package to finite Godot entry accepted
+
+**Decision: `ACCEPT_BOUNDED_G2A_CPU_PACKAGE_GODOT_ENTRY`.** The controller accepts
+the bounded Starfield development entry after fresh independent whole-change
+review and actual alternate-size/mip software GPU capture. This appended verdict
+supersedes the preceding pending checkpoint's status, not its historical bytes.
+All earlier blocks and failure records remain unchanged. Full G2 is not complete;
+`S4Complete=false` remains unchanged.
+
+The accepted path is the current typed C++ CPU loader/exporter publishing an
+internal v1 package consumed by the independent finite Godot 4.7.2 standard
+Windows software D3D12/Mobile process. It does not depend on old WARP outputs,
+research source paths, a session database, Creation Kit or a game process.
+Qualified physical frozen-root/CDB source receipts are not current MO2 VFS or
+winner proof. The internal schema is not a published registry or shipping API.
+
+CPU05's 13 built targets and 17 planned root operations, real mixed-package
+readback, Godot03's actual 3-instance/6-shared-surface/11-draw loop with 17
+textures/187 mips, and Remaining03's texel and frozen WARP compatibility
+results retain their recorded scopes. Real baseline/restored RGBA bytes match;
+camera and absolute target-placement changes have independent geometry/Anchor
+checks. WARP shaders remain frozen reference/regression code, not runtime
+dependencies of the new package/consumer path.
+
+Dynamic04 closes the additional simultaneous alternate-size/mip mechanism:
+generated typed data with no NIF/game parsing, 1 shared asset, 2 model aliases,
+2 surfaces, 2 instances and 4 draws. Color is 4x2/3 mips RGBAF, normal 1x1/1 mip
+RGF, and two independent purpose masks are 4x4/3 mips RF: 4 textures, 10 mips
+(3/1/3/3). Executed Image/RD upload guards checked dimensions/formats/mips and
+full RD payload readback matched the package. Sampler mip-count assignments are
+source-bound, not direct GPU uniform queries or independent dimension telemetry.
+Four 640x360 PNG/raw pairs restored byte-exactly. Camera change affected 1,158
+pixels; target placement affected 679 within the independent conservative union;
+the isolated Anchor's 371 non-background pixels changed zero. The supplement
+does not qualify another real asset, real nonzero UV2 or GPU filter numerics.
+Its product/consumer source remained unchanged from the real capture.
+
+No persistent IPC/worker, fresh product xEdit integration, installation, all-game
+Godot, hardware, full CELL/world or complete game PBR/fidelity acceptance follows.
+The next independent stage qualifies version/adoption/frame association,
+absolute updates, stale/duplicate rejection, disconnect/end and owned residue
+before choosing persistent control; fresh xEdit connection follows that stage.
+Existing native results remain applicable without a production code change.
+
+See the [tool README](../../tools/bgs-scene/README.md),
+[development route](../../tools/bgs-scene/docs/development-route.md) and
+[internal package guide](../../tools/bgs-scene/docs/scene-package.md).
+Raw evidence and review identities remain private. This round changes only
+documentation, starts no native/MCP runtime, and performs no Git, installation
+or release operation.
+<!-- godot-g2a-accepted-2026-11-14-end -->
