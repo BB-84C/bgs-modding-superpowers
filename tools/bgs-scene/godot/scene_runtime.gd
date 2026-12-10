@@ -554,9 +554,14 @@ func _assemble() -> bool:
 		env.tonemap_mode=Environment.TONE_MAPPER_FILMIC; env.tonemap_exposure=0.85
 	world_env.environment=env; _world.add_child(world_env)
 	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0)
-	light.light_energy=0.20 if native_dialect else 1.5; _world.add_child(light)
+	light.light_energy=0.20 if native_dialect else 1.5
+	# Native surfaces carry authored roughness but no specular mask, so a smooth stone rim can
+	# mirror the key light. Keep a little specular for depth and cut the mirror highlight.
+	if native_dialect: light.light_specular=0.15
+	_world.add_child(light)
 	if native_dialect:
 		_fill_light = DirectionalLight3D.new(); _fill_light.name="CameraFill"; _fill_light.light_energy=0.06
+		if native_dialect: _fill_light.light_specular=0.05
 		_world.add_child(_fill_light)
 	_camera=Camera3D.new(); _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
 	var preview = _preview_settings()
