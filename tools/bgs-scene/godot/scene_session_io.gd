@@ -5,7 +5,7 @@ const Validation = preload("res://scene_package_validation.gd")
 const Admission = preload("res://scene_json_admission.gd")
 const CaptureConfig = preload("res://scene_capture_config.gd")
 const DEFAULTS = {"poll_ms":50,"max_requests":512,"max_request_bytes":65536,
-	"max_response_bytes":1048576,"max_captures":32,"max_session_output_bytes":1073741824}
+	"max_response_bytes":8388608,"max_captures":32,"max_session_output_bytes":1073741824}
 const DOMAINS = {"poll_ms":[1,1000],"max_requests":[1,100000],"max_request_bytes":[1,1048576],
 	"max_response_bytes":[4096,16777216],"max_captures":[1,100000],"max_session_output_bytes":[1048576,9007199254740991]}
 var error: Dictionary = {}

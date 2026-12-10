@@ -4,7 +4,7 @@ const Admission = preload("res://scene_json_admission.gd")
 const MAX_U = 9007199254740991
 const F32_MAX = 3.4028234663852886e38
 const ROLES = ["color", "normal", "roughness", "metalness", "occlusion"]
-const DEFAULTS = {"models":64,"instances":64,"draws":4096,"object_surfaces":4096,
+const DEFAULTS = {"models":4096,"instances":4096,"draws":65536,"object_surfaces":4096,
 	"source_file_bytes":536870912,"unique_input_bytes":536870912,"object_input_bytes":536870912,
 	"geometry_bytes":536870912,"object_geometry_bytes":536870912,"textures":4096,
 	"decoded_texture_bytes":536870912,"decode_scratch_bytes":1048576,"manifest_bytes":16777216,
@@ -364,7 +364,7 @@ func _validate(bytes: PackedByteArray) -> bool:
 		return fail("$/provider","provider","Only declared frozen-root receipt is supported")
 	if not _budgets() or not _measure("manifest_bytes",bytes.size()):
 		return false
-	for row in [["sources","source_id",_manifest_bytes],["assets","asset_id",64],["models","model_id",64],["surfaces","surface_id",262144],["instances","instance_id",64],["draws","draw_id",4096],["textures","texture_id",4096],["files","file_id",_manifest_bytes]]:
+	for row in [["sources","source_id",_manifest_bytes],["assets","asset_id",4096],["models","model_id",4096],["surfaces","surface_id",262144],["instances","instance_id",4096],["draws","draw_id",65536],["textures","texture_id",4096],["files","file_id",_manifest_bytes]]:
 		if not _table(row[0],row[1],row[2]):
 			return false
 	if scene.models.is_empty() or scene.instances.is_empty() or scene.assets.is_empty():
@@ -483,10 +483,10 @@ func _textures_schema() -> bool:
 		var role = t.qualifier.value
 		# Texture payloads carry the authored source slices, so image_format names
 		# the consumer GPU format that source_format maps to one-to-one.
-		var image_by_format = {"BC1":"DXT1","BC3":"DXT5","RGBA8":"RGBA8","BC4_UNORM":"RGTC_R","BC5_SNORM":"RGTC_RG"}
+		var image_by_format = {"BC1":"DXT1","BC2":"DXT3","BC3":"DXT5","RGBA8":"RGBA8","BC4_UNORM":"RGTC_R","BC5_SNORM":"RGTC_RG","BC6H":"BPTC_RGBFU","BC7":"BPTC_RGBA"}
 		var expected: Array = []
 		if t.qualifier.kind == "lit-role" and role in ROLES:
-			if role == "color": expected = ["linear-rgba",4,["BC1","BC3","RGBA8"]]
+			if role == "color": expected = ["linear-rgba",4,["BC1","BC2","BC3","BC6H","BC7","RGBA8"]]
 			elif role == "normal": expected = ["signed-tangent-xy",2,["BC5_SNORM"]]
 			else: expected = ["linear-r",1,["BC4_UNORM"]]
 		elif t.qualifier.kind == "scalar-mask" and role in ["blender","global_detail"]:
@@ -497,7 +497,11 @@ func _textures_schema() -> bool:
 			return fail(p,"texture_domain","Qualifier/format/domain mismatch")
 		if not uint(t.width,1,16384,p+"/width") or not uint(t.height,1,16384,p+"/height") or not uint(t.mip_count,1,15,p+"/mip_count") or not uint(t.header_bytes,0,MAX_U,p) or not uint(t.dxgi_format,0,4294967295,p) or not t.mips is Array or t.mips.size() != int(t.mip_count):
 			return fail(p,"texture_dimensions","Invalid texture dimensions/mip array")
-		if not ((int(t.header_bytes)==128 and int(t.dxgi_format)==0 and not t.srgb_tagged) or (int(t.header_bytes)==148 and int(t.dxgi_format)==72 and t.srgb_tagged and t.source_format=="BC1" and t.qualifier.kind=="lit-role" and role=="color")):
+		# Legacy FourCC headers carry no DXGI code and are never sRGB-tagged; a DX10
+		# extension carries the code the reader classified. The sRGB tag belongs to the
+		# DXGI variant of the same family (an _SRGB code is the only tagged form).
+		var dxgi_srgb = int(t.dxgi_format) in [72,75,78,99]
+		if not ((int(t.header_bytes)==128 and int(t.dxgi_format)==0 and not t.srgb_tagged) or (int(t.header_bytes)==148 and int(t.dxgi_format)!=0 and t.srgb_tagged==dxgi_srgb)):
 			return fail(p,"dds_header_profile","Unsupported source header/format/sRGB combination")
 		var w = int(t.width); var h = int(t.height)
 		var maximum = 1; var side = maxi(w,h)

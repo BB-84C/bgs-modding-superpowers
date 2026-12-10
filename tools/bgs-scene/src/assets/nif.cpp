@@ -350,7 +350,11 @@ struct Parser {
                     else feature(out.unsupported,"NIF block type "+b.type+" at "+std::to_string(index));
                     r.skip(r.remaining());
                 }
-                if(r.remaining())fail("unsupported_feature",b.type,b.offset+r.offset(),"Uninterpreted block tail");
+                // A block whose declared size exceeds what this reader consumed is degraded, not
+    // fatal: the shader families carry subtype-specific tails (glow/parallax/env
+    // map/emissive blocks) that the single-layer projection does not use. Skip the
+    // rest of the block and name what was left behind.
+    if(r.remaining())feature(out.unsupported,"block_tail_admitted_as_default:"+b.type+":"+std::to_string(r.remaining()));
             }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"logical_path",file.source.logical_path},{"block_index",index},{"block_source_offset",b.offset},{"detail",e.context()}});}
             table.push_back(std::move(entry));
         }
