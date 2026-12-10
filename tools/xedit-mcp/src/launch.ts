@@ -15,7 +15,7 @@ import { createPowershellAdapter, type DaemonAdapter } from "./daemon-adapter.js
  * `launchDaemon` to spawn the xEdit-as-tool inside that MO2 session.
  */
 export interface LaunchOptions {
-  launchMode?: "mo2" | "stock-read-only";
+  launchMode?: "mo2" | "stock-read-only" | "stock-owned-edit";
   /** Absolute path to tools/mo2-vfs-launcher/xedit-client.ps1. */
   clientScript: string;
   /** Absolute path to xEdit.exe; typically under `<MO2_Root>/tools/xEdit/`. */
@@ -78,6 +78,8 @@ export interface LaunchOptions {
 export interface LaunchedDaemon {
   pid: number;
   readOnly?: boolean;
+  /** Owned-edit session: in-memory edits are discarded on close, never saved. */
+  discardEdits?: boolean;
   owner?: Record<string, unknown>;
   adapter: DaemonAdapter;
   stop: (force?: boolean) => Promise<void>;

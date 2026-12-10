@@ -18,7 +18,7 @@ export type { LaunchState, ServerToolset, ServerToolsetOptions } from "./runtime
 const FORM_ID_PATTERN = "^(0x)?[0-9a-fA-F]{1,8}$";
 
 const LAUNCH_OVERRIDE_PROPERTIES = {
-  launchMode: { type:"string" as const, enum:["mo2","stock-read-only"], description:"Explicit owner-attested read-only Stock route (requires a host-approved target), or the existing MO2 route." },
+  launchMode: { type:"string" as const, enum:["mo2","stock-read-only","stock-owned-edit"], description:"mo2 = existing MO2 route; stock-read-only = owner-attested read-only Stock route (requires a host-approved target); stock-owned-edit = the same Stock route with in-memory editing enabled, which additionally requires iKnowWhatImDoing:true and never saves or writes files." },
   moRoot: {
     type: "string" as const,
     description:
