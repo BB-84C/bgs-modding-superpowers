@@ -187,3 +187,50 @@ describe("withSessionSelector", () => {
     expect(schema.properties.foo).toBeDefined();
   });
 });
+
+describe("buildWorkerArgv view", () => {
+  const camera = { eye: [-43, 500.6, -172] as [number, number, number], look_at: [-8, 595.6, -252] as [number, number, number], up: [0, 0, 1] as [number, number, number], span: 110 };
+  const extras = {
+    game: "skyrim-se-classic",
+    xeditPid: 1234,
+    records: ["Skyrim.esm:0001A2B3", "Skyrim.esm:0001A2B4"],
+    root: "D:\\frozen-root",
+    exporter: "D:\\export\\bgs-scene-export.exe",
+    camera,
+    out: "D:\\out",
+    keepSession: true,
+    keepPackage: true,
+  };
+
+  test("pins the xEdit pid, records, asset root, exporter and camera", () => {
+    const argv = buildWorkerArgv(config(), "view", extras);
+    expect(argv.slice(0, 3)).toEqual(["-B", config().script, "view"]);
+    expect(flagValue(argv, "--game")).toBe("skyrim-se-classic");
+    expect(flagValue(argv, "--xedit-pid")).toBe("1234");
+    const records = argv.reduce<string[]>((acc, part, index) => (part === "--record" ? [...acc, argv[index + 1]] : acc), []);
+    expect(records).toEqual(["Skyrim.esm:0001A2B3", "Skyrim.esm:0001A2B4"]);
+    expect(flagValue(argv, "--root")).toBe("D:\\frozen-root");
+    expect(flagValue(argv, "--exporter")).toBe("D:\\export\\bgs-scene-export.exe");
+    expect(flagValue(argv, "--out")).toBe("D:\\out");
+    expect(JSON.parse(flagValue(argv, "--camera") as string)).toEqual(camera);
+    expect(flagValue(argv, "--adapter-index")).toBe("1");
+    expect(flagValue(argv, "--device-name")).toBe("NVIDIA GeForce RTX 4090");
+    expect(argv).toContain("--keep-session");
+    expect(argv).toContain("--keep-package");
+    expect(flagValue(argv, "--width")).toBe("1280");
+    expect(flagValue(argv, "--height")).toBe("720");
+  });
+
+  test("accepts a cdb file for starfield only when provided", () => {
+    const argv = buildWorkerArgv(config(), "view", { ...extras, game: "starfield", cdb: "D:\\cdb.json" });
+    expect(flagValue(argv, "--cdb")).toBe("D:\\cdb.json");
+    const without = buildWorkerArgv(config(), "view", extras);
+    expect(without).not.toContain("--cdb");
+  });
+
+  test("refuses a view without the required pins", () => {
+    expect(() => buildWorkerArgv(config(), "view", { game: "skyrim-se-classic" })).toThrow(/view requires/);
+    expect(() => buildWorkerArgv(config(), "view", { ...extras, records: [] })).toThrow(/records/);
+    expect(() => buildWorkerArgv(config(), "view", { ...extras, xeditPid: undefined })).toThrow(/xeditPid/);
+  });
+});

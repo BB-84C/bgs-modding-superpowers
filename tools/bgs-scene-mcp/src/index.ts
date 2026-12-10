@@ -264,6 +264,30 @@ const TOOL_DEFINITIONS = [
     inputSchema: { type: "object", properties: {}, required: [] },
   },
   {
+    name: "scene_view",
+    description:
+      "Render one view from a live xEdit session: read CELL/REFR records over the daemon pipe, export a package and capture it (bgs-scene-view/v1). Returns the PNG inline plus the view receipt. Requires the worker's `view` command (godot-product slice).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        game: { type: "string", description: "starfield | fallout4 | skyrim-se-classic | skyrim-ng" },
+        xeditPid: { type: "number", description: "xEdit daemon pid that owns the automation pipe." },
+        record: { type: "array", items: { type: "string" }, description: "One or more FILE:FORMID records, e.g. [\"Skyrim.esm:0001A2B3\"]." },
+        root: { type: "string", description: "Frozen asset root for the exporter." },
+        cdb: { type: "string", description: "CDB file (starfield only)." },
+        exporter: { type: "string", description: "bgs-scene-export.exe path." },
+        camera: { type: "object", description: "{eye:[x,y,z],look_at:[x,y,z],up:[x,y,z],span}." },
+        eye: { type: "array", items: { type: "number" } },
+        look_at: { type: "array", items: { type: "number" } },
+        up: { type: "array", items: { type: "number" } },
+        span: { type: "number" },
+        out: { type: "string", description: "Absolute output directory (default under the session work root)." },
+        keepSession: { type: "boolean", description: "Keep the worker session after capture." },
+        keepPackage: { type: "boolean", description: "Keep the exported package after capture." },
+      },
+      required: [],
+    },
+  },  {
     name: "scene_world_capture",
     description:
       "Run one world-capture job (bgs-scene-world-capture/v1 config) through the worker CLI. Returns frame pins and, when a frame exists, the first frame inline.",
@@ -415,6 +439,51 @@ async function main(): Promise<void> {
       if (typeof firstPng === "string") {
         try {
           return imageEnvelope(firstPng, { ok: true, tool: name, data });
+        } catch {
+          // fall through to the text result when the frame cannot be read inline
+        }
+      }
+      return jsonResult({ ok: true, tool: name, data });
+    }
+
+    if (name === "scene_view") {
+      const id = `sv_${Math.random().toString(16).slice(2, 10)}`;
+      const workRoot = join(settings.workRoot, id);
+      mkdirSync(workRoot, { recursive: true });
+      const records = Array.isArray(args.record) ? args.record.filter((entry): entry is string => typeof entry === "string" && entry.includes(":")) : [];
+      let camera: Camera | undefined;
+      try {
+        camera = normalizeCamera(args.camera ?? (args.eye || args.look_at || args.span
+          ? { eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span }
+          : undefined));
+      } catch (error) {
+        return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
+      }
+      const config: WorkerConfig = {
+        python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
+        workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
+        adapterIndex: settings.adapterIndex, deviceName: settings.deviceName, width: settings.width,
+        height: settings.height, msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
+        exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
+      };
+      const outcome = await runWorker(config, "view", {
+        game: typeof args.game === "string" ? args.game : undefined,
+        xeditPid: typeof args.xeditPid === "number" ? args.xeditPid : undefined,
+        records,
+        root: typeof args.root === "string" ? args.root : undefined,
+        cdb: typeof args.cdb === "string" ? args.cdb : undefined,
+        exporter: typeof args.exporter === "string" ? args.exporter : undefined,
+        out: typeof args.out === "string" ? args.out : undefined,
+        camera,
+        keepSession: args.keepSession === true,
+        keepPackage: args.keepPackage === true,
+      });
+      if (!outcome.ok) return failure(name, outcome);
+      const data = outcome.data ?? {};
+      const png = (data.png as { path?: string } | undefined)?.path;
+      if (typeof png === "string") {
+        try {
+          return imageEnvelope(png, { ok: true, tool: name, data });
         } catch {
           // fall through to the text result when the frame cannot be read inline
         }
