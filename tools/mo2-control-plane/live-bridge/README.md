@@ -25,3 +25,13 @@ This subtree holds the live bridge source for the current named-pipe discovery a
   - Locked registry status values are `pending`, `running`, `completed`, and `stopped`.
   - Newly created registry entries still begin in a pending/scaffold state before a real pid/process handle is attached.
   - Launch handlers now implement real `launch.start/status/wait/stop` behavior for organizer-backed or narrow local harmless targets.
+
+### Windows NativeOrganizer arguments
+
+For `launch.start` with `required_backend: organizer`, send raw argv elements,
+not a pre-quoted command line. The Windows bridge encodes each element once
+in its local copy for `IOrganizer.startApplication`, whose native runner joins
+the list into a command line. The wire payload and tracked registry retain raw
+arguments. The subprocess fallback and legacy organizer methods are unchanged;
+a registered executable called by title with no arguments still uses its
+configured MO2 argument string.

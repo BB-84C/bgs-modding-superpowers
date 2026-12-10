@@ -1,0 +1,95 @@
+#include "detail.hpp"
+#include <map>
+
+namespace bgs::scene {
+LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_nif) {
+    using namespace assets;
+    auto path=normalize_logical_path(logical_nif);
+    if(!path.starts_with("meshes/")||!path.ends_with(".nif"))throw Error("unsupported_format","Requires a meshes/... .nif logical path");
+    LoadedAsset result;result.game="fallout4";
+    std::map<std::string,std::shared_ptr<const FileData>> files;
+    auto required=[&](std::string_view logical) {
+        auto normalized=normalize_logical_path(logical);auto i=files.find(normalized);if(i!=files.end())return i->second;
+        std::shared_ptr<const FileData> file;
+        try{file=provider.read(normalized);}catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",normalized},{"input",path},{"detail",e.context()}});}
+        if(!file)throw Error("missing_asset","Resource provider returned no file",Json::Object{{"required_dependency",normalized}});
+        files.emplace(normalized,file);result.required_files.push_back(file->source);return file;
+    };
+    auto source=required(path);result.nif=source->source;auto nif=read_nif(*source);
+    result.unsupported_features=std::move(nif.unsupported);result.unconsumed_features=std::move(nif.unconsumed);
+    std::map<std::string,LocalMaterial> materials;
+    std::map<std::string,std::shared_ptr<const DdsTexture>> textures;
+    for(const auto& instance:nif.instances) {
+        const auto& shape=nif.shapes.at(instance.shape);const auto& material_path=nif.material_names.at(shape.shader);
+        if(!materials.contains(material_path)) {
+            auto material_file=required(material_path);
+            try{materials.emplace(material_path,read_material(*material_file,result.unsupported_features,result.unconsumed_features));}
+            catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material_path},{"detail",e.context()}});}
+        }
+        const auto& material=materials.at(material_path);
+        if(!textures.contains(material.diffuse_logical)) {
+            auto texture_file=required(material.diffuse_logical);
+            try{textures.emplace(material.diffuse_logical,read_dds(texture_file));}
+            catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"detail",e.context()}});}
+        }
+        Surface s;s.block_index=shape.block;s.name=shape.name;s.world=instance.world;
+        s.vertices=shape.vertices;s.indices=shape.indices;s.metadata=shape.metadata;
+        s.material=material;s.diffuse=textures.at(material.diffuse_logical);
+        auto probes=Json::array();
+        for(const auto& vertex:s.vertices) {
+            expand_bounds(result.world_bounds,transform_point(s.world,vertex.position));
+            probes.push_back(sample_probe(*s.diffuse,vertex.uv,s.material));
+        }
+        s.metadata["diffuse_cpu_probes"]=std::move(probes);result.surfaces.push_back(std::move(s));
+    }
+    if(result.surfaces.empty())throw Error("unsupported_feature","No supported reachable draw surfaces");
+    result.metadata=Json::Object{{"mode","base-color-local-v1"},{"provider_scope",provider.scope()},{"nif",std::move(nif.metadata)},
+        {"required_resource_policy","NIF + each reachable local BGSM + its slot0 DDS, unique logical files; no unused lighting or wet-template loads"},
+        {"color_policy","explicit diffuse-role sRGB sampling and sRGB output; legacy DDS does not encode sRGB"},
+        {"units","source asset-local coordinates, not validated game-world units"},{"v_flip",false}};
+    return result;
+}
+
+Json surface_geometry_to_json(const Surface& s) {
+    using namespace assets;
+    auto positions=Json::array(),uvs=Json::array(),indices=Json::array();
+    for(const auto& v:s.vertices){positions.push_back(vector_json(v.position));uvs.push_back(uv_json(v.uv));}
+    for(auto i:s.indices)indices.push_back(i);
+    return Json::Object{{"block_index",s.block_index},{"name",s.name},{"world_matrix",matrix_json(s.world)},
+        {"vertex_count",s.vertices.size()},{"triangle_count",s.indices.size()/3},{"positions",std::move(positions)},{"uvs",std::move(uvs)},{"indices",std::move(indices)},
+        {"metadata",s.metadata}};
+}
+
+Json asset_to_json(const LoadedAsset& asset) {
+    using namespace assets;
+    auto required=Json::array(),surfaces=Json::array(),unsupported=Json::array(),unconsumed=Json::array();
+    size_t vertex_total=0,triangle_total=0;
+    for(const auto& f:asset.required_files)required.push_back(source_json(f));
+    for(const auto& f:asset.unsupported_features)unsupported.push_back(f);
+    for(const auto& f:asset.unconsumed_features)unconsumed.push_back(f);
+    for(const auto& s:asset.surfaces) {
+        auto surface=surface_geometry_to_json(s);
+        vertex_total+=s.vertices.size();triangle_total+=s.indices.size()/3;
+        const auto& m=s.material;
+        auto material=Json::Object{{"source",source_json(m.source)},{"diffuse_logical",m.diffuse_logical},{"root_template",m.root_template},
+            {"uv_scale",uv_json(m.uv_scale)},{"uv_offset",uv_json(m.uv_offset)},{"wrap_u",m.wrap_u},{"wrap_v",m.wrap_v},
+            {"alpha",m.alpha},{"alpha_blend",m.alpha_blend},{"alpha_test",m.alpha_test},{"two_sided",m.two_sided},
+            {"z_write",m.z_write},{"z_test",m.z_test},{"metadata",m.metadata}};
+        Json texture;
+        if(s.diffuse) {
+            const auto& t=*s.diffuse;auto mips=Json::array();
+            for(const auto& mip:t.mips)mips.push_back(Json::Object{{"width",mip.width},{"height",mip.height},{"row_pitch",mip.row_pitch},{"source_offset",mip.offset},{"size_bytes",mip.size_bytes}});
+            texture=Json::Object{{"source",source_json(t.file->source)},{"format",t.format==TextureFormat::Bc1?"BC1":t.format==TextureFormat::Bc3?"BC3":"RGBA8"},
+                {"width",t.width},{"height",t.height},{"mips",std::move(mips)},{"header_bytes",t.header_bytes},{"dxgi_format",t.dxgi_format},
+                {"srgb_tagged",t.srgb_tagged},{"srgb_authority",t.dxgi_format==72?"observed DXGI_FORMAT_BC1_UNORM_SRGB (72)":"diffuse-role preview policy, not a legacy header tag"},
+                {"raw_header_hex",hex(std::span(t.file->bytes).first(t.header_bytes))},{"file_eof",t.file->bytes.size()}};
+        }
+        surface["material"]=std::move(material);surface["diffuse"]=std::move(texture);
+        surfaces.push_back(std::move(surface));
+    }
+    return Json::Object{{"game",asset.game},{"nif",source_json(asset.nif)},{"surface_count",asset.surfaces.size()},
+        {"vertex_count",vertex_total},{"triangle_count",triangle_total},{"surfaces",std::move(surfaces)},{"required_files",std::move(required)},
+        {"world_bounds",Json::Object{{"valid",asset.world_bounds.valid},{"min",vector_json(asset.world_bounds.min)},{"max",vector_json(asset.world_bounds.max)}}},
+        {"unsupported_features",std::move(unsupported)},{"unconsumed_features",std::move(unconsumed)},{"metadata",asset.metadata}};
+}
+} // namespace bgs::scene

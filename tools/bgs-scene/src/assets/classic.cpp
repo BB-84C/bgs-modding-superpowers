@@ -1,0 +1,52 @@
+#include "detail.hpp"
+#include <map>
+
+namespace bgs::scene {
+namespace {
+LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical_nif,std::string_view game) {
+    using namespace assets;
+    const auto logical=normalize_logical_path(logical_nif);
+    if(!logical.starts_with("meshes/")||!logical.ends_with(".nif"))throw Error("unsupported_format","Requires a meshes/... .nif logical path");
+    LoadedAsset result;result.game=game;
+    auto source=provider.read(logical);
+    if(!source)throw Error("missing_asset","Resource provider returned no NIF",Json::Object{{"required_dependency",logical}});
+    result.nif=source->source;result.required_files.push_back(source->source);
+    auto nif=read_nif(*source,NifDialect::SkyrimSeClassicBs100);
+    result.unsupported_features=std::move(nif.unsupported);result.unconsumed_features=std::move(nif.unconsumed);
+    std::map<std::string,std::shared_ptr<const DdsTexture>> textures;
+    for(const auto& instance:nif.instances) {
+        const auto& shape=nif.shapes.at(instance.shape);
+        if(!nif.inline_materials.at(shape.shader))throw Error("malformed_input","No embedded material for shape shader");
+        const auto& material=*nif.inline_materials[shape.shader];
+        if(!textures.contains(material.diffuse_logical)) {
+            try {
+                auto file=provider.read(material.diffuse_logical);
+                if(!file)throw Error("missing_asset","Resource provider returned no diffuse");
+                auto dds=read_dds(file);result.required_files.push_back(file->source);textures.emplace(material.diffuse_logical,std::move(dds));
+            }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"input",logical},{"detail",e.context()}});}
+        }
+        Surface surface;surface.block_index=shape.block;surface.name=shape.name;surface.world=instance.world;
+        surface.vertices=shape.vertices;surface.indices=shape.indices;surface.metadata=shape.metadata;
+        surface.material=material;surface.diffuse=textures.at(material.diffuse_logical);
+        auto probes=Json::array();
+        for(const auto& v:surface.vertices) {
+            expand_bounds(result.world_bounds,transform_point(surface.world,v.position));
+            probes.push_back(sample_probe(*surface.diffuse,v.uv,surface.material));
+        }
+        surface.metadata["diffuse_cpu_probes"]=std::move(probes);result.surfaces.push_back(std::move(surface));
+    }
+    if(result.surfaces.empty())throw Error("unsupported_feature","No supported reachable BS100 draw surfaces");
+    result.metadata=Json::Object{{"mode","base-color-local-v1"},{"provider_scope",provider.scope()},{"nif",std::move(nif.metadata)},
+        {"material_kind","embedded_nif_lighting"},{"required_resource_policy","NIF and each embedded slot0 DDS only; no external BGSM or unused lighting texture loads"},
+        {"color_policy","explicit diffuse-role sRGB sampling and sRGB output; legacy DDS does not encode sRGB"},
+        {"units","source asset-local coordinates, not validated game-world units"},{"v_flip",false}};
+    return result;
+}
+}
+LoadedAsset load_skyrim_se_classic_asset(ResourceProvider& provider,std::string_view logical_nif) {
+    return load_bs100_asset(provider,logical_nif,"skyrim-se-classic");
+}
+LoadedAsset load_skyrim_ng_asset(ResourceProvider& provider,std::string_view logical_nif) {
+    return load_bs100_asset(provider,logical_nif,"skyrim-ng");
+}
+} // namespace bgs::scene

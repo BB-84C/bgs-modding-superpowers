@@ -18,7 +18,7 @@ The launcher is a control-plane launch consumer: it shapes launcher-specific tar
 - `--transport-mode` controls whether the launcher re-enters the broker (`broker`, default) or launches the child directly from the current MO2/usvfs context (`direct-child`).
 - Failure behavior is fail-closed: invalid input, timeouts, and non-zero target exits writes a failed state to the state file and return a non-zero exit code.
 
-## Usage
+## Generic programmable launcher usage (not the xEdit MCP default)
 
 PowerShell:
 
@@ -46,7 +46,7 @@ MO2 handoff pattern:
 
 The MO2 `run -e OpenCodeVfsLauncher` pattern is a launcher bootstrap entrypoint, not the long-term transport architecture center. Once the launcher is running inside the MO2/usvfs context, it hands target execution off to the control-plane launch abstraction, preserving caller-provided environment variables generically, and then publishes launcher-shaped state back through `--state-file`.
 
-For dev verification against the plugin's own MO2 sandbox proof path, `OpenCodeVfsLauncher` runs with `--transport-mode direct-child` so it can launch the probe/xEdit target directly from inside the already-established MO2/usvfs context instead of recursively re-entering the broker.
+The generic `OpenCodeVfsLauncher` path can still use `--transport-mode direct-child` for non-MCP tools and legacy probes inside an already-established MO2/usvfs context. It is not the xEdit MCP startup path or an automatic fallback for that path.
 
 Probe usage:
 
@@ -56,6 +56,23 @@ pwsh -NoProfile -File .\tools\mo2-vfs-launcher\mo2-vfs-probe.ps1 --path .\tools\
 
 ## xEdit outer client
 
-`xedit-client.ps1` lives beside the generic launcher and provides the client for native xEdit automation. Requests for an MO2 profile use the paired native Organizer path. The broker must confirm the expected active profile and backend, and the receipt must identify a fresh process from that request. Update the paired Python bridge in the normal maintenance window before using a new launcher revision.
+`xedit-client.ps1` lives beside the generic launcher and provides the MO2-facing client for native xEdit automation. The generic launcher remains tool-agnostic; xEdit-specific process and request logic belongs in the neighboring outer-client layer.
 
-The separate `stock-read-only` MCP route uses the same outer client and requires an explicit target. The client confines its private session outputs to the configured scratch area, launches xEdit with `-View` and `-DontCache`, and verifies owned process and pipe identities before sending read commands. It does not project MO2 overlays and does not accept save consent or forced stop.
+The bundled xEdit MCP uses the outer client to submit the native xEdit executable
+to `launch.start` with the original argument array and working directory,
+`required_backend=organizer`, `expected_profile=<requested profile>` and empty
+environment overrides. Nonempty session overrides are rejected; the client does
+not fall back to PowerShell in the VFS or a host-shell launch.
+
+The native organizer receipt supplies the integer PID, `result.artifacts.backend`
+and the observed `result.artifacts.profile`. The client validates these before
+the existing automation-readiness check. Its existing output includes
+`mo2-launch-runner: NativeOrganizer`, `mo2-launch-backend: organizer`,
+`mo2-launch-id`, request/response artifact paths, and `xedit-pid`. Actual profile
+is read from the response artifact, not a separate CLI profile tag.
+
+Wrapper/state artifacts are **not applicable** to this MCP path: no
+`mo2-launch-wrapper.ps1`, `mo2-launch-state.json` or `mo2-launch-state-file` output
+is produced or awaited. The generic launcher's `--state-file` contract above
+remains available for its separate non-MCP uses. Request/response artifact writes
+are best effort; diagnostic write failures do not replace the launch outcome.
