@@ -270,3 +270,99 @@ def test_cli_resolve_assets_json_and_materialize(instance: Path, tmp_path: Path)
 def test_cli_rejects_unknown_game(instance: Path) -> None:
     result = runner.invoke(app, ["resolve-assets", "--root", str(instance), "--path", "a.nif", "--game", "nope"])
     assert result.exit_code != 0
+
+
+# --- NIF texture extraction, roster rows, and the disk index cache -----------
+
+def test_nif_texture_extraction_reads_embedded_dds_paths(tmp_path: Path) -> None:
+    from mo2_assets_engine.nif_textures import extract_texture_paths
+
+    nif = tmp_path / "table.nif"
+    # A minimal byte soup carrying the two shapes real NIFs use: a length-prefixed
+    # BSShaderTextureSet slot and an older NiSourceTexture path.
+    payload = (
+        b"Gamebryo File Format, Version 20.2.0.7\\x00"
+        + b"\\x00\\x2b\\x00textures\\\\clutter\\\\common\\\\table01.dds\\x00"
+        + b"\\x1d\\x00textures\\\\clutter\\\\common\\\\table01_n.dds\\x00"
+        + b"textures\\\\clutter\\\\common\\\\table01.dds\\x00"
+    )
+    nif.write_bytes(payload)
+    assert extract_texture_paths(nif) == [
+        "textures/clutter/common/table01.dds",
+        "textures/clutter/common/table01_n.dds",
+    ]
+
+
+def test_paths_file_rows_keep_spaces_inside_the_path(tmp_path: Path) -> None:
+    from mo2_assets_engine.cli.app import _collect_paths
+
+    roster = tmp_path / "refr-list.txt"
+    roster.write_text(
+        "# comment\n"
+        "refr-000DEC56 meshes/clutter/dining set/basictankard01.nif 223.0 872.0 1.0 0.0 0.0 0.0 1.0\n"
+        "meshes/clutter/common/commontableround01.nif\n"
+        "refr-0003327A meshes/clutter/common/barrel01.nif -1.0 2.0 3.0\n",
+        encoding="utf-8",
+    )
+    assert _collect_paths(None, roster) == [
+        "meshes/clutter/dining set/basictankard01.nif",
+        "meshes/clutter/common/commontableround01.nif",
+        "meshes/clutter/common/barrel01.nif",
+    ]
+
+
+def test_index_cache_reuses_unchanged_mods_and_archives(tmp_path: Path) -> None:
+    root = tmp_path / "MO2"
+    game_data = root / "game" / "Data"
+    game_data.mkdir(parents=True)
+    (game_data / "Skyrim - Meshes0.bsa").write_bytes(b"stub")
+    (game_data / "Skyrim.esm").write_bytes(b"TES4-ESM")
+    (root / "ModOrganizer.ini").write_text(
+        "[General]\n"
+        "gameName=Skyrim Special Edition\n"
+        f"gamePath=@ByteArray({str(root / 'game').replace(chr(92), chr(92) * 2)})\n"
+        "selected_profile=@ByteArray(Default)\n",
+        encoding="utf-8",
+    )
+    profile = root / "profiles" / "Default"
+    profile.mkdir(parents=True)
+    (profile / "modlist.txt").write_text("+Replacer\n", encoding="utf-8")
+    (profile / "plugins.txt").write_text("", encoding="utf-8")
+    (profile / "Skyrim.ini").write_text(
+        "[Archive]\nsResourceArchiveList=Skyrim - Meshes0.bsa\n", encoding="utf-8"
+    )
+    mod = root / "mods" / "Replacer"
+    (mod / "textures" / "x").mkdir(parents=True)
+    (mod / "textures" / "x" / "a.dds").write_bytes(b"DDS")
+
+    archives = {"Skyrim - Meshes0.bsa": {"meshes/x/table.nif": b"NIF"}}
+    reader = FakeArchiveReader(archives)
+    cache_dir = tmp_path / "cache"
+
+    cold = AssetResolver.from_instance(root=root, reader=reader, cache_dir=cache_dir)  # type: ignore[arg-type]
+    # The game's own Data directory is a provider (Skyrim.esm is not a mod file).
+    [esm] = cold.resolve(["Skyrim.esm"])
+    assert esm.winner is not None and esm.winner.kind == "loose" and esm.winner.mod == "<game data>"
+    [loose] = cold.resolve(["textures/x/a.dds"])
+    assert loose.winner is not None and loose.winner.mod == "Replacer"
+    [archived] = cold.resolve(["meshes/x/table.nif"])
+    assert archived.winner is not None and archived.winner.archive == "Skyrim - Meshes0.bsa"
+    assert cold.cache_stats.hit is False
+    assert (cache_dir).exists()
+
+    hot = AssetResolver.from_instance(root=root, reader=reader, cache_dir=cache_dir)  # type: ignore[arg-type]
+    assert hot.cache_stats.hit is True
+    assert hot.cache_stats.mods_rescanned == 0
+    assert hot.cache_stats.archives_relisted == 0
+    assert hot.cache_stats.mods_reused >= 2  # the mod plus the game Data pseudo-mod
+    # Same answers from the cache.
+    [esm_again] = hot.resolve(["Skyrim.esm"])
+    assert esm_again.winner is not None and esm_again.winner.mod == "<game data>"
+
+    # Touching the profile invalidates the index (a mod was enabled/disabled).
+    (profile / "modlist.txt").write_text("+Replacer\n", encoding="utf-8")
+    import os, time
+
+    os.utime(profile / "modlist.txt", (time.time() + 5, time.time() + 5))
+    rebuilt = AssetResolver.from_instance(root=root, reader=reader, cache_dir=cache_dir)  # type: ignore[arg-type]
+    assert rebuilt.cache_stats.mods_rescanned >= 1

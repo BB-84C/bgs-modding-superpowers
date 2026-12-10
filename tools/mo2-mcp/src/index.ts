@@ -47,6 +47,7 @@ import "./tools/mo2-profile-ini-get.js"; // side-effect: register mo2_profile_in
 import "./tools/mo2-assets-summary.js"; // side-effect: register mo2_assets_summary
 import "./tools/mo2-assets-conflicts.js"; // side-effect: register mo2_assets_conflicts
 import "./tools/mo2-assets-resolve.js"; // side-effect: register mo2_assets_resolve
+import "./tools/mo2-assets-materialize.js"; // side-effect: register mo2_assets_materialize
 import "./tools/mo2-search-files.js"; // side-effect: register mo2_search_files
 import "./tools/mo2-list-executables.js"; // side-effect: register mo2_list_executables
 import "./tools/mo2-audit-query.js"; // side-effect: register mo2_audit_query

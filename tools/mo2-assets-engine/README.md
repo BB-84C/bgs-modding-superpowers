@@ -41,9 +41,20 @@ Options:
 - `--materialize DIR` write the winning bytes under `DIR/<logical path>`.
 - `--json-out FILE` write the same JSON report to a file as well.
 - `--collect-losers` enumerate every losing provider (indexes more archives).
+- `--include-nif-textures` read the DDS paths the resolved NIFs reference and resolve
+  + materialize those too, in the same call (no caller-side NIF scanning). The
+  standalone step is `mo2-assets nif-textures --paths-file <nif list> [--root DIR]`.
+- `--cache-dir DIR` persist the mod/archive index and reuse it while nothing changed:
+  cold Classic run 33 s, hot run 2 s (parse only) / 9 s with 1.2 GB materialized.
+  Invalidation: profile INI/modlist/plugins size+mtime, per-mod directory mtime, and
+  per-archive file size+mtime. `--rebuild-cache` forces a rebuild.
 - `--frozen-root DIR` additionally report, per path, whether that frozen root also
   has the file and whether its bytes match the winner (`frozen_root.matches_winner`).
 - `--game` override game detection (normally from `ModOrganizer.ini gameName`).
+
+The game's own `Data` directory participates as the lowest-priority loose provider
+(`<game data>`), so `Skyrim.esm`, `interface/*.swf` and other vanilla files resolve
+too — a mod shipping the same path still wins.
 
 Path normalization (input and output): lowercase, forward slashes, no `Data/`
 prefix — `meshes/clutter/common/commontableround01.nif`. Backslashes, mixed case and
@@ -87,8 +98,11 @@ Archive members are read with the team's `bgs-archive` CLI (`--json list` /
       "materialized": "…\\materialized\\meshes\\clutter\\common\\commontableround01.nif"
     }
   ],
+  "materialized_root": "…\\materialized",
   "stats": {"requested": 8, "resolved": 4, "missing": 4, "from_loose": 4,
-            "from_archive": 0, "overridden": 3, "materialized": 4, "errors": 0},
+            "from_archive": 0, "overridden": 3, "materialized": 4, "errors": 0,
+            "cache": {"hit": true, "mods_reused": 523, "archives_reused": 107, "load_seconds": 1.02}},
+  "nif_textures": {"nifs": 151, "textures": 370, "per_nif": {"…": ["textures/…"]}},
   "missing": ["…"]
 }
 ```

@@ -29,6 +29,7 @@ from pathlib import Path
 from .archive_ini import IniArchiveLists, read_archive_lists
 from .archive_order import Game, discover_archives_for_plugins
 from .bgs_archive import BgsArchiveReader, normalize_logical_path
+from .index_cache import CacheStats, load_index, rebuild_index, save_index
 from .instance import MO2Instance, read_instance
 from .mod_enumerator import enumerate_projected_loose_paths
 from .profile import MO2Profile, read_profile
@@ -192,6 +193,7 @@ class AssetResolver:
     reader: BgsArchiveReader
     _member_cache: dict[str, dict[str, int | None]] = field(default_factory=dict)
     frozen_root: Path | None = None
+    cache_stats: CacheStats = field(default_factory=CacheStats)
 
     def compare_frozen_root(self, resolutions: list[AssetResolution]) -> None:
         """Annotate each resolution with whether a frozen root also provides the path."""
@@ -222,6 +224,8 @@ class AssetResolver:
         profile_dir: Path | None = None,
         game: str | None = None,
         reader: BgsArchiveReader | None = None,
+        cache_dir: Path | None = None,
+        use_cache: bool = True,
     ) -> "AssetResolver":
         instance = read_instance(Path(root))
         resolved_profile_dir = Path(profile_dir) if profile_dir else instance.profile_dir(profile)
@@ -235,14 +239,40 @@ class AssetResolver:
             game=engine_game,
             ini_lists=read_profile_archive_lists(resolved_profile_dir),
         )
-        return cls(
+        archive_reader = reader or BgsArchiveReader()
+        reuse = load_index(cache_dir, instance.root, resolved_profile_dir) if use_cache else None
+        rebuilt = rebuild_index(
+            root=instance.root,
+            profile_dir=resolved_profile_dir,
+            profile=profile_state,
+            archives=[(source.name, source.path) for source in archive_sources],
+            extra_roots=_game_data_roots(instance),
+            reader=archive_reader,
+            cache_dir=cache_dir,
+            reuse=reuse,
+            force=not use_cache,
+        )
+        if cache_dir is not None and (not rebuilt.stats.hit or rebuilt.stats.mods_rescanned or rebuilt.stats.archives_relisted):
+            rebuilt.stats.save_seconds = save_index(
+                cache_dir, instance.root, resolved_profile_dir, rebuilt.payload
+            )
+        resolver = cls(
             instance=instance,
             profile=profile_state,
             game=engine_game,
             archive_sources=archive_sources,
-            loose_index=_build_loose_index(profile_state),
-            reader=reader or BgsArchiveReader(),
+            loose_index={
+                logical: [
+                    LooseCandidate(mod=mod_name, mod_priority=priority, path=path)
+                    for mod_name, priority, path in candidates
+                ]
+                for logical, candidates in rebuilt.loose_index.items()
+            },
+            reader=archive_reader,
+            cache_stats=rebuilt.stats,
         )
+        resolver._member_cache = dict(rebuilt.members)
+        return resolver
 
     # -- queries --------------------------------------------------------
     def loose_candidates(self, logical: str) -> list[LooseCandidate]:
@@ -362,6 +392,48 @@ class AssetResolver:
             resolution.finalize_hashes()
         return resolutions
 
+    def read_winner_bytes(self, resolution: AssetResolution) -> bytes | None:
+        """Bytes the game would serve for this resolution (loose read or extraction)."""
+        winner = resolution.winner
+        if winner is None:
+            return None
+        if winner.kind == "loose" and winner.loose_path is not None:
+            try:
+                return winner.loose_path.read_bytes()
+            except OSError:
+                return None
+        if winner.archive_path is None or winner.entry is None:
+            return None
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="mo2-asset-bytes-") as temp_dir:
+            try:
+                extracted = self.reader.extract_member(winner.archive_path, winner.entry, Path(temp_dir))
+            except Exception:  # noqa: BLE001 - a failed read is reported as no bytes
+                return None
+            try:
+                return extracted.read_bytes()
+            except OSError:
+                return None
+
+    def nif_texture_paths(self, resolutions: list[AssetResolution]) -> tuple[list[str], dict[str, list[str]]]:
+        """Texture paths referenced by the NIF winners in this resolution batch."""
+        from .nif_textures import extract_texture_paths_from_bytes
+
+        per_nif: dict[str, list[str]] = {}
+        collected: dict[str, None] = {}
+        for resolution in resolutions:
+            if not resolution.logical.endswith(".nif") or resolution.winner is None:
+                continue
+            data = self.read_winner_bytes(resolution)
+            if data is None:
+                continue
+            textures = extract_texture_paths_from_bytes(data)
+            per_nif[resolution.logical] = textures
+            for texture in textures:
+                collected.setdefault(texture, None)
+        return list(collected), per_nif
+
     def stats(self, resolutions: list[AssetResolution]) -> dict[str, int]:
         return {
             "requested": len(resolutions),
@@ -373,6 +445,19 @@ class AssetResolver:
             "materialized": sum(1 for item in resolutions if item.materialized),
             "errors": sum(1 for item in resolutions if item.error),
         }
+
+
+GAME_DATA_MOD_LABEL = "<game data>"
+
+
+def _game_data_roots(instance: MO2Instance) -> list[tuple[str, int, Path]]:
+    """The game's own Data directory as a lowest-priority loose provider."""
+    if instance.game_path is None:
+        return []
+    data_dir = instance.game_path / "Data"
+    if not data_dir.is_dir():
+        return []
+    return [(GAME_DATA_MOD_LABEL, -1, data_dir)]
 
 
 def _sha256_of(path: Path) -> str:
