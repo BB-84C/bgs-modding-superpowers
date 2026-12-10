@@ -81,6 +81,10 @@ export function buildWorkerArgv(config, command, extras = {}) {
             if (extras.cdb)
                 argv.push("--cdb", extras.cdb);
             argv.push("--exporter", extras.exporter);
+            if (extras.rootBlock !== undefined)
+                argv.push("--root-block", String(extras.rootBlock));
+            if (extras.diagnostic)
+                argv.push("--diagnostic", extras.diagnostic);
             if (extras.camera)
                 argv.push(...cameraArgs(extras.camera));
             argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
