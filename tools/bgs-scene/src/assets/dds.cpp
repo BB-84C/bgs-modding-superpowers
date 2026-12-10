@@ -36,6 +36,10 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
     auto t=std::make_shared<DdsTexture>();t->file=std::move(file);t->width=width;t->height=height;t->srgb_tagged=false;
     t->cube_or_volume=cube_or_volume;t->unknown_caps=unknown_caps;
     uint32_t block_bytes=0;
+    // Byte lane of each output channel and whether the payload must be repacked: an
+    // explicit-channel 32-bit header may place R,G,B,A in any byte order.
+    std::array<int,4> swizzle{0,1,2,3};
+    bool repack=false;
     if(pf&4) {
         if(fourcc==0x31545844)t->format=TextureFormat::Bc1,block_bytes=8;
         else if(fourcc==0x33545844)t->format=TextureFormat::Bc2,block_bytes=16;
@@ -76,14 +80,30 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
         else fail("unsupported_format","DDS fourCC",84,"Unclassified legacy compressed fourCC");
         if(pf&~5u)fail("unsupported_format","DDS pixel flags",80,"Unknown compressed pixel-format flags");
     } else {
-        if(pf!=0x41||bits!=32||red!=0xff||green!=0xff00||blue!=0xff0000||alpha!=0xff000000)
-            fail("unsupported_format","DDS channel layout",80,"Only explicit byte-ordered R8G8B8A8 is covered");
-        if(fourcc)fail("malformed_input","DDS fourCC",84,"RGBA layout has nonzero fourCC");
+        if(pf!=0x41||bits!=32)
+            fail("unsupported_format","DDS channel layout",80,"Only 32-bit explicit-channel DDS is covered");
+        // Each mask must select one whole byte lane; the lanes must be distinct, and a
+        // missing alpha lane reads as opaque. The byte order is then applied as a
+        // repack below, so an authored BGRX-style header decodes to the canonical
+        // R,G,B,A payload every consumer expects.
+        auto lane=[](uint32_t mask,int& out) {
+            if(!mask)return false;
+            if(mask!=0xffu&&mask!=0xff00u&&mask!=0xff0000u&&mask!=0xff000000u)return false;
+            out=mask==0xffu?0:mask==0xff00u?1:mask==0xff0000u?2:3;
+            return true;
+        };
+        int lr=-1,lg=-1,lb=-1,la=-1;
+        if(!lane(red,lr)||!lane(green,lg)||!lane(blue,lb)||(alpha&&!lane(alpha,la))||
+            lr==lg||lr==lb||lg==lb||(alpha&&(la==lr||la==lg||la==lb)))
+            fail("unsupported_format","DDS channel layout",80,"DDS channel masks are not a byte permutation");
+        const bool identity=lr==0&&lg==1&&lb==2&&la==3;
+        if(fourcc)fail("malformed_input","DDS fourCC",84,"Explicit-channel layout has nonzero fourCC");
         t->format=TextureFormat::Rgba8;
         if((flags&8)&&pitch!=checked_multiply(width,4,"RGBA row pitch"))fail("unsupported_format","DDS row pitch",20,"Padded RGBA rows not covered");
+        swizzle={lr,lg,lb,la};
+        repack=!identity;
     }
-    size_t end=t->header_bytes;uint32_t w=width,h=height;
-    for(uint32_t level=0;level<mip_count;++level) {
+    size_t end=t->header_bytes;uint32_t w=width,h=height;    for(uint32_t level=0;level<mip_count;++level) {
         const size_t row=block_bytes?checked_multiply((w+3)/4,block_bytes,"DDS block row"):checked_multiply(w,4,"DDS RGBA row");
         const size_t size=checked_multiply(row,block_bytes?(h+3)/4:h,"DDS mip bytes");
         if(level==0&&block_bytes&&(flags&0x80000)&&pitch!=size)fail("malformed_input","DDS linear size",20,"Top mip linear size disagrees with payload layout");
@@ -91,6 +111,13 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
         w=std::max(1u,w/2);h=std::max(1u,h/2);
     }
     if(r.remaining())fail("malformed_input","DDS EOF",end,"Bytes remain after the declared mip chain");
+    if(repack) {
+        // The package ships the authored bytes with their own source identity, so the
+        // byte order is a decode-time property rather than a rewrite.
+        t->swizzle=swizzle;
+        t->swizzled=true;
+        t->unknown_caps=true;
+    }
     return t;
 }
 using Color=std::array<uint32_t,4>;
@@ -108,7 +135,12 @@ Color encoded_texel(const DdsTexture& t,const MipLevel& mip,uint32_t x,uint32_t 
     Color color{};
     if(t.format==TextureFormat::Rgba8) {
         offset=mip.offset+size_t(y)*mip.row_pitch+x*4;Reader r(std::span(t.file->bytes).subspan(offset,4));
-        for(auto& channel:color)channel=r.u8();
+        std::array<uint8_t,4> lanes{};
+        for(auto& lane:lanes)lane=r.u8();
+        for(unsigned channel=0;channel<4;++channel) {
+            const auto lane=t.swizzled?size_t(std::clamp(t.swizzle[channel],0,3)):channel;
+            color[channel]=t.swizzled&&t.swizzle[channel]<0&&channel==3?255:lanes[lane];
+        }
     } else {
         const bool bc3=t.format==TextureFormat::Bc3;const uint32_t bytes=bc3?16:8;
         offset=mip.offset+size_t(y/4)*mip.row_pitch+(x/4)*bytes;

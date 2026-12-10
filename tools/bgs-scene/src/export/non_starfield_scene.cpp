@@ -94,6 +94,8 @@ constexpr std::string_view accepted_notes[]{
     "texture_unknown_caps_first_slice:",
     // An unblended, untested authored opacity is drawn opaque; the value is recorded.
     "authored_alpha_admitted_as_opaque:block ",
+    // An explicit-channel DDS keeps its authored byte order; the package states it.
+    "texture_channel_order_projected_as_rgba8:",
     // A texture set that does not declare the authored nine lighting slots is read for
     // the slots it does declare.
     "classic texture-set slot count admitted:",

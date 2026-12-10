@@ -44,6 +44,8 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
                 // slice the dump starts with; the rest of the faces are not read.
                 if(dds->cube_or_volume)
                     feature(result.unsupported_features,"texture_cube_first_face:"+material.diffuse_logical);
+                else if(dds->swizzled)
+                    feature(result.unsupported_features,"texture_channel_order_projected_as_rgba8:"+material.diffuse_logical);
                 else if(dds->unknown_caps)
                     feature(result.unsupported_features,"texture_unknown_caps_first_slice:"+material.diffuse_logical);
                 textures.emplace(material.diffuse_logical,std::move(dds));

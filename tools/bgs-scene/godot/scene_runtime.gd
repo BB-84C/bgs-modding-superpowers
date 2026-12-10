@@ -15,8 +15,8 @@ var _textures: Dictionary = {}
 var _uploaded_mips: Dictionary = {}
 # Compressed payload formats the package may carry. Payload bytes are the
 # authored source slices, so the upload hands them to Godot unchanged.
-const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT3":Image.FORMAT_DXT3,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG,"BPTC_RGBA":Image.FORMAT_BPTC_RGBA,"BPTC_RGBFU":Image.FORMAT_BPTC_RGBFU}
-const _bc_rd_formats = {"DXT1":"DATA_FORMAT_BC1_RGB_UNORM_BLOCK","DXT3":"DATA_FORMAT_BC2_UNORM_BLOCK","DXT5":"DATA_FORMAT_BC3_UNORM_BLOCK","RGTC_R":"DATA_FORMAT_BC4_UNORM_BLOCK","RGTC_RG":"DATA_FORMAT_BC5_UNORM_BLOCK","BPTC_RGBA":"DATA_FORMAT_BC7_UNORM_BLOCK","BPTC_RGBFU":"DATA_FORMAT_BC6H_UFLOAT_BLOCK"}
+const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT3":Image.FORMAT_DXT3,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG,"BPTC_RGBA":Image.FORMAT_BPTC_RGBA,"BPTC_RGBFU":Image.FORMAT_BPTC_RGBFU,"RGBA8":Image.FORMAT_RGBA8}
+const _bc_rd_formats = {"DXT1":"DATA_FORMAT_BC1_RGB_UNORM_BLOCK","DXT3":"DATA_FORMAT_BC2_UNORM_BLOCK","DXT5":"DATA_FORMAT_BC3_UNORM_BLOCK","RGTC_R":"DATA_FORMAT_BC4_UNORM_BLOCK","RGTC_RG":"DATA_FORMAT_BC5_UNORM_BLOCK","BPTC_RGBA":"DATA_FORMAT_BC7_UNORM_BLOCK","BPTC_RGBFU":"DATA_FORMAT_BC6H_UFLOAT_BLOCK","RGBA8":"DATA_FORMAT_R8G8B8A8_UNORM"}
 var _meshes: Dictionary = {}
 var _materials: Dictionary = {}
 var _nodes: Dictionary = {}
