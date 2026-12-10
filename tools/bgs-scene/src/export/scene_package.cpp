@@ -409,7 +409,11 @@ ScenePackageFilePin pin_scene_package_file(const std::filesystem::path& path,uin
 }
 void validate_scene_package_limits(const ScenePackageLimits& l) {
     using namespace package_detail;(void)budgets(l,{});validate_lit_object_limits(l.scene.object_limits);
-    require(l.scene.max_models<=64&&l.scene.max_instances<=64&&l.scene.max_draws<=4096,"Scene structural limit exceeded","invalid_arguments");
+    // A whole CELL is a roster: hundreds of distinct NIFs and thousands of
+    // placements are a legitimate interior. The package stays bounded by its
+    // geometry and texture budgets, which are what actually cost memory.
+    require(l.scene.max_models>0&&l.scene.max_instances>0&&l.scene.max_draws>0,
+        "Scene structural limit must be positive","invalid_arguments");
 }
 void validate_scene_package_destination(const std::filesystem::path& work_root,const std::filesystem::path& destination,
     std::span<const std::filesystem::path> protected_inputs) {
