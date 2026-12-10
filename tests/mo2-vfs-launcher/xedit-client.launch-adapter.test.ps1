@@ -129,6 +129,16 @@ try {
         param($ProcessId)
         return [pscustomobject]@{ ProcessId = [int]$ProcessId; ExecutablePath = $target; CreationDate = [datetime]::UtcNow }
     }
+    # Launch pins the original process handle and reports its identity from the pin.
+    $script:HeldProcess = [Diagnostics.Process]::GetCurrentProcess()
+    function Get-XeditClientOwnedFullPath { param([string]$Path) return $Path }
+    function Open-XeditClientOwnedProcess {
+        param([int]$ProcessId, [string]$Image, [string]$CreatedTicks)
+        return [pscustomobject]@{
+            Process = $script:HeldProcess
+            CreatedTicks = $(if ($CreatedTicks) { $CreatedTicks } else { [datetime]::UtcNow.Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) })
+        }
+    }
     $launchArgs = @('--launcher-path', $target, '--game-mode', 'Starfield', '--plugins-file', $callerPlugins, '--mo-profile', 'Fixture profile', '--data-path', 'C:/Game Files/Data', '--i-know-what-im-doing', '1')
     $invocation = Invoke-ProcessLaunchWithOutput $launchArgs
     Assert-True ($invocation.Result -eq 0 -and $script:Readiness.XeditPid -eq 54321 -and $script:Readiness.TimeoutSeconds -eq 900) 'consumer uses the validated native PID and unchanged configured 900-second readiness'
@@ -136,6 +146,8 @@ try {
     $expectedProcessArgs = @('-SF1', '-automation-serve', ('-P:' + $script:Readiness.SessionPath + '\plugins.txt'), '-D:C:\Game Files\Data\', '-IKnowWhatImDoing', '-ItJustWorksTM', '-ThisIsFine', '-GiveMeTheRedPill')
     Assert-SameArray $script:CapturedRequest.payload.transport.args $expectedProcessArgs 'process path preserves mode, P/D, consent and RedPill arguments without joining'
     Assert-True ($invocation.Output.Contains('xedit-pid: 54321') -and $invocation.Output.Contains('mo2-launch-runner: NativeOrganizer') -and -not $invocation.Output.Contains('mo2-launch-state-file:')) 'output reports native PID/runner without a fake launcher state path'
+    $identityLines = @($invocation.Output -split "`r?`n" | Where-Object { $_ -like 'xedit-executable-path:*' -or $_ -like 'xedit-created-utc-ticks:*' })
+    Assert-True ($identityLines.Count -eq 2 -and ($identityLines -join ' ') -match 'xedit-created-utc-ticks: \d{18}') 'process launch reports the pinned image and 18-digit creation ticks the MCP binds to'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $script:Readiness.SessionPath 'mo2-launch-wrapper.ps1'))) 'process launch never creates the old VFS PowerShell wrapper'
     $originalRequestWriter = (Get-Command Write-XeditClientMo2LaunchRequestArtifact).ScriptBlock
     $originalStderr = [Console]::Error
@@ -156,7 +168,9 @@ try {
     function Get-XeditClientValidatedLiveProcess { param([string]$ProcessId) return [pscustomobject]@{ ProcessId = [int]$ProcessId } }
     function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) $script:Stopped += $Id }
     $invocation = Invoke-ProcessLaunchWithOutput $launchArgs
-    Assert-True ($invocation.Result -eq 1 -and $invocation.Output.Contains('fixture readiness failure') -and $script:Stopped.Count -eq 1 -and $script:Stopped[0] -eq 54321) 'readiness failure retains existing validated cleanup behavior'
+    $failureIdentity = @($invocation.Output -split "`r?`n" | Where-Object { $_ -like 'xedit-executable-path:*' -or $_ -like 'xedit-created-utc-ticks:*' })
+    Assert-True ($invocation.Result -eq 1 -and $invocation.Output.Contains('fixture readiness failure') -and $script:Stopped.Count -eq 0) 'a startup failure reports the held identity and never kills a PID-only process'
+    Assert-True ($failureIdentity.Count -eq 2 -and ($failureIdentity -join ' ') -match 'xedit-created-utc-ticks: \d{18}') 'a startup failure still reports the pinned identity so the MCP can retain it'
     $script:ReadinessFails = $false
 
     # Legacy non-MO2 helper parsing remains supported but entirely mocked here.
