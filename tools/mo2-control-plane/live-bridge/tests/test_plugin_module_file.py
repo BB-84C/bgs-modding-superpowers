@@ -9,6 +9,7 @@ runtime bootstrap was published, which looked like a stale control plane.
 from __future__ import annotations
 
 import ctypes
+import importlib
 import os
 from pathlib import Path
 import sys
@@ -29,40 +30,65 @@ def stub_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     sys.modules.pop("mo2_agent_control", None)
 
 
-def test_imported_plugin_uses_its_own_file(stub_runtime: None) -> None:
-    import importlib
+def _exec_bare(monkeypatch, name: str, code_filename: str) -> dict[str, object]:
+    source = PLUGIN_PATH.read_text(encoding="utf-8")
+    namespace: dict[str, object] = {"__name__": name}
+    exec(compile(source, code_filename, "exec"), namespace)  # noqa: S102 - executing the plugin is the point
+    return namespace
 
+
+@pytest.fixture()
+def stub_qt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    qt = types.SimpleNamespace(
+        QCoreApplication=types.SimpleNamespace(applicationDirPath=lambda: str(tmp_path))
+    )
+    monkeypatch.setitem(sys.modules, "PyQt5", types.ModuleType("PyQt5"))
+    monkeypatch.setitem(sys.modules, "PyQt5.QtCore", qt)
+    return tmp_path
+
+
+def test_imported_plugin_uses_its_own_file(stub_runtime: None) -> None:
     bridge = importlib.import_module("mo2_agent_control")
     assert bridge.plugin_module_file() == Path(bridge.__file__).resolve()
     root = bridge.get_runtime_root()
     assert root.name == "runtime" and root.parent.name == "bootstrap"
 
 
-def test_bare_namespace_plugin_falls_back_to_working_directory(
-    stub_runtime: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_bare_namespace_uses_the_compiled_source_filename(
+    stub_runtime: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # MO2 2.4.2 runs the source in a dict without __file__; reproduce that shape.
-    source = PLUGIN_PATH.read_text(encoding="utf-8")
-    namespace: dict[str, object] = {"__name__": "mo2_agent_control_bare"}
-    monkeypatch.chdir(tmp_path)
-    exec(compile(source, str(PLUGIN_PATH), "exec"), namespace)  # noqa: S102 - executing the plugin is the point
-
+    namespace = _exec_bare(monkeypatch, "mo2_agent_control_bare_name", str(PLUGIN_PATH))
     assert "__file__" not in namespace
-    plugin_file = namespace["plugin_module_file"]
-    assert plugin_file() == tmp_path / "plugins" / "mo2_agent_control.py"
+    assert namespace["plugin_module_file"]() == PLUGIN_PATH
+
+
+def test_bare_namespace_falls_back_to_the_qt_application_directory(
+    stub_runtime: None, stub_qt: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # MO2 may exec from a string; then only the Qt application dir is left.
+    namespace = _exec_bare(monkeypatch, "mo2_agent_control_bare_qt", "<string>")
+    monkeypatch.chdir(Path.home())
+    assert namespace["plugin_module_file"]() == stub_qt / "plugins" / "mo2_agent_control.py"
     assert namespace["get_runtime_root"]() == (
-        tmp_path / "plugins" / "Mo2AgentControl" / "bootstrap" / "runtime"
+        stub_qt / "plugins" / "Mo2AgentControl" / "bootstrap" / "runtime"
     )
 
 
-def test_bare_namespace_publishes_runtime_bootstrap(
+def test_bare_namespace_falls_back_to_the_working_directory(
     stub_runtime: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = PLUGIN_PATH.read_text(encoding="utf-8")
-    namespace: dict[str, object] = {"__name__": "mo2_agent_control_bare_publish"}
+    for name in ("PyQt5", "PyQt6"):
+        monkeypatch.setitem(sys.modules, name, None)
+    namespace = _exec_bare(monkeypatch, "mo2_agent_control_bare_cwd", "<string>")
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "plugins").mkdir()
-    exec(compile(source, str(PLUGIN_PATH), "exec"), namespace)  # noqa: S102
+    assert namespace["plugin_module_file"]() == tmp_path / "plugins" / "mo2_agent_control.py"
+
+
+def test_bare_namespace_publishes_runtime_bootstrap(
+    stub_runtime: None, stub_qt: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (stub_qt / "plugins").mkdir()
+    namespace = _exec_bare(monkeypatch, "mo2_agent_control_bare_publish", "<string>")
 
     root = Path(namespace["publish_runtime_bootstrap"]())
     for name in ("status.json", "endpoint.json", "capabilities.json"):
