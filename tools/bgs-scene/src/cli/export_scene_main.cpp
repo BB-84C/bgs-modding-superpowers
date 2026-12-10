@@ -32,7 +32,75 @@ struct Request {
     fs::path root,cdb,out,work,source_manifest;std::vector<fs::path> protected_roots;
     std::optional<uint32_t> member_block,member_slot;
     std::optional<fs::path> refr_list;
+    std::optional<fs::path> place_matrix_file;
+    std::optional<fs::path> light_list;
 };
+// Light sources and cell lighting are cell metadata, not geometry, so they arrive in their
+// own text file rather than in the REFR list. Rows mirror that list's shape:
+//   light <id> <refr> <ligh> <kind> <x> <y> <z> <rx> <ry> <rz> <scale> <radius> <r> <g> <b> <flags>
+//   cell  file|formId|editorId|interior <v>|ambient <r> <g> <b>|directional <r> <g> <b> <rx> <ry> <rz> <fade>
+//         |fog <r> <g> <b> <near> <far> <power>
+// Angles are degrees, colours are 0..1 and radius is in native game units, so the emitted
+// `lights`/`cell_lighting` tables are game-neutral.
+void read_light_list(const fs::path& path,ScenePackageContext& context) {
+    std::ifstream input(path,std::ios::binary);
+    if(!input)throw Error("io_error","Cannot open the light list",Json::Object{{"path",path_to_utf8(path)}});
+    std::vector<ScenePackageLight> lights;ScenePackageCellLighting cell;
+    std::string line;size_t line_number=0;
+    while(std::getline(input,line)) {
+        ++line_number;
+        const auto hash=line.find('#');if(hash!=std::string::npos)line.resize(hash);
+        std::istringstream stream(line);std::vector<std::string> c;std::string token;
+        while(stream>>token)c.push_back(token);
+        if(c.empty())continue;
+        auto at=[&](size_t i){return number(c[i]);};
+        try {
+            if(c[0]=="light") {
+                // 17 columns is the original row; the three trailing flicker columns are
+                // optional so an older list keeps working.
+                if(c.size()!=17&&c.size()!=20)throw Error("invalid_arguments","A light row needs 17 or 20 columns");
+                ScenePackageLight light;
+                light.id=c[1];light.formId=c[2];light.base=c[3];light.kind=c[4];
+                for(int k=0;k<3;++k) {
+                    light.position[k]=at(size_t(5+k));
+                    light.rotationDegrees[k]=at(size_t(8+k));
+                    light.color[k]=at(size_t(13+k));
+                }
+                light.scale=at(11);light.radius=at(12);light.flags=uint64_t(at(16));
+                if(c.size()==20) {
+                    light.flickerPeriod=at(17);
+                    light.flickerIntensity=at(18);
+                    light.flickerMovement=at(19);
+                }
+                lights.push_back(std::move(light));
+            } else if(c[0]=="cell") {
+                if(c.size()<3)throw Error("invalid_arguments","A cell row needs a key and a value");
+                if(c[1]=="file")cell.file=c[2];
+                else if(c[1]=="formId")cell.formId=c[2];
+                else if(c[1]=="editorId")cell.editorId=c[2];
+                else if(c[1]=="interior")cell.interior=c[2]=="1";
+                else if(c[1]=="ambient"&&c.size()==5) {
+                    for(int k=0;k<3;++k)cell.ambient[k]=at(size_t(2+k));
+                } else if(c[1]=="directional"&&c.size()==9) {
+                    for(int k=0;k<3;++k) {
+                        cell.directionalColor[k]=at(size_t(2+k));
+                        cell.directionalRotation[k]=at(size_t(5+k));
+                    }
+                    cell.directionalFade=at(8);
+                } else if(c[1]=="fog"&&c.size()==8) {
+                    for(int k=0;k<3;++k)cell.fogColor[k]=at(size_t(2+k));
+                    cell.fogNear=at(5);cell.fogFar=at(6);cell.fogPower=at(7);
+                } else throw Error("invalid_arguments","Unknown or malformed cell light row");
+            } else throw Error("invalid_arguments","Unknown light-list row");
+        } catch(const Error& e) {
+            throw Error(e.code(),e.what(),Json::Object{{"path",path_to_utf8(path)},
+                {"line",line_number},{"detail",e.context()}});
+        }
+    }
+    if(lights.empty())throw Error("invalid_arguments","The light list carries no light rows",
+        Json::Object{{"path",path_to_utf8(path)}});
+    context.has_cell_lights=true;context.lights=std::move(lights);context.cell_lighting=cell;
+}
 // Row-major placement for one REFR: the C++ mirror of
 // scripts/starfield_ref_math.py's placement_matrix(native_dialect=True), which is
 // the reading every non-starfield record path already uses. Writing it here keeps
@@ -122,6 +190,75 @@ void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::
     }
     if(!rows)throw Error("invalid_arguments","The REFR list has no rows",Json::Object{{"path",path_to_utf8(path)}});
 }
+// A whole-cell request can be larger than a Windows command line allows (a Starfield
+// interior is 244 models / 926 instances, and one matrix is 16 tokens). The file form
+// carries the same information without a parser dependency, one record per line:
+//   model <model_id> <root_block> <logical_nif ... rest of line>
+//   place <instance_id> <model_id> <m00> ... <m15>
+// `#` starts a comment; ids are unique; a place row must name an earlier model row.
+// The matrix is exactly what --place-matrix takes (row major, column vectors), so the
+// caller keeps whatever placement convention it already uses.
+void read_placement_file(const fs::path& path,std::vector<LitModelSpec>& models,
+                         std::vector<LitInstanceSpec>& instances,uint32_t max_models,
+                         uint32_t max_instances) {
+    std::ifstream input(path,std::ios::binary);
+    if(!input)throw Error("io_error","Cannot open the placement matrix file",Json::Object{{"path",path_to_utf8(path)}});
+    std::set<std::string> model_ids,instance_ids;
+    std::string line;size_t line_number=0;
+    while(std::getline(input,line)) {
+        ++line_number;
+        const auto hash=line.find('#');
+        if(hash!=std::string::npos)line.resize(hash);
+        // First two tokens, then the rest of the line (a NIF path may contain spaces).
+        std::istringstream stream(line);
+        std::string kind,first,second;
+        if(!(stream>>kind))continue;
+        if(!(stream>>first))
+            throw Error("invalid_arguments","A placement row needs an id",Json::Object{{"line",line_number}});
+        if(!(stream>>second))
+            throw Error("invalid_arguments","A placement row needs a second field",Json::Object{{"line",line_number}});
+        if(kind=="model") {
+            if(models.size()>=max_models)throw Error("resource_limit","Model groups exceed the configured limit",Json::Object{{"limit",int64_t(max_models)}});
+            if(!model_ids.insert(first).second)
+                throw Error("invalid_arguments","Duplicate model id",Json::Object{{"line",line_number},{"model_id",first}});
+            const auto root=integer(second,"model ROOT_BLOCK",UINT32_MAX-1,true);
+            std::string rest;std::getline(stream,rest);
+            const auto begin=rest.find_first_not_of(" \t\r");
+            if(begin==std::string::npos)
+                throw Error("invalid_arguments","A model row needs a logical NIF path",Json::Object{{"line",line_number},{"model_id",first}});
+            rest.erase(0,begin);
+            while(!rest.empty()&&(rest.back()=='\r'||rest.back()==' '||rest.back()=='\t'))rest.pop_back();
+            LitModelSpec model;model.id=first;model.logical_nif=rest;model.root_block=uint32_t(root);
+            models.push_back(std::move(model));
+            continue;
+        }
+        if(kind=="place") {
+            if(instances.size()>=max_instances)throw Error("resource_limit","Instance groups exceed the configured limit",Json::Object{{"limit",int64_t(max_instances)}});
+            if(!model_ids.contains(second))
+                throw Error("invalid_arguments","A place row names an unknown model",
+                    Json::Object{{"line",line_number},{"instance_id",first},{"model_id",second}});
+            if(!instance_ids.insert(first).second)
+                throw Error("invalid_arguments","Duplicate instance id",Json::Object{{"line",line_number},{"instance_id",first}});
+            LitInstanceSpec instance;instance.id=first;instance.model_id=second;
+            for(auto& value:instance.transform.m) {
+                std::string token;
+                if(!(stream>>token))
+                    throw Error("invalid_arguments","A place row needs sixteen matrix numbers",
+                        Json::Object{{"line",line_number},{"instance_id",first}});
+                value=number(token);
+            }
+            std::string extra;
+            if(stream>>extra)
+                throw Error("invalid_arguments","A place row carries more than sixteen matrix numbers",
+                    Json::Object{{"line",line_number},{"instance_id",first}});
+            instances.push_back(std::move(instance));
+            continue;
+        }
+        throw Error("invalid_arguments","Unknown placement row kind",Json::Object{{"line",line_number},{"kind",kind}});
+    }
+    if(models.empty())throw Error("invalid_arguments","The placement matrix file has no model rows",Json::Object{{"path",path_to_utf8(path)}});
+    if(instances.empty())throw Error("invalid_arguments","The placement matrix file has no place rows",Json::Object{{"path",path_to_utf8(path)}});
+}
 Request parse(const std::vector<std::string>& args) {
     Request r;std::set<std::string> seen;
     std::map<std::string,std::pair<uint64_t*,std::string>> bytes{
@@ -155,6 +292,8 @@ Request parse(const std::vector<std::string>& args) {
         }
         if(flag=="--protected-root"){r.protected_roots.push_back(fs::absolute(path_from_utf8(take())));continue;}
         if(flag=="--refr-list"){if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});r.refr_list=fs::absolute(path_from_utf8(take()));continue;}
+        if(flag=="--place-matrix-file"){if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});r.place_matrix_file=fs::absolute(path_from_utf8(take()));continue;}
+        if(flag=="--light-list"){if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});r.light_list=fs::absolute(path_from_utf8(take()));continue;}
         if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});
         if(flag=="--json")continue;
         if(auto b=bytes.find(flag);b!=bytes.end()){*b->second.first=integer(take(),flag);r.context.caller_limit_names.push_back(b->second.second);continue;}
@@ -188,6 +327,14 @@ Request parse(const std::vector<std::string>& args) {
         if(!r.models.empty()||!r.instances.empty())
             throw Error("invalid_arguments","--refr-list cannot be combined with --model/--place-matrix");
         read_refr_list(*r.refr_list,r.models,r.instances,r.limits.scene.max_models);
+    }
+    // The file form exists for cells whose argv would exceed the Windows command line.
+    if(r.place_matrix_file) {
+        if(!r.models.empty()||!r.instances.empty()||r.refr_list)
+            throw Error("invalid_arguments",
+                "--place-matrix-file cannot be combined with --refr-list or --model/--place-matrix");
+        read_placement_file(*r.place_matrix_file,r.models,r.instances,
+                            r.limits.scene.max_models,r.limits.scene.max_instances);
     }    // A member selection picks one geometry block out of the CDB-driven external
     // mesh; the NIF-embedded adapters always load their whole NIF.
     if(r.context.game!="starfield"&&r.member_block.has_value())
@@ -214,11 +361,12 @@ int wmain(int argc,wchar_t** argv) {
         std::vector<std::string> args;for(int i=1;i<argc;++i)args.push_back(wide_to_utf8(argv[i]));
         if(args.size()==1&&(args[0]=="help"||args[0]=="--help")) {
             std::cout<<envelope(true,Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"placement","matrix-only; row-major column vectors, affine positive determinant"},
-                {"usage","export-scene-package --game starfield|fallout4|skyrim-se-classic|skyrim-ng --root ROOT [--cdb FILE required for starfield, rejected otherwise] --model ID LOGICAL_NIF ROOT_BLOCK --place-matrix INSTANCE MODEL M00 ... M33 [repeat groups] --out NEW_DIR --work-root OWNED_ROOT --dataset-id ID --revision N --source-manifest FILE [--protected-root ROOT] [--max-scene-models N] [--max-scene-instances N] [--max-scene-draws N] [--max-scene-input-bytes N] [--max-scene-geometry-bytes N] [--max-object-surfaces N] [--max-object-input-bytes N] [--max-object-geometry-bytes N] [--max-source-file-bytes N] [--max-textures N] [--max-decoded-texture-bytes N] [--max-decode-scratch-bytes N] [--max-manifest-bytes N] [--max-output-bytes N] [--max-working-set-estimate-bytes N] [--working-set-headroom-bytes N] [--json]"},
+                {"usage","export-scene-package --game starfield|fallout4|skyrim-se-classic|skyrim-ng --root ROOT [--cdb FILE required for starfield, rejected otherwise] --model ID LOGICAL_NIF ROOT_BLOCK --place-matrix INSTANCE MODEL M00 ... M33 [repeat groups] | --refr-list FILE | --place-matrix-file FILE --out NEW_DIR --work-root OWNED_ROOT --dataset-id ID --revision N --source-manifest FILE [--protected-root ROOT] [--max-scene-models N] [--max-scene-instances N] [--max-scene-draws N] [--max-scene-input-bytes N] [--max-scene-geometry-bytes N] [--max-object-surfaces N] [--max-object-input-bytes N] [--max-object-geometry-bytes N] [--max-source-file-bytes N] [--max-textures N] [--max-decoded-texture-bytes N] [--max-decode-scratch-bytes N] [--max-manifest-bytes N] [--max-output-bytes N] [--max-working-set-estimate-bytes N] [--working-set-headroom-bytes N] [--json]"},
                 {"non_starfield_domain","geometry plus the surface NIF embedded slot-0 diffuse; no separate material source, an empty shading-frame stream, and ROOT_BLOCK 0 selects the whole NIF"}}).dump()<<"\n";return 0;
         }
         if(args.empty()||args[0]!="export-scene-package")throw Error("invalid_arguments","Expected export-scene-package or help");
         auto r=parse(args);const auto exe=executable();
+        if(r.light_list)read_light_list(*r.light_list,r.context);
         const bool starfield=r.context.game=="starfield";
         std::vector<fs::path> protected_paths=r.protected_roots;
         protected_paths.insert(protected_paths.end(),{r.root,r.source_manifest,exe});

@@ -149,3 +149,36 @@ object with one entry per phase plus cache_hit_* flags.
 - exporter 的 `native_placement(Vec3 translation, Vec3 rotation_radians, float scale)` 按弧度直接用，
   **不做任何单位转换**。漏转 = 所有朝向几乎不转；转两次 = 朝向 ×57.3。
 - `--place-matrix` 走的是十六个已经带好旋转的矩阵元素，不受这条约定影响。
+
+## 灯光与 cell lighting（2026-12-10 定）
+
+`export-scene-package --light-list <file>`（`bgs-scene-light-list/v1`）把 cell 的灯和照明带进
+`scene.json`：`lights[]`、`cell_lighting`、`counts.lights`。**不带这个参数时三个键都不出现**，
+所以其余适配器和既有包字节不变。
+
+- 每行 `light <id> <refr> <ligh> <kind> <x> <y> <z> <rx> <ry> <rz> <scale> <radius> <r> <g> <b> <flags>`
+  后面可选三列 flicker `period intensity movement`（17 列或 20 列都接受）；另有 `cell ...` 行给
+  `file/formId/editorId/interior/ambient/directional/fog`。
+- 单位：位置与半径是**原生 BU**，角度是**度**，颜色 0..1（游戏内存 0..255，除以 255，不做色彩空间变换）。
+  `flags` 是适配器位集（TES5：`1=dynamic 2=negative 4=flicker 8=shadow`）。
+- 数据来源：`cell.references` 里 `base.signature == "LIGH"` 的行；LIGH 的 `DATA` 给半径/颜色/flags，
+  REFR 的 `XRDS` 覆盖半径优先（TES5 存负数，取绝对值）；cell 的 `XCLL` 给 ambient/directional/fog，
+  `LTMP` 指向的 `LGTM` 模板按 `Inherits` 补上继承字段。
+- 产品侧生成器：`scripts/cell_lights.py`（`collect`/`render_text`/`write_text`），零配置；一格 8 盏灯
+  29 次 `elements.children` 往返、约 3.5 s。
+
+### 灯光 NIF 附着点（规则已定，TES5 不实现）
+
+规则：**只有 LIGH base 自己带 `MODL` 时**，才把该 NIF 里 `AttachLight`/`NiPointLight` 节点的局部变换
+乘进 REFR 变换；`model` 为空的 LIGH 是设计师单独摆的光源，位置就取 REFR 变换。**不做**"把 LIGH 关联到
+附近某个物件 REFR"的推断。
+
+TES5 实测没有对象，因此不实现（2026-12-10，lead 裁定）：
+
+- 抽查 175 条 LIGH（分页覆盖 `Skyrim.esm` LIGH 集合 0–1250 / 约 1700，另加 40 条按 torch/lantern/
+  candle/fire/lamp 命名的记录），**没有一条带 `MODL`**。
+- 蜡烛吊灯 `candlehornchandelier01.nif`、壁烛 `candlehornwall01.nif`、火塘 `farmintlhfirepit03.nif`
+  三个 NIF 里也没有 `NiPointLight`/`NiSpotLight`/`AttachLight`/`NiLight` 任何光源节点。
+
+所以 TES5 的灯 = 纯 LIGH 记录 + REFR 变换。等 FO4/Starfield（那边 `LIGH`+`MODL` 常见）真正需要时，
+在共享 exporter 里实现一次，并拿真实资产验收，不写没有验收对象的代码。
