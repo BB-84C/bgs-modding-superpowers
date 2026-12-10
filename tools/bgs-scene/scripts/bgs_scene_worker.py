@@ -2493,6 +2493,120 @@ def command_view(args):
     return receipt
 
 
+def _terrain_cli(explicit=None):
+    """Resolve the native terrain CLI the way the exporter is resolved."""
+
+    candidates = []
+    if explicit is not None:
+        candidates.append(Path(godot_session.ordinary_path(explicit)))
+    if os.environ.get("BGS_SCENE_TERRAIN"):
+        candidates.append(Path(os.environ["BGS_SCENE_TERRAIN"]))
+    exporter = os.environ.get("BGS_SCENE_EXPORTER")
+    if exporter:
+        candidates.append(Path(exporter).with_name("bgs-scene-terrain.exe"))
+    product = os.environ.get("BGS_SCENE_PRODUCT_ROOT")
+    if product:
+        candidates.append(Path(product) / "bin" / "bgs-scene-terrain.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    require(False, "lod_tiles", "no bgs-scene-terrain executable; pass --terrain or set BGS_SCENE_TERRAIN")
+
+
+def command_lod_tiles(args):
+    """BTR -> flagged LOD ring tile envelopes (`bgs-scene-lod-tiles/v1`) plus their pages.
+
+    One subcommand covers every game and level: TES5 levels 4/8/16/32 and the FO4 rings all read
+    a frozen BTR through `inspect-land`, pin the envelope the ring loader consumes, and pin the
+    diffuse page that envelope names. A tile's logical path keeps the `<level>.<x>.<y>` cell
+    coordinates, which is what the loader's origin parser reads, so producing the tile here is
+    what keeps a ring block from failing with `:no_origin` at render time.
+    """
+    level = int(args.level)
+    require(level in (4, 8, 16, 32), "lod_tiles", "level must be 4, 8, 16 or 32")
+    x1 = int(args.x1 if args.x1 is not None else args.x0)
+    y1 = int(args.y1 if args.y1 is not None else args.y0)
+    for value, name in ((args.x0, "x0"), (args.y0, "y0"), (x1, "x1"), (y1, "y1")):
+        require(int(value) % level == 0, "lod_tiles", "%s must be a multiple of the level" % name)
+    require(x1 >= args.x0 and y1 >= args.y0, "lod_tiles", "x1/y1 must not precede x0/y0")
+    root = Path(godot_session.ordinary_path(args.root))
+    require(root.is_dir(), "lod_tiles", "--root must be a frozen root directory")
+    out = Path(godot_session.ordinary_path(args.out))
+    require(not out.exists(), "lod_tiles", "--out must not exist; one job owns one fresh directory")
+    tiles_dir = out / "tiles"
+    pages_dir = out / "pages"
+    tiles_dir.mkdir(parents=True)
+    pages_dir.mkdir(parents=True)
+    terrain = _terrain_cli(args.terrain)
+    tiles = []
+    textures = {}
+    skipped = []
+    for gx in range(int(args.x0), x1 + 1, level):
+        for gy in range(int(args.y0), y1 + 1, level):
+            name = "%s.%d.%d.%d" % (args.worldspace, level, gx, gy)
+            logical = "meshes/terrain/%s/%s.btr" % (args.worldspace, name)
+            proc = subprocess.run([str(terrain), "inspect-land", "--game", args.game,
+                                   "--root", str(root), "--input", logical],
+                                  capture_output=True, timeout=1800)
+            text = proc.stdout.decode("utf-8", "replace").strip()
+            document = None
+            try:
+                document = json.loads(text) if text else None
+            except ValueError:
+                document = None
+            if proc.returncode != 0 or not document or not document.get("ok"):
+                skipped.append({"tile": name, "logical_path": logical, "reason": "inspect_failed",
+                                "detail": text[-300:]})
+                continue
+            target = tiles_dir / (name + ".json")
+            target.write_text(json.dumps(document, separators=(",", ":")) + "\n", encoding="utf-8")
+            tiles.append({"tile": name, "logical_path": logical, **pin(target)})
+            data = document.get("data") or {}
+            keys = data.get("texture_keys") or []
+            page = str(keys[0]) if keys and keys[0] else ""
+            if not page:
+                skipped.append({"tile": name, "reason": "no_page"})
+                continue
+            if page in textures:
+                continue
+            source = root / page
+            page_format = "dds"
+            if not source.is_file() and page.lower().endswith(".dds"):
+                # A page that Godot cannot decode straight from DDS (uncompressed surfaces) is
+                # shipped as its PNG sibling by the terrain-pages step; accept either form.
+                sibling = root / (page[:-4] + ".png")
+                if sibling.is_file():
+                    source = sibling
+                    page_format = "png"
+            if not source.is_file():
+                skipped.append({"tile": name, "reason": "page_missing", "page": page})
+                continue
+            target_page = pages_dir / (Path(page).stem + Path(source).suffix)
+            shutil.copyfile(source, target_page)
+            textures[page] = {"page": page, "format": page_format, **pin(target_page)}
+    require(tiles, "lod_tiles", "no tile could be produced; the frozen root has no matching BTRs",
+            {"skipped": skipped[:5]})
+    manifest = {
+        "schema": "bgs-scene-lod-tiles/v1",
+        "game": args.game,
+        "worldspace": args.worldspace,
+        "level": level,
+        "cell_rect": [int(args.x0), x1 + level, int(args.y0), y1 + level],
+        "world_rect": [int(args.x0) * 4096, (x1 + level) * 4096, int(args.y0) * 4096,
+                       (y1 + level) * 4096],
+        "tiles": tiles,
+        "textures": [textures[key] for key in sorted(textures)],
+        "skipped": skipped,
+    }
+    manifest_path = out / "lod-tiles.json"
+    write_new_json(manifest_path, manifest)
+    return {"ok": True, "schema": manifest["schema"], "game": args.game,
+            "worldspace": args.worldspace, "level": level,
+            "tiles": len(tiles), "textures": len(textures), "skipped": len(skipped),
+            "cell_rect": manifest["cell_rect"], "world_rect": manifest["world_rect"],
+            "manifest": str(manifest_path), "pin": pin(manifest_path)}
+
+
 def command_terrain_pages(args):
     """Resolve the document's LTEX ids to pinned DDS pages (the exterior job's page pin)."""
     import terrain_pages
@@ -2825,6 +2939,28 @@ def build_parser():
     pages.add_argument("--asset-archive", action="append", type=Path,
                        help="archive searched for the resolved DDS pages (repeatable)")
 
+    lod_tiles = commands.add_parser(
+        "lod-tiles",
+        help="turn BTR tiles into flagged LOD ring tile envelopes plus their pinned pages")
+    lod_tiles.add_argument("--game", required=True,
+                           choices=["fallout4", "skyrim-se-classic", "skyrim-ng"])
+    lod_tiles.add_argument("--worldspace", required=True,
+                           help="terrain directory name, e.g. tamriel or commonwealth")
+    lod_tiles.add_argument("--level", required=True, type=int,
+                           help="LOD level; a tile covers level x level cells")
+    lod_tiles.add_argument("--x0", required=True, type=int, help="first tile column")
+    lod_tiles.add_argument("--y0", required=True, type=int, help="first tile row")
+    lod_tiles.add_argument("--x1", type=int, help="last tile column (default: --x0)")
+    lod_tiles.add_argument("--y1", type=int, help="last tile row (default: --y0)")
+    lod_tiles.add_argument("--root", required=True, type=Path,
+                           help="frozen root holding the terrain BTRs and their pages")
+    lod_tiles.add_argument("--out", required=True, type=Path,
+                           help="new directory for tile envelopes, pages and the manifest")
+    lod_tiles.add_argument("--terrain", type=Path,
+                           help="bgs-scene-terrain executable (else BGS_SCENE_TERRAIN, else next to "
+                                "the exporter)")
+    lod_tiles.add_argument("--json", action="store_true", help="machine-readable summary")
+
     world = commands.add_parser("world-capture",
                                 help="run the finite portable-world capture job and verify its receipt")
     _add_session_arguments(world)
@@ -2923,6 +3059,7 @@ HANDLERS = {
     "reconnect": command_reconnect,
     "world-capture": command_world_capture,
     "exterior-view": command_exterior_view,
+    "lod-tiles": command_lod_tiles,
     "terrain-pages": command_terrain_pages,
     "status": command_status,
     "close": command_close,
