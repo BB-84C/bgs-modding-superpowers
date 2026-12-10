@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -63,6 +64,9 @@ CLOSURE = (
     "scene_capture_config.gd",
     "scene_package_validation.gd",
     "scene_json_admission.gd",
+    "scene_residency_capture.gd",
+    "scene_residency_package.gd",
+    "scene_cell_residency.gd",
     "bgs_preview.gdshader",
 )
 
@@ -342,9 +346,30 @@ def existing_session_layout(work_root, session_id):
     return layout
 
 
+def closure_gaps(product_root, closure, entry="scene_worker.gd"):
+    """Return preload targets reachable from `entry` that `closure` does not stage."""
+    source = Path(product_root) / "godot"
+    pending, seen, gaps = [entry], set(), []
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        path = source / name
+        if not path.is_file():
+            if name not in closure:
+                gaps.append(name)
+            continue
+        for target in re.findall(r'preload\("res://([^"]+)"\)', path.read_text(encoding="utf-8")):
+            pending.append(target)
+    return sorted(gaps)
+
+
 def stage_project(product_root, stage, closure=CLOSURE):
     source = Path(product_root) / "godot"
     require(source.is_dir(), "product_root", "product root must contain godot/")
+    gaps = closure_gaps(product_root, closure)
+    require(not gaps, "stage_closure", f"staged closure misses preloaded files: {gaps}")
     stage.mkdir(parents=True)
     pins = {}
     for name in closure:
