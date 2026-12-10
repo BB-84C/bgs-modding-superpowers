@@ -70,8 +70,35 @@ def _clean(raw: str | None) -> str | None:
     if not value:
         return None
     if value.startswith("@ByteArray(") and value.endswith(")"):
-        value = value[len("@ByteArray(") : -1]
-        # QSettings stores the payload with doubled backslashes.
-        value = value.replace("\\\\", "\\")
+        value = _decode_byte_array(value[len("@ByteArray(") : -1])
     value = value.strip().strip('"')
     return value or None
+
+
+def _decode_byte_array(payload: str) -> str:
+    """Decode a QSettings `@ByteArray(...)` payload.
+
+    QT escapes a QByteArray byte-by-byte: printable ASCII stays literal, everything
+    else becomes `\\xNN`. A profile name like 测试 therefore arrives as
+    `\\xe6\\xb5\\x8b\\xe8\\xaf\\x95` and must be reassembled into bytes and decoded as
+    UTF-8, otherwise the profile directory lookup fails.
+    """
+    buffer = bytearray()
+    index = 0
+    while index < len(payload):
+        char = payload[index]
+        if char == "\\" and index + 3 < len(payload) and payload[index + 1] == "x":
+            hex_pair = payload[index + 2 : index + 4]
+            try:
+                buffer.append(int(hex_pair, 16))
+                index += 4
+                continue
+            except ValueError:
+                pass
+        if char == "\\" and index + 1 < len(payload) and payload[index + 1] == "\\":
+            buffer.append(ord("\\"))
+            index += 2
+            continue
+        buffer.extend(char.encode("utf-8"))
+        index += 1
+    return buffer.decode("utf-8", errors="replace")
