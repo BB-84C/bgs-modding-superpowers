@@ -83,3 +83,23 @@ exporter 与 Godot product 必须来自同一次构建：包里的 `budgets` 会
 shape、非 BC1/DXT 纹理格式（mod 的 BC7）、顶点布局变体、非不透明多层材质。按仓内规则这些应
 逐项降级而不是整对象拒绝；本仓只加了 BS100 lighting 非 0 子型按默认 diffuse+normal 投影。
 `view --cell` 先把不可导对象列进 `cell.degraded`，保证场景先看得到。
+
+
+## Merge smoke test
+
+	ests/godot/test_runtime_smoke.py starts the real Godot product on a generated package and
+asserts 
+eady + one capture. The CPU suites never execute scene_runtime.gd, so a merge that
+drops a runtime function (
+ormal_source() was lost this way once) stays invisible to them.
+Set BGS_SCENE_SMOKE_WORK, BGS_SCENE_EXPORTER, BGS_SCENE_GODOT and
+BGS_SCENE_SMOKE_NATIVE_ROOT (a frozen classic root); the Starfield case additionally needs
+BGS_SCENE_SMOKE_STARFIELD_ROOT and BGS_SCENE_SMOKE_CDB. Without them each case skips.
+
+## Cell freezing from the skipped ledger
+
+iew --cell no longer runs a per-model preflight against an older exporter. The roster export
+reports every skipped model as <nif>:<code>:<message>; when the message ends with a logical
+path, iew freezes that path into the asset root and re-exports until no new dependency shows
+up. cell.degraded in the receipt is that ledger, and cell.frozen_dependencies lists what the
+freezer added.
