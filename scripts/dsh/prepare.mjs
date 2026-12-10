@@ -126,7 +126,7 @@ export function plan(input, outputDir) {
       PYTHONHOME: '', PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1', PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1' },
     bgs_kb: {},
     bgs_scene: {
-      BGS_SCENE_PRODUCT_ROOT: win.join(root, 'tools', 'bgs-scene'),
+      BGS_SCENE_PRODUCT_ROOT: win.join(c.productRoot, 'tools', 'bgs-scene'),
       BGS_SCENE_GODOT: sceneGodot,
       BGS_SCENE_WORK_ROOT: win.join(runtime, servers.bgs_scene),
       BGS_SCENE_PYTHON: pythonExe,

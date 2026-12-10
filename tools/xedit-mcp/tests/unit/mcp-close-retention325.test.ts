@@ -9,7 +9,7 @@ vi.mock("@modelcontextprotocol/sdk/server/index.js", () => ({ Server: class {
 vi.mock("@modelcontextprotocol/sdk/server/stdio.js", () => ({ StdioServerTransport: class {} }));
 vi.mock("../../src/audit.js", () => ({ createAuditLogger: () => ({ append: async () => {} }) }));
 vi.mock("../../src/launch.js", () => ({ launchDaemon: async () => {
-  const pid = ++f.launches + 40;
+  f.launches += 1; const pid = process.pid; // real live pid: status retires sessions whose daemon died
   return { pid, waitForExit: async () => f.late, stop: async () => { f.stopCalls++; if (f.stopFails) throw new Error("original exit unconfirmed"); }, adapter: { call: async ({ command }: {command:string}) => {
     f.protocol++;
     if (f.late) throw new Error("original absent");
@@ -24,10 +24,10 @@ it("keeps the old daemon usable on close refusal, then restarts only once an ind
   const call = async (name:string, args={}) => JSON.parse((await f.call!({params:{name,arguments:args}})).content[0].text);
   const target = {moRoot:"D:\\MO2",launcherPath:"D:\\Tools\\xEdit.exe",dataPath:"D:\\Game\\Data",gameMode:"Fallout4",moProfile:"Profile"};
   expect((await call("xedit_start",target)).kicked).toBe(true);
-  expect((await call("xedit_status")).data.pid).toBe(41);
+  expect((await call("xedit_status")).data.pid).toBe(process.pid);
   expect((await call("xedit_restart", {...target,gameMode:"SkyrimSE"})).code).toBe("close_unconfirmed");
   expect(f.launches).toBe(1);
-  expect((await call("xedit_status")).data.pid).toBe(41);
+  expect((await call("xedit_status")).data.pid).toBe(process.pid);
   expect((await call("xedit_health")).data.responsive).toBe(true);
   f.late = true;
   const after = await call("xedit_restart", {...target,gameMode:"SkyrimSE"});
