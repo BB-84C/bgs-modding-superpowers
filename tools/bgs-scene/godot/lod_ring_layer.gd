@@ -43,17 +43,19 @@ render_mode cull_disabled, unshaded;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform vec4 debug_color = vec4(0.0);
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
-uniform bool use_normal = true;
+uniform bool use_normal = false;
 uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float ambient = 0.55;
+uniform float ambient = 0.62;
+varying vec3 vertex_normal;
+void vertex() {
+	// Smooth area-weighted vertex normals from the tile loader; the LOD mesh is decimated, so a
+	// derivative-based normal would facet the mountains.
+	vertex_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+}
 void fragment() {
 	vec3 albedo = texture(diffuse_tex, UV).rgb;
-	float light = 1.0;
-	if (use_normal) {
-		vec3 sampled = texture(normal_tex, UV).rgb * 2.0 - 1.0;
-		vec3 normal = normalize(vec3(sampled.x, sampled.z, sampled.y));
-		light = ambient + (1.0 - ambient) * max(dot(normal, normalize(sun_direction)), 0.0);
-	}
+	float light = ambient + (1.0 - ambient) * max(dot(normalize(vertex_normal),
+		normalize(sun_direction)), 0.0);
 	if (debug_color.a > 0.5) {
 		albedo = debug_color.rgb;
 	}
@@ -556,7 +558,7 @@ static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		var normal: Texture2D = textures.get(str(tile.get("normal", "")), null)
 		material.set_shader_parameter("diffuse_tex", diffuse)
 		material.set_shader_parameter("normal_tex", normal if normal != null else diffuse)
-		material.set_shader_parameter("use_normal", use_normals and normal != null)
+		material.set_shader_parameter("use_normal", false)
 		node.material_override = material
 		parent.add_child(node)
 		report.append({"name": str(name), "triangles_in": int(tile.get("triangle_count", 0)),
@@ -799,6 +801,27 @@ static func _fan(poly: Array, vertices: PackedVector3Array, uvs: PackedVector2Ar
 		indices.append(base + i)
 
 
+## Area-weighted average of the surface triangle normals: one normal per vertex, so the decimated
+## LOD surface shades as a smooth heightfield instead of a fan of hard facets.
+static func smooth_normals(vertices: PackedVector3Array, indices: PackedInt32Array) -> PackedVector3Array:
+	var normals := PackedVector3Array()
+	normals.resize(vertices.size())
+	for i in range(0, indices.size() - 2, 3):
+		var a := int(indices[i])
+		var b := int(indices[i + 1])
+		var c := int(indices[i + 2])
+		var cross := (vertices[b] - vertices[a]).cross(vertices[c] - vertices[a])
+		if cross.length() <= 0.0:
+			continue
+		normals[a] += cross
+		normals[b] += cross
+		normals[c] += cross
+	for i in normals.size():
+		var normal := normals[i]
+		normals[i] = normal.normalized() if normal.length() > 0.0 else Vector3.UP
+	return normals
+
+
 static func _mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
 		uvs: PackedVector2Array = PackedVector2Array()) -> ArrayMesh:
 	var arrays: Array = []
@@ -806,6 +829,9 @@ static func _mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
 	arrays[Mesh.ARRAY_VERTEX] = vertices
 	if uvs.size() == vertices.size():
 		arrays[Mesh.ARRAY_TEX_UV] = uvs
+	var normals := smooth_normals(vertices, indices)
+	if normals.size() == vertices.size():
+		arrays[Mesh.ARRAY_NORMAL] = normals
 	arrays[Mesh.ARRAY_INDEX] = indices
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
