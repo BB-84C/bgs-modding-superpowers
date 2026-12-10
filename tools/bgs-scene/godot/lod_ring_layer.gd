@@ -336,14 +336,68 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 	return report
 
 
-## Split every triangle edge that lies on the clip rectangle into <=128 BU steps, carrying the
-## UVs and snapping each inserted point to the near LAND height, so the ring boundary follows the
-## near-edge polyline instead of a 2048 BU chord.
+## Piecewise-linear height profiles of a level's OUTER rectangle, built from the level's own
+## (unclipped) tile geometry. Index 0..3 = x_min, x_max, z_min, z_max, matching _boundary_plane.
+static func edge_profiles(tiles: Dictionary, rect: Array) -> Array:
+	var profiles: Array = [[], [], [], []]
+	if rect.size() != 4:
+		return profiles
+	for name in tiles.keys():
+		var positions: Array = tiles[name].get("positions", [])
+		for entry in positions:
+			var point := Vector3(float(entry[0]), float(entry[1]), float(entry[2]))
+			var plane := _boundary_plane(point, rect)
+			if plane < 0:
+				continue
+			var param := point.x if plane < 2 else point.z
+			profiles[plane].append([param, point.y])
+	for plane in 4:
+		var rows: Array = profiles[plane]
+		rows.sort_custom(func(a, b): return float(a[0]) < float(b[0]))
+		var deduped: Array = []
+		for row in rows:
+			if deduped.is_empty() or absf(float(deduped[-1][0]) - float(row[0])) > 0.5:
+				deduped.append(row)
+			else:
+				deduped[-1] = [float(row[0]), maxf(float(deduped[-1][1]), float(row[1]))]
+		profiles[plane] = deduped
+	return profiles
+
+
+static func profile_height(profiles: Array, plane: int, point: Vector3) -> float:
+	if plane < 0 or plane >= profiles.size():
+		return NAN
+	var rows: Array = profiles[plane]
+	if rows.is_empty():
+		return NAN
+	var param := point.x if plane < 2 else point.z
+	if param <= float(rows[0][0]):
+		return float(rows[0][1])
+	if param >= float(rows[-1][0]):
+		return float(rows[-1][1])
+	var low := 0
+	var high := rows.size() - 1
+	while high - low > 1:
+		var middle := (low + high) / 2
+		if float(rows[middle][0]) <= param:
+			low = middle
+		else:
+			high = middle
+	var a: Array = rows[low]
+	var b: Array = rows[high]
+	var span := float(b[0]) - float(a[0])
+	if span <= 0.0:
+		return float(a[1])
+	return lerpf(float(a[1]), float(b[1]), (param - float(a[0])) / span)
+
+
+## Split every triangle edge that lies on the clip rectangle into <=128 BU steps. The original
+## vertices are copied first so indices stay in one space; inserted points join the same arrays.
 static func _densify_boundary(vertices: PackedVector3Array, uvs: PackedVector2Array,
-		kept: PackedInt32Array, footprint: Array, near_heights: Dictionary,
+		kept: PackedInt32Array, footprint: Array, height_fn: Callable,
 		step_bu: float = 128.0) -> Array:
-	var out_vertices := PackedVector3Array()
-	var out_uvs := PackedVector2Array()
+	var out_vertices := vertices.duplicate()
+	var out_uvs := uvs.duplicate()
 	var out_kept := PackedInt32Array()
 	var bounds := [float(footprint[0]), float(footprint[1]),
 		float(footprint[2]), float(footprint[3])]
@@ -354,30 +408,30 @@ static func _densify_boundary(vertices: PackedVector3Array, uvs: PackedVector2Ar
 		for edge in 3:
 			var a: int = int(tri[edge])
 			var b: int = int(tri[(edge + 1) % 3])
-			var plane := _boundary_plane(vertices[a], bounds)
-			if plane < 0 or plane != _boundary_plane(vertices[b], bounds):
+			var plane := _boundary_plane(out_vertices[a], bounds)
+			if plane < 0 or plane != _boundary_plane(out_vertices[b], bounds):
 				continue
-			var length := vertices[a].distance_to(vertices[b])
+			var length := out_vertices[a].distance_to(out_vertices[b])
 			if length > step_bu and length > best_length:
 				best_edge = edge
 				best_length = length
 		if best_edge < 0:
-			_emit_triangle(out_vertices, out_uvs, out_kept, vertices, uvs, tri)
+			out_kept.append_array(PackedInt32Array([tri[0], tri[1], tri[2]]))
 			continue
 		var a_index: int = int(tri[best_edge])
 		var b_index: int = int(tri[(best_edge + 1) % 3])
 		var c_index: int = int(tri[(best_edge + 2) % 3])
-		var a_pos := vertices[a_index]
-		var b_pos := vertices[b_index]
-		var a_uv := uvs[a_index]
-		var b_uv := uvs[b_index]
+		var a_pos := out_vertices[a_index]
+		var b_pos := out_vertices[b_index]
+		var a_uv := out_uvs[a_index]
+		var b_uv := out_uvs[b_index]
 		var count := int(ceilf(best_length / step_bu))
 		var chain: Array = [a_index]
 		for k in range(1, count):
 			var t := float(k) / float(count)
 			var point := a_pos.lerp(b_pos, t)
-			if not near_heights.is_empty():
-				var height := sample_near_height(point.x, point.z, near_heights)
+			if height_fn.is_valid():
+				var height: float = height_fn.call(point)
 				if not is_nan(height):
 					point.y = height
 			out_vertices.append(point)
@@ -385,8 +439,7 @@ static func _densify_boundary(vertices: PackedVector3Array, uvs: PackedVector2Ar
 			chain.append(out_vertices.size() - 1)
 		chain.append(b_index)
 		for k in chain.size() - 1:
-			_emit_triangle(out_vertices, out_uvs, out_kept, vertices, uvs,
-				[int(chain[k]), int(chain[k + 1]), c_index])
+			out_kept.append_array(PackedInt32Array([int(chain[k]), int(chain[k + 1]), c_index]))
 	return [out_vertices, out_uvs, out_kept]
 
 
@@ -413,7 +466,8 @@ static func _emit_triangle(out_vertices: PackedVector3Array, out_uvs: PackedVect
 
 ## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
 ## the near heights (bilinear sample of the 33x33 grids).
-static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {}) -> ArrayMesh:
+static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {},
+		stitch_profiles: Array = []) -> ArrayMesh:
 	var positions: Array = tile.get("positions", [])
 	var tile_uvs: Array = tile.get("uvs", [])
 	var indices: Array = tile.get("indices", [])
@@ -446,35 +500,40 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 				continue
 			piece = _clip_polygon(piece, plane, footprint, true)
 			_fan(piece, vertices, uvs, kept)
-	if not near_heights.is_empty() and not footprint.is_empty():
-		var densified: Array = _densify_boundary(vertices, uvs, kept, footprint, near_heights)
+	var stitched: bool = not near_heights.is_empty() or not stitch_profiles.is_empty()
+	if stitched and not footprint.is_empty():
+		var height_fn := func(point: Vector3) -> float:
+			if not stitch_profiles.is_empty():
+				var plane := _boundary_plane(point, footprint)
+				if plane >= 0:
+					var height := profile_height(stitch_profiles, plane, point)
+					if not is_nan(height):
+						return height
+			if not near_heights.is_empty():
+				return sample_near_height(point.x, point.z, near_heights)
+			return NAN
+		var densified: Array = _densify_boundary(vertices, uvs, kept, footprint, height_fn)
 		vertices = densified[0]
 		uvs = densified[1]
 		kept = densified[2]
-	if not near_heights.is_empty():
 		for i in vertices.size():
 			var vertex := vertices[i]
-			var on_x := absf(vertex.x - float(footprint[0])) < STITCH_DISTANCE_BU \
-				or absf(vertex.x - float(footprint[1])) < STITCH_DISTANCE_BU
-			var on_z := absf(vertex.z - float(footprint[2])) < STITCH_DISTANCE_BU \
-				or absf(vertex.z - float(footprint[3])) < STITCH_DISTANCE_BU
-			if on_x or on_z:
-				var near_height := sample_near_height(vertex.x, vertex.z, near_heights)
-				if not is_nan(near_height):
-					# A couple of BU above the near edge: the ring's linear edge can still dip
-					# between the 128 BU near samples, and a hairline of sky shows through. 8 BU
-					# is invisible at these distances and guarantees the ring covers the seam.
-					vertex.y = near_height
-					vertices[i] = vertex
+			if _boundary_plane(vertex, footprint, STITCH_DISTANCE_BU) < 0:
+				continue
+			var height: float = height_fn.call(vertex)
+			if not is_nan(height):
+				vertex.y = height
+				vertices[i] = vertex
 	return _mesh_from(vertices, kept, uvs)
 
 
 static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
-		textures: Dictionary, near_heights: Dictionary = {}, use_normals: bool = true) -> Array:
+		textures: Dictionary, near_heights: Dictionary = {}, use_normals: bool = true,
+		stitch_profiles: Array = []) -> Array:
 	var report: Array = []
 	for name in tiles.keys():
 		var tile: Dictionary = tiles[name]
-		var mesh := ring_mesh(tile, footprint, near_heights)
+		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles)
 		if mesh == null:
 			continue
 		var node := MeshInstance3D.new()

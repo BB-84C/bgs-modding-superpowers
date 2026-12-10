@@ -293,10 +293,191 @@ func _tint_subtree(node: Node, color, prefix: String) -> void:
 		_tint_subtree(child, color, prefix)
 
 
+## Nested LOD ladder: level i is cut outside its `footprint` (the previous level's world rect or,
+## for the finest level, the near block), and its clipped boundary is stitched onto the previous
+## level's outer edge profile so the two heightfields meet without a step.
+func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
+	var ring_cfg: Dictionary = _config.get("lod_ring", {})
+	var levels: Array = ring_cfg.get("levels", [])
+	var loaded_textures := 0
+	var pages_seen: Dictionary = {}
+	for level_cfg in levels:
+		for page in level_cfg.get("textures", []):
+			var name := str(page.get("page", ""))
+			if pages_seen.has(name):
+				continue
+			pages_seen[name] = true
+			if _load_ring_page(page):
+				loaded_textures += 1
+	if _images.has("exterior_neutral_ground"):
+		pass
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
+	var expected := _near_block_rect(near_cells)
+	var skipped: Array = []
+	var level_reports: Array = []
+	var profiles: Array = []
+	var previous_rect: Array = []
+	var previous_native: Array = []
+	var drawn := 0
+	var triangles_in := 0
+	var inside := 0
+	for index in levels.size():
+		var level_cfg: Dictionary = levels[index]
+		var footprint: Array = level_cfg.get("footprint", [])
+		if footprint.size() != 4:
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint}
+			_fail("footprint_degenerate", 65)
+			return {}
+		var ring_rect := [float(footprint[0]), float(footprint[1]),
+			-float(footprint[3]), -float(footprint[2])]
+		if float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
+				or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0:
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint}
+			_fail("footprint_degenerate", 65)
+			return {}
+		if index == 0:
+			if expected.is_empty() or not _rect_matches(ring_rect, expected):
+				_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
+					"near_block_rect": expected}
+				_fail("footprint_degenerate", 65)
+				return {}
+		elif not previous_native.is_empty() and not _rect_matches(ring_rect, previous_native):
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint,
+				"previous_world_rect": previous_native}
+			_fail("levels_mismatch", 65)
+			return {}
+		var tiles := _load_ring_tiles(level_cfg, skipped)
+		if tiles.is_empty():
+			continue
+		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
+			near_heights if index == 0 else {}, false, profiles)
+		var level_drawn := 0
+		var level_in := 0
+		var level_inside := 0
+		for row in report:
+			level_drawn += int(row.get("triangles_drawn", 0))
+			level_in += int(row.get("triangles_in", 0))
+			level_inside += int(row.get("triangles_inside", 0))
+		drawn += level_drawn
+		triangles_in += level_in
+		inside += level_inside
+		level_reports.append({"level": int(level_cfg.get("level", 0)),
+			"tiles": tiles.size(), "triangles_in": level_in,
+			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
+			"footprint": footprint})
+		var world_rect: Array = level_cfg.get("world_rect", [])
+		if world_rect.size() == 4:
+			previous_native = world_rect
+			previous_rect = [float(world_rect[0]), float(world_rect[1]),
+				-float(world_rect[3]), -float(world_rect[2])]
+			profiles = LodRingLayer.edge_profiles(tiles, previous_rect)
+		else:
+			previous_native = []
+			profiles = []
+	if inside != 0:
+		_fail_detail = {"triangles_inside": inside}
+		_fail("lod_ring_inside_near_block", 65)
+		return {}
+	var first_footprint: Array = levels[0].get("footprint", []) if not levels.is_empty() else []
+	return {"levels": level_reports, "level_count": level_reports.size(),
+		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
+		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
+		"triangles_inside": inside, "skirt_triangles": 0, "footprint": first_footprint,
+		"skipped": skipped, "stitch": "level-edges"}
+
+
+func _peek_ring_tile_count(levels: Array) -> int:
+	var total := 0
+	for level_cfg in levels:
+		total += (level_cfg.get("tiles", []) as Array).size()
+	return total
+
+
+func _load_ring_page(page: Dictionary) -> bool:
+	var name := str(page.get("name", page.get("page", "")))
+	var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
+	if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
+		return false
+	var image := Image.new()
+	var ok := false
+	var format := str(page.get("format", "")).to_lower()
+	var is_dds := format == "dds" or (format == "" and name.to_lower().ends_with(".dds"))
+	if is_dds:
+		ok = image.load_dds_from_buffer(raw_page) == OK and image.get_width() > 0
+	else:
+		ok = image.load_png_from_buffer(raw_page) == OK and image.get_width() > 0
+	if not ok:
+		return false
+	image.generate_mipmaps()
+	_images[name] = ImageTexture.create_from_image(image)
+	return true
+
+
+func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
+	var fallback_page := "exterior_neutral_ground" if _images.has("exterior_neutral_ground") else ""
+	var unified_page := str(level_cfg.get("unified_page", ""))
+	if not unified_page.is_empty() and not _images.has(unified_page):
+		unified_page = ""
+	var tiles: Dictionary = {}
+	for entry in level_cfg.get("tiles", []):
+		var tile_name := str(entry.get("tile", ""))
+		var origin := _tile_origin(str(entry.get("logical_path", "")))
+		if origin.is_empty():
+			skipped.append("%s:no_origin" % tile_name)
+			continue
+		var raw_tile := _read(str(entry.get("path", "")), int(entry.get("bytes", 0)), 33554432)
+		if raw_tile.is_empty() or _sha(raw_tile) != str(entry.get("sha256", "")):
+			skipped.append("%s:pin" % tile_name)
+			continue
+		var admitted := JsonAdmission.new().admit(raw_tile, 33554432)
+		if not admitted.ok:
+			skipped.append("%s:json" % tile_name)
+			continue
+		var data: Dictionary = admitted.value.get("data", {})
+		var positions: Array = data.get("positions", [])
+		var uvs: Array = data.get("uvs", [])
+		var indices: Array = data.get("indices", [])
+		if positions.is_empty() or indices.is_empty() or uvs.size() != positions.size():
+			skipped.append("%s:geometry" % tile_name)
+			continue
+		var matrix: Array = data.get("source_world_matrix_row_major", [])
+		var sx := 1.0
+		var sy := 1.0
+		var sz := 1.0
+		if matrix.size() == 16:
+			sx = float(matrix[0])
+			sy = float(matrix[5])
+			sz = float(matrix[10])
+		var world: Array = []
+		world.resize(positions.size())
+		for i in positions.size():
+			var p: Array = positions[i]
+			world[i] = [float(origin[0]) + float(p[0]) * sx, float(p[2]) * sz,
+				-(float(origin[1]) + float(p[1]) * sy)]
+		var keys: Array = data.get("texture_keys", [])
+		var diffuse := ""
+		if keys.size() > 0 and keys[0] != null:
+			diffuse = str(keys[0])
+		if not unified_page.is_empty():
+			diffuse = unified_page
+		elif diffuse.is_empty() or not _images.has(diffuse):
+			diffuse = fallback_page
+		var normal := str(entry.get("normal_page", ""))
+		if not normal.is_empty() and not _images.has(normal):
+			normal = ""
+		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
+			"diffuse": diffuse, "normal": normal}
+	return tiles
+
+
 func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	if ring_cfg.is_empty():
 		return {}
+	if ring_cfg.has("levels"):
+		return _load_lod_ring_levels(near_cells)
 	var loaded_textures := 0
 	for page in ring_cfg.get("textures", []):
 		var name := str(page.get("page", ""))
