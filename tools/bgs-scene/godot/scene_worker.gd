@@ -5,6 +5,7 @@ const Validation = preload("res://scene_package_validation.gd")
 const Runtime = preload("res://scene_runtime.gd")
 const SceneControl = preload("res://scene_control.gd")
 const SessionIO = preload("res://scene_session_io.gd")
+const ResidencyCapture = preload("res://scene_residency_capture.gd")
 const DEPENDENCIES = ["scene_worker.gd","scene_session_io.gd","scene_control.gd","scene_runtime.gd",
 	"scene_capture_config.gd","scene_package_validation.gd","scene_json_admission.gd","bgs_preview.gdshader","project.godot"]
 var _v=Validation.new()
@@ -31,11 +32,19 @@ var _capture_written_before=0
 var _capture_revision=0
 var _manual_draw_count=0
 var _runtime_state_consistent=true
+var _residency_capture: RefCounted
 
 
 func _initialize() -> void:
 	root.unfocusable=true
 	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_NO_FOCUS,true)
+	var user_args := OS.get_cmdline_user_args()
+	if not user_args.is_empty() and user_args[0]=="--residency-capture":
+		# Device path: the resident cell package and the captured frame share one
+		# SubViewport and one Camera3D owned by the capture consumer.
+		_residency_capture=ResidencyCapture.new()
+		_residency_capture.start(self,user_args)
+		return
 	call_deferred("_start_session")
 
 
@@ -93,6 +102,9 @@ func _start_session() -> void:
 
 
 func _process(delta: float) -> bool:
+	if _residency_capture!=null:
+		_residency_capture.process(delta)
+		return false
 	if not _running or _finished or _busy: return false
 	_poll_elapsed+=delta*1000.0
 	if _poll_elapsed<float(_io.limits.poll_ms): return false
