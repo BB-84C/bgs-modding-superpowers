@@ -57,6 +57,10 @@ struct Surface {
     // descriptor carried no normal/tangent pair; the geometry is still valid but
     // any consumer that needs a TBN must refuse rather than invent one.
     std::vector<ShadingFrame> frames;
+    // True when the descriptor declares no UV channel at all (FO4 landscape skirts are
+    // authored position+frame only and are textured by world position in the game). The
+    // stored vertex UVs are then zero, not decoded: a consumer derives its own mapping.
+    bool uv_absent{};
 };
 struct LoadedAsset {
     std::string game; SourceFile nif; std::vector<Surface> surfaces;

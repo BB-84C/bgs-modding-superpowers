@@ -70,6 +70,8 @@ struct Shape {
     // on it: without the test the leaf cards draw as opaque rectangles whose
     // transparent texels are black, which is the floating black blob in the frame.
     bool alpha_test{};
+    // Descriptor declares no UV channel; the vertex UVs stay zero.
+    bool uv_absent{};
 };
 struct Nif {
     std::vector<Shape> shapes;

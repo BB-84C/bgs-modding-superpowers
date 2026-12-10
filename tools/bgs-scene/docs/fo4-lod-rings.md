@@ -101,3 +101,80 @@ footprint), LOD16 tile cut and border stitching. Run it with a project containin
 godot --headless --path <project> --check-only --script res://lod_ring_layer.gd
 godot --headless --path <project> --script res://smoke_lod_ring_layer.gd   -> SMOKE OK
 `
+
+## FO4 exterior frame through the product job (2026-12-10)
+
+`godot/exterior_view.gd` + `bgs_scene_worker.py exterior-view` render a near-LAND block plus a
+scene package of placed objects. Fallout 4 needs no script change: the job is game-agnostic,
+and the FO4 inputs are
+
+| pin | content |
+|---|---|
+| `land` | `terrain.land_layers` document for `Fallout4.esm:0000003C` (Commonwealth) with `gridMin`/`gridMax` and `includeHeight:true`; contract 0.31 returns `height.rows` (33x33 signed bytes) + `offset`, which `LodRingLayer.near_cells_from_land_layers` consumes directly |
+| `package` | the `export-scene-package --game fallout4` result: `scene.json` plus its geometry/texture streams |
+| `terrain_page` | one ground DDS pinned for every LAND layer (see the degradation list) |
+
+`poses[].camera` is y-up Godot space `(x, height, -y)`, the same frame the terrain module draws
+in, while the object tree gets one `-PI/2` X rotation from the package's z-up contract.
+
+Degradations this frame records (both are visible in the receipt):
+
+1. **Ground pages come from the `terrain-pages` step.** `bgs_scene_worker.py terrain-pages`
+   walks every LAND layer's LTEX -> TNAM -> TXST, reads the diffuse slot (TES5 `TX00 - Diffuse`,
+   FO4 `Textures (RGB/A)` struct or the `MNAM - Material` BGSM whose slot-0 DDS is the real page),
+   materialises the DDS from the stock archives and pins it as `terrain_pages`. Without that pin
+   the job still falls back to the single pinned page; with it the receipt reports
+   `page_source: resolved` and the number of loaded pages.
+2. **No LOD4 ring / LOD16 far field.** `LodRingLayer.add_ring` + `cut_mesh_outside` are ready to
+   consume `bgs-scene-lod4-tiles/v1`, but the product has no FO4 LOD-tile input yet: the tiles
+   have to come from `Commonwealth.4.{4,8}.{4,8}.BTR` (the `lod4_to_json.py` conversion used
+   during the artifacts-only phase). Until then the near block ends at a hard edge.
+
+Run (exact shape used for the (7,7) acceptance frame):
+
+```text
+python tools/bgs-scene/scripts/bgs_scene_worker.py exterior-view \
+  --config <job>.json --device-name "NVIDIA GeForce RTX 4090" --adapter-index 1 \
+  --work-root <owned dir> --session-id <id>
+```
+
+The job exits with a receipt (`capture.json`) that pins every input, the device, the terrain and
+object counts, and per-frame PNG bytes/sha256.
+
+## Layered ground pages (TES5 and FO4 share one step, 2026-12-10)
+
+`terrain.land_layers` names an LTEX per layer; the page that actually gets sampled is two or three
+records away. `bgs_scene_worker.py terrain-pages` resolves that chain once per document and pins
+the result for the job:
+
+```text
+python tools/bgs-scene/scripts/bgs_scene_worker.py terrain-pages \
+  --xedit-pid <daemon> --land <land_layers>.json --out <pages>.json --assets-out <dir> \
+  --file Fallout4.esm --bgs-archive <bgs-archive.exe> --asset-archive <archive> ...
+```
+
+Resolution rules (game-agnostic, one reader):
+
+| game | diffuse slot | note |
+|---|---|---|
+| TES5 | `TX00 - Diffuse` subrecord value | path is relative to `textures/` |
+| FO4 | `Textures (RGB/A)` **struct summary** | the path lives in the element summary, not its value |
+| FO4 | `MNAM - Material` naming a `.bgsm` | the BGSM's slot-0 DDS path is the page (`landscape\ground\NF_Dirt01.BGSM`) |
+
+The output is `{"schema": "bgs-scene-terrain-pages/v1", "pages": {ltexFormId: {status, page,
+path, bytes, sha256, logical[, bgsm]}}}`; the job pins it by bytes and sha256 under
+`terrain_pages` and maps each LTEX id to one loaded page (`_resolved_pages` in
+`exterior_view.gd`, falling back to `_placeholder_pages` when the pin is absent).
+
+One page-level rule and one degradation:
+
+1. **The header declares the full chain.** Bethesda writes the authored level count (usually one
+   level short of the full chain: the 1x1 mip is omitted), while Godot validates the payload for
+   the *full* chain and reports `get_mipmap_count() == count - 1`. Measured on Godot 4.7.2 for a
+   1024x1024 DXT5 page: header 10 fails the size check, header 11 loads with a complete chain.
+   `terrain-pages` therefore sets `dwMipMapCount` to the full chain length and pads a short
+   payload by repeating the smallest stored level, so the authored mips reach the GPU and distant
+   ground does not shimmer. The job only calls `generate_mipmaps()` when a page arrives without
+   mips, and the receipt reports `page_mipmaps` / `page_mips` so the chain is evidenced.
+2. **Unresolved slots stay pinned.** A layer whose slot names neither a DDS nor a readable BGSM
+   keeps its `status` and is left to the single-page fallback; the receipt's page count shows it.

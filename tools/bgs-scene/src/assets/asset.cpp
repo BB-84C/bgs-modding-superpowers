@@ -25,9 +25,17 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
         const LocalMaterial* material_ptr=nullptr;
         if(material_path.empty()) {
             // Texture-set shader admitted by the reader; slot0 diffuse / slot1 normal only.
-            if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader])
-                throw Error("malformed_input","texture-set material",Json::Object{{"block_index",shape.block}});
+            if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader]) {
+                // No lighting shader and no texture set: this is effect geometry (mist,
+                // glow sheets, decal planes), which is not a base-colour static draw. Rather
+                // than projecting a neutral opaque sheet over the room, the surface is
+                // dropped and named; a model whose every surface is effect geometry then
+                // reaches the caller as an object with no drawable surfaces.
+                feature(result.unconsumed_features,"effect_geometry_not_drawn:block "+std::to_string(shape.block));
+                continue;
+            }
             inline_material=*nif.inline_materials[shape.shader];
+            inline_material.source=source->source;
             inline_material.metadata["material_mode"]="texture_set_material_admitted_as_default";
             feature(result.unconsumed_features,"texture_set_material_admitted_as_default");
             material_ptr=&inline_material;
@@ -40,18 +48,25 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
             material_ptr=&materials.at(material_path);
         }
         const auto& material=*material_ptr;
-        if(!textures.contains(material.diffuse_logical)) {
-            auto texture_file=required(material.diffuse_logical);
-            try{textures.emplace(material.diffuse_logical,read_dds(texture_file));}
-            catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"detail",e.context()}});}
+        std::shared_ptr<const DdsTexture> diffuse;
+        if(!material.diffuse_logical.empty()) {
+            if(!textures.contains(material.diffuse_logical)) {
+                auto texture_file=required(material.diffuse_logical);
+                try{textures.emplace(material.diffuse_logical,read_dds(texture_file));}
+                catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"detail",e.context()}});}
+            }
+            diffuse=textures.at(material.diffuse_logical);
         }
         Surface s;s.block_index=shape.block;s.name=shape.name;s.world=instance.world;
         s.vertices=shape.vertices;s.indices=shape.indices;s.metadata=shape.metadata;
-        s.material=material;s.diffuse=textures.at(material.diffuse_logical);
+        // Same-parse BSVertexData frames; empty only when the descriptor carried no
+        // normal/tangent lanes, never "present but dropped".
+        s.frames=shape.frames;s.uv_absent=shape.uv_absent;
+        s.material=material;s.diffuse=diffuse;
         auto probes=Json::array();
         for(const auto& vertex:s.vertices) {
             expand_bounds(result.world_bounds,transform_point(s.world,vertex.position));
-            probes.push_back(sample_probe(*s.diffuse,vertex.uv,s.material));
+            if(s.diffuse)probes.push_back(sample_probe(*s.diffuse,vertex.uv,s.material));
         }
         s.metadata["diffuse_cpu_probes"]=std::move(probes);result.surfaces.push_back(std::move(s));
     }

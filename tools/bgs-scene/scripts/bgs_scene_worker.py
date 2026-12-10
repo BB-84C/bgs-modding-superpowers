@@ -1366,7 +1366,12 @@ def read_cell_roster(pipe, file_name, cell_form):
         _tag, refr, base, model, position, rotation, scale = parts
         try:
             translation = [float(value) for value in position.split()]
-            angles = [float(value) for value in rotation.split()]
+            # The roster script reads the AUTHORED display values, and xEdit shows REFR
+            # DATA rotation in degrees for every native dialect, while the package
+            # contract (package_placement_matrix, the exporter REFR list) takes radians.
+            # Converting here keeps one unit boundary: degrees on the xEdit wire,
+            # radians everywhere downstream.
+            angles = [math.radians(float(value)) for value in rotation.split()]
             xscale = 1.0 if scale in ("", "-") else float(scale)
         except ValueError:
             raise WorkerError("cell_roster", "unreadable roster row: " + line[:160]) from None
@@ -1986,6 +1991,51 @@ def command_view(args):
     return receipt
 
 
+def command_terrain_pages(args):
+    """Resolve the document's LTEX ids to pinned DDS pages (the exterior job's page pin)."""
+    import terrain_pages
+    document = read_json(Path(godot_session.ordinary_path(args.land)))
+    file_name = args.file
+    if not file_name:
+        for cell in document.get("cells", []):
+            locator = cell.get("locator") or {}
+            if locator.get("file"):
+                file_name = str(locator["file"])
+                break
+    require(bool(file_name), "terrain_pages", "the document names no plugin and --file is unset")
+    assets = Path(godot_session.ordinary_path(args.assets_out))
+    assets.mkdir(parents=True, exist_ok=True)
+    freezer = None
+    if args.asset_archive:
+        require(args.bgs_archive is not None, "terrain_pages",
+                "--asset-archive needs --bgs-archive to read the archives")
+        import scene_asset_freeze
+        freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, [str(path) for path in args.asset_archive])
+        freezer.prefill()
+
+    def extract(logical):
+        if freezer is None:
+            return None
+        try:
+            return str(freezer.extract(assets, logical))
+        except RuntimeError:
+            return None
+
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        _xedit_call(pipe, "system.ping", {}, "xEdit session")
+        table = terrain_pages.resolve_pages(caller=_xedit_call, pipe=pipe, file_name=file_name,
+                                            document=document, extract=extract, assets_root=assets)
+    out = Path(godot_session.ordinary_path(args.out))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_new_json(out, table)
+    rows = table["pages"]
+    resolved = [row for row in rows.values() if row.get("status") == "resolved"]
+    unresolved = {key: row.get("status") for key, row in rows.items() if row.get("status") != "resolved"}
+    return {"ok": True, "status": "resolved", "file": file_name, "pages": len(rows),
+            "resolved": len(resolved), "unresolved": unresolved, "out": str(out),
+            "pin": pin(out)}
+
+
 def command_status(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
@@ -2246,6 +2296,19 @@ def build_parser():
     exterior.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT)
     exterior.add_argument("--dry-run", action="store_true")
 
+    pages = commands.add_parser(
+        "terrain-pages",
+        help="resolve terrain.land_layers LTEX ids to pinned DDS pages (LTEX->TXST->TX00)")
+    pages.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
+    pages.add_argument("--land", required=True, type=Path, help="terrain.land_layers document")
+    pages.add_argument("--out", required=True, type=Path, help="new page-table JSON path")
+    pages.add_argument("--assets-out", required=True, type=Path,
+                       help="directory the resolved DDS pages are materialised into")
+    pages.add_argument("--file", help="plugin holding the LTEX records (default: the document's own)")
+    pages.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
+    pages.add_argument("--asset-archive", action="append", type=Path,
+                       help="archive searched for the resolved DDS pages (repeatable)")
+
     world = commands.add_parser("world-capture",
                                 help="run the finite portable-world capture job and verify its receipt")
     _add_session_arguments(world)
@@ -2338,6 +2401,7 @@ HANDLERS = {
     "reconnect": command_reconnect,
     "world-capture": command_world_capture,
     "exterior-view": command_exterior_view,
+    "terrain-pages": command_terrain_pages,
     "status": command_status,
     "close": command_close,
     "demo": command_demo,

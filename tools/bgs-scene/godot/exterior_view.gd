@@ -59,6 +59,9 @@ var _images: Dictionary = {}
 var _fail_code: int = 0
 var _loaded: bool = false
 var _fail_detail: Dictionary = {}
+var _page_source: String = ""
+var _page_mips: int = 0
+var _page_mipmaps: int = 0
 
 
 func _initialize() -> void:
@@ -146,14 +149,16 @@ func _load() -> void:
 		_fail("land_json", 65)
 		return
 	var doc := _normalise_land(land_admitted.value)
-	var pages := _placeholder_pages(doc, int(_config.get("terrain_page_size", 128)))
+	var pages := _resolved_pages(doc, int(_config.get("terrain_page_size", 128)))
 	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages)
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
 	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
 	_terrain_cells = cells
-	_terrain = {"cells": cells.size(), "surfaces": report.size()}
+	_terrain = {"cells": cells.size(), "surfaces": report.size(),
+		"pages": _images.size(), "page_source": _page_source,
+		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips}
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
@@ -345,6 +350,58 @@ func _tile_origin(logical: String) -> Array:
 	if not x.is_valid_int() or not y.is_valid_int():
 		return []
 	return [float(int(x)) * 4096.0, float(int(y)) * 4096.0]
+func _resolved_pages(doc: Dictionary, size: int) -> Dictionary:
+	## The worker's `terrain-pages` step resolves every LAND layer's LTEX -> TXST -> TX00 -> DDS
+	## and pins the pages under `terrain_pages` ({ltexFormId: {page, path, bytes, sha256}}).
+	## Load each page once and hand its id table to the terrain module; without the pin the
+	## single pinned page behaviour is unchanged, so existing jobs are byte-identical.
+	var pin: Dictionary = _config.get("terrain_pages", {})
+	if pin.is_empty():
+		_page_source = "placeholder"
+		return _placeholder_pages(doc, size)
+	var raw := _read(str(pin.path), int(pin.bytes), 268435456)
+	if raw.is_empty() or _sha(raw) != str(pin.sha256):
+		_fail("terrain_pages_pin", 65)
+		return {}
+	var admitted := JsonAdmission.new().admit(raw, 268435456)
+	if not admitted.ok:
+		_fail("terrain_pages_json", 65)
+		return {}
+	var table: Dictionary = admitted.value
+	if str(table.get("schema", "")) != "bgs-scene-terrain-pages/v1":
+		_fail("terrain_pages_schema", 65)
+		return {}
+	var rows: Dictionary = table.get("pages", {})
+	var pages: Dictionary = {}
+	for key in rows.keys():
+		var row: Dictionary = rows[key]
+		if str(row.get("status", "")) != "resolved":
+			continue
+		var page := str(row.get("page", ""))
+		if page.is_empty():
+			continue
+		if not _images.has(page):
+			var page_path := str(row.get("path", ""))
+			var bytes := FileAccess.get_file_as_bytes(page_path)
+			if page_path.is_empty() or bytes.size() != int(row.get("bytes", 0)):
+				continue
+			var image := Image.new()
+			if image.load_dds_from_buffer(bytes) != OK or image.get_width() <= 0:
+				continue
+			# A served page already carries the authored chain (the worker raises the header to
+			# the full chain); generating again would only rebuild it from level 0 and lose the
+			# authored mips that keep distant ground from shimmering.
+			if image.get_mipmap_count() == 0:
+				image.generate_mipmaps()
+			_page_mips += image.get_mipmap_count()
+			_page_mipmaps += 1
+			_images[page] = ImageTexture.create_from_image(image)
+		pages[str(key)] = page
+	if pages.is_empty():
+		_page_source = "placeholder (no page resolved)"
+		return _placeholder_pages(doc, size)
+	_page_source = "resolved"
+	return pages
 
 
 func _load_objects(package_cfg: Dictionary) -> Dictionary:
