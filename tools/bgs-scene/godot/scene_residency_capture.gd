@@ -14,8 +14,8 @@ const TERRAIN_SHADER := """shader_type spatial;
 render_mode cull_back, diffuse_burley;
 uniform float height_min = 500.0;
 uniform float height_max = 1100.0;
-uniform vec3 low_color : source_color = vec3(0.26, 0.29, 0.24);
-uniform vec3 high_color : source_color = vec3(0.63, 0.61, 0.53);
+uniform vec3 low_color : source_color = vec3(0.30, 0.34, 0.26);
+uniform vec3 high_color : source_color = vec3(0.86, 0.82, 0.70);
 varying vec3 world_position;
 void vertex() {
 	world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -24,7 +24,7 @@ void fragment() {
 	float t = clamp((world_position.y - height_min) / max(height_max - height_min, 0.001), 0.0, 1.0);
 	vec3 base = mix(low_color, high_color, t);
 	float slope = clamp(NORMAL.y, 0.0, 1.0);
-	ALBEDO = base * mix(0.55, 1.0, slope);
+	ALBEDO = base * mix(0.62, 1.0, slope);
 	ROUGHNESS = 1.0;
 	SPECULAR = 0.0;
 }
@@ -32,7 +32,7 @@ void fragment() {
 
 const CURTAIN_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
-uniform vec3 curtain_color : source_color = vec3(0.30, 0.29, 0.25);
+uniform vec3 curtain_color : source_color = vec3(0.235, 0.225, 0.19);
 void fragment() {
 	ALBEDO = curtain_color;
 }
