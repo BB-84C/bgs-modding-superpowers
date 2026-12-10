@@ -171,5 +171,86 @@ class CaptureRecordTests(unittest.TestCase):
                 worker.verify_capture(response, layout, None)
 
 
+class RecordBatchTests(unittest.TestCase):
+    """Fixture = the 2026-11-20 accepted mixed22 REFR readback (raw f32 leaves only)."""
+
+    BASELINE = [
+        {"path": "DATA\\Position\\X", "bits": "40A00000"},
+        {"path": "DATA\\Position\\Y", "bits": "BD0A6281"},
+        {"path": "DATA\\Position\\Z", "bits": "BBEEC000"},
+        {"path": "DATA\\Rotation\\X", "bits": "00000000"},
+        {"path": "DATA\\Rotation\\Y", "bits": "80000000"},
+        {"path": "DATA\\Rotation\\Z", "bits": "4096CBE4"},
+        {"path": "XSCL", "bits": "3F7AE147"},
+    ]
+    BASELINE_MATRIX = [1.1686382528353079e-08, -0.9799999594688416, 0.0, 5.0,
+                       0.9799999594688416, 1.1686382528353079e-08, 0.0, -0.033785346895456314,
+                       0.0, 0.0, 0.9799999594688416, -0.00728607177734375, 0.0, 0.0, 0.0, 1.0]
+
+    def batch(self, fields=None, instance="owned-live-table", revision=2):
+        return {
+            "schema": "bgs-scene-record-updates/v1",
+            "expected_state_revision": revision,
+            "updates": [{
+                "instance_id": instance,
+                "record": {"file": "BgsSceneLiveMove.esp", "formId": "0x2000800"},
+                "fields": [dict(entry) for entry in self.BASELINE] if fields is None else fields,
+            }],
+        }
+
+    def test_recorded_baseline_reproduces_the_accepted_matrix(self):
+        values, matrix = worker.record_placement(self.BASELINE)
+        self.assertEqual(matrix, self.BASELINE_MATRIX)
+        self.assertEqual(values["XSCL"], 0.9799999594688416)
+
+    def test_x_only_update_changes_only_the_translation(self):
+        edited = [dict(entry) for entry in self.BASELINE]
+        edited[0]["bits"] = "40C80000"  # X 5.0 -> 6.25
+        _, matrix = worker.record_placement(edited)
+        self.assertEqual(matrix[3], 6.25)
+        self.assertEqual(matrix[:3], self.BASELINE_MATRIX[:3])
+        self.assertEqual(matrix[4:], self.BASELINE_MATRIX[4:])
+
+    def test_validate_batch_binds_instances_and_normalizes_form_id(self):
+        batch = worker.validate_record_batch(self.batch(), ["owned-live-table", "refr-00266285"])
+        self.assertEqual(batch["expected_state_revision"], 2)
+        self.assertEqual(batch["placements"], {"owned-live-table": self.BASELINE_MATRIX})
+        self.assertEqual(batch["updates"][0]["record"], {"file": "BgsSceneLiveMove.esp", "formId": "02000800"})
+
+    def test_validate_batch_rejections(self):
+        def bad(mutator):
+            value = self.batch()
+            mutator(value)
+            with self.assertRaises(worker.WorkerError):
+                worker.validate_record_batch(value, ["owned-live-table"])
+
+        bad(lambda value: value.update(schema="bgs-scene-record-updates/v0"))
+        bad(lambda value: value.update(expected_state_revision=-1))
+        bad(lambda value: value.update(updates=[]))
+        bad(lambda value: value["updates"][0].update(instance_id="not-loaded"))
+        bad(lambda value: value["updates"].append(dict(value["updates"][0])))  # duplicate instance
+        bad(lambda value: value["updates"][0].update(record={"file": "x.esp", "formId": "ZZ"}))
+        bad(lambda value: value["updates"][0]["fields"].pop())
+        bad(lambda value: value["updates"][0]["fields"].reverse())  # path order is the wire contract
+        bad(lambda value: value["updates"][0]["fields"][0].update(bits="7F800000"))  # +Inf
+        bad(lambda value: value["updates"][0]["fields"][0].update(bits="40A0"))  # truncated
+        bad(lambda value: value["updates"][0]["fields"][6].update(bits="00000000"))  # XSCL 0 -> rejected by math
+
+
+class DemoShotPersistenceTests(unittest.TestCase):
+    def test_remember_shot_updates_control(self):
+        with tempfile.TemporaryDirectory() as folder:
+            layout = worker.new_session_layout(Path(folder), "demo")
+            layout["session_dir"].mkdir()
+            worker.save_control(layout, {"schema": worker.SCHEMA_CONTROL, "session_id": "demo"})
+            shot = {"png": "D:/x/captures/00000001/colour.png", "bytes": 3, "sha256": "e" * 64,
+                    "size": [1280, 720], "raw_sha256": "f" * 64}
+            worker.remember_shot(layout, "camera-b", {"apply_sequence": 1, **shot})
+            control = json.loads(layout["control"].read_text(encoding="utf-8"))
+            self.assertEqual(control["last_capture"], shot)
+            self.assertEqual(control["shots"][0]["label"], "camera-b")
+            self.assertEqual(control["shots"][0]["apply_sequence"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

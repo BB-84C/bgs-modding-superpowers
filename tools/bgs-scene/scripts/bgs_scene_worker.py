@@ -20,6 +20,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -28,13 +29,27 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import godot_session  # noqa: E402  (sibling module; no package install)
+from starfield_ref_math import placement_matrix  # noqa: E402
 
 SCHEMA_CONTROL = "bgs-scene-worker-control/v1"
 SCHEMA_SESSION = "bgs-scene-godot-session/v1"
 SCHEMA_CAPTURE = "bgs-scene-capture-settings/v1"
 SCHEMA_CONTROL_OP = "bgs-scene-godot-control/v1"
+SCHEMA_RECORD_UPDATES = "bgs-scene-record-updates/v1"
 READY_SCHEMA = "bgs-scene-godot-ready/v1"
 CLOSED_SCHEMA = "bgs-scene-godot-closed/v1"
+
+#: The seven REFR leaves xEdit returns for one placement, in wire order.
+REFR_FIELDS = (
+    "DATA\\Position\\X",
+    "DATA\\Position\\Y",
+    "DATA\\Position\\Z",
+    "DATA\\Rotation\\X",
+    "DATA\\Rotation\\Y",
+    "DATA\\Rotation\\Z",
+    "XSCL",
+)
+MAX_RECORD_UPDATES = 256
 
 #: The nine production files the graphical session worker needs (godot-session.md §1).
 CLOSURE = (
@@ -215,6 +230,72 @@ def build_capture_config(device_kind, width, height, msaa_samples, camera):
     if camera is not None:
         value["camera"] = parse_camera(camera)
     return value
+
+
+def decode_bits(text):
+    require(isinstance(text, str) and len(text) == 8 and all(c in "0123456789abcdefABCDEF" for c in text),
+            "record_bits", "bits must be exactly eight hex digits")
+    value = struct.unpack(">f", bytes.fromhex(text))[0]
+    require(math.isfinite(value), "record_bits", "NaN/Inf f32 is not a placement value")
+    return value
+
+
+def record_placement(fields):
+    """Derive one absolute row-major placement from the seven xEdit REFR leaves."""
+    require(isinstance(fields, list) and len(fields) == len(REFR_FIELDS), "record_fields", "exactly seven REFR leaves required")
+    values = {}
+    for entry, expected in zip(fields, REFR_FIELDS):
+        require(isinstance(entry, dict) and set(entry) == {"path", "bits"}, "record_fields", "each field needs exactly path+bits")
+        require(entry["path"] == expected, "record_fields", f"field order/path must be {expected}")
+        require(expected not in values, "record_fields", f"duplicate field {expected}")
+        values[expected] = decode_bits(entry["bits"])
+    position = [values[REFR_FIELDS[index]] for index in range(3)]
+    rotation = [values[REFR_FIELDS[index]] for index in range(3, 6)]
+    try:
+        matrix = placement_matrix(position, rotation, values["XSCL"])
+    except ValueError as error:
+        raise WorkerError("record_placement", str(error)) from None
+    return values, matrix
+
+
+def validate_record_batch(value, known_instances):
+    """Validate one `bgs-scene-record-updates/v1` batch and derive its absolute placements."""
+    require(isinstance(value, dict), "batch_shape", "record batch must be an object")
+    require(set(value) == {"schema", "expected_state_revision", "updates"}, "batch_keys",
+            "batch needs exactly schema/expected_state_revision/updates")
+    require(value["schema"] == SCHEMA_RECORD_UPDATES, "batch_schema", f"batch schema must be {SCHEMA_RECORD_UPDATES}")
+    require(godot_session.integer(value["expected_state_revision"]), "batch_revision",
+            "expected_state_revision must be a non-negative integer")
+    updates = value["updates"]
+    require(isinstance(updates, list) and 0 < len(updates) <= MAX_RECORD_UPDATES, "batch_updates",
+            f"batch needs 1..{MAX_RECORD_UPDATES} updates")
+    known = set(known_instances)
+    normalized, placements, seen = [], {}, set()
+    for index, update in enumerate(updates):
+        require(isinstance(update, dict) and set(update) == {"instance_id", "record", "fields"}, "batch_update",
+                f"update {index} needs exactly instance_id/record/fields")
+        instance_id = update["instance_id"]
+        require(isinstance(instance_id, str) and instance_id in known, "batch_instance",
+                f"update {index} names an instance outside the loaded package")
+        require(instance_id not in seen, "batch_instance", f"duplicate instance {instance_id} in one batch")
+        seen.add(instance_id)
+        record = update["record"]
+        require(isinstance(record, dict) and set(record) == {"file", "formId"}, "batch_record",
+                f"update {index} record needs exactly file/formId")
+        require(isinstance(record["file"], str) and 0 < len(record["file"]) <= 260, "batch_record",
+                "record file must be a bounded non-empty string")
+        form_id = record["formId"]
+        require(isinstance(form_id, str) and bool(form_id), "batch_record", "formId must be a hex string")
+        text = form_id[2:] if form_id[:2].lower() == "0x" else form_id
+        require(1 <= len(text) <= 8 and all(c in "0123456789abcdefABCDEF" for c in text), "batch_record",
+                "formId must be 1..8 hex digits")
+        values, matrix = record_placement(update["fields"])
+        placements[instance_id] = matrix
+        normalized.append({"instance_id": instance_id,
+                           "record": {"file": record["file"], "formId": text.upper().zfill(8)},
+                           "values": values})
+    return {"expected_state_revision": int(value["expected_state_revision"]),
+            "updates": normalized, "placements": placements}
 
 
 def _layout_paths(work_root, session_id):
@@ -599,6 +680,10 @@ def command_start(args):
     except WorkerError:
         process.kill()
         raise
+    nodes = (ready.get("members") or {}).get("nodes") or {}
+    instances = sorted({node.get("instance_id") for node in nodes.values()
+                        if isinstance(node, dict) and isinstance(node.get("instance_id"), str) and node.get("instance_id")})
+    require(bool(instances), "ready_members", "ready record lists no instance members")
     control = {
         "schema": SCHEMA_CONTROL,
         "session_id": args.session_id,
@@ -621,6 +706,7 @@ def command_start(args):
         "protected_paths": [str(Path(loaded["pin"]["path"]).parent), str(product_root)],
         "ready_pin": pin(layout["worker"] / "ready.json"),
         "ready_device": ready["device"],
+        "instances": instances,
         "state_revision": int(ready["state_revision"]),
         "next_sequence": int(ready["next_sequence"]),
         "started_at": started,
@@ -635,6 +721,7 @@ def command_start(args):
         "stage": str(layout["stage"]),
         "scene": loaded["scene"],
         "capture_size": control["capture_size"],
+        "instances": instances,
         "device": ready["device"],
         "ready_pin": control["ready_pin"],
         "state_revision": control["state_revision"],
@@ -659,6 +746,14 @@ def command_camera(args):
     }
 
 
+def remember_shot(layout, label, shot):
+    control = load_control(layout)
+    record = {key: value for key, value in shot.items() if key not in ("label", "apply_sequence")}
+    control["last_capture"] = record
+    control.setdefault("shots", []).append({"label": label, **shot})
+    save_control(layout, control)
+
+
 def command_capture(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
@@ -667,6 +762,39 @@ def command_capture(args):
     control["last_capture"] = shot
     save_control(layout, control)
     return {"ok": True, "status": "completed", "sequence": int(response["sequence"]), "state_revision": int(response["state_revision"]), **shot}
+
+
+def command_apply_records(args):
+    """Apply one batch of xEdit record updates (raw f32 leaves) to the running worker."""
+    layout = existing_session_layout(args.work_root, args.session_id)
+    control = load_control(layout)
+    batch_path = Path(godot_session.ordinary_path(args.batch))
+    require(batch_path.is_file(), "batch_file", "--batch must be an existing file")
+    raw = read_bounded(batch_path, 1024 * 1024)
+    batch = validate_record_batch(godot_session.strict_json(raw), control.get("instances") or ())
+    require(batch["expected_state_revision"] == int(control["state_revision"]), "batch_revision",
+            f"batch expects revision {batch['expected_state_revision']} but the worker is at "
+            f"{control['state_revision']}; re-read and rebuild the batch")
+    response = exchange(control, layout, "state.apply",
+                        {"expected_state_revision": batch["expected_state_revision"],
+                         "placements": batch["placements"]}, args.timeout)
+    control = load_control(layout)
+    control["last_records"] = {
+        "batch": pin(batch_path, raw),
+        "sequence": int(response["sequence"]),
+        "state_revision": int(response["state_revision"]),
+        "updates": [{"instance_id": update["instance_id"], "record": update["record"]} for update in batch["updates"]],
+    }
+    save_control(layout, control)
+    return {
+        "ok": True,
+        "status": "applied",
+        "sequence": int(response["sequence"]),
+        "state_revision": int(response["state_revision"]),
+        "batch": control["last_records"]["batch"],
+        "updates": [{"instance_id": update["instance_id"], "record": update["record"],
+                     "placement": batch["placements"][update["instance_id"]]} for update in batch["updates"]],
+    }
 
 
 def command_status(args):
@@ -740,6 +868,7 @@ def command_demo(args):
             load_control(layout).get("capture_size"),
         )
         shots.append({"label": "camera-b", "apply_sequence": int(first["sequence"]), **first_shot})
+        remember_shot(layout, "camera-b", {"apply_sequence": int(first["sequence"]), **first_shot})
         second = exchange(load_control(layout), layout, "state.apply",
                           {"expected_state_revision": int(first["state_revision"]), "camera": camera_a}, args.timeout)
         second_shot = verify_capture(
@@ -748,6 +877,7 @@ def command_demo(args):
             load_control(layout).get("capture_size"),
         )
         shots.append({"label": "camera-a", "apply_sequence": int(second["sequence"]), **second_shot})
+        remember_shot(layout, "camera-a", {"apply_sequence": int(second["sequence"]), **second_shot})
     finally:
         closed = command_close(args)
     return {"ok": True, "session_id": args.session_id, "start": started, "shots": shots, "close": closed}
@@ -761,7 +891,8 @@ def _add_session_arguments(sub, *, start_only=False):
 
 def _add_launch_arguments(sub):
     sub.add_argument("--scene", required=True, type=Path, help="final scene.json package entry")
-    sub.add_argument("--device", required=True, choices=DEVICE_KINDS)
+    sub.add_argument("--device", default="hardware", choices=DEVICE_KINDS,
+                     help="hardware (product default) or software-regression (explicit regression)")
     sub.add_argument("--adapter-index", required=True, type=int, help="qualified GPU ordinal from a fresh adapter inventory")
     sub.add_argument("--device-name", required=True, dest="expected_device_name", help="exact qualified adapter name")
     sub.add_argument("--godot", type=Path, help="qualified Godot GUI executable (else BGS_SCENE_GODOT)")
@@ -797,6 +928,10 @@ def build_parser():
     capture = commands.add_parser("capture", help="capture one frame of the current worker state")
     _add_session_arguments(capture)
 
+    records = commands.add_parser("apply-records", help="apply one batch of xEdit record updates to the running worker")
+    _add_session_arguments(records)
+    records.add_argument("--batch", required=True, type=Path, help="bgs-scene-record-updates/v1 JSON file")
+
     status = commands.add_parser("status", help="read session state without changing it")
     _add_session_arguments(status)
 
@@ -817,6 +952,7 @@ HANDLERS = {
     "start": command_start,
     "camera": command_camera,
     "capture": command_capture,
+    "apply-records": command_apply_records,
     "status": command_status,
     "close": command_close,
     "demo": command_demo,

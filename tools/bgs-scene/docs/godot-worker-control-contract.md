@@ -17,6 +17,7 @@ CLI：`python -B tools/bgs-scene/scripts/bgs_scene_worker.py <cmd> …`。所有
 | `start` | 校验输入、把 9 份 Godot 闭包源码 stage 到新 session 目录、写 startup/capture JSON、后台启动 worker | 只等到 `ready.json` 发布（默认 300 s），进程继续常驻 |
 | `camera` | 提交 `state.apply`，只换绝对相机（`eye/look_at/up/span`） | 等到本次 response 或超时 |
 | `capture` | 提交 `capture`，取当前状态一帧 PNG+RGBA | 等到本次 response 或超时 |
+| `apply-records` | 提交一批 xEdit 记录更新（7 个 REFR 原始 f32 叶，见[记录更新批量消息](godot-record-updates.md)），CLI 推导位姿后一次 `state.apply` | 等到本次 response 或超时 |
 | `status` | 只读 ready/closed/control，不改会话 | 单次读 |
 | `close` | 提交 `session.close`，等进程真实退出并记录退出码 | 等到进程退出（默认 60 s） |
 | `demo` | `start` → 换相机取帧 → 再换相机取帧 → `close` 串成一次验收 | 同各步 |
@@ -24,6 +25,9 @@ CLI：`python -B tools/bgs-scene/scripts/bgs_scene_worker.py <cmd> …`。所有
 `start` 打印 `{ok, session_id, pid, session_dir, stage, ready, device, scene}` 后退出 0；
 调用方此后用同一 `--work-root/--session-id` 调 `camera|capture|status|close`。
 `--capture-config` 可由调用方给现成文件；不给时由 `--device/--width/--height/--msaa/--camera` 生成。
+产品默认设备是硬件 GPU（`--device` 默认 `hardware`，尺寸默认 2560×1440）；软件 WARP 只在显式
+回归时用 `--device software-regression`。设备序号与精确设备名始终由调用方给（CLI 不猜），
+序号/名字不符由 worker 在 ready 时拒绝。
 
 ## 2. 消息格式
 
