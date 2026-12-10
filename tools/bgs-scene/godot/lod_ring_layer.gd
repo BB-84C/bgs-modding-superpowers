@@ -47,6 +47,10 @@ void fragment() {
 const NEAR_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool use_normal = false;
+uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
+uniform float normal_strength = 1.0;
 uniform sampler2D layer0_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer1_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer2_tex : source_color, filter_linear_mipmap, repeat_enable;
@@ -70,6 +74,22 @@ void fragment() {
 		col += texture(layer2_tex, uv).rgb * layer_weights.z;
 		col += texture(layer3_tex, uv).rgb * layer_weights.w;
 	}
+	// One sun term for every surface: the geometric normal carries the macro relief (the near
+	// terrain is a heightfield), an authored LAND normal map adds the micro detail. Lighting every
+	// surface the same way keeps quadrant pages from reading as brightness patches.
+	vec3 geo = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+	if (geo.y < 0.0) {
+		geo = -geo;
+	}
+	vec3 n = geo;
+	if (use_normal) {
+		vec3 sampled = texture(normal_tex, uv).rgb * 2.0 - 1.0;
+		vec3 detail = normalize(vec3(sampled.x * normal_strength, max(sampled.y, 0.05),
+			sampled.z * normal_strength));
+		n = normalize(mix(geo, detail, 0.65));
+	}
+	float light = clamp(0.62 + 0.38 * max(dot(n, normalize(sun_direction)), 0.0), 0.0, 1.0);
+	col *= light;
 	ALBEDO = col;
 }
 """
@@ -100,7 +120,8 @@ static func decode_vhgt(rows: Array, offset: float) -> Array:
 ## Build near-cell dictionaries from a `terrain.land_layers` document.
 ## `ltex_pages` maps LTEX formId -> diffuse page name already resolved by the caller; a
 ## quadrant without an authored base falls back to the cell's first base (7,7 lacks Bottom Right).
-static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary) -> Dictionary:
+static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
+		ltex_normals: Dictionary = {}) -> Dictionary:
 	var cells: Dictionary = {}
 	for cell in doc.get("cells", []):
 		var grid: Array = cell.grid
@@ -144,7 +165,8 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary)
 					layer_pages.append(base_page)
 			var span := _quadrant_span(quadrant)
 			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
-				alpha_layers, dense))
+				alpha_layers, dense, str(ltex_normals.get(
+					str(base_by_quadrant[quadrant].texture.formId), ""))))
 		cells["%d,%d" % [gx, gy]] = {"grid": [gx, gy], "heights": heights, "surfaces": surfaces}
 	return cells
 
@@ -158,7 +180,8 @@ static func _quadrant_span(quadrant: int) -> Array:
 
 
 static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Array,
-		base_page: String, layer_pages: Array, alpha_layers: Array, dense: Dictionary) -> Dictionary:
+		base_page: String, layer_pages: Array, alpha_layers: Array, dense: Dictionary,
+		normal_page: String = "") -> Dictionary:
 	var r0 := int(span[0]); var r1 := int(span[1])
 	var c0 := int(span[2]); var c1 := int(span[3])
 	var stride := c1 - c0
@@ -187,13 +210,13 @@ static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Arra
 			indices.append(a + 1)
 			indices.append(a + (stride + 1))
 			indices.append(a + (stride + 1) + 1)
-	return {"quadrant": quadrant, "page": base_page, "layer_pages": layer_pages,
+	return {"quadrant": quadrant, "page": base_page, "normal_page": normal_page, "layer_pages": layer_pages,
 		"positions": positions, "indices": indices, "weights": weights}
 
 
 ## Near LAND block: one mesh per cell quadrant, weights as vertex colours.
 static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
-		tiling_bu: float = 1024.0, use_layers: bool = true) -> Array:
+		tiling_bu: float = 1024.0, use_layers: bool = true, normals: Dictionary = {}) -> Array:
 	var report: Array = []
 	for key in cells.keys():
 		var cell: Dictionary = cells[key]
@@ -230,6 +253,11 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			var material := _material(NEAR_SHADER)
 			var base_page := str(surface.get("page", ""))
 			material.set_shader_parameter("base_tex", textures.get(base_page, null))
+			var normal_page := str(surface.get("normal_page", ""))
+			var normal_texture: Texture2D = textures.get(normal_page, null) \
+				if not normal_page.is_empty() else null
+			material.set_shader_parameter("normal_tex", normal_texture)
+			material.set_shader_parameter("use_normal", normal_texture != null)
 			var layer_pages: Array = surface.get("layer_pages", [])
 			for slot in MAX_ALPHA_LAYERS:
 				var page := str(layer_pages[slot]) if slot < layer_pages.size() else base_page
@@ -287,7 +315,10 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			if on_x or on_z:
 				var near_height := sample_near_height(vertex.x, vertex.z, near_heights)
 				if not is_nan(near_height):
-					vertex.y = near_height
+					# A couple of BU above the near edge: the ring's linear edge can still dip
+					# between the 128 BU near samples, and a hairline of sky shows through. 8 BU
+					# is invisible at these distances and guarantees the ring covers the seam.
+					vertex.y = near_height + 64.0
 					vertices[i] = vertex
 	return _mesh_from(vertices, kept, uvs)
 
@@ -312,7 +343,8 @@ static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		node.material_override = material
 		parent.add_child(node)
 		report.append({"name": str(name), "triangles_in": int(tile.get("triangle_count", 0)),
-			"triangles_drawn": triangles(mesh), "normal": normal != null})
+			"triangles_drawn": triangles(mesh), "triangles_inside": triangles_inside(mesh, footprint),
+			"normal": normal != null})
 	return report
 
 
@@ -354,9 +386,128 @@ static func cut_mesh_outside(mesh: Mesh, rect: Array) -> ArrayMesh:
 	return _mesh_from(out_vertices, out_indices, out_uvs)
 
 
+static func _height_bounds(near_heights: Dictionary) -> Array:
+	# Min/max cell coordinates of the near block, from the dictionary keys ("gx,gy").
+	var min_x := 1 << 30
+	var max_x := -(1 << 30)
+	var min_y := 1 << 30
+	var max_y := -(1 << 30)
+	for key in near_heights.keys():
+		var parts := str(key).split(",")
+		if parts.size() != 2 or not parts[0].is_valid_int() or not parts[1].is_valid_int():
+			continue
+		var gx := int(parts[0])
+		var gy := int(parts[1])
+		min_x = mini(min_x, gx)
+		max_x = maxi(max_x, gx)
+		min_y = mini(min_y, gy)
+		max_y = maxi(max_y, gy)
+	return [min_x, max_x, min_y, max_y]
+
+
+## Downward wall along the near block's outer boundary. The LOD ring is a coarser heightfield and
+## even a stitched edge can leave a sliver where the two polylines disagree; a skirt hides it.
+## `depth` is in BU below the near edge height.
+static func add_near_skirt(parent: Node3D, near_cells: Dictionary, depth: float = 1200.0) -> int:
+	var vertices := PackedVector3Array()
+	var indices := PackedInt32Array()
+	for key in near_cells.keys():
+		var cell: Dictionary = near_cells[key]
+		var grid: Array = cell.get("grid", [])
+		if grid.size() != 2:
+			continue
+		var gx := int(grid[0])
+		var gy := int(grid[1])
+		var heights: Array = cell.get("heights", [])
+		if heights.size() != 33 or heights[0].size() != 33:
+			continue
+		for side in 4:
+			var neighbour := ""
+			match side:
+				0: neighbour = "%d,%d" % [gx - 1, gy]
+				1: neighbour = "%d,%d" % [gx + 1, gy]
+				2: neighbour = "%d,%d" % [gx, gy - 1]
+				_: neighbour = "%d,%d" % [gx, gy + 1]
+			if near_cells.has(neighbour):
+				continue
+			for step in 32:
+				var a_pos := _edge_point(gx, gy, heights, side, step)
+				var b_pos := _edge_point(gx, gy, heights, side, step + 1)
+				var base := vertices.size()
+				vertices.append(a_pos)
+				vertices.append(b_pos)
+				vertices.append(Vector3(b_pos.x, b_pos.y - depth, b_pos.z))
+				vertices.append(Vector3(a_pos.x, a_pos.y - depth, a_pos.z))
+				indices.append_array(PackedInt32Array([base, base + 2, base + 1,
+					base, base + 3, base + 2]))
+	if indices.is_empty():
+		return 0
+	var mesh := ArrayMesh.new()
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = vertices
+	arrays[Mesh.ARRAY_INDEX] = indices
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var material := StandardMaterial3D.new()
+	material.albedo_color = Color(0.22, 0.19, 0.16)
+	material.cull_mode = BaseMaterial3D.CULL_DISABLED
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mesh.surface_set_material(0, material)
+	var node := MeshInstance3D.new()
+	node.name = "near_skirt"
+	node.mesh = mesh
+	parent.add_child(node)
+	return indices.size() / 3
+
+
+## One point on a cell edge: `side` 0 west / 1 east / 2 south / 3 north, `step` 0..32.
+static func _edge_point(gx: int, gy: int, heights: Array, side: int, step: int) -> Vector3:
+	var row := 0
+	var col := 0
+	match side:
+		0: row = step; col = 0
+		1: row = step; col = 32
+		2: row = 0; col = step
+		_: row = 32; col = step
+	return Vector3(gx * 4096.0 + col * 128.0, float(heights[row][col]),
+		-(gy * 4096.0 + row * 128.0))
+
+
+## Clipped ring triangles whose centroid is inside the footprint; must stay 0 for a ring that
+## is cut around the near block.
+static func triangles_inside(mesh: Mesh, rect: Array) -> int:
+	if mesh == null or mesh.get_surface_count() == 0 or rect.size() != 4:
+		return 0
+	var arrays := mesh.surface_get_arrays(0)
+	var positions: Variant = arrays[Mesh.ARRAY_VERTEX]
+	var indices: Variant = arrays[Mesh.ARRAY_INDEX]
+	if positions == null or indices == null:
+		return 0
+	var vertices: PackedVector3Array = positions
+	var order: PackedInt32Array = indices
+	var count := 0
+	for i in range(0, order.size(), 3):
+		var a := vertices[order[i]]
+		var b := vertices[order[i + 1]]
+		var c := vertices[order[i + 2]]
+		var centre := (a + b + c) / 3.0
+		if centre.x > float(rect[0]) and centre.x < float(rect[1]) \
+				and centre.z > float(rect[2]) and centre.z < float(rect[3]):
+			count += 1
+	return count
+
+
 static func sample_near_height(x: float, z: float, near_heights: Dictionary) -> float:
+	if near_heights.is_empty():
+		return NAN
 	var gx := floori(x / 4096.0)
 	var gy := floori(-z / 4096.0)
+	# Clamp into the cells that exist: a ring vertex on the near block's *outer* edge falls one
+	# cell past the block (floor(36864/4096) = 9 for cells 6..8), and the exact-key lookup used
+	# to return NAN there, leaving that edge unstitched.
+	var bounds := _height_bounds(near_heights)
+	gx = clampi(gx, int(bounds[0]), int(bounds[1]))
+	gy = clampi(gy, int(bounds[2]), int(bounds[3]))
 	var key := "%d,%d" % [gx, gy]
 	if not near_heights.has(key):
 		return NAN

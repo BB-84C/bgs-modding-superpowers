@@ -61,6 +61,10 @@ var _fail_code: int = 0
 var _loaded: bool = false
 var _fail_detail: Dictionary = {}
 var _page_source: String = ""
+var _page_mips: int = 0
+var _page_mipmaps: int = 0
+var _page_normals: Dictionary = {}
+var _normal_pages: int = 0
 
 
 func _initialize() -> void:
@@ -161,14 +165,16 @@ func _load() -> void:
 		return
 	var doc := _normalise_land(land_admitted.value)
 	var pages := _resolved_pages(doc, int(_config.get("terrain_page_size", 128)))
-	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages)
+	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages, _page_normals)
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
 	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
-		"pages": _images.size(), "page_source": _page_source}
+		"pages": _images.size(), "page_source": _page_source,
+		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips,
+		"normal_pages": _normal_pages}
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
@@ -264,8 +270,48 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	if ring_cfg.is_empty():
 		return {}
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
+	# `levels` draws one clipped band per LOD level, each cut outside its own footprint, so the
+	# near block, LOD4 and LOD32 never draw the same ground twice. A flat block (no `levels`)
+	# is the single band every job written before this change uses, byte for byte.
+	var levels_cfg: Array = ring_cfg.get("levels", [])
+	var bands: Array = []
+	if levels_cfg.is_empty():
+		bands.append(ring_cfg)
+	else:
+		bands.append_array(levels_cfg)
+	var expected := _near_block_rect(near_cells)
+	var totals := {"tiles": 0, "tiles_loaded": 0, "textures": 0, "triangles_in": 0,
+		"triangles_drawn": 0, "triangles_inside": 0, "skirt_triangles": 0}
+	var skipped: Array = []
+	var per_level: Array = []
+	for index in bands.size():
+		var band: Dictionary = bands[index]
+		# Only the innermost band borders the near block, so only it must match the near
+		# block's bbox; outer bands are cut against the previous level's tile footprint.
+		var outcome := _load_ring_band(band, near_heights, expected, index == 0)
+		if outcome.is_empty():
+			return {}
+		for key in totals.keys():
+			totals[key] += int(outcome.get(key, 0))
+		skipped.append_array(outcome.get("skipped", []))
+		per_level.append({"level": int(band.get("level", 0)), "tiles": int(outcome.get("tiles", 0)),
+			"triangles_drawn": int(outcome.get("triangles_drawn", 0)),
+			"footprint": outcome.get("footprint", [])})
+	totals["skipped"] = skipped
+	totals["levels"] = per_level
+	totals["footprint"] = bands[0].get("footprint", [])
+	return totals
+
+
+## One clipped LOD band: its own footprint (the rectangle it is cut outside of), its own tiles
+## and its own pages. `require_near_match` is true only for the band that borders the near block.
+func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array,
+		require_near_match: bool) -> Dictionary:
 	var loaded_textures := 0
-	for page in ring_cfg.get("textures", []):
+	for page in band.get("textures", []):
 		var name := str(page.get("page", ""))
 		var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
 		if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
@@ -286,17 +332,29 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var fallback_page := ""
 	if _images.has("exterior_neutral_ground"):
 		fallback_page = "exterior_neutral_ground"
-	var near_heights: Dictionary = {}
-	for key in near_cells.keys():
-		near_heights[key] = near_cells[key].get("heights", [])
-	var footprint: Array = ring_cfg.get("footprint", [])
+	var footprint: Array = band.get("footprint", [])
 	var ring_rect: Array = []
 	if footprint.size() == 4:
 		ring_rect = [float(footprint[0]), float(footprint[1]),
 			-float(footprint[3]), -float(footprint[2])]
+	# The footprint must match the near block's own bounding box. A wrong order (e.g.
+	# [x0, y0, x1, y1] instead of [x_min, x_max, y_min, y_max]) yields a degenerate rect that
+	# silently cuts nothing, so the coarse ring then interleaves with the near ground.
+	var degenerate := ring_rect.size() != 4 or float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
+		or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0
+	if degenerate:
+		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect, "near_block_rect": expected}
+		_fail("footprint_degenerate", 65)
+		return {}
+	if require_near_match and (expected.is_empty() or not _rect_matches(ring_rect, expected)):
+		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
+			"near_block_rect": expected}
+		_fail("footprint_degenerate", 65)
+		return {}
 	var tiles: Dictionary = {}
 	var skipped: Array = []
-	for entry in ring_cfg.get("tiles", []):
+	var band_level := int(band.get("level", 0))
+	for entry in band.get("tiles", []):
 		var tile_name := str(entry.get("tile", ""))
 		var origin := _tile_origin(str(entry.get("logical_path", "")))
 		if origin.is_empty():
@@ -337,20 +395,75 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 			diffuse = str(keys[0])
 		if diffuse.is_empty() or not _images.has(diffuse):
 			diffuse = fallback_page
+		if diffuse.is_empty():
+			skipped.append("%s:no_page" % tile_name)
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
+	# A band that produced nothing must say so: an empty page table used to load every tile with
+	# no material, draw nothing and still report success, which read as a silent failure.
+	if tiles.is_empty():
+		_fail_detail = {"level": band_level, "skipped": skipped,
+			"footprint": band.get("footprint", [])}
+		_fail("lod_ring_no_tiles", 65)
+		return {}
+	if loaded_textures == 0 and not (band.get("textures") as Array).is_empty():
+		_fail_detail = {"level": band_level, "pages": (band.get("textures") as Array).size(),
+			"skipped": skipped}
+		_fail("lod_ring_no_pages", 65)
+		return {}
+	# The skirt is implemented (LodRingLayer.add_near_skirt) but disabled: with side-facing inward
+	# faces it reads as a wall from inside the block, which is worse than the sliver it hides.
+	var skirt_triangles := 0
 	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
 	var drawn := 0
 	var triangles_in := 0
+	var inside := 0
 	for row in report:
 		drawn += int(row.get("triangles_drawn", 0))
 		triangles_in += int(row.get("triangles_in", 0))
+		inside += int(row.get("triangles_inside", 0))
+	# The band is cut around its footprint; a surviving triangle means the clip failed.
+	if inside != 0:
+		_fail_detail = {"triangles_inside": inside, "footprint": footprint}
+		_fail("lod_ring_inside_near_block", 65)
+		return {}
 	return {"tiles": report.size(), "tiles_loaded": tiles.size(), "textures": loaded_textures,
-		"triangles_in": triangles_in, "triangles_drawn": drawn, "skipped": skipped}
+		"triangles_in": triangles_in, "triangles_drawn": drawn, "triangles_inside": inside,
+		"skirt_triangles": skirt_triangles, "footprint": footprint, "skipped": skipped}
 
 
 ## "meshes/terrain/tamriel/tamriel.4.8.-12.btr" -> [32768.0, -49152.0], the tile origin in
 ## native XY BU. The two trailing numbers are cell coordinates for level-4 tiles.
+## Native [x_min, x_max, y_min, y_max] of the near block, from its "gx,gy" cell keys.
+func _near_block_rect(near_cells: Dictionary) -> Array:
+	var min_x := 1 << 30
+	var max_x := -(1 << 30)
+	var min_y := 1 << 30
+	var max_y := -(1 << 30)
+	for key in near_cells.keys():
+		var parts := str(key).split(",")
+		if parts.size() != 2 or not parts[0].is_valid_int() or not parts[1].is_valid_int():
+			continue
+		min_x = mini(min_x, int(parts[0]))
+		max_x = maxi(max_x, int(parts[0]))
+		min_y = mini(min_y, int(parts[1]))
+		max_y = maxi(max_y, int(parts[1]))
+	if min_x > max_x or min_y > max_y:
+		return []
+	return [min_x * 4096.0, (max_x + 1) * 4096.0, min_y * 4096.0, (max_y + 1) * 4096.0]
+
+
+## Ring rect is [x_min, x_max, z_min, z_max]; expected is native [x_min, x_max, y_min, y_max].
+func _rect_matches(ring_rect: Array, expected: Array) -> bool:
+	if ring_rect.size() != 4 or expected.size() != 4:
+		return false
+	var tolerance := 1.0
+	return absf(float(ring_rect[0]) - float(expected[0])) <= tolerance \
+		and absf(float(ring_rect[1]) - float(expected[1])) <= tolerance \
+		and absf(float(ring_rect[2]) + float(expected[3])) <= tolerance \
+		and absf(float(ring_rect[3]) + float(expected[2])) <= tolerance
+
+
 func _tile_origin(logical: String) -> Array:
 	var parts := logical.get_file().get_basename().split(".")
 	if parts.size() < 3:
@@ -398,8 +511,30 @@ func _resolved_pages(doc: Dictionary, size: int) -> Dictionary:
 			var image := Image.new()
 			if image.load_dds_from_buffer(bytes) != OK or image.get_width() <= 0:
 				continue
-			image.generate_mipmaps()
+			# A served page already carries the authored chain (the worker raises the header to
+			# the full chain); generating again would only rebuild it from level 0 and lose the
+			# authored mips that keep distant ground from shimmering.
+			if image.get_mipmap_count() == 0:
+				image.generate_mipmaps()
+			_page_mips += image.get_mipmap_count()
+			_page_mipmaps += 1
 			_images[page] = ImageTexture.create_from_image(image)
+		# The worker resolves the normal map next to the diffuse (TES5 TXST TX01 / FO4 BGSM
+		# `_n.dds`); load it as its own page so the near shader can steer the sun term.
+		var normal_page := str(row.get("normal_page", ""))
+		var normal_path := str(row.get("normal_path", ""))
+		if not normal_page.is_empty() and not _images.has(normal_page) and not normal_path.is_empty():
+			var normal_bytes := FileAccess.get_file_as_bytes(normal_path)
+			if normal_bytes.size() == int(row.get("normal_bytes", 0)):
+				var normal_image := Image.new()
+				if normal_image.load_dds_from_buffer(normal_bytes) == OK \
+						and normal_image.get_width() > 0:
+					if normal_image.get_mipmap_count() == 0:
+						normal_image.generate_mipmaps()
+					_images[normal_page] = ImageTexture.create_from_image(normal_image)
+					_normal_pages += 1
+		if not normal_page.is_empty() and _images.has(normal_page):
+			_page_normals[str(key)] = normal_page
 		pages[str(key)] = page
 	if pages.is_empty():
 		_page_source = "placeholder (no page resolved)"

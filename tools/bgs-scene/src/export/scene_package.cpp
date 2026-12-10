@@ -167,25 +167,6 @@ fs::path opened_path(HANDLE handle) {
     else if(text.starts_with(L"\\\\?\\"))text=text.substr(4);
     return fs::path(text);
 }
-// The caller's spelling of a pinned file can legitimately be an 8.3 short name
-// (this host's TEMP is C:\Users\ADMINI~1\AppData\Local\Temp) while the opened
-// handle reports the long name. Compare against the long form so a real swap
-// still fails and a plain alias does not. Falls back to the input when Windows
-// cannot expand it, which keeps the strict comparison below unchanged.
-fs::path long_path(const fs::path& p) {
-    const std::array<fs::path,2> candidates{p,extended(p)};
-    for(const auto& candidate:candidates) {
-        const auto source=candidate.native();
-        const DWORD count=GetLongPathNameW(source.c_str(),nullptr,0);
-        if(count==0)continue;
-        std::wstring text(count,L'\0');
-        const auto n=GetLongPathNameW(source.c_str(),text.data(),count);
-        if(n==0||n>=count)continue;
-        text.resize(n);
-        return fs::path(text);
-    }
-    return p;
-}
 void crypto(NTSTATUS s){require(s>=0,"BCrypt streaming hash failed","io_error");}
 class Hash {
     BCRYPT_ALG_HANDLE algorithm_{};BCRYPT_HASH_HANDLE hash_{};std::vector<uint8_t> object_;
@@ -433,9 +414,7 @@ ScenePackageFilePin pin_scene_package_file(const std::filesystem::path& path,uin
     Handle file(CreateFileW(extended(p).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
     require(file.h!=INVALID_HANDLE_VALUE,"Cannot open pinned file","io_error");BY_HANDLE_FILE_INFORMATION info{};
     require(GetFileInformationByHandle(file.h,&info)!=0&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),"Pinned file is not plain","unsafe_path");
-    const auto actual=opened_path(file.h);
-    const auto expected=long_path(p);
-    require(path_is_within(actual,expected)&&path_is_within(expected,actual),"Opened file path changed","unsafe_path");
+    const auto actual=opened_path(file.h);require(path_is_within(actual,p)&&path_is_within(p,actual),"Opened file path changed","unsafe_path");
     const uint64_t size=(uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
     require(size<=max_bytes&&size<=exact_integer,"Pinned file exceeds budget","resource_limit");
     Hash hash;std::array<uint8_t,65536> chunk{};uint64_t read=0;
@@ -693,12 +672,45 @@ Json Package::document() {
         {"instances",scene.instances.size()},{"draws",view.draws.size()},{"textures",texture_rows.size()},
         {"sources",source_ids.size()},{"files",file_count},{"vertices",vertices},{"indices",indices},
         {"geometry_bytes",geometry_bytes},{"texture_bytes",texture_bytes},{"payload_bytes",add(geometry_bytes,texture_bytes)}};
-    return Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"artifact_kind","native_export"},{"dataset_id",context.dataset_id},{"revision",context.revision},
+    if(context.has_cell_lights)counts["lights"]=context.lights.size();
+    Json document=Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"artifact_kind","native_export"},{"dataset_id",context.dataset_id},{"revision",context.revision},
         {"game",context.game},{"coordinate_contract","row-major-column-vector-root-once-source-v1"},
         {"producer",Json::Object{{"executable_sha256",context.producer_executable_sha256},{"source_manifest_sha256",context.producer_source_manifest_sha256}}},
         {"provider",Json::Object{{"scope","frozen-root"},{"root",path_to_utf8(context.frozen_root)}}},
         {"sources",sources},{"assets",assets},{"models",models},{"surfaces",surfaces},{"instances",instances},{"draws",draws},
         {"textures",textures},{"files",files},{"counts",counts},{"budgets",budget_json(meter)}};
+    if(context.has_cell_lights) {
+        // Light sources and the cell's authored lighting travel with the package so a
+        // consumer does not re-read the plugin. Both tables stay game-neutral: radius in
+        // native units, angles in degrees, colours 0..1.
+        auto lights=Json::array();
+        for(const auto& light:context.lights) {
+            lights.push_back(Json::Object{{"id",light.id},{"formId",light.formId},{"base",light.base},
+                {"kind",light.kind},
+                {"position",Json::Array{light.position[0],light.position[1],light.position[2]}},
+                {"rotationDegrees",Json::Array{light.rotationDegrees[0],light.rotationDegrees[1],light.rotationDegrees[2]}},
+                {"scale",light.scale},{"radius",light.radius},
+                {"color",Json::Array{light.color[0],light.color[1],light.color[2]}},
+                {"flags",light.flags},
+                {"flicker",Json::Object{{"period",light.flickerPeriod},
+                    {"intensity",light.flickerIntensity},{"movement",light.flickerMovement}}}});
+        }
+        const auto& cell=context.cell_lighting;
+        document["lights"]=std::move(lights);
+        document["cell_lighting"]=Json::Object{
+            {"cell",Json::Object{{"file",cell.file},{"formId",cell.formId},{"editorId",cell.editorId},
+                {"interior",cell.interior}}},
+            {"ambient",Json::Array{cell.ambient[0],cell.ambient[1],cell.ambient[2]}},
+            {"directional",Json::Object{
+                {"color",Json::Array{cell.directionalColor[0],cell.directionalColor[1],cell.directionalColor[2]}},
+                {"rotationDegrees",Json::Array{cell.directionalRotation[0],cell.directionalRotation[1],cell.directionalRotation[2]}},
+                {"fade",cell.directionalFade}}},
+            {"fog",Json::Object{
+                {"color",Json::Array{cell.fogColor[0],cell.fogColor[1],cell.fogColor[2]}},
+                {"near",cell.fogNear},{"far",cell.fogFar},{"power",cell.fogPower}}},
+            {"units",Json::Object{{"length","native game units"},{"angle","degrees"},{"color","0..1 authored"}}}};
+    }
+    return document;
 }
 } // namespace package_detail
 

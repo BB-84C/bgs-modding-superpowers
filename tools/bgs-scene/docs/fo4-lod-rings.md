@@ -166,12 +166,126 @@ path, bytes, sha256, logical[, bgsm]}}}`; the job pins it by bytes and sha256 un
 `terrain_pages` and maps each LTEX id to one loaded page (`_resolved_pages` in
 `exterior_view.gd`, falling back to `_placeholder_pages` when the pin is absent).
 
-Two page-level degradations are recorded rather than hidden:
+One page-level rule and one degradation:
 
-1. **Base mip only.** Bethesda BSAs declare `dwMipMapCount` levels while Godot's DDS loader
-   validates `count + 1`; every intermediate header repair either fails the size check or loads
-   an empty image. Pages are therefore flattened to their top mip (`dwMipMapCount = 1`, payload
-   trimmed to the base block size), which Godot loads as a plain texture. Distant terrain can
-   shimmer without a mip chain.
+1. **The header declares the full chain.** Bethesda writes the authored level count (usually one
+   level short of the full chain: the 1x1 mip is omitted), while Godot validates the payload for
+   the *full* chain and reports `get_mipmap_count() == count - 1`. Measured on Godot 4.7.2 for a
+   1024x1024 DXT5 page: header 10 fails the size check, header 11 loads with a complete chain.
+   `terrain-pages` therefore sets `dwMipMapCount` to the full chain length and pads a short
+   payload by repeating the smallest stored level, so the authored mips reach the GPU and distant
+   ground does not shimmer. The job only calls `generate_mipmaps()` when a page arrives without
+   mips, and the receipt reports `page_mipmaps` / `page_mips` so the chain is evidenced.
 2. **Unresolved slots stay pinned.** A layer whose slot names neither a DDS nor a readable BGSM
    keeps its `status` and is left to the single-page fallback; the receipt's page count shows it.
+
+## FO4 far ring through the product job (2026-12-10)
+
+scene-data's `_load_lod_ring` (optional `lod_ring` pin, clipped against the near footprint) is
+game-agnostic; FO4 needs only a tile set and its pages:
+
+1. **Tiles come from `bgs-scene-terrain inspect-land`.** `inspect-land --game fallout4 --root
+   <data root> --input meshes/terrain/commonwealth/commonwealth.<level>.<x>.<y>.btr` emits the
+   tile-local positions/uvs/indices, `source_world_matrix_row_major` (whose diagonal is the level
+   scale) and `texture_keys[0]` (the tile's diffuse page). A level-N tile covers N x N cells and
+   its name carries cell coordinates that are multiples of N, which is exactly the origin rule
+   `_load_lod_ring` applies.
+2. **Use one LOD level per ring.** Levels 4/8/16/32 all exist for the Commonwealth. Mixing two
+   levels draws one terrain over the other (the frame blurs), so a single level is used:
+   level 16 (16x16 cells = 65536 BU per tile) with nine tiles reaches 196608 BU from the origin
+   and closes the horizon around the (7,7) block; level 32 reaches 262144 BU but its 4096 BU
+   vertex spacing is too coarse for the first ring.
+3. **Pin each tile and its page by bytes and sha256**, page keyed by the tile's own
+   `texture_keys[0]` string; pages go through the same DDS normaliser as LAND pages.
+4. **Haze closes the last gap.** The ring has a hard edge where its tiles stop; the job's
+   `fog_density` (already a config knob) at 4e-6 fades that edge into the sky without muting the
+   near block.
+
+## Ring validation and the near/ring seam
+
+`_load_lod_ring` fails the job instead of quietly rendering garbage:
+
+- `footprint_degenerate` when the ring rect is not positive in both axes, or when it does not
+  match the near block's own bounding box (computed from the `"gx,gy"` cell keys). A wrong
+  footprint order used to cut nothing and interleave coarse LOD terrain with the near ground.
+- `lod_ring_inside_near_block` when any clipped ring triangle's centroid falls inside the near
+  footprint; the receipt reports `terrain.ring.triangles_inside` (must be 0).
+
+The seam between the two heightfields is handled by `LodRingLayer.ring_mesh` boundary stitching
+plus `add_near_skirt`:
+
+1. Stitching snaps ring vertices within `STITCH_DISTANCE_BU` of the footprint edge to the near
+   LAND height. `sample_near_height` now clamps the cell lookup into the cells that exist: a ring
+   vertex exactly on the block's *outer* edge falls one cell past the block
+   (`floor(36864/4096) = 9` for cells 6..8), and the old exact-key lookup returned NAN there,
+   leaving precisely the edge that needed stitching unstitched.
+2. `add_near_skirt(parent, near_cells, depth)` hangs a 1200 BU wall down from every near-block
+   edge that has no neighbouring near cell. The near edge is sampled every 128 BU while the ring
+   edge is linear over 2048 BU vertex spacing, so the two polylines can still disagree by a few
+   BU; the skirt covers that sliver. The receipt reports `terrain.ring.skirt_triangles`.
+
+## Cell rosters: `cell.references` instead of the Pascal script
+
+`view --cell` reads placements through the read-only `cell.references` command (contract 0.33)
+instead of a `scripts.run` Pascal roster, so the worker no longer needs a daemon launched with
+scripting consent. The command pages (`total` / `returned` / `hasMore`; `limit` 1..2000,
+`maxRefs` 1..100000) and marks `rotationUnit:"degrees"`; the worker converts degrees to radians
+exactly once at the roster boundary, so the exporter REFR list and the package matrix keep seeing
+radians. Deleted and initially-disabled references are skipped, as are markers and references
+without a model.
+
+## Near-block footprint of `lod_ring` (units and order)
+
+`LodRingLayer.cut_mesh_outside` reads its rect as **[x_min, x_max, z_min, z_max]** in the
+terrain module's y-up frame (plane 0 keeps `x < rect[0]`, plane 1 keeps `x > rect[1]`,
+plane 2 keeps `z < rect[2]`, plane 3 keeps `z > rect[3]`). `_load_lod_ring` converts a
+job-supplied native footprint to that rect with
+
+    ring_rect = [footprint[0], footprint[1], -footprint[3], -footprint[2]]
+
+so the job must pass **`footprint = [x_min, x_max, y_min, y_max]` in native BU**. For the
+(7,7) 3x3 block that is `[24576.0, 36864.0, 24576.0, 36864.0]` (cells 6..8, 4096 BU per cell).
+
+Passing the intuitive `[x0, y0, x1, y1]` instead produces a degenerate rect, which silently
+leaves **every** ring triangle in place: the near block then shows coarse LOD terrain
+interleaved with the layered near ground. The top-down check pose is the fastest proof —
+inside the footprint the frame must contain only the near terrain pages.
+
+Receipt (`terrain.ring`): `tiles`, `tiles_loaded`, `textures`, `triangles_in`,
+`triangles_drawn` (the difference is the near-block clip) and `skipped`.
+
+## Starfield skip reasons (fixed while wiring the matrix-file input)
+
+An export whose every model was skipped reported `Explicit scene model and instance lists must
+both be nonempty`, which is the empty-*request* check firing on the loaded scene and hiding the
+recorded causes. The starfield loader now raises `unsupported_feature: Every model in the roster
+was skipped` with the `skipped` array first, matching the non-starfield loader, so a caller sees
+`missing_asset`/parse reasons instead of an empty-list complaint.
+## Multi-level rings (`lod_ring.levels`, 2026-12-10)
+
+One `lod_ring` block may now carry `levels: [{level, footprint, tiles[], textures[]}]`
+instead of the flat `footprint`/`tiles`/`textures` triple. Each level is its own clipped band:
+its `footprint` is the rectangle **that level is cut outside of**, so bands nest instead of
+overlapping:
+
+```text
+near LAND block
+  └─ level 4   tiles, footprint = near-block bbox        (the accepted single-band behaviour)
+      └─ level 32 tiles, footprint = the level-4 tile bbox
+```
+
+A block without `levels` keeps the pre-existing single-band behaviour byte for byte, which is
+why every job written before this change keeps rendering identically. The receipt gains
+`levels: [{level, tiles, triangles_drawn}]` on top of the existing totals.
+
+Measured TES5 facts (classic install, 2026-12-10):
+
+- `meshes/terrain/tamriel/tamriel.<N>.<X>.<Y>.btr` exists for N = 4, 8, 16, 32 with 2304 / 576 /
+  144 / 36 tiles; X and Y are multiples of N and one tile covers N×N cells.
+- The `inspect-land` envelope carries `source_world_matrix_row_major` = diag(N, N, N), so tile
+  origin `(X*4096, Y*4096)` and the Godot frame `Vector3(origin_x + p.x*N, p.z*N, -(origin_y + p.y*N))`
+  work unchanged for every level. The basename parser already yields that origin.
+- One level-32 tile is cheap: ~1.2k vertices / 6.9k indices per tile. Its own atlas is
+  `texture_keys[0] = textures/terrain/tamriel/tamriel.<N>.<X>.<Y>.dds` (slot 1 is the `_n`).
+- `inspect-land` takes exactly `--game G --root R --input I`; an extra flag makes the CLI reject
+  the call with `invalid_arguments` (its stdout is always JSON, there is no `--json`).

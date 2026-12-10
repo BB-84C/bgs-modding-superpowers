@@ -31,6 +31,8 @@ export interface SceneSessionRecord {
   xeditPid?: number;
   /** Directory the caller asked captured PNGs to be copied to, when it named one. */
   outDir?: string;
+  /** False for a finite exterior job (no resident worker to adopt). */
+  resident?: boolean;
 }
 
 export const sceneRegistryDir = (workRoot: string): string => join(workRoot, "sessions");
@@ -80,6 +82,7 @@ function parseRecord(value: unknown): SceneSessionRecord | undefined {
     game: typeof row.game === "string" ? row.game : undefined,
     xeditPid: typeof row.xeditPid === "number" ? row.xeditPid : undefined,
     outDir: typeof row.outDir === "string" ? row.outDir : undefined,
+    resident: typeof row.resident === "boolean" ? row.resident : undefined,
   };
 }
 

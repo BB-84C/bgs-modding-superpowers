@@ -23,6 +23,28 @@ corresponding `system.capabilities.supports.*` key is present.
   `xedit_inspect_conflicts`. These are the W2 (conflict audit) backbone; branch
   to atomic passthrough when W2 needs an r6 response block that no intent tool
   exposes yet.
+- **Verifying your own edits** — `xedit_diff_against_master {file, formId}` (contract
+  0.36+). After changing a record, call it instead of comparing elements by hand: it
+  returns one entry per differing element as `{path, kind, old, new}`, where `path` and
+  the values are exactly what `xedit_call('elements.set_value')` takes, so an entry can
+  be fed straight back to undo the change. The record header is excluded; a record that
+  is not an override answers `isOverride:false` with `diffCount 0`. Use `limit`
+  (default 400, ceiling 4000) on a large record and check `truncated`.
+- **Using `records.referenced_by` in a lazy session** — since contract 0.34 the daemon
+  does not build the reverse-reference table at startup (cold start dropped from ~80 s to
+  ~11 s). Two ways to get it: `xedit_start({buildRefs:true})` when you know up front, or
+  `xedit_build_references` on an already-running session. The latter is BLOCKING — the
+  daemon answers nothing else until it returns (TES5 ~90 s, Starfield ~10 min), which is
+  why that tool owns a 900 s budget. Prefer the launch flag for a planned audit and the
+  tool only when restarting would lose in-memory edits. Without either, the read fails
+  with `references_not_built` rather than returning an empty list.
+- **Lights in one call** — `cell.references` takes `includeLightRadius:true` and then
+  reports light data per reference, so a light list does not need one
+  `elements.children` walk per light. TES5/FO4 return `lightRadius {value, unit:'native
+  BU'}` from the reference's own XRDS (stored negated — take `abs`); Starfield returns
+  `lightRadius {value, unit:'native', unitNote}` because its XRDS is not a world-unit
+  radius, plus `lightData` (REFR `XLIG`), `areaLight` (REFR `XALD`) and `baseLight` (LIGH
+  `DAT2`). Do not feed Starfield's XRDS into a distance calculation.
 - **Atomic passthrough** — `xedit_call(command, args)`. For any native daemon
   command that does not have an intent tool yet. Still runs the full pipeline
   (validation → state → rules → audit). Use it whenever the intent tools do not
