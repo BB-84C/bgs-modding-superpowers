@@ -1,0 +1,170 @@
+#include "bgs_scene/lit_scene.hpp"
+#include "bgs_scene/lit_export_view.hpp"
+#include "lit_assembly_internal.hpp"
+#include <limits>
+#include <map>
+#include <set>
+#include <tuple>
+
+namespace bgs::scene {
+namespace {
+void charge(uint64_t& used,uint64_t bytes,uint64_t limit,std::string_view what) {
+    if(used>limit||bytes>limit-used)throw Error("resource_limit",std::string(what),
+        Json::Object{{"used",used},{"requested",bytes},{"limit",limit}});
+    used+=bytes;
+}
+uint64_t product(uint64_t a,uint64_t b) {
+    if(b&&a>std::numeric_limits<uint64_t>::max()/b)
+        throw Error("resource_limit","Scene payload multiplication overflow");
+    return a*b;
+}
+using PhysicalInput=std::tuple<std::filesystem::path,std::string,uint64_t>;
+
+// One instance per scene request and per actual provider reference. Neither
+// provider.scope() nor model IDs form a cache identity. First returned immutable
+// bytes are adopted for each normalized logical path until this request ends.
+class SceneBudget final:public ResourceProvider {
+public:
+    SceneBudget(ResourceProvider& provider,const FileData& cdb,LitScene& scene,detail::LitExportBudgetState* budget)
+        :provider_(provider),scene_(scene),budget_(budget) {account(cdb);}
+    std::shared_ptr<const FileData> read(std::string_view logical) override {
+        const auto path=normalize_logical_path(logical);auto found=files_.find(path);
+        if(found!=files_.end())return found->second;
+        std::shared_ptr<const FileData> file;
+        try {
+            if(budget_)budget_->observe(); // known inputs/reserves before provider IO
+            ++scene_.provider_reads;file=provider_.read(path);
+            if(!file)throw Error("missing_asset","Scene resource provider returned no file");
+            // Aggregate bytes are only known after the provider returns. Charge
+            // before caching/decoding, not as a fictitious preallocation limit.
+            account(*file);
+        }catch(const Error& error) {
+            throw Error(error.code(),error.what(),Json::Object{{"required_dependency",path},{"cause",error.context()}});
+        }
+        files_.emplace(path,file);return file;
+    }
+    std::string scope() const override {return provider_.scope();}
+    void account_geometry(const LitAsset& asset) {
+        if(asset.base.surfaces.empty()||asset.inputs.size()!=asset.base.surfaces.size())
+            throw Error("malformed_input","Scene source must have nonempty one-to-one lit surfaces and inputs");
+        uint64_t bytes=0;const auto limit=std::numeric_limits<uint64_t>::max();
+        for(size_t i=0;i<asset.base.surfaces.size();++i) {
+            const auto& surface=asset.base.surfaces[i];const auto& inputs=asset.inputs[i];
+            if((surface.material.root_template=="reference-opaque-two-layer-v1")!=bool(inputs.two_layer))
+                throw Error("invalid_lit_binding","Scene source raster template and lit input arm disagree");
+            charge(bytes,product(surface.vertices.size(),sizeof(Vertex)),limit,"Scene vertex payload overflow");
+            charge(bytes,product(inputs.frames.size(),sizeof(ShadingFrame)),limit,"Scene frame payload overflow");
+            charge(bytes,product(surface.indices.size(),sizeof(uint32_t)),limit,"Scene index payload overflow");
+            if(inputs.two_layer||inputs.surface_streams) {
+                lit_assembly::validate_surface_input_arm(inputs);
+                charge(bytes,lit_assembly::surface_stream_bytes(*inputs.surface_streams),limit,"Scene surface stream payload overflow");
+            }
+            if(budget_&&!inputs.two_layer) {
+                if(!asset.export_retention||asset.export_retention->surfaces.size()!=asset.base.surfaces.size()||
+                    !asset.export_retention->surfaces[i].streams)
+                    throw Error("invalid_lit_binding","Export scene requires every source surface retention");
+                charge(bytes,lit_assembly::surface_stream_bytes(*asset.export_retention->surfaces[i].streams),limit,
+                    "Scene export retained stream payload overflow");
+            }
+        }
+        // Exactly once per newly loaded immutable asset, not per alias/instance.
+        // GPU per-draw uploads belong to the render budget, not this counter.
+        charge(scene_.unique_geometry_bytes,bytes,scene_.limits.max_unique_geometry_bytes,
+            "Scene unique source geometry byte budget exceeded");
+        if(budget_) {
+            if(!asset.export_retention||asset.export_retention->geometry_bytes!=bytes)
+                throw Error("invalid_lit_binding","Export object geometry accounting disagrees with source arrays");
+            budget_->committed_geometry_bytes=scene_.unique_geometry_bytes;
+            budget_->pending(0);
+        }
+    }
+private:
+    ResourceProvider& provider_;
+    LitScene& scene_;
+    detail::LitExportBudgetState* budget_;
+    std::map<std::string,std::shared_ptr<const FileData>,std::less<>> files_;
+    std::set<const FileData*> file_objects_;
+    std::set<PhysicalInput> physical_inputs_;
+    std::set<PhysicalInput> physical_sources_;
+    std::set<std::tuple<std::string,std::filesystem::path,std::string,uint64_t>> incomplete_sources_;
+    void account(const FileData& file) {
+        if(budget_)budget_->source(file);
+        const auto& source=file.source;
+        const bool identified=!source.physical_path.empty()&&!source.sha256.empty();
+        const PhysicalInput actual{source.physical_path,source.sha256,file.bytes.size()};
+        if(!file_objects_.contains(&file)&&(!identified||!physical_inputs_.contains(actual))) {
+            charge(scene_.unique_input_bytes,file.bytes.size(),scene_.limits.max_unique_input_bytes,
+                "Scene distinct actual input byte budget exceeded");
+        }
+        file_objects_.insert(&file);if(identified)physical_inputs_.insert(actual);
+        // Union actual provider/caller receipts, not repeated per-object CDB
+        // receipt totals or invented texture sources for authored constants.
+        bool fresh;
+        // Export preserves qualified logical aliases as receipts even when their
+        // physical bytes are charged only once. Legacy JSON union stays intact.
+        if(identified&&!budget_)fresh=physical_sources_.emplace(source.physical_path,source.sha256,source.size).second;
+        else fresh=incomplete_sources_.emplace(source.logical_path,source.physical_path,source.sha256,source.size).second;
+        if(fresh)scene_.required_files.push_back(source);
+        if(budget_) {budget_->unique_input_bytes=scene_.unique_input_bytes;budget_->observe();}
+    }
+};
+[[noreturn]] void model_error(const Error& error,const LitModelSpec& model,size_t index) {
+    throw Error(error.code(),error.what(),Json::Object{{"stage","model-load"},{"model_index",index},
+        {"model_id",model.id},{"logical_nif",model.logical_nif},{"root_block",model.root_block},
+        {"cause",Json::Object{{"code",error.code()},{"message",error.what()},{"context",error.context()}}}});
+}
+} // namespace
+
+LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const FileData& cdb,
+    std::span<const LitModelSpec> models,std::span<const LitInstanceSpec> instances,const LitSceneLimits& limits,
+    LitExportBudgetState* budget,LitExportObjectLoader export_loader) {
+    validate_lit_scene_request(models,instances,limits); // all declarations before any IO
+    LitScene result;result.limits=limits;
+    SceneBudget resources(provider,cdb,result,budget); // caller CDB charge once, no copy
+    using AssetKey=std::pair<std::string,uint32_t>;
+    std::map<AssetKey,std::shared_ptr<const LitAsset>> assets;
+    std::map<std::string_view,size_t,std::less<>> instance_counts;
+    for(const auto& instance:instances)++instance_counts[instance.model_id];
+    result.models.reserve(models.size());
+    uint64_t draw_count=0;
+    for(size_t i=0;i<models.size();++i) {
+        LitModelSpec spec=models[i];spec.logical_nif=normalize_logical_path(spec.logical_nif);
+        try {
+            const AssetKey key{spec.logical_nif,spec.root_block};auto found=assets.find(key);
+            if(found==assets.end()) {
+                ++result.object_loads;
+                auto asset=export_loader?export_loader(resources,spec.logical_nif,cdb,spec.root_block,limits.object_limits,*budget):
+                    load_starfield_lit_object(resources,spec.logical_nif,cdb,spec.root_block,limits.object_limits);
+                resources.account_geometry(asset);
+                found=assets.emplace(key,std::make_shared<const LitAsset>(std::move(asset))).first;
+            }
+            // Source counts are known only after the complete object qualifies.
+            // Charge before growing the draw list or loading the next model.
+            charge(draw_count,product(found->second->base.surfaces.size(),instance_counts.at(spec.id)),limits.max_draws,
+                "Scene aggregate draw budget exceeded");
+            result.models.push_back({std::move(spec),found->second});
+        }catch(const Error& error) {model_error(error,spec,i);}
+    }
+    result.instances.assign(instances.begin(),instances.end());
+    std::map<std::string_view,uint32_t,std::less<>> model_indices;
+    for(size_t i=0;i<result.models.size();++i)model_indices.emplace(result.models[i].spec.id,static_cast<uint32_t>(i));
+    result.draw_sources.reserve(static_cast<size_t>(draw_count));
+    for(size_t i=0;i<result.instances.size();++i) {
+        const auto model_index=model_indices.at(result.instances[i].model_id);
+        const auto& asset=*result.models[model_index].asset;
+        for(size_t j=0;j<asset.base.surfaces.size();++j)
+            result.draw_sources.push_back({model_index,static_cast<uint32_t>(i),static_cast<uint32_t>(j)});
+    }
+    // B's typed adapter validates source/instance/draw relationships and composed
+    // worlds and borrows arrays. Views are temporary, never stored across moves.
+    // source_surface.world already contains the serialized root exactly once.
+    const auto views=lit_scene_draw_views(result);
+    for(const auto& view:views)for(const auto& vertex:view.surface->vertices)
+        expand_bounds(result.preview_bounds,transform_point(view.world,vertex.position));
+    return result;
+}
+LitScene load_starfield_lit_scene(ResourceProvider& provider,const FileData& cdb,
+    std::span<const LitModelSpec> models,std::span<const LitInstanceSpec> instances,const LitSceneLimits& limits) {
+    return detail::load_starfield_lit_scene_impl(provider,cdb,models,instances,limits,nullptr,nullptr);
+}
+} // namespace bgs::scene

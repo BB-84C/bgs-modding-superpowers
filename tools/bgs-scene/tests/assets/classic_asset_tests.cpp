@@ -1,0 +1,201 @@
+#include "bgs_scene/asset.hpp"
+#include <algorithm>
+#include <bit>
+#include <functional>
+#include <iostream>
+#include <map>
+
+using namespace bgs::scene;
+namespace {
+constexpr uint32_t none=0xffffffff;
+size_t checks=0;
+void check(bool v,const char* why){++checks;if(!v)throw std::runtime_error(why);}
+struct Wire {
+    std::vector<uint8_t> b;std::map<std::string,size_t> at;
+    void mark(std::string key){at[std::move(key)]=b.size();}
+    void u8(uint8_t v){b.push_back(v);}void u16(uint16_t v){u8(uint8_t(v));u8(uint8_t(v>>8));}
+    void u32(uint32_t v){u16(uint16_t(v));u16(uint16_t(v>>16));}void u64(uint64_t v){u32(uint32_t(v));u32(uint32_t(v>>32));}
+    void f(float v){u32(std::bit_cast<uint32_t>(v));}void raw(std::string_view s){b.insert(b.end(),s.begin(),s.end());}
+    void text(std::string_view s){u32(uint32_t(s.size()));raw(s);}
+    void patch(size_t p,uint32_t v){check(p+4<=b.size(),"owned synthetic patch bounds");for(unsigned i=0;i<4;++i)b[p+i]=uint8_t(v>>(8*i));}
+};
+void net(Wire& w,uint32_t name){w.u32(name);w.u32(0);w.mark("controller");w.u32(none);}
+void av(Wire& w,uint32_t name,bool root=false) {
+    net(w,name);w.u32(14);w.mark("transform");w.f(root?10.f:1.f);w.f(0);w.f(0);
+    const std::array<float,9> rotation=root?std::array<float,9>{0,-1,0,1,0,0,0,0,1}:std::array<float,9>{1,0,0,0,1,0,0,0,1};
+    for(float v:rotation)w.f(v);w.f(root?2.f:1.f);w.u32(none);
+}
+Wire node(uint32_t child,bool transform=false) {
+    Wire w;av(w,0,transform);w.u32(1);w.mark("child");w.u32(child);w.mark("effects");w.u32(0);return w;
+}
+Wire shape(uint32_t shader,bool colors=false) {
+    Wire w;av(w,1);for(unsigned i=0;i<4;++i)w.f(1);
+    w.mark("skin");w.u32(none);w.mark("shader");w.u32(shader);w.mark("alpha");w.u32(none);
+    const uint32_t stride=colors?32:28;
+    uint64_t desc=(uint64_t(27|(colors?32:0))<<44)|(stride/4)|(4ULL<<8)|(5ULL<<16)|(6ULL<<20);
+    if(colors)desc|=7ULL<<24;
+    w.mark("descriptor");w.u64(desc);w.mark("triangles");w.u16(1);w.u16(3);w.mark("data_size");w.u32(stride*3+6);
+    w.mark("vertices");
+    for(unsigned i=0;i<3;++i){w.f(1.25f+float(i));w.f(-2.5f);w.f(0);w.f(0);w.u16(0xb800);w.u16(0x4000);w.u32(0xff8080);w.u32(0x8080ff);if(colors)w.u32(0xffffffff);}
+    w.mark("indices");w.u16(0);w.u16(1);w.u16(2);w.mark("particles");w.u32(0);return w;
+}
+Wire shader(uint32_t textures) {
+    Wire w;w.mark("subtype");w.u32(0);net(w,none);w.mark("flags1");w.u32(0x80000000);w.mark("flags2");w.u32(1);
+    w.mark("uv");w.f(.25f);w.f(-.5f);w.f(2);w.f(3);w.mark("textures");w.u32(textures);
+    w.f(0);w.f(0);w.f(0);w.f(1);w.mark("clamp");w.u32(2);w.mark("alpha");w.f(1);
+    for(unsigned i=0;i<8;++i)w.f(0);return w;
+}
+Wire textures(std::string_view diffuse="Textures\\Synthetic\\Classic.dds",uint32_t n=9) {
+    Wire w;w.mark("count");w.u32(n);
+    for(uint32_t i=0;i<n;++i)w.text(i==0?diffuse:i==1?"textures/synthetic/unused_normal.dds":"");return w;
+}
+Wire dds() {
+    Wire w;w.raw("DDS ");w.u32(124);w.u32(0xa1007);w.u32(4);w.u32(4);w.u32(8);w.u32(0);w.u32(2);
+    for(unsigned i=0;i<11;++i)w.u32(0);w.u32(32);w.u32(4);w.raw("DXT1");for(unsigned i=0;i<5;++i)w.u32(0);
+    w.u32(0x401008);for(unsigned i=0;i<4;++i)w.u32(0);
+    for(unsigned i=0;i<2;++i){w.u16(0xf800);w.u16(0x07e0);w.u32(0x39551be4);}return w;
+}
+struct Fixture {
+    std::vector<Wire> blocks;std::vector<uint16_t> types{0,1,2,3};std::vector<size_t> offsets;Wire nif;
+    uint32_t root=0;
+    Fixture(){blocks={node(1,true),shape(2),shader(3),textures()};rebuild();}
+    void rebuild(){
+        check(blocks.size()==types.size(),"classic synthetic type count");Wire w;
+        w.raw("Gamebryo File Format, Version 20.2.0.7\n");w.u32(0x14020007);w.u8(1);w.u32(12);w.u32(uint32_t(blocks.size()));w.mark("bs");w.u32(100);
+        for(auto s:{"maker","export1","export2"}){w.u8(uint8_t(std::string_view(s).size()));w.raw(s);}
+        w.u16(4);for(auto s:{"BSFadeNode","BSTriShape","BSLightingShaderProperty","BSShaderTextureSet"})w.text(s);
+        for(auto t:types)w.u16(t);for(const auto& b:blocks)w.u32(uint32_t(b.b.size()));
+        w.u32(3);w.u32(32);for(auto s:{"root","shape","not-an-external-material"})w.text(s);w.u32(0);
+        offsets.clear();for(const auto& b:blocks){offsets.push_back(w.b.size());w.b.insert(w.b.end(),b.b.begin(),b.b.end());}
+        w.mark("footer");w.u32(1);w.u32(root);nif=std::move(w);
+    }
+};
+struct Memory : ResourceProvider {
+    std::map<std::string,std::shared_ptr<FileData>> files;std::vector<std::string> reads;
+    void put(std::string logical,const Wire& w){auto f=std::make_shared<FileData>();f->bytes=w.b;f->source={logical,{},w.b.size(),sha256(w.b)};files[logical]=f;}
+    explicit Memory(const Fixture& f){put("meshes/classic.nif",f.nif);put("textures/synthetic/classic.dds",dds());}
+    std::shared_ptr<const FileData> read(std::string_view name)override{auto n=normalize_logical_path(name);reads.push_back(n);auto i=files.find(n);if(i==files.end())throw Error("missing_asset","Missing synthetic required resource");return i->second;}
+    std::string scope()const override{return "synthetic-memory";}
+};
+template<class F>void rejects(std::string_view code,F f){try{f();}catch(const Error& e){check(e.code()==code,"classic rejection has wrong typed code");return;}throw std::runtime_error("expected classic typed rejection");}
+void bad(const std::function<void(Fixture&)>& change,std::string_view code="malformed_input"){
+    Fixture f;change(f);Memory m(f);rejects(code,[&]{load_skyrim_se_classic_asset(m,"meshes/classic.nif");});
+}
+Fixture chain(uint32_t depth) {
+    Fixture f;f.blocks={shape(1),shader(2),textures()};f.types={1,2,3};
+    for(uint32_t i=0;i<depth;++i){auto n=node(i?i+2:0);f.blocks.push_back(std::move(n));f.types.push_back(0);}
+    f.root=depth+2;f.rebuild();return f;
+}
+Json particle_bounds() {
+    Fixture empty;Memory no_particles(empty);auto asset=load_skyrim_se_classic_asset(no_particles,"meshes/classic.nif");
+    auto metadata=asset.surfaces.at(0).metadata;
+    check(metadata["particle_data_size"]==Json(0u),"zero particle marker still closes the supported block");
+    // Three half3 positions + three half3 normals + one u16 triangle = 42 B.
+    // The nonzero marker is NOT a byte count and need not equal this length.
+    Wire payload;
+    for(unsigned i=0;i<3;++i){payload.u16(i?0x3c00:0);payload.u16(0);payload.u16(0);}
+    for(unsigned i=0;i<3;++i){payload.u16(0);payload.u16(0);payload.u16(0x3c00);}
+    payload.u16(0);payload.u16(1);payload.u16(2);
+    check(payload.b.size()==42,"synthetic particle arrays have the source-derived byte length");
+    Json results=Json::array();
+    auto probe=[&](uint32_t marker,size_t bytes,std::string_view expected) {
+        Fixture f;auto& shape=f.blocks[1];shape.patch(shape.at["particles"],marker);
+        shape.b.insert(shape.b.end(),payload.b.begin(),payload.b.begin()+bytes);f.rebuild();Memory provider(f);
+        try {load_skyrim_se_classic_asset(provider,"meshes/classic.nif");}
+        catch(const Error& e) {
+            check(e.code()==expected,"particle payload bounds misclassified");auto context=e.context();
+            check(context["block_source_offset"]==Json(f.offsets[1]),"particle rejection keeps absolute block source offset");
+            results.push_back(Json::Object{{"marker",marker},{"payload_bytes",bytes},{"code",e.code()},{"context",std::move(context)}});return;
+        }
+        throw std::runtime_error("particle arrays must not become an opaque supported draw");
+    };
+    for(size_t bytes:{size_t(0),size_t(1),size_t(18),size_t(36),size_t(41)})probe(1,bytes,"malformed_input");
+    for(uint32_t marker:{1u,42u,0xffffffffu})probe(marker,payload.b.size(),"unsupported_feature");
+    return results;
+}
+void tests() {
+    particle_bounds();
+    Fixture f;Memory p(f);auto a=load_skyrim_se_classic_asset(p,"MESHES\\CLASSIC.NIF");
+    check(a.game=="skyrim-se-classic"&&a.surfaces.size()==1&&a.required_files.size()==2,"classic closes one embedded draw with NIF + diffuse only");
+    check(a.unsupported_features.empty(),"default classic is supported");const auto& s=a.surfaces[0];
+    check(s.vertices.size()==3&&s.indices==std::vector<uint32_t>{0,1,2},"BS100 u16 triangles and u16 vertices");
+    check(s.vertices[0].position.x==1.25f&&s.vertices[0].position.y==-2.5f,"BS100 positions forced f32 with FULLPREC clear");
+    check(s.vertices[0].uv.x==-.5f&&s.vertices[0].uv.y==2,"actual source half UV at offset16, no flip");
+    auto point=transform_point(s.world,s.vertices[0].position);check(point.x==15&&point.y==4.5f,"classic parent*local TRS composition");
+    check(s.material.source.sha256==a.nif.sha256&&s.material.root_template.empty(),"embedded material source is real NIF, no invented BGSM/root");
+    check(s.material.uv_scale.x==2&&s.material.uv_scale.y==3&&s.material.uv_offset.x==.25f,"typed classic shader UV projection");
+    check(s.material.wrap_u&&!s.material.wrap_v&&s.material.z_test&&s.material.z_write,"classic clamp bits and depth flags");
+    auto meta=s.material.metadata;check(meta["kind"]==Json("embedded_nif_lighting")&&meta["shader_block_index"]==Json(uint32_t(2))&&meta["texture_set_block_index"]==Json(uint32_t(3)),"embedded material identity");
+    check(s.diffuse->mips.size()==2&&s.diffuse->mips.back().width==2,"declared DDS chain need not reach one texel");
+    check(p.reads==std::vector<std::string>{"meshes/classic.nif","textures/synthetic/classic.dds"},"no unused normal or shader Name opens");
+    // Identical BS100 bytes do not identify a runtime. The selected input line
+    // owns identity, and its provider owns the actual diffuse (including mips).
+    Memory ng(f);auto ng_dds=dds();ng_dds.b[136]^=1;ng.put("textures/synthetic/classic.dds",ng_dds);
+    auto ng_asset=load_skyrim_ng_asset(ng,"MESHES\\CLASSIC.NIF");
+    check(ng_asset.game=="skyrim-ng"&&a.game=="skyrim-se-classic","explicit NG and classic identities remain distinct");
+    check(ng_asset.nif.sha256==a.nif.sha256,"same NIF profile is reusable without runtime detection");
+    const auto& ns=ng_asset.surfaces.at(0);
+    check(ns.material.source.sha256==ng_asset.nif.sha256&&ns.material.root_template.empty(),"NG inline material is not fake BGSM");
+    check(ns.diffuse->file->source.sha256==sha256(ng_dds.b)&&ns.diffuse->file->source.sha256!=s.diffuse->file->source.sha256,"NG consumes its provider's distinct lower mip bytes");
+    check(ns.diffuse->mips.size()==2&&ns.diffuse->mips.back().width==2,"NG retains the declared partial mip chain");
+    check(ns.vertices.size()==s.vertices.size()&&ns.indices==s.indices&&ns.vertices[0].uv.x==s.vertices[0].uv.x,"NG reuses raw geometry and UV without reinterpretation");
+    check(ng.reads==std::vector<std::string>{"meshes/classic.nif","textures/synthetic/classic.dds"},"NG reads NIF and its diffuse only");
+    {Memory missing(f);missing.files.erase("textures/synthetic/classic.dds");rejects("missing_asset",[&]{load_skyrim_ng_asset(missing,"meshes/classic.nif");});}
+    {Fixture wrong;wrong.nif.patch(wrong.nif.at["bs"],130);Memory m(wrong);rejects("unsupported_format",[&]{load_skyrim_ng_asset(m,"meshes/classic.nif");});}
+    Fixture early;early.blocks={node(1),shape(3),textures(),shader(2)};early.types={0,1,3,2};early.rebuild();Memory e(early);
+    check(load_skyrim_se_classic_asset(e,"meshes/classic.nif").surfaces.size()==1,"texture-set resolution independent of block order");
+    Fixture named;named.blocks[2].patch(4,2);named.rebuild();Memory n(named);
+    check(load_skyrim_se_classic_asset(n,"meshes/classic.nif").surfaces.size()==1,"nonempty classic shader Name is not external BGSM");
+    for(uint32_t mode=0;mode<4;++mode){Fixture x;x.blocks[2].patch(x.blocks[2].at["clamp"],mode);x.rebuild();Memory m(x);auto material=load_skyrim_se_classic_asset(m,"meshes/classic.nif").surfaces[0].material;check(material.wrap_u==bool(mode&2)&&material.wrap_v==bool(mode&1),"all classic clamp modes");}
+    bad([](auto& x){x.nif.b.resize(20);});
+    bad([](auto& x){x.nif.patch(x.nif.at["bs"],130);},"unsupported_format");
+    rejects("unsupported_format",[&]{load_fo4_asset(p,"meshes/classic.nif");});
+    bad([](auto& x){x.blocks[1].b.pop_back();x.rebuild();});
+    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["triangles"],0xffff);x.rebuild();});
+    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["data_size"],0xffff);x.rebuild();});
+    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["indices"],99);x.rebuild();});
+    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["descriptor"],0);x.rebuild();},"unsupported_feature");
+    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["vertices"]+16,0x7c00);x.rebuild();});
+    bad([](auto& x){x.blocks[2].patch(x.blocks[2].at["uv"],0x7f800000);x.rebuild();});
+    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["shader"],999);x.rebuild();});
+    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["shader"],3);x.rebuild();},"unsupported_feature");
+    bad([](auto& x){x.blocks[2].patch(x.blocks[2].at["textures"],999);x.rebuild();});
+    bad([](auto& x){x.blocks[2].patch(x.blocks[2].at["textures"],0);x.rebuild();});
+    bad([](auto& x){x.blocks[2].patch(x.blocks[2].at["subtype"],1);x.rebuild();},"unsupported_feature");
+    bad([](auto& x){x.blocks[3]=textures("",9);x.rebuild();},"missing_asset");
+    bad([](auto& x){x.blocks[3]=textures("../escape.dds",9);x.rebuild();},"unsafe_path");
+    bad([](auto& x){x.blocks[3]=textures("textures/synthetic/classic.dds",8);x.rebuild();},"unsupported_feature");
+    bad([](auto& x){x.blocks[3].patch(4,0xffffffff);x.rebuild();},"resource_limit");
+    bad([](auto& x){x.blocks[0].patch(x.blocks[0].at["effects"],1);x.blocks[0].u32(3);x.rebuild();},"unsupported_feature");
+    bad([](auto& x){x.blocks[0].patch(x.blocks[0].at["effects"],2);x.rebuild();});
+    bad([](auto& x){x.blocks[0].patch(x.blocks[0].at["child"],0);x.rebuild();});
+    for(auto key:{"skin","alpha","controller"}){Fixture x;x.blocks[1].patch(x.blocks[1].at[key],3);x.rebuild();Memory m(x);check(!load_skyrim_se_classic_asset(m,"meshes/classic.nif").unsupported_features.empty(),"classic unsupported draw dependencies retained");}
+    for(auto [field,bits]:{std::pair{"flags1",8u},std::pair{"flags1",16u},std::pair{"flags1",0x80080000u},std::pair{"flags2",33u},std::pair{"flags2",0x20000001u}}){Fixture x;x.blocks[2].patch(x.blocks[2].at[field],bits);x.rebuild();Memory m(x);check(!load_skyrim_se_classic_asset(m,"meshes/classic.nif").unsupported_features.empty(),"alpha/palette/vertex colors/tree are not silently opaque");}
+    {Fixture x;x.blocks[1]=shape(2,true);x.rebuild();Memory m(x);check(!load_skyrim_se_classic_asset(m,"meshes/classic.nif").unsupported_features.empty(),"descriptor vertex colors explicitly unsupported");}
+    {Fixture x;x.blocks[2].patch(x.blocks[2].at["alpha"],std::bit_cast<uint32_t>(.5f));x.rebuild();Memory m(x);check(!load_skyrim_se_classic_asset(m,"meshes/classic.nif").unsupported_features.empty(),"nonopaque classic alpha rejected for drawing");}
+    {Memory m(f);m.files.erase("textures/synthetic/classic.dds");rejects("missing_asset",[&]{load_skyrim_se_classic_asset(m,"meshes/classic.nif");});}
+    for(auto path:{"../bad.nif","/bad.nif","meshes/../bad.nif"})rejects("unsafe_path",[&]{load_skyrim_se_classic_asset(p,path);});
+    auto boundary=chain(512);Memory b(boundary);check(load_skyrim_se_classic_asset(b,"meshes/classic.nif").surfaces.size()==1,"classic depth512 remains valid");
+    auto excessive=chain(513);Memory deep(excessive);rejects("resource_limit",[&]{load_skyrim_se_classic_asset(deep,"meshes/classic.nif");});
+}
+}
+int main(int argc,char** argv){
+    try {
+        const bool selected=argc==4&&std::string_view(argv[2])=="--case";
+        if(argc!=2&&argc!=4)throw Error("invalid_arguments","Pass a new owned test root and optionally fixture root plus logical NIF");
+        auto root=path_from_utf8(argv[1]);
+        if(!root.is_absolute()||root.parent_path()==root.root_path()||root==root.root_path()||!std::filesystem::is_directory(root.parent_path())||std::filesystem::exists(root))throw Error("unsafe_path","Tests need a new explicit owned directory below a non-root parent");
+        std::filesystem::create_directory(root);
+        struct Cleanup{std::filesystem::path p;~Cleanup(){std::error_code ec;std::filesystem::remove_all(p,ec);}}cleanup{root};
+        Json regression;
+        if(selected) {
+            if(std::string_view(argv[3])!="particle-bounds")throw Error("invalid_arguments","Unknown classic regression case");
+            regression=particle_bounds();
+        } else tests();
+        Json result=Json::Object{{"ok",true},{"checks",checks},{"scope","classic native assets only; no renderer acceptance"}};
+        if(selected)result["particle_classifications"]=std::move(regression);
+        else if(argc==4){FrozenRootProvider provider(path_from_utf8(argv[2]));result["actual"]=asset_to_json(load_skyrim_se_classic_asset(provider,argv[3]));}
+        std::cout<<result.dump()<<'\n';return 0;
+    }catch(const Error& e){std::cout<<Json(Json::Object{{"ok",false},{"error",e.code()},{"message",e.what()},{"context",e.context()}}).dump()<<'\n';return 1;}
+    catch(const std::exception& e){std::cout<<Json(Json::Object{{"ok",false},{"assertion",e.what()}}).dump()<<'\n';return 1;}
+}

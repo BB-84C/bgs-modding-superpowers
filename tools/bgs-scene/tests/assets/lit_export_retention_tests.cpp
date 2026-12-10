@@ -1,0 +1,159 @@
+// Pure-memory assembly controls, NOT a wire/parser or native integration proof.
+// Include the established typed module doubles only once; see lane-A/REPORT.md
+// for the exact isolated target/link hook. No test opens a path or writes files.
+#define BGS_TWO_LAYER_ASSEMBLY_NO_MAIN
+#include "../integration/two_layer_assembly_tests.cpp"
+#include "bgs_scene/lit_export_view.hpp"
+
+namespace {
+LitExportLoadPolicy policy() {return {1ULL<<30,1024,1024,1024,1024};}
+const std::vector<LitModelSpec> export_models{{"a","meshes/object.nif",2},{"alias","MESHES/OBJECT.NIF",2}};
+const std::vector<LitInstanceSpec> export_instances{{"ia","a",{}},{"ib","alias",{}}};
+Provider mixed_fixture() {
+    auto p=two_fixture();auto g=retained.geometries[0];g.block=7;g.shader=8;
+    g.name="second-single";g.serialized_transform.m[3]=4;retained.geometries.push_back(g);
+    auto b=selected.at(4);b.geometry_block=7;b.shader_block=8;b.name=g.name;b.nif_root_transform=g.serialized_transform;
+    b.logical_material="materials/second-single.mat";selected[7]=b;
+    surface_batch_fixture=[](const FileData& cdb,std::span<const StarfieldLitMaterialRequest> requests) {
+        ++batches;check(mesh_decodes==1&&requests.size()==2,"shared wire mesh parsed once before full batch");
+        StarfieldLitMaterial single;single.base.source=cdb.source;
+        single.bindings[0]={LitBindingKind::authored_constant,"",{.3f,.2f,.1f,1},Json{}};
+        return std::vector<StarfieldSurfaceProjection>{projected_two(cdb),single};
+    };return p;
+}
+LitExportScene export_load(Provider& p,const FileData& cdb,LitSceneLimits limits={},LitExportLoadPolicy cap=policy()) {
+    return load_starfield_lit_scene_for_export(p,cdb,export_models,export_instances,limits,cap);
+}
+template<class F> void rejected(F&& f,const char* why) {
+    try {f();}catch(const Error&){++checks;return;}
+    throw std::runtime_error(why);
+}
+// Mutate an owned copy, never const_cast shared product assets.
+template<class F> LitExportScene modified(const LitExportScene& original,F&& f) {
+    auto scene=original;auto a=std::make_shared<LitAsset>(*original.scene.models[0].asset);
+    auto r=std::make_shared<LitExportRetention>(*a->export_retention);
+    f(*a,*r);a->export_retention=r;
+    for(auto& m:scene.scene.models)m.asset=a;return scene;
+}
+void retention_controls() {
+    const auto cdb=file("materials/export.cdb");auto p=mixed_fixture();
+    const auto legacy=load_starfield_lit_scene(p,*cdb,export_models,export_instances);
+    check(!legacy.models[0].asset->export_retention,"legacy must not opt in");
+    check(!legacy.models[0].asset->inputs[1].surface_streams,"legacy single null arm");
+    check(legacy.unique_geometry_bytes==348,"legacy counts only two-layer streams");
+    const auto legacy_json=lit_scene_to_json(legacy).dump();
+    p=mixed_fixture();auto out=export_load(p,*cdb);auto v=make_lit_export_view(out);
+    check(v.owner==&out&&v.assets.size()==1&&v.model_asset_indices==std::vector<uint32_t>{0,0},"aliases share export asset");
+    check(out.scene.object_loads==1&&mesh_decodes==1&&batches==1,"retention must not run a second loader/parse");
+    check(v.draws.size()==4&&v.draws[0].surface==v.draws[2].surface,"instances borrow source arrays");
+    check(v.assets[0].surfaces.size()==2,"all source surfaces retained");
+    check(out.scene.unique_geometry_bytes==384&&out.stats.max_object_geometry_bytes==384,"single extra bytes charged once per surface, never per alias/draw");
+    check(out.stats.max_object_input_bytes==10&&out.stats.max_source_file_bytes==1,"typed resource stats");
+    check(out.cdb_source.sha256==cdb->source.sha256,"explicit CDB identity retained");
+    for(const auto& s:v.assets[0].surfaces) {
+        check(s.retained->streams&&s.retained->uv1_count==3&&s.retained->uv2_count==3&&s.retained->color_count==3,"raw counts and nonnull retention");
+        check(s.retained->streams->rgba8[0]==std::array<uint8_t,4>{201,83,17,127},"exact unequal RGBA channels, not BGRA or white");
+        check(s.retained->streams->rgba8==std::vector<std::array<uint8_t,4>>{{201,83,17,127},{11,129,53,255},{0,37,191,33}},
+            "every retained color equals the typed source fixture");
+        const std::array<Vec2,3> expected_uv2{{{.25f,.75f},{.5f,.25f},{.75f,.5f}}};
+        for(size_t k=0;k<expected_uv2.size();++k)check(s.retained->streams->uv2[k].x==expected_uv2[k].x&&
+            s.retained->streams->uv2[k].y==expected_uv2[k].y,"every retained UV2 equals the typed source fixture");
+        check(s.retained->streams->uv2[0].x==.25f&&s.retained->streams->uv2[0].y==.75f&&s.surface->vertices[0].uv.x==0,"actual independent nonzero UV2, not UV1");
+        check(s.retained->mesh_source.sha256==p.files.at("geometries/part0.mesh")->source.sha256&&s.retained->mesh_slot==0,"actual mesh receipt/slot");
+    }
+    const auto& a=*out.scene.models[0].asset;
+    check(a.export_retention->surfaces[0].streams==a.inputs[0].surface_streams,"two-layer retention reuses immutable stream owner");
+    check(!a.inputs[1].surface_streams&&!a.inputs[1].two_layer,"export single still uses old null material arm");
+    for(const auto& t:a.inputs[0].textures)check(!t,"two-layer five legacy textures remain null");
+    auto old_asset_json=lit_asset_to_json(*legacy.models[0].asset),export_asset_json=lit_asset_to_json(a);
+    check(old_asset_json["inputs"]==export_asset_json["inputs"],"retention cannot add streams to old single JSON arm");
+    auto again=mixed_fixture();
+    check(lit_scene_to_json(load_starfield_lit_scene(again,*cdb,export_models,export_instances)).dump()==legacy_json,
+        "legacy inspect JSON remains identical before/after opt-in export request");
+    check(a.export_retention->surfaces[1].logical_material=="materials/second-single.mat","per-surface material identity");
+    // Old missing retention/null must fail at the new API, not look like zero streams.
+    LitExportScene missing;missing.scene=legacy;missing.cdb_source=cdb->source;
+    rejected([&]{make_lit_export_view(missing);},"old missing retention accepted");
+    auto bad=modified(out,[](auto&,auto& r){r.surfaces[1].streams.reset();});
+    rejected([&]{make_lit_export_view(bad);},"second surface null retention accepted");
+    bad=modified(out,[](auto&,auto& r){r.surfaces[1].uv1_count=2;});
+    rejected([&]{make_lit_export_view(bad);},"second surface count mismatch accepted");
+    bad=modified(out,[](auto&,auto& r){auto s=std::make_shared<LitVertexStreams>(*r.surfaces[1].streams);s->rgba8.resize(1);r.surfaces[1].color_count=1;r.surfaces[1].streams=s;});
+    rejected([&]{make_lit_export_view(bad);},"partial color accepted");
+    bad=modified(out,[](auto&,auto& r){auto s=std::make_shared<LitVertexStreams>(*r.surfaces[1].streams);s->uv2[1].x=std::numeric_limits<float>::quiet_NaN();r.surfaces[1].streams=s;});
+    rejected([&]{make_lit_export_view(bad);},"unselected nonfinite UV2 accepted");
+    bad=modified(out,[](auto& asset,auto&){asset.inputs[1].frames[0].handedness=0;});
+    rejected([&]{make_lit_export_view(bad);},"invalid handedness accepted");
+    bad=modified(out,[](auto&,auto& r){r.surfaces[1].mesh_slot=1;});
+    rejected([&]{make_lit_export_view(bad);},"second surface nonzero mesh slot accepted");
+    bad=modified(out,[](auto& asset,auto&){asset.inputs[1].surface_streams=asset.inputs[0].surface_streams;});
+    rejected([&]{make_lit_export_view(bad);},"legacy arm validator bypassed");
+    bad=out;bad.scene.draw_sources[3]=bad.scene.draw_sources[2];
+    rejected([&]{make_lit_export_view(bad);},"duplicate draw accepted");
+    auto kept=out.scene.models[0].asset;out={};p.files.clear();surface_stream_fixture={};meshes.clear();
+    check(kept->export_retention->surfaces[1].streams->rgba8[0][2]==17&&kept->export_retention->surfaces[1].streams->uv2[2].x==.75f,"immutable streams survive temporary parser/cache/scene destruction");
+}
+void budget_and_absent_controls() {
+    const auto cdb=file("materials/export.cdb");LitSceneLimits limits;limits.max_unique_geometry_bytes=384;limits.object_limits.max_geometry_bytes=384;
+    auto p=mixed_fixture();const auto measured=export_load(p,*cdb,limits);
+    auto exact=policy();exact.max_working_set_estimate_bytes=measured.stats.working_set_estimate_peak_bytes;
+    exact.max_source_file_bytes=1;p=mixed_fixture();(void)export_load(p,*cdb,limits,exact);
+    --exact.max_working_set_estimate_bytes;p=mixed_fixture();
+    rejected([&]{export_load(p,*cdb,limits,exact);},"working set cap minus one accepted");
+    limits.object_limits.max_geometry_bytes=383;p=mixed_fixture();rejected([&]{export_load(p,*cdb,limits);},"single retention ignored object geometry cap");
+    limits.object_limits.max_geometry_bytes=384;limits.max_unique_geometry_bytes=383;p=mixed_fixture();
+    rejected([&]{export_load(p,*cdb,limits);},"single retention ignored scene geometry cap");
+    auto cap=policy();cap.max_working_set_estimate_bytes=1;p=mixed_fixture();
+    rejected([&]{export_load(p,*cdb,{},cap);},"working set estimate ignored");check(p.reads.empty(),"base reserves rejected before provider IO");
+    cap=policy();cap.manifest_reserve_bytes=std::numeric_limits<uint64_t>::max();p=mixed_fixture();
+    rejected([&]{export_load(p,*cdb,{},cap);},"estimate arithmetic overflow ignored");
+    p=reset();retained.geometries.resize(1);materials.resize(1);expected_mesh_decodes=1;
+    const std::vector<LitModelSpec> m{{"a","meshes/object.nif",2}};const std::vector<LitInstanceSpec> i{{"ia","a",{}}};
+    auto empty=load_starfield_lit_scene_for_export(p,*cdb,m,i,{},policy());auto v=make_lit_export_view(empty);
+    check(v.assets[0].surfaces[0].retained->streams&&v.assets[0].surfaces[0].retained->streams->rgba8.empty()&&v.assets[0].surfaces[0].retained->streams->uv2.empty(),"real absent vectors are legal, never null retention");
+    p=two_fixture();surface_batch_fixture=[](const FileData& db,std::span<const StarfieldLitMaterialRequest>) {
+        ++batches;auto q=projected_two(db);
+        for(auto& l:q.layers){l.uv.source_channel=1;l.uv.coordinates=PbrUvSet::first;}
+        q.detail_mask.uv.source_channel=1;q.detail_mask.uv.coordinates=PbrUvSet::first;
+        return std::vector<StarfieldSurfaceProjection>{q};
+    };
+    surface_stream_fixture=[](auto& s){s.mesh.color_count=3;s.surface_streams.rgba8.resize(3);};
+    auto no_uv=load_starfield_lit_scene_for_export(p,*cdb,m,i,{},policy());(void)make_lit_export_view(no_uv);
+    auto bad=modified(no_uv,[](auto& a,auto&){auto t=std::make_shared<OpaqueTwoLayerInputs>(*a.inputs[0].two_layer);t->detail_enabled=false;t->blender.use_detail_mask=false;t->detail_mask.projection.uv.source_channel=3;t->detail_mask.projection.uv.coordinates=PbrUvSet::second;a.inputs[0].two_layer=t;});
+    rejected([&]{make_lit_export_view(bad);},"disabled owner selecting absent UV2 accepted");
+    p=two_fixture();surface_stream_fixture=[](auto& s){s.mesh.color_count=3;s.surface_streams.rgba8.resize(3);};
+    surface_batch_fixture=[](const FileData& db,std::span<const StarfieldLitMaterialRequest>) {
+        ++batches;return std::vector<StarfieldSurfaceProjection>{projected_two(db)};
+    };
+    rejected([&]{load_starfield_lit_scene_for_export(p,*cdb,m,i,{},policy());},"selected absent UV2 accepted by loader");
+    p=mixed_fixture();surface_stream_fixture=[](auto& s){s.mesh.color_count=1;s.surface_streams.rgba8.resize(1);};
+    rejected([&]{export_load(p,*cdb);},"partial raw streams accepted by export loader");
+    p=mixed_fixture();surface_stream_fixture=[](auto& s){s.mesh.uv2_count=3;s.surface_streams.uv2.resize(3);s.surface_streams.uv2[2].y=std::numeric_limits<float>::infinity();};
+    rejected([&]{export_load(p,*cdb);},"nonfinite raw UV2 accepted by export loader");
+    p=mixed_fixture();surface_stream_fixture=[](auto& s){s.mesh.vertices.resize(6);s.frames.resize(6);s.mesh.uv1_count=6;};
+    bool count_rejected=false;
+    try {(void)export_load(p,*cdb);}
+    catch(const Error& e){check(e.code()=="geometry_count_mismatch","assembler must use actual-count admission against NIF");count_rejected=true;}
+    check(count_rejected&&batches==0,"count admission must precede material projection");
+    p=mixed_fixture();auto huge=std::make_shared<FileData>(*p.files.at("geometries/part0.mesh"));huge->bytes.resize(1025);huge->source.size=1025;huge->source.sha256=sha256(huge->bytes);p.files["geometries/part0.mesh"]=huge;
+    rejected([&]{export_load(p,*cdb);},"provider returned oversized file accepted");check(mesh_decodes==0,"file cap checked before mesh decode");
+}
+void shared_single_controls() {
+    const auto cdb=file("materials/export.cdb");auto p=mixed_fixture();
+    surface_batch_fixture=[](const FileData& db,std::span<const StarfieldLitMaterialRequest> requests) {
+        ++batches;check(mesh_decodes==1&&requests.size()==2,"single source mesh decode sharing");
+        StarfieldLitMaterial single;single.base.source=db.source;
+        single.bindings[0]={LitBindingKind::authored_constant,"",{.1f,.2f,.3f,1},Json{}};
+        return std::vector<StarfieldSurfaceProjection>{single,single};
+    };
+    auto out=export_load(p,*cdb);const auto& r=*out.scene.models[0].asset->export_retention;
+    check(r.surfaces[0].streams==r.surfaces[1].streams,"single source mesh has one immutable retention allocation");
+    check(r.geometry_bytes==384&&out.scene.unique_geometry_bytes==384,"shared vector still charges both surface payloads");
+    auto bad=modified(out,[](auto&,auto& retained){retained.geometry_bytes-=36;});
+    rejected([&]{make_lit_export_view(bad);},"shared vector pointer used to underreport output payload");
+}
+}
+int main() {
+    try {retention_controls();budget_and_absent_controls();shared_single_controls();std::cout<<"PASS "<<checks<<" export retention controls\n";return 0;}
+    catch(const std::exception& e){std::cerr<<"FAIL export retention: "<<e.what()<<'\n';return 1;}
+}

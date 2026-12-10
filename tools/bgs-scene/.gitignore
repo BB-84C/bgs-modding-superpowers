@@ -1,0 +1,9 @@
+# All builds, logs, captures and private fixture references belong in the
+# repository's ignored .opencode/artifacts tree, not under this source module.
+/build*/
+*.obj
+*.exe
+*.lib
+*.pdb
+*.ilk
+*.tlog

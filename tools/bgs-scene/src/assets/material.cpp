@@ -1,0 +1,99 @@
+#include "detail.hpp"
+#include <map>
+
+namespace bgs::scene::assets {
+namespace {
+// BGSM v2 wire order cross-checked against Material/ShaderMaterial::readFile
+// (NifSkope materialfile.cpp) and the nine-slot BGSM schema. No external code
+// is linked or executed. Every serialized field is retained, including floats
+// not consumed by the local base-color projection.
+class Fields {
+public:
+    Reader r;Json fields=Json::array();std::map<std::string,uint32_t> integers;
+    std::map<std::string,float> floats;
+    explicit Fields(std::span<const uint8_t> data):r(data,"BGSMv2"){}
+    uint32_t integer(std::string key,bool byte=false) {
+        size_t at=r.offset();auto value=byte?r.u8():r.u32();
+        fields.push_back(Json::Object{{"name",key},{"source_offset",at},{"width",byte?1:4},{"type",byte?"u8":"u32"},{"value",value}});
+        integers[key]=value;return value;
+    }
+    // BGSM stores quint8, not a canonical 0/1 encoding. Preserve the raw byte
+    // above; known Boolean consumers (including conditional fields) use != 0.
+    bool flag(std::string key) {return integer(std::move(key),true)!=0;}
+    float number(std::string key) {
+        size_t at=r.offset();auto bits=r.u32();auto value=std::bit_cast<float>(bits);
+        Json v=std::isfinite(value)?Json(value):Json(std::isnan(value)?"NaN":value<0?"-Infinity":"+Infinity");
+        fields.push_back(Json::Object{{"name",key},{"source_offset",at},{"width",4},{"type","f32"},{"raw_bits",bits},{"value",std::move(v)}});
+        floats[key]=value;return value;
+    }
+    std::string text(std::string key) {
+        size_t at=r.offset();auto length=r.u32();
+        if(length>1024*1024)fail("resource_limit",key,at,"BGSM string exceeds budget");
+        auto bytes=r.bytes(length);std::string value;
+        if(length) {
+            if(bytes.back()!=0)fail("malformed_input",key,at,"BGSM string lacks its terminal NUL");
+            value=std::string(bytes.begin(),bytes.end()-1);
+        }
+        if(value.find('\0')!=std::string::npos||!is_valid_utf8(value))fail("unsupported_feature",key,at,"String encoding or embedded NUL not covered");
+        fields.push_back(Json::Object{{"name",key},{"source_offset",at},{"width",4+length},{"type","string"},{"wire_length",length},{"payload_hex",hex(bytes)},
+            {"termination",length?"terminal-nul":"length-zero"},{"value",value}});return value;
+    }
+};
+}
+LocalMaterial read_material(const FileData& file,std::vector<std::string>& unsupported,std::vector<std::string>& unconsumed) {
+    Fields f(file.bytes);auto magic=f.r.string(4);
+    if(magic!="BGSM")fail("unsupported_format","magic",0,"Only BGSM materials are covered");
+    f.fields.push_back(Json::Object{{"name","magic"},{"source_offset",0},{"width",4},{"type","magic"},{"value",magic}});
+    if(f.integer("version")!=2)fail("unsupported_format","version",4,"Only BGSM version 2 is covered");
+    LocalMaterial m;m.source=file.source;
+    auto tile=f.integer("tileFlags");
+    if(tile&~3u)feature(unsupported,"BGSM unknown tile flags: "+file.source.logical_path);
+    // Serialized bits are U=2, V=1 (not the order of the member names).
+    m.wrap_u=(tile&2)!=0;m.wrap_v=(tile&1)!=0;
+    m.uv_offset.x=f.number("fUOffset");m.uv_offset.y=f.number("fVOffset");
+    m.uv_scale.x=f.number("fUScale");m.uv_scale.y=f.number("fVScale");m.alpha=f.number("fAlpha");
+    for(float value:{m.uv_offset.x,m.uv_offset.y,m.uv_scale.x,m.uv_scale.y,m.alpha})
+        if(!std::isfinite(value))fail("malformed_input","local UV/alpha",12,"Nonfinite local material state");
+    m.alpha_blend=f.flag("bAlphaBlend");f.integer("iAlphaSrc");f.integer("iAlphaDst");f.integer("iAlphaTestRef",true);
+    m.alpha_test=f.flag("bAlphaTest");m.z_write=f.flag("bZBufferWrite");m.z_test=f.flag("bZBufferTest");
+    f.flag("bScreenSpaceReflections");f.flag("bWetnessControl_ScreenSpaceReflections");
+    f.flag("bDecal");m.two_sided=f.flag("bTwoSided");f.flag("bDecalNoFade");f.flag("bNonOccluder");
+    f.flag("bRefraction");f.flag("bRefractionFalloff");f.number("fRefractionPower");
+    f.flag("bEnvironmentMapping");f.number("fEnvironmentMappingMaskScale");f.flag("bGrayscaleToPaletteColor");
+    constexpr const char* roles[]={"Diffuse","Normal","SmoothSpec","Greyscale","Envmap","Glow","InnerLayer","Wrinkles","Displacement"};
+    Json slots=Json::array();
+    for(unsigned i=0;i<9;++i) {
+        auto at=f.r.offset();auto value=f.text("texture["+std::to_string(i)+"]");
+        slots.push_back(Json::Object{{"ordinal",i},{"declared_role",roles[i]},{"source_offset",at},{"path",value},{"consumed",i==0}});
+        if(i==0) {
+            if(value.empty())throw Error("missing_asset","Material has no local diffuse slot 0",Json::Object{{"logical_path",file.source.logical_path},{"source_offset",at}});
+            m.diffuse_logical=texture_path(value);
+        } else if(!value.empty())feature(unconsumed,"BGSM lighting slot "+std::to_string(i)+": "+value);
+    }
+    f.flag("bEnableEditorAlphaRef");f.flag("bRimLighting");f.number("fRimPower");f.number("fBacklightPower");
+    f.flag("bSubsurfaceLighting");f.number("fSubsurfaceLightingRolloff");f.flag("bSpecularEnabled");
+    for(unsigned i=0;i<3;++i)f.number("cSpecularColor["+std::to_string(i)+"]");
+    for(auto key:{"fSpecularMult","fSmoothness","fFresnelPower","fWetnessControl_SpecScale","fWetnessControl_SpecPowerScale",
+        "fWetnessControl_SpecMinvar","fWetnessControl_EnvMapScale","fWetnessControl_FresnelPower","fWetnessControl_Metalness"})f.number(key);
+    m.root_template=f.text("sRootMaterialPath");
+    if(!m.root_template.empty())feature(unconsumed,"unconsumed_by_base_color_local_v1: root wet-template "+m.root_template);
+    f.flag("bAnisoLighting");
+    if(f.flag("bEmitEnabled"))for(unsigned i=0;i<3;++i)f.number("cEmittanceColor["+std::to_string(i)+"]");
+    f.number("fEmittanceMult");f.flag("bModelSpaceNormals");f.flag("bExternalEmittance");f.flag("bBackLighting");
+    for(auto key:{"bReceiveShadows","bHideSecret","bCastShadows","bDissolveFade","bAssumeShadowmask","bGlowmap","bEnvironmentMappingWindow","bEnvironmentMappingEye","bHair"})f.flag(key);
+    for(unsigned i=0;i<3;++i)f.number("cHairTintColor["+std::to_string(i)+"]");
+    for(auto key:{"bTree","bFacegen","bSkinTint","bTessellate"})f.flag(key);
+    for(auto key:{"fDisplacementTextureBias","fDisplacementTextureScale","fTessellationPnScale","fTessellationBaseFactor","fTessellationFadeDistance","fGrayscaleToPaletteScale"})f.number(key);
+    f.flag("bSkewSpecularAlpha");
+    if(f.r.remaining())fail("unsupported_feature","BGSM tail",f.r.offset(),"Uninterpreted trailing material bytes");
+    for(auto key:{"bAlphaBlend","bAlphaTest","bRefraction","bGrayscaleToPaletteColor","bDecal","bTree","bSkinTint","bFacegen","bHair","bTessellate","bDissolveFade","bHideSecret"})
+        if(f.integers[key])feature(unsupported,std::string("BGSM ")+key+": "+file.source.logical_path);
+    if(m.alpha!=1)feature(unsupported,"BGSM nonopaque alpha: "+file.source.logical_path);
+    if(!m.z_write||!m.z_test)feature(unsupported,"BGSM nonstandard depth state: "+file.source.logical_path);
+    feature(unconsumed,"serialized local color only; lighting/weather/root inheritance/PBR not evaluated");
+    m.metadata=Json::Object{{"version",2},{"fields",std::move(f.fields)},{"texture_slots",std::move(slots)},
+        {"root_template_status","unconsumed_by_base_color_local_v1"},{"diffuse_tint","none serialized in BGSMv2; specular and hair colors are not albedo multipliers"},
+        {"policy","valid local BGSM supplies UV, alpha, tile and depth state; no NIF-state fallback"},{"source_bytes_consumed",f.r.offset()}};
+    return m;
+}
+} // namespace bgs::scene::assets

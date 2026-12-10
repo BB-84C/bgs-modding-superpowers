@@ -1,0 +1,7 @@
+# Fallout 4 BTR: ordinary WATER branch exclusion
+
+`inspect-land --game fallout4` recognizes a second stock BS130 WATER-child layout without drawing water. The existing singular `BSSubIndexTriShape` arm and its 268-byte segmentation tail remain unchanged. Both forms are recognized only as the single child of the authored `WATER` node below the closed `chunk` graph; a direct terrain shape is still required to satisfy its own `Land`, geometry, shader and texture-set contract.
+
+The newly qualified branch takes an unnamed ordinary `BSTriShape` with the stock AV flags and no skin or alpha. Its descriptor is `0x0000100000000002`: eight-byte records with three finite half positions and an opaque two-byte field, followed by three in-range u16 indices per triangle. Exact payload length and zero trailing bytes are required. The reachable blank-name `BSEffectShaderProperty` must have no active extra/controller and the known 92-byte effect payload. This is recognition of the observed stock effect, not a general effect parser.
+
+No WATER positions, UVs, indices or materials are exported. The existing `ignored_water` status and block-reference schema are unchanged, as are the land decode and consumers. Unrecognized WATER types, dependencies, altered effects, extra shape tails or invalid streams still fail closed. This is not water rendering or an assertion about runtime materials, coverage or near `LAND`.
