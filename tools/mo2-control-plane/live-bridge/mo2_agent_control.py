@@ -2560,6 +2560,16 @@ def normalize_launch_start_payload(request: dict[str, object]) -> dict[str, obje
     payload["args"] = [str(arg) for arg in list(payload.get("args") or [])]
     payload["cwd"] = payload.get("cwd")
     payload["env"] = dict(payload.get("env") or {})
+    if "required_backend" in payload:
+        if payload["required_backend"] != "organizer":
+            raise ValueError("launch.start required_backend must be organizer")
+        expected_profile = payload.get("expected_profile")
+        if not isinstance(expected_profile, str) or not expected_profile.strip():
+            raise ValueError("Organizer-required launch.start requires expected_profile")
+        if payload["env"]:
+            raise ValueError("Organizer-required launch.start does not support environment overrides")
+    elif "expected_profile" in payload:
+        raise ValueError("launch.start expected_profile requires required_backend=organizer")
     return payload
 
 
@@ -2924,15 +2934,25 @@ def consume_organizer_process_handle(handle: int | None) -> int:
         KERNEL32.CloseHandle(handle)
 
 
-def start_organizer_launch(organizer, payload: dict[str, object]) -> int | None:
+def start_organizer_launch(
+    organizer, payload: dict[str, object], *, profile_readback: dict[str, object] | None = None,
+) -> int | None:
     """Return the launched PID; None means the organizer API is absent."""
 
+    required_organizer = payload.get("required_backend") == "organizer"
+    if required_organizer and not callable(getattr(organizer, "startApplication", None)):
+        raise NotImplementedError("Required organizer startApplication API is unavailable")
     if organizer is None or not hasattr(organizer, "startApplication"):
         return None
 
     start_application = getattr(organizer, "startApplication")
     target_path = str(payload["target_path"])
     args = list(payload.get("args", []))
+    if required_organizer and os.name == "nt":
+        # NativeOrganizer's caller supplies raw argv; MO2 joins these list
+        # items with spaces rather than encoding them. Encode each item only
+        # on this opt-in path, not in the request, registry or Popen fallback.
+        args = [subprocess.list2cmdline([arg]) for arg in args]
     cwd = str(payload.get("cwd") or "")
 
     for call_args in (
@@ -2940,6 +2960,17 @@ def start_organizer_launch(organizer, payload: dict[str, object]) -> int | None:
         (target_path, args, cwd),
         (target_path, args),
     ):
+        # This helper runs inside the single UI callback. Check again for each
+        # signature attempt, immediately before creation, never on the pipe thread.
+        if required_organizer:
+            profile_name = getattr(organizer, "profileName", None)
+            if not callable(profile_name):
+                raise NotImplementedError("Required organizer profileName API is unavailable")
+            actual_profile = profile_name()
+            if actual_profile != payload["expected_profile"]:
+                raise ValueError("Organizer profile does not match expected_profile")
+            if profile_readback is not None:
+                profile_readback["profile"] = actual_profile
         try:
             process_handle = start_application(*call_args)
         except TypeError:
@@ -2961,6 +2992,9 @@ def handle_launch_start(
     """Start a tracked process and return its launch metadata."""
 
     payload = normalize_launch_start_payload(request)
+    required_organizer = payload.get("required_backend") == "organizer"
+    if required_organizer and not callable(getattr(organizer, "startApplication", None)):
+        raise NotImplementedError("Required organizer startApplication API is unavailable")
     launch_id = create_launch_id()
     entry = create_launch_registry_entry(launch_id, request, payload)
     entry["started_at"] = utc_now_timestamp()
@@ -2970,12 +3004,16 @@ def handle_launch_start(
         if main_thread_pump is None:
             raise NotImplementedError("Organizer-backed launch.start requires a main-thread pump")
 
-        organizer_pid = main_thread_pump.invoke(lambda: start_organizer_launch(organizer, payload))
+        organizer_pid = main_thread_pump.invoke(
+            lambda: start_organizer_launch(organizer, payload, profile_readback=entry["artifacts"])
+        )
 
     if organizer_pid is not None:
         entry["pid"] = organizer_pid
         entry["artifacts"]["backend"] = "organizer"
     else:
+        if required_organizer:
+            raise RuntimeError("Required organizer launch did not return a process id")
         process_handle = start_subprocess_launch(payload)
         entry["process_handle"] = process_handle
         entry["pid"] = int(process_handle.pid)
@@ -3446,10 +3484,12 @@ class Mo2AgentControlPlugin(mobase.IPluginTool):
         # intentionally do not surface a tools-menu entry, but MO2 doesn't
         # care about our intent — it enumerates every IPluginTool subclass
         # through the full vtable. Provide safe no-op stubs for all three.
-        # Lazy import keeps unit tests (which stub mobase without a real
-        # PyQt6) loadable.
-        from PyQt6.QtGui import QIcon
-        return QIcon()
+        # Use the same Qt major selected for the host main-thread pump.
+        # Never mix QtCore from one Qt ABI with a QtGui object from another.
+        qt_core = import_qt_core_module()
+        qt_package = qt_core.__name__.split(".", 1)[0]
+        qt_gui = __import__(qt_package + ".QtGui", fromlist=["QIcon"])
+        return qt_gui.QIcon()
 
     def setParentWidget(self, widget):
         # IPluginTool::setParentWidget pure virtual. We don't render any UI

@@ -128,6 +128,43 @@ def test_cache_invalidates_when_profile_archive_ini_changes(tmp_path, fake_world
     assert fake_world_factory["calls"] == 2
 
 
+def test_projected_world_cache_ignores_ini_but_invalidates_for_projection_changes(tmp_path):
+    profile = _make_profile(tmp_path)
+    mods_dir = tmp_path / "mods"
+    (mods_dir / "ModA").mkdir(parents=True)
+    (mods_dir / "ModB").mkdir()
+    path = mods_dir / "ModA" / "asset.nif"
+    path.write_bytes(b"first")
+    cache = WorldCache(mods_root=mods_dir, game="STARFIELD")
+
+    projected = cache.get(profile, projected_only=True)
+    full = cache.get(profile)
+    assert projected.tree.file_providers == full.tree.file_providers
+    assert list(projected.tree.file_providers) == ["asset.nif"]
+    assert cache.get(profile, projected_only=True) is projected
+
+    # Creating an archive INI invalidates the full world only.
+    (profile / "StarfieldCustom.ini").write_text("[Archive]\n", encoding="utf-8")
+    assert cache.get(profile) is not full
+    assert cache.get(profile, projected_only=True) is projected
+
+    path.rename(path.with_name("other.nif"))
+    after_rename = cache.get(profile, projected_only=True)
+    assert after_rename is not projected
+    assert list(after_rename.tree.file_providers) == ["other.nif"]
+
+    modlist = profile / "modlist.txt"
+    modlist.write_text("+ModB\n-ModA\n", encoding="utf-8")
+    after_switch = cache.get(profile, projected_only=True)
+    assert after_switch is not after_rename
+    assert after_switch.tree.file_providers == {}
+    current_full = cache.get(profile)
+
+    cache.invalidate(profile)
+    assert cache.get(profile) is not current_full
+    assert cache.get(profile, projected_only=True) is not after_switch
+
+
 def test_concurrent_get_coalesces_builds(tmp_path, monkeypatch):
     """P-F10: two parallel get() calls on same profile_dir must trigger _build only once."""
     import threading
