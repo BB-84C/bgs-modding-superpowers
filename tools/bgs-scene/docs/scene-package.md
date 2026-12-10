@@ -67,6 +67,18 @@ binary's build. Independent build/source pinning remains the caller's duty.
   --max-output-bytes <CALLER_OUTPUT_CAP> --json
 ```
 
+A NIF-embedded adapter takes the same command without `--cdb` and with a literal
+`0` footer root (see [Non-starfield adapter domains](#non-starfield-adapter-domains-temporary-a-format)):
+
+```text
+<EXPORTER> export-scene-package --game skyrim-se-classic
+  --root <FROZEN_RESOURCE_ROOT> --model <MODEL_ID> <LOGICAL_NIF> 0
+  --place-matrix <INSTANCE_ID> <MODEL_ID> <M00> ... <M33>
+  --dataset-id <DATASET_ID> --revision <POSITIVE_INTEGER>
+  --source-manifest <BUILD_SOURCE_MANIFEST>
+  --work-root <EXISTING_OWNED_WORK_ROOT> --out <NEW_PACKAGE_DIRECTORY> --json
+```
+
 Join continuation lines into one argv; angle-bracket tokens are placeholders,
 not shell syntax. Repeat `--model`, `--place-matrix` and `--protected-root` as
 needed. Other flags, including `--json`, are unique. Every model must be used,
@@ -160,12 +172,12 @@ in their own namespace, not payload read paths.
 | Root field/group | Meaning |
 |---|---|
 | schema / artifact_kind | `bgs-scene-cpu-package/v1` / `native_export`; illustrative `source_grounded_example` entries are rejected by the consumer. |
-| dataset_id / revision / game | Caller snapshot association; only `starfield`. |
+| dataset_id / revision / game | Caller snapshot association. `game` is one verbatim adapter id: `starfield`, `fallout4`, `skyrim-se-classic`, `skyrim-ng`. |
 | coordinate_contract | `row-major-column-vector-root-once-source-v1`. |
 | producer | Actual executable hash and caller-supplied source-manifest hash; not authentication. |
 | provider / sources | `frozen-root` scope/root; source ID, origin (`frozen-root` or `explicit-cdb`), logical/physical path, original bytes/hash. |
-| assets / models | Asset NIF/CDB source IDs, footer root and complete ordered surface IDs; model aliases refer to shared asset IDs. |
-| surfaces | Asset/source-surface identity, geometry block/slot0/name, mesh/material source IDs, logical material, source world matrix, counts, geometry descriptors and typed material. |
+| assets / models | Asset NIF source ID, material-source (CDB) ID, footer root and complete ordered surface IDs; model aliases refer to shared asset IDs. `cdb_source_id` is null in the NIF-embedded domains. |
+| surfaces | Asset/source-surface identity, geometry block/slot0/name, mesh/material source IDs, logical material, source world matrix, counts, geometry descriptors and typed material. `material_source_id` is null in the NIF-embedded domains, where `mesh_source_id` and the material source are both the asset's own `nif_source_id`. |
 | instances / draws | Instance model and absolute placement; each draw names model, instance and surface with effective source world matrix. |
 | textures / files | Purpose-qualified texture rows/mip descriptors; file IDs resolve to one relative path, byte count and SHA-256. |
 | counts / budgets | Recomputed table lengths, shared vertices/indices, geometry/texture/payload bytes; effective producer limits and observed quantities. |
@@ -190,7 +202,10 @@ self-hash: the producer receipt pins its actual final bytes.
 
 Each geometry stream descriptor is `{file_id,count,stride_bytes}`. Missing
 RGBA/UV2 is explicitly `file_id:null,count:0` with its layout stride; no empty
-file, fabricated white stream or UV1 substitution is written.
+file, fabricated white stream or UV1 substitution is written. The same applies to
+frames in an adapter domain that has no decoded shading frames: the descriptor
+keeps `stride_bytes:28` and its real zero count, so a consumer sees the absence
+rather than a silently omitted stream.
 
 | Stream | Little-endian layout | Stride |
 |---|---|---:|
@@ -200,9 +215,9 @@ file, fabricated white stream or UV1 substitution is written.
 | rgba8 | u8 RGBA, after the loader's wire BGRA swizzle | 4 |
 | uv2 | independent decoded f32 xy | 8 |
 
-Frames cover every vertex, indices are bounded int32-compatible vertex indices,
-and partial attribute streams fail. TBN must be finite/nondegenerate with sign
-exactly +1 or -1. Export retention is opt-in on the existing typed loader:
+A declared frame stream covers every vertex, indices are bounded int32-compatible
+vertex indices, and partial attribute streams fail. TBN must be finite/nondegenerate
+with sign exactly +1 or -1. Export retention is opt-in on the existing typed loader:
 `LitExportScene` owns immutable assets, while `LitExportView` borrows them and
 must not outlive or survive a move/replacement of its owner. Rebuild views after
 moving the owner. Legacy single-layer `surface_streams` stays null, legacy
@@ -255,9 +270,14 @@ without row padding or V flip. Original and decoded offsets are different
 coordinate spaces. Mip slice hashes and the whole-file hash must match actual
 consumed bytes; all component values are checked for finiteness and role range.
 
-Only a single original mip or a complete original chain through 1x1 is supported
-in this v1 Image upload path, with dimensions 1..16384. Partial multi-mip tails
-fail `unsupported_mip_chain`; neither end discards mips nor generates a tail.
+Only a single original mip or a contiguous prefix of the original chain (levels
+from 0 upward, ending at or before 1x1) is supported in this v1 Image upload path,
+with dimensions 1..16384. A truncated tail is a real game-asset shape: the shipped
+`dresser01.dds` declares 10 of its 11 levels. The per-level source offsets plus the
+source-EOF check still prove the whole source file is accounted for, and neither
+end discards a declared mip nor generates a missing tail level. A chain that is
+not a contiguous prefix, or that exceeds the original chain length, fails
+`unsupported_mip_chain`.
 Each sampler's mip-count assignment is bound to its source texture row. The
 actual consumer upload guards check Image/RD formats, dimensions and mip counts;
 full RD payload readback matches the package bytes. This is not a direct GPU
@@ -265,6 +285,47 @@ uniform query or a GPU filtering/interpolation proof. The supplementary
 synthetic typed capture executed color 4x2/3 mips, normal 1x1/1 mip and two
 4x4/3-mip purpose masks concurrently: 4 textures, 10 mips (3/1/3/3). It supplements
 the real 17-texture/187-mip result without claiming another real parsed asset.
+
+## Non-starfield adapter domains (temporary A format)
+
+The NIF-embedded adapters (`skyrim-se-classic`, `skyrim-ng`) export the same v1
+package with three domain differences, all visible in `scene.json`:
+
+| field | starfield | NIF-embedded adapters |
+|---|---|---|
+| `assets[].cdb_source_id` | the explicit CDB source ID | `null` (no separate material source exists) |
+| `surfaces[].material_source_id` | the explicit CDB source ID | `null` |
+| `surfaces[].mesh_source_id` | an external `geometries/*.mesh` source | the asset's own `nif_source_id` |
+| `surfaces[].geometry.frames` | one frame per vertex | `{file_id:null,count:0,stride_bytes:28}` |
+
+`--cdb` is rejected (`unsupported_arguments`) for these adapters, `--member-block`
+is a starfield geometry selection and is rejected too, and `--model ... ROOT_BLOCK`
+must be `0`: the BS100 reader selects the whole NIF, so a nonzero footer root would
+claim a selection that never happened. `--root` must be a frozen root holding the
+`meshes/...nif` and its slot-0 diffuse `textures/...dds`.
+
+The material origin is the surface NIF's embedded BS100 lighting: the slot-0
+diffuse becomes the `color` binding's texture and the four unauthored roles stay
+authored constants (normal `[0,0,1,0]`, roughness `[1,0,0,0]`, metalness
+`[0,0,0,0]`, occlusion `[1,0,0,0]`). This describes "geometry plus the NIF texture
+set under default single-layer shading", not a full PBR authoring replacement, and
+the export response says so in `material_origin`.
+
+Two BS100 reader notes describe shader inputs that the opaque diffuse arm
+deliberately does not consume: `NIF vertex colors on block N` and
+`classic skin/vertex alpha/colors/palette shader on block N`. They are accepted
+explicitly and recorded verbatim in the asset's
+`metadata.export_accepted_approximations`; the package states them rather than
+decoding them (empty `rgba8` stream, `vertex_color_affects_material:false`). Every
+other reader note stays fatal, so a newly encountered shape property cannot be
+exported by omission.
+
+**Debt to close before this stops being an A fallback:** decode the BS100 packed
+normal/tangent lanes (`nif.cpp` validates their offsets but never decodes them),
+carry them on `Vertex`, and make the frames stream mandatory again for every
+adapter; add the FO4 external-material domain (BGSM/BGEM), which `--game fallout4`
+still refuses at load time with `unsupported_game`; and decide whether BS100 should
+select an external mesh per surface instead of citing its own NIF.
 
 ## 当前硬件捕获操作（2026-11-14）
 
