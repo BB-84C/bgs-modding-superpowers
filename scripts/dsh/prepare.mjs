@@ -5,9 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const win = path.win32;
-const servers = { xedit: 'bgs-xedit', mo2: 'bgs-mo2', bgs_kb: 'bgs-kb' };
+const servers = { xedit: 'bgs-xedit', mo2: 'bgs-mo2', bgs_kb: 'bgs-kb', bgs_scene: 'bgs-scene' };
 const fields = ['productRoot', 'workspaceRoot', 'nodeExe', 'runtimeRoot'];
-const optionalFields = ['stockExecutable', 'allowedStockRoots', 'pythonExe'];
+const optionalFields = ['stockExecutable', 'allowedStockRoots', 'pythonExe', 'sceneGodot', 'sceneAdapterIndex', 'sceneDeviceName'];
 const parseJson = file => JSON.parse(readFileSync(file, 'utf8').replace(/^\ufeff/, ''));
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const samePath = (a, b) => a.toLowerCase() === b.toLowerCase();
@@ -86,6 +86,12 @@ export function plan(input, outputDir) {
     assert(/\.exe$/i.test(pythonExe) && statSync(pythonExe).isFile(), 'pythonExe: use an existing local Python 3.11+ interpreter executable');
   }
   const stockExe = input.stockExecutable == null ? '' : localPath(input.stockExecutable, 'stockExecutable');
+  const sceneGodot = input.sceneGodot == null ? '' : localPath(input.sceneGodot, 'sceneGodot');
+  if (sceneGodot) assert(/\.exe$/i.test(sceneGodot) && statSync(sceneGodot).isFile(), 'sceneGodot: use an existing local Godot executable');
+  const sceneAdapterIndex = input.sceneAdapterIndex == null ? '' : String(input.sceneAdapterIndex);
+  assert(sceneAdapterIndex === '' || /^\d+$/.test(sceneAdapterIndex), 'sceneAdapterIndex: use a non-negative integer');
+  const sceneDeviceName = input.sceneDeviceName == null ? '' : String(input.sceneDeviceName).trim();
+  assert(sceneDeviceName === '' || sceneDeviceName.length <= 200, 'sceneDeviceName: use the exact qualified adapter name');
   const rootValues = input.allowedStockRoots ?? [];
   assert(Array.isArray(rootValues), 'allowedStockRoots must be an array of physical game roots');
   const stockRoots = rootValues.map(value => localPath(value, 'allowedStockRoots element'));
@@ -119,6 +125,14 @@ export function plan(input, outputDir) {
       BGS_MO2_SIDECAR_PYTHON_EXE: pythonExe, PYTHONPATH: product.pythonRoots.join(win.delimiter),
       PYTHONHOME: '', PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1', PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1' },
     bgs_kb: {},
+    bgs_scene: {
+      BGS_SCENE_PRODUCT_ROOT: win.join(root, 'tools', 'bgs-scene'),
+      BGS_SCENE_GODOT: sceneGodot,
+      BGS_SCENE_WORK_ROOT: win.join(runtime, servers.bgs_scene),
+      BGS_SCENE_PYTHON: pythonExe,
+      BGS_SCENE_ADAPTER_INDEX: sceneAdapterIndex,
+      BGS_SCENE_DEVICE_NAME: sceneDeviceName,
+    },
   };
   const rows = Object.entries(product.entries).map(([server, entry]) => {
     const serverName = servers[server];
@@ -126,7 +140,7 @@ export function plan(input, outputDir) {
     return { id: `${serverName}-mcp`, name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: {
       transport: 'stdio', serverName, command: c.nodeExe, args: [entry], cwd: c.workspaceRoot,
       env: { ...extra[server], TEMP: scratch, TMP: scratch, TMPDIR: scratch },
-      startupTimeoutMs: 60_000, toolCallTimeoutMs: 240_000, reconnect: { enabled: false },
+      startupTimeoutMs: 60_000, toolCallTimeoutMs: server === 'bgs_scene' ? 600_000 : 240_000, reconnect: { enabled: false },
     } };
   });
   rows.push({ id: 'bgs-product-skills', name: '@deepseek-ai/dsh-skill-filesystem', disabled: true, config: {
@@ -137,7 +151,7 @@ export function plan(input, outputDir) {
   return { patch: [{ insert: rows }], scope, runtime, output };
 }
 
-const manifest = { name: '@local/bgs-modding-superpowers-dsh', version: '0.1.5',
+const manifest = { name: '@local/bgs-modding-superpowers-dsh', version: '0.1.6',
   description: 'Local, default-disabled BGS configuration for DeepSeek Harness', files: ['cordis.patch.yml'],
   engines: { dsh: '>=0.2.2-rc.2 <0.3.0' }, dsh: { bundle: { patch: './cordis.patch.yml' } } };
 
