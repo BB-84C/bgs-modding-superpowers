@@ -514,6 +514,15 @@ func _material(s: Dictionary) -> ShaderMaterial:
 	return mat
 
 
+func _preview_settings() -> Dictionary:
+	# The preview projection is a viewer preference, not admitted capture state: the worker drops a
+	# small side file next to the staged product. Absent means the accepted orthographic camera.
+	var path = ProjectSettings.globalize_path("res://preview.json")
+	if not FileAccess.file_exists(path): return {}
+	var parsed = JSON.parse_string(FileAccess.get_file_as_string(path))
+	return parsed if typeof(parsed)==TYPE_DICTIONARY else {}
+
+
 func _assemble() -> bool:
 	_shader = Shader.new()
 	var shader_source = FileAccess.get_file_as_string(ProjectSettings.globalize_path("res://bgs_preview.gdshader"))
@@ -540,14 +549,20 @@ func _assemble() -> bool:
 	var world_env = WorldEnvironment.new(); var env = Environment.new()
 	env.background_mode=Environment.BG_COLOR; env.background_color=Color(0,0,0.04)
 	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1)
-	env.ambient_light_energy=0.35 if native_dialect else 0.25
+	env.ambient_light_energy=0.10 if native_dialect else 0.25
+	if native_dialect:
+		env.tonemap_mode=Environment.TONE_MAPPER_FILMIC; env.tonemap_exposure=0.85
 	world_env.environment=env; _world.add_child(world_env)
 	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0)
-	light.light_energy=0.8 if native_dialect else 1.5; _world.add_child(light)
+	light.light_energy=0.20 if native_dialect else 1.5; _world.add_child(light)
 	if native_dialect:
-		_fill_light = DirectionalLight3D.new(); _fill_light.name="CameraFill"; _fill_light.light_energy=0.7
+		_fill_light = DirectionalLight3D.new(); _fill_light.name="CameraFill"; _fill_light.light_energy=0.06
 		_world.add_child(_fill_light)
-	_camera=Camera3D.new(); _camera.projection=Camera3D.PROJECTION_ORTHOGONAL; _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
+	_camera=Camera3D.new(); _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
+	var preview = _preview_settings()
+	_camera.projection = (Camera3D.PROJECTION_PERSPECTIVE if str(preview.get("projection","orthogonal"))=="perspective" else Camera3D.PROJECTION_ORTHOGONAL)
+	if _camera.projection==Camera3D.PROJECTION_PERSPECTIVE:
+		_camera.fov = float(preview.get("fov",75.0))
 	for s in _scene.surfaces:
 		var mesh = _mesh(s)
 		if mesh==null: return false

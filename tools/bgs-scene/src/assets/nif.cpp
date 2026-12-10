@@ -632,6 +632,46 @@ struct Parser {
             }
         }
     }
+    // BS130 LOD shapes carry the ordinary BSTriShape vertex/index stream plus one
+    // shape-specific tail. BSMeshLODTriShape appends one triangle count per LOD band;
+    // BSSubIndexTriShape appends a prime counter, a flat segment table and no nested
+    // subsegments in the qualified form. Both are admitted through the ordinary shape
+    // reader because the tail never changes which bytes are geometry: the projection
+    // draws the complete stored triangle stream and does not select a band by distance,
+    // so the extra words stay metadata. That degradation is named in the evidence.
+    void lod_trishape(Reader& r,const Block& b,Object& o,uint32_t index) {
+        shape(r,b,o,index,av(r,b,o,index));
+        auto& s=out.shapes.back();
+        const auto triangles=s.indices.size()/3;
+        Json record=Json::Object{{"block_type",b.type},{"triangles",triangles},{"draw_policy","full_detail_no_band_selection"}};
+        const auto at=b.offset+r.offset();
+        if(b.type=="BSMeshLODTriShape") {
+            Json counts=Json::array();uint64_t sum=0;
+            for(int band=0;band<3;++band){const auto n=r.u32();sum+=n;counts.push_back(n);}
+            if(sum!=triangles)fail("malformed_input","lod triangle counts",at,"The three LOD triangle counts must sum to the stored triangle count");
+            record["lod_triangle_counts"]=std::move(counts);
+        } else {
+            const auto primes=r.u32();const auto segments=r.u32();const auto total=r.u32();
+            count(r,segments,16,"LOD sub-index segments",64);
+            if(total!=segments)fail("malformed_input","LOD sub-index segment count",at,"Declared total segments must equal the segment count");
+            size_t covered=0;Json rows=Json::array();
+            for(uint32_t k=0;k<segments;++k) {
+                const auto row_at=b.offset+r.offset();
+                const auto start=r.u32();const auto primitives=r.u32();const auto parent=r.i32();const auto subs=r.u32();
+                const auto span=checked_multiply(primitives,3,"LOD sub-index segment span");
+                if(start!=covered||span>s.indices.size()-covered)
+                    fail("malformed_input","LOD sub-index segment span",row_at,"Segments must cover the stored index stream once, in order");
+                if(subs)fail("unsupported_feature","LOD sub-index subsegments",row_at,"Nested sub-index segments are not covered");
+                covered+=span;
+                rows.push_back(Json::Object{{"start_index",start},{"primitive_count",primitives},{"parent_array_index",parent},{"subsegment_count",subs}});
+            }
+            if(covered!=s.indices.size())fail("malformed_input","LOD sub-index coverage",at,"Segments do not cover the stored index stream");
+            record["prime_counter"]=primes;record["segments"]=std::move(rows);
+            if(primes!=2*triangles)record["prime_counter_status"]="recorded_unchecked";
+        }
+        s.metadata["lod_trishape"]=std::move(record);
+        feature(out.unconsumed,"lod_trishape_admitted_full_detail");
+    }
     void read_blocks() {
         for(uint32_t index=0;index<blocks.size();++index) {
             const auto& b=blocks[index];auto& o=objects[index];Reader r(std::span(file.bytes).subspan(b.offset,b.size),b.type);
@@ -648,6 +688,7 @@ struct Parser {
                     }
                     j["block_index"]=index;j["children"]=std::move(children);node_table.push_back(std::move(j));
                 } else if(b.type=="BSTriShape")shape(r,b,o,index,av(r,b,o,index));
+                else if(b.type=="BSMeshLODTriShape"||b.type=="BSSubIndexTriShape")lod_trishape(r,b,o,index);
                 else if(b.type=="NiTriShape"||b.type=="NiTriStrips"||b.type=="BSLODTriShape")classic_shape(r,b,o,index,av(r,b,o,index));
                 else if(b.type=="NiTriShapeData"||b.type=="NiTriStripsData") {
                     // Read by resolve_classic_shapes; the block itself carries no state.
