@@ -1333,7 +1333,7 @@ def infer_game(pipe, files):
 CELL_REFERENCES_LIMIT = 2000
 
 
-def read_cell_references(pipe, file_name, cell_form, grid=None):
+def read_cell_references(pipe, file_name, cell_form, grid=None, collect=None):
     """Read one CELL's REFR/ACHR rows through the native `cell.references` command.
 
     Contract 0.3x exposes the same facts the Pascal roster script computes, as a read-only
