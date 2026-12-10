@@ -14,15 +14,41 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     auto nif=read_nif(*source,NifDialect::SkyrimSeClassicBs100);
     result.unsupported_features=std::move(nif.unsupported);result.unconsumed_features=std::move(nif.unconsumed);
     std::map<std::string,std::shared_ptr<const DdsTexture>> textures;
+    // A shape whose shader is not a BSLightingShaderProperty (effect shaders, no
+    // shader ref at all) has no embedded slot-0 diffuse. The object is still a draw,
+    // so it keeps a neutral authored-grey surface: the material source stays this
+    // NIF (the export contract requires every surface to originate in its own NIF)
+    // and the degradation is recorded per block.
+    constexpr std::string_view fallback_diffuse="textures/gray.dds";
     for(const auto& instance:nif.instances) {
         const auto& shape=nif.shapes.at(instance.shape);
-        if(!nif.inline_materials.at(shape.shader))throw Error("malformed_input","No embedded material for shape shader");
-        const auto& material=*nif.inline_materials[shape.shader];
+        LocalMaterial synthesized;
+        const bool inline_shader=shape.shader!=assets::no_ref&&shape.shader<nif.inline_materials.size()&&
+            nif.inline_materials[shape.shader];
+        if(!inline_shader) {
+            synthesized.source=result.nif;
+            synthesized.diffuse_logical=std::string(fallback_diffuse);
+            synthesized.root_template="synthesized-default";
+            synthesized.metadata=Json::Object{{"synthesized_default",true},
+                {"reason","shape carries no embedded BSLightingShaderProperty diffuse"},
+                {"diffuse",std::string(fallback_diffuse)}};
+            feature(result.unsupported_features,"material_synthesized_default:block "+std::to_string(shape.block));
+        }
+        const auto& material=inline_shader?*nif.inline_materials[shape.shader]:synthesized;
         if(!textures.contains(material.diffuse_logical)) {
             try {
                 auto file=provider.read(material.diffuse_logical);
                 if(!file)throw Error("missing_asset","Resource provider returned no diffuse: "+material.diffuse_logical);
-                auto dds=read_dds(file);result.required_files.push_back(file->source);textures.emplace(material.diffuse_logical,std::move(dds));
+                auto dds=read_dds(file);result.required_files.push_back(file->source);
+                // A cube or volume map is projected from its first face, which is the
+                // slice the dump starts with; the rest of the faces are not read.
+                if(dds->cube_or_volume)
+                    feature(result.unsupported_features,"texture_cube_first_face:"+material.diffuse_logical);
+                else if(dds->swizzled)
+                    feature(result.unsupported_features,"texture_channel_order_projected_as_rgba8:"+material.diffuse_logical);
+                else if(dds->unknown_caps)
+                    feature(result.unsupported_features,"texture_unknown_caps_first_slice:"+material.diffuse_logical);
+                textures.emplace(material.diffuse_logical,std::move(dds));
             }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"input",logical},{"detail",e.context()}});}
         }
         Surface surface;surface.block_index=shape.block;surface.name=shape.name;surface.world=instance.world;

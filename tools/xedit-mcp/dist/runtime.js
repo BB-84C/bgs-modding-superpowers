@@ -36,7 +36,14 @@ export function buildServerToolset(opts) {
         audit,
         onDirtyStateReadback: (result) => opts.pendingSaveTracker?.observeDirtyState(result),
     });
-    const getCtx = session.getContext;
+    // In-memory plugins created by this session (files.create). LOAD001 must not treat them
+    // as unloaded files while the owned-edit workflow builds a patch in memory.
+    const createdFiles = new Set();
+    const baseGetCtx = session.getContext;
+    const getCtx = () => {
+        const ctx = baseGetCtx();
+        return ctx ? { ...ctx, createdFiles: [...createdFiles] } : ctx;
+    };
     const listCaps = xeditListCapabilitiesTool({ adapter: opts.adapter, getContext: getCtx, audit });
     const find = makeFindRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
     const read = makeReadRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
@@ -55,6 +62,15 @@ export function buildServerToolset(opts) {
     });
     // xedit_flush is intentionally absent: it is owned by the stdio lifecycle
     // controller because managed-process exit cannot be handled by this toolset.
+    const trackCreated = async (args) => {
+        const envelope = await call(args);
+        const command = typeof args.command === "string" ? args.command : "";
+        const inner = (args.args ?? {});
+        if (command === "files.create" && envelope.ok === true && typeof inner.fileName === "string") {
+            createdFiles.add(inner.fileName);
+        }
+        return envelope;
+    };
     const handlers = {
         xedit_session: session.tool,
         xedit_list_capabilities: listCaps,
@@ -65,7 +81,7 @@ export function buildServerToolset(opts) {
         xedit_find_records_by_pattern: findByPattern,
         xedit_create_child_record: createChild,
         xedit_navigate_ancestry: navigateAncestry,
-        xedit_call: call,
+        xedit_call: trackCreated,
     };
     return {
         list: () => Object.keys(handlers),
@@ -227,6 +243,10 @@ export class XeditSessionRuntime {
     snapshot() {
         return { sessionId: this.id, ...this.statusFields(), target: this.target };
     }
+    /** Owned-edit sessions discard in-memory edits on close; closing needs no force. */
+    discardOnClose() {
+        return this.daemonRef?.discardEdits === true;
+    }
     /** A failed launch that left no daemon behind: nothing left to inspect or stop. */
     isDefunct() {
         return this.state.status === "failed" && this.daemonRef === null;
@@ -354,7 +374,7 @@ export class XeditSessionRuntime {
         void (async () => {
             try {
                 let daemon;
-                if (opts.launchMode === "stock-read-only") {
+                if (opts.launchMode === "stock-read-only" || opts.launchMode === "stock-owned-edit") {
                     const approved = resolveStockApproval(opts, process.env);
                     // Owned-stock occupancy is a per-session lease: two stock sessions on
                     // different Data directories must not fight over one latch file.
@@ -366,7 +386,7 @@ export class XeditSessionRuntime {
                     lease.acquire();
                     try {
                         const v = await openStockOwned(approved);
-                        daemon = { pid: v.owner.pid, adapter: v.adapter, readOnly: true, owner: ownerEvidence(v.owner), waitForExit: async () => false,
+                        daemon = { pid: v.owner.pid, adapter: v.adapter, readOnly: true, discardEdits: opts.launchMode === "stock-owned-edit", owner: ownerEvidence(v.owner), waitForExit: async () => false,
                             stop: async () => { await v.close(); lease.release(); } };
                         lease.update(daemon.owner ?? {});
                     }
@@ -553,6 +573,8 @@ export class XeditSessionRuntime {
                 const dirty = await this.getDirtyState();
                 return jsonResult(dirty.body, !dirty.body.ok);
             }
+            // An owned-edit session discards its in-memory edits by design: a plain stop is the
+            // only close path it offers, and force/flush stay refused.
             if (this.daemonRef?.readOnly && ((name === "xedit_stop" || name === "xedit_restart") && args.force === true || name === "xedit_flush")) {
                 return jsonResult({ ok: false, tool: name, code: "readonly_policy_denied", summary: "Owned Stock sessions never force-close, flush or save." }, true);
             }
@@ -618,7 +640,7 @@ export class XeditSessionRuntime {
                 const dirtyStateProbeRisk = dirtyDecision.risk
                     ? { risk: dirtyDecision.risk, force: true }
                     : undefined;
-                const pendingRisk = pendingSaveLifecycleRisk("stop", this.pendingSaveTracker.snapshot(), force);
+                const pendingRisk = this.discardOnClose() ? undefined : pendingSaveLifecycleRisk("stop", this.pendingSaveTracker.snapshot(), force);
                 if (pendingRisk && "code" in pendingRisk) {
                     return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
                 }
@@ -648,7 +670,8 @@ export class XeditSessionRuntime {
                 if (this.state.status === "ready") {
                     if (dirty?.ok) {
                         const data = dirty.body.data;
-                        if (data.dirty && !force) {
+                        // Owned-edit sessions are meant to be closed while dirty: the edits are in-memory only.
+                        if (data.dirty && !force && !this.discardOnClose()) {
                             return jsonResult({
                                 ok: false,
                                 tool: name,

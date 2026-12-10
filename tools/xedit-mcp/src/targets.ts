@@ -10,7 +10,7 @@ const same = (a: unknown, b: string) => abs(a) && loc(a).toLowerCase() === loc(b
 
 export function resolveSelection(o: TargetOverrides, env: NodeJS.ProcessEnv, defaultClient: string): LaunchOptions | { error: string } {
   const launchMode = o.launchMode ?? "mo2";
-  if (launchMode !== "mo2" && launchMode !== "stock-read-only") return { error: "Unknown launchMode." };
+  if (launchMode !== "mo2" && launchMode !== "stock-read-only" && launchMode !== "stock-owned-edit") return { error: "Unknown launchMode." };
   const clientScript = env.BGS_XEDIT_CLIENT_SCRIPT ?? defaultClient;
   const explicit = [o.moRoot, o.gameMode, o.launcherPath, o.dataPath, o.pluginsFile, o.moProfile].some(x => x !== undefined);
   if (!explicit && env.BGS_XEDIT_REQUIRE_EXPLICIT_TARGET === "1") return { error:"This host requires an explicit xEdit target. Call xedit_start with the complete target." };
@@ -33,13 +33,15 @@ export function resolveSelection(o: TargetOverrides, env: NodeJS.ProcessEnv, def
   if (!abs(clientScript) || !abs(launcherPath) || !gameMode || !abs(dataPath)) return { error:"Supply explicit gameMode, launcherPath and dataPath for the selected target; no target settings are inherited on an explicit launch." };
   if (pluginsFile !== undefined && !abs(pluginsFile)) return { error:"pluginsFile must be an absolute local path." };
   if (launchMode === "stock-read-only" && (!explicit || !pluginsFile || o.moRoot !== undefined || o.moProfile !== undefined || o.iKnowWhatImDoing || o.starfieldRedPill === true)) return { error:"Stock read-only requires an explicit Data, exe and roster; no MO2 root/profile, consent or save-unlock flags." };
+  // In-memory editing needs its own explicit consent; it never inherits MO2 paths or save-unlock flags.
+  if (launchMode === "stock-owned-edit" && (!explicit || !pluginsFile || o.moRoot !== undefined || o.moProfile !== undefined || !o.iKnowWhatImDoing || o.starfieldRedPill === true)) return { error:"Stock owned-edit requires an explicit Data, exe, roster and iKnowWhatImDoing:true; no MO2 root/profile or save-unlock flags." };
   if (launchMode === "mo2" && !abs(moRoot)) return { error:"Supply moRoot for the MO2 target." };
   return { launchMode, clientScript:loc(clientScript), launcherPath:loc(launcherPath), gameMode, moRoot, dataPath:loc(dataPath), pluginsFile:pluginsFile && loc(pluginsFile), moProfile:profile ?? "Default", iKnowWhatImDoing:o.iKnowWhatImDoing === true, starfieldRedPill:o.starfieldRedPill };
 }
 
 export interface StockApproval {
   client: string; executable: string; executableSha256: string; game: string; nativeMode: string;
-  data: string; plugins: string; pluginsSha256: string; requiredFiles: string[]; stateDir: string; readyTimeoutSeconds: number;
+  data: string; plugins: string; pluginsSha256: string; requiredFiles: string[]; stateDir: string; readyTimeoutSeconds: number; mutationConsent: boolean;
 }
 
 /** One trusted executable and physical root scope per host, not an approval per roster.
@@ -65,5 +67,5 @@ export function resolveStockApproval(o: LaunchOptions, env: NodeJS.ProcessEnv): 
   if (!active.length || !active.every(v=>/^[^\\/:\x00-\x1f]+\.(?:esm|esl|esp)$/i.test(v) && statSync(win32.join(data,v)).isFile()) || new Set(active.map(v=>v.toLowerCase())).size!==active.length) throw new Error("Stock plugins list does not identify distinct physical plugin files.");
   const secs = Number(env.BGS_XEDIT_READY_TIMEOUT_SECONDS ?? 900);
   if (!Number.isInteger(secs) || secs < 1 || secs > 900) throw new Error("Readiness timeout must be 1–900 seconds.");
-  return { executable:image, executableSha256:sha(readFileSync(image)), data, plugins, pluginsSha256:sha(list), nativeMode, game:o.gameMode, requiredFiles:active, client:o.clientScript, stateDir:canonical(scratch), readyTimeoutSeconds:secs };
+  return { executable:image, executableSha256:sha(readFileSync(image)), data, plugins, pluginsSha256:sha(list), nativeMode, game:o.gameMode, requiredFiles:active, client:o.clientScript, stateDir:canonical(scratch), readyTimeoutSeconds:secs, mutationConsent:o.launchMode === "stock-owned-edit" };
 }

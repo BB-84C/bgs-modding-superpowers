@@ -32,6 +32,15 @@ struct DdsTexture {
     TextureFormat format{}; uint32_t width{}, height{};
     std::vector<MipLevel> mips; bool srgb_tagged{};
     uint32_t header_bytes{128}, dxgi_format{};
+    // A cube or volume texture is projected from its first face: the authored slice
+    // the dump starts with, with no claim about the other faces. A header whose
+    // extended caps are not interpretable is read the same way.
+    bool cube_or_volume{};
+    bool unknown_caps{};
+    // An explicit-channel 32-bit header may place R,G,B,A in any byte order; swizzle is
+    // the byte lane of each output channel and swizzled says it is not the identity.
+    std::array<int,4> swizzle{0,1,2,3};
+    bool swizzled{};
 };
 struct LocalMaterial {
     SourceFile source; std::string diffuse_logical, root_template;

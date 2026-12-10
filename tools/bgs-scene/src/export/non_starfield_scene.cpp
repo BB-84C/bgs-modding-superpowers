@@ -42,6 +42,14 @@ void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
             std::to_string(surface.block_index));
         (void)game;
     }
+    // An authored opacity that is not blended and not tested never reaches the frame
+    // buffer as coverage: the draw is opaque, so the surface is admitted with full
+    // alpha and the authored value is recorded instead of silently ignored.
+    if(m.alpha!=1.0f&&!m.alpha_blend&&!m.alpha_test) {
+        m.alpha=1.0f;
+        base.unconsumed_features.push_back(std::string("authored_alpha_admitted_as_opaque:block ")+
+            std::to_string(surface.block_index));
+    }
 }
 // The projected material of this domain is the opaque NIF-embedded diffuse arm.
 // Four BS100 reader notes describe alpha/shader inputs that arm deliberately does
@@ -67,6 +75,30 @@ constexpr std::string_view accepted_notes[]{
     "shading_frame_admitted_as_default:",
     "vertex_layout_admitted_partial:",
     "shader_property_missing_admitted_as_default",
+    // A shape whose shader is not a lighting property has no embedded diffuse; the
+    // draw keeps a neutral authored-grey surface instead of losing the object.
+    "material_synthesized_default:block ",
+    // An AV object flagged hidden is not drawn by the game either; leaving its
+    // subtree out of the draw list is the source semantics.
+    "hidden_av_object_not_drawn:block ",
+    // A skinned shape keeps its geometry in the skin partition and projects at its
+    // authored bind pose; bones and weights are not evaluated.
+    "NIF skin dependency on block ",
+    "skinned_geometry_admitted_bind_pose:block ",
+    // A shape's per-particle stream is not drawn; its static triangles are.
+    "particle_geometry_not_drawn:block ",
+    // A cube or volume texture is projected from its first face.
+    "texture_cube_first_face:",
+    // A header whose extended caps are not interpretable is read the same way, with the
+    // mip chain still validated against the declared format and dimensions.
+    "texture_unknown_caps_first_slice:",
+    // An unblended, untested authored opacity is drawn opaque; the value is recorded.
+    "authored_alpha_admitted_as_opaque:block ",
+    // An explicit-channel DDS keeps its authored byte order; the package states it.
+    "texture_channel_order_projected_as_rgba8:",
+    // A texture set that does not declare the authored nine lighting slots is read for
+    // the slots it does declare.
+    "classic texture-set slot count admitted:",
     // Animation and named-data blocks carry motion, glow curves or labels, not a
     // different static pose: the draw keeps the authored transform of every shape it
     // reaches, and the door/flame/lid it would have animated stays where the NIF

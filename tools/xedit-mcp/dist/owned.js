@@ -4,6 +4,10 @@ import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "no
 import { mkdtemp, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
+// In-memory edits an explicit owned-edit launch may perform. Anything that saves or writes
+// files stays denied: this mode exists to look at an edited scene, not to publish changes.
+const STOCK_EDIT = new Set(["elements.set_value", "elements.set_values", "records.create", "records.copy_into", "records.delete", "records.mark_deleted", "files.create"]);
+const STOCK_DENY = /(?:^|\.)(?:save|write|flush|backup)(?:$|_)/;
 const STOCK_READ = new Set(["system.ping", "system.describe", "system.capabilities", "session.get_dirty_state", "files.list", "files.get", "files.get_header", "files.get_masters", "records.find_by_editor_id", "records.find_by_form_id", "records.get", "records.list", "records.base_record", "records.winning_override", "records.conflict_status", "records.referenced_by", "records.references", "records.children", "records.master_or_self", "records.apply_filter", "elements.get", "elements.children"]);
 export class OwnedFailure extends Error {
     residual;
@@ -170,11 +174,14 @@ export async function openStockOwned(binding) {
         "--launcher-path", binding.executable, "--game-mode", binding.game,
         "--executable-sha256", binding.executableSha256, "--native-mode", binding.nativeMode, "--data-path", binding.data, "--plugins-file", binding.plugins,
         "--plugins-sha256", binding.pluginsSha256, "--owner-token", token,
+        ...(binding.mutationConsent ? ["--mutation-consent"] : []),
     ], (binding.readyTimeoutSeconds + 30) * 1000, { ...process.env, BGS_XEDIT_READY_TIMEOUT_SECONDS: String(binding.readyTimeoutSeconds) });
     const answer = fields(launched.stdout);
     const owner = ownerFrom(answer, token, binding.executable);
+    const consentExpected = binding.mutationConsent ? "enabled" : "disabled";
     if (!launched.success || answer.get("status") !== "ok" || !owner
-        || answer.get("owned-launch-mode") !== "stock-read-only") {
+        || answer.get("owned-launch-mode") !== "stock-read-only"
+        || (answer.get("mutation-consent") ?? "disabled") !== consentExpected) {
         // The launcher knows why the start was refused (target held by another editor,
         // pin mismatch, readiness timeout, ...). Surface that reason instead of a bare
         // readiness sentence: without it a held Data directory looks like a daemon bug.
@@ -206,8 +213,13 @@ export async function openStockOwned(binding) {
         return invoke;
     };
     const invokeRead = async (call, capBytes) => {
-        if (!STOCK_READ.has(call.command))
-            return { ok: false, command: call.command, error: { code: "readonly_policy_denied", message: "Owned Stock allows only explicit read commands" } };
+        if (STOCK_DENY.test(call.command))
+            return { ok: false, command: call.command, error: { code: "readonly_policy_denied", message: "Owned Stock never saves or writes files" } };
+        if (!STOCK_READ.has(call.command) && !(binding.mutationConsent && STOCK_EDIT.has(call.command))) {
+            return { ok: false, command: call.command, error: { code: "readonly_policy_denied", message: binding.mutationConsent
+                        ? "Owned edit allows only in-memory element/record edits; saving is denied"
+                        : "Owned Stock allows only explicit read commands" } };
+        }
         if (identityFailure)
             throw identityFailure;
         try {
@@ -293,9 +305,10 @@ export async function openStockOwned(binding) {
             throw new OwnedFailure("Native game mode or Data path differs from the Stock binding", "owned-running", owner);
         }
         const caps = record(record(await get("system.capabilities"))?.supports);
-        if (record(caps?.elementsMutation)?.iKnowWhatImDoing !== false
-            || record(record(caps?.scripts)?.execution)?.iKnowWhatImDoing !== false) {
-            throw new OwnedFailure("Both native consent flags must be explicitly false", "owned-running", owner);
+        const expectedConsent = binding.mutationConsent;
+        if (record(caps?.elementsMutation)?.iKnowWhatImDoing !== expectedConsent
+            || record(record(caps?.scripts)?.execution)?.iKnowWhatImDoing !== expectedConsent) {
+            throw new OwnedFailure(`Both native consent flags must be explicitly ${expectedConsent}`, "owned-running", owner);
         }
         const files = record(await get("files.list"))?.files;
         const names = Array.isArray(files) ? files.map((row) => record(row)?.name) : [];
@@ -328,8 +341,10 @@ export async function openStockOwned(binding) {
         owner, adapter,
         async close() {
             // Both layers check: TypeScript needs fresh readback, and the launcher
-            // independently rechecks against the original owned handle before WM_CLOSE.
-            if (!explicitClean(await get("session.get_dirty_state"))) {
+            // independently rechecks against the original owned handle before close.
+            // An owned-edit session is closed by discarding its in-memory edits, so the
+            // clean-state precondition only applies to the read-only route.
+            if (!binding.mutationConsent && !explicitClean(await get("session.get_dirty_state"))) {
                 throw new OwnedFailure("Fresh native dirty or pending state is not explicitly clean; no close sent", "owned-running", owner);
             }
             const result = await lifecycle("close-owned");
