@@ -1,0 +1,547 @@
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildWorkerArgv, classifyWorkerFailure, normalizeCamera, parseWorkerStdout, sessionRefusalSummary, SessionTable, withSessionSelector, } from "./worker.js";
+const settings = (() => {
+    const env = process.env;
+    const productRoot = env.BGS_SCENE_PRODUCT_ROOT?.trim()
+        || join(dirname(fileURLToPath(import.meta.url)), "..", "..", "bgs-scene");
+    const number = (value, fallback) => {
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : fallback;
+    };
+    const optionalNumber = (value) => {
+        if (value === undefined || value.trim() === "")
+            return null;
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : null;
+    };
+    return {
+        productRoot,
+        script: env.BGS_SCENE_SCRIPT?.trim() || join(productRoot, "scripts", "bgs_scene_worker.py"),
+        python: env.BGS_SCENE_PYTHON?.trim() || "python",
+        godot: env.BGS_SCENE_GODOT?.trim() || "",
+        workRoot: env.BGS_SCENE_WORK_ROOT?.trim() || join(tmpdir(), "bgs-scene-mcp"),
+        device: env.BGS_SCENE_DEVICE?.trim() || "hardware",
+        adapterIndex: number(env.BGS_SCENE_ADAPTER_INDEX, 1),
+        deviceName: env.BGS_SCENE_DEVICE_NAME?.trim() || "NVIDIA GeForce RTX 4090",
+        width: optionalNumber(env.BGS_SCENE_WIDTH) ?? 1280,
+        height: optionalNumber(env.BGS_SCENE_HEIGHT) ?? 720,
+        msaa: optionalNumber(env.BGS_SCENE_MSAA) ?? 0,
+        readyTimeoutSeconds: number(env.BGS_SCENE_READY_TIMEOUT_SECONDS, 300),
+        timeoutSeconds: number(env.BGS_SCENE_REQUEST_TIMEOUT_SECONDS, 120),
+        exitTimeoutSeconds: number(env.BGS_SCENE_EXIT_TIMEOUT_SECONDS, 60),
+        jobTimeoutSeconds: number(env.BGS_SCENE_JOB_TIMEOUT_SECONDS, 3600),
+    };
+})();
+const jsonResult = (body, isError = false) => ({
+    content: [{ type: "text", text: JSON.stringify(body) }],
+    ...(isError ? { isError: true } : {}),
+});
+class SceneSession {
+    id;
+    workRoot;
+    scenePath;
+    sessionDir;
+    startedAt;
+    deviceName;
+    pid;
+    captureSize;
+    closed = false;
+    constructor(init) {
+        this.id = init.id;
+        this.workRoot = init.workRoot;
+        this.scenePath = init.scenePath;
+        this.sessionDir = init.sessionDir;
+        this.pid = init.pid;
+        this.captureSize = init.captureSize;
+        this.deviceName = init.deviceName;
+        this.startedAt = new Date().toISOString();
+    }
+    config() {
+        return {
+            python: settings.python,
+            script: settings.script,
+            godot: settings.godot,
+            productRoot: settings.productRoot,
+            workRoot: this.workRoot,
+            sessionId: this.id,
+            timeoutSeconds: settings.timeoutSeconds,
+            device: settings.device,
+            adapterIndex: settings.adapterIndex,
+            deviceName: this.deviceName,
+            width: settings.width,
+            height: settings.height,
+            msaa: settings.msaa,
+            readyTimeoutSeconds: settings.readyTimeoutSeconds,
+            exitTimeoutSeconds: settings.exitTimeoutSeconds,
+            jobTimeoutSeconds: settings.jobTimeoutSeconds,
+        };
+    }
+    markClosed() {
+        this.closed = true;
+    }
+    get isClosed() {
+        return this.closed;
+    }
+    snapshot() {
+        return {
+            sessionId: this.id,
+            pid: this.pid,
+            workRoot: this.workRoot,
+            sessionDir: this.sessionDir,
+            scene: this.scenePath,
+            captureSize: this.captureSize ? { width: this.captureSize[0], height: this.captureSize[1] } : null,
+            deviceName: this.deviceName,
+            startedAt: this.startedAt,
+            closed: this.closed,
+        };
+    }
+}
+function runWorker(config, command, extras = {}) {
+    let argv;
+    try {
+        argv = buildWorkerArgv(config, command, extras);
+    }
+    catch (error) {
+        return Promise.resolve({ ok: false, code: "invalid_request", message: error.message });
+    }
+    const budgetSeconds = command === "start" ? config.readyTimeoutSeconds + 30
+        : command === "close" ? config.exitTimeoutSeconds + 20
+            : command === "world-capture" ? config.jobTimeoutSeconds + 60
+                : config.timeoutSeconds + 30;
+    // The worker rejects a TEMP/TMP that contains (or sits inside) its session work
+    // root, so give every CLI child a sibling scratch directory instead of the
+    // inherited TEMP (which may be the session work root's parent).
+    const spawnTemp = join(dirname(config.workRoot), "tmp", `${config.sessionId}-${Date.now()}`);
+    mkdirSync(spawnTemp, { recursive: true });
+    return new Promise((resolve) => {
+        const child = spawn(config.python, argv, {
+            cwd: config.productRoot,
+            env: { ...process.env, TEMP: spawnTemp, TMP: spawnTemp, TMPDIR: spawnTemp },
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+            child.kill();
+            resolve({ ok: false, code: "worker_timeout", message: `${command} exceeded ${budgetSeconds}s`, exitCode: -1 });
+        }, budgetSeconds * 1000);
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => { stdout += chunk; });
+        child.stderr.on("data", (chunk) => { stderr += chunk; });
+        child.once("error", (error) => {
+            clearTimeout(timer);
+            resolve({ ok: false, code: "worker_process", message: `failed to start ${config.python}: ${error.message}` });
+        });
+        child.once("exit", (code) => {
+            clearTimeout(timer);
+            if (code === 0) {
+                const parsed = parseWorkerStdout(stdout);
+                if (!parsed) {
+                    resolve({ ok: false, code: "worker_contract", message: `${command} printed no JSON result`, detail: { stdoutTail: stdout.trim().split(/\r?\n/).slice(-5) } });
+                    return;
+                }
+                resolve({ ok: true, data: parsed });
+                return;
+            }
+            resolve(classifyWorkerFailure(code ?? -1, stdout, stderr));
+        });
+    });
+}
+function newSessionId() {
+    return `sc_${Math.random().toString(16).slice(2, 10)}`;
+}
+const TOOL_DEFINITIONS = [
+    {
+        name: "scene_start",
+        description: "Launch a Godot scene worker for a finished CPU scene package (scene.json) and return its session id. The worker stays resident; use scene_camera / scene_capture / scene_apply_records / scene_close with the returned id. Blocks until the worker publishes ready (default 300 s).",
+        inputSchema: {
+            type: "object",
+            properties: {
+                package: { type: "string", description: "Absolute path to the package scene.json (bgs-scene-cpu-package/v1)." },
+                camera: { type: "object", description: "Optional initial camera {eye:[x,y,z],look_at:[x,y,z],up:[x,y,z],span}." },
+                width: { type: "number", description: "Capture width; defaults to 1280 (720p)." },
+                height: { type: "number", description: "Capture height; defaults to 720." },
+                msaa: { type: "number", description: "MSAA sample count; defaults to 0 for 720p." },
+                deviceName: { type: "string", description: "Exact qualified GPU adapter name; defaults from host config." },
+                adapterIndex: { type: "number", description: "Qualified GPU ordinal; defaults from host config." },
+                scene: { type: "string", description: "Alias for package." },
+            },
+            required: [],
+        },
+    },
+    {
+        name: "scene_camera",
+        description: "Apply one absolute camera (eye/look_at/up/span) to a running scene worker.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                camera: { type: "object", description: "{eye:[x,y,z],look_at:[x,y,z],up:[x,y,z],span}." },
+                eye: { type: "array", items: { type: "number" }, description: "Camera position." },
+                look_at: { type: "array", items: { type: "number" }, description: "Camera target." },
+                up: { type: "array", items: { type: "number" }, description: "Camera up vector (default 0,0,1)." },
+                span: { type: "number", description: "Vertical view span." },
+            },
+            required: [],
+        },
+    },
+    {
+        name: "scene_capture",
+        description: "Capture the current frame of a running scene worker and return the PNG inline (image content) plus its pins.",
+        inputSchema: { type: "object", properties: {}, required: [] },
+    },
+    {
+        name: "scene_apply_records",
+        description: "Apply one xEdit record update batch (bgs-scene-record-updates/v1) to a running scene worker.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                batch: { type: "object", description: "Inline record update batch object." },
+                batchPath: { type: "string", description: "Absolute path to a record update batch JSON file instead of `batch`." },
+            },
+            required: [],
+        },
+    },
+    {
+        name: "scene_status",
+        description: "Read scene session state without changing it. Without a session selector it lists every live session.",
+        inputSchema: { type: "object", properties: {}, required: [] },
+    },
+    {
+        name: "scene_close",
+        description: "Orderly close a scene worker and prove its process exited.",
+        inputSchema: { type: "object", properties: {}, required: [] },
+    },
+    {
+        name: "scene_view",
+        description: "Render one view from a live xEdit session: read CELL/REFR records over the daemon pipe, export a package and capture it (bgs-scene-view/v1). Returns the PNG inline plus the view receipt. Requires the worker's `view` command (godot-product slice).",
+        inputSchema: {
+            type: "object",
+            properties: {
+                game: { type: "string", description: "starfield | fallout4 | skyrim-se-classic | skyrim-ng" },
+                xeditPid: { type: "number", description: "xEdit daemon pid that owns the automation pipe." },
+                record: { type: "array", items: { type: "string" }, description: "One or more FILE:FORMID records, e.g. [\"Skyrim.esm:0001A2B3\"]." },
+                root: { type: "string", description: "Frozen asset root for the exporter." },
+                cdb: { type: "string", description: "CDB file (starfield only)." },
+                exporter: { type: "string", description: "bgs-scene-export.exe path." },
+                camera: { type: "object", description: "{eye:[x,y,z],look_at:[x,y,z],up:[x,y,z],span}." },
+                eye: { type: "array", items: { type: "number" } },
+                look_at: { type: "array", items: { type: "number" } },
+                up: { type: "array", items: { type: "number" } },
+                span: { type: "number" },
+                out: { type: "string", description: "Absolute output directory (default under the session work root)." },
+                keepSession: { type: "boolean", description: "Keep the worker session after capture." },
+                keepPackage: { type: "boolean", description: "Keep the exported package after capture." },
+            },
+            required: [],
+        },
+    }, {
+        name: "scene_world_capture",
+        description: "Run one world-capture job (bgs-scene-world-capture/v1 config) through the worker CLI. Returns frame pins and, when a frame exists, the first frame inline.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                config: { type: "object", description: "Inline world-capture job config." },
+                configPath: { type: "string", description: "Absolute path to a world-capture job config instead of `config`." },
+                dryRun: { type: "boolean", description: "Validate the job without launching Godot." },
+            },
+            required: [],
+        },
+    },
+];
+function requireAbsoluteFile(value, field) {
+    if (typeof value !== "string" || !value.trim())
+        throw new Error(`${field} must be an absolute path`);
+    const resolved = value.trim();
+    if (!isAbsolute(resolved))
+        throw new Error(`${field} must be an absolute path`);
+    statSync(resolved); // throws ENOENT for callers
+    return resolved;
+}
+function imageEnvelope(pngPath, meta) {
+    const raw = readFileSync(pngPath);
+    return {
+        content: [
+            { type: "image", data: raw.toString("base64"), mimeType: "image/png" },
+            { type: "text", text: JSON.stringify(meta) },
+        ],
+    };
+}
+async function main() {
+    const server = new Server({ name: "bgs-scene-mcp", version: "0.1.0" }, { capabilities: { tools: {} } });
+    const sessions = new SessionTable();
+    const inputs = join(settings.workRoot, "inputs");
+    mkdirSync(inputs, { recursive: true });
+    const tools = withSessionSelector(TOOL_DEFINITIONS);
+    function sessionRefusal(code, requested) {
+        const all = sessions.all();
+        return jsonResult({
+            ok: false,
+            tool: "session",
+            code,
+            summary: sessionRefusalSummary(code, all, requested),
+            data: { sessions: all.map((session) => session.snapshot()) },
+        }, true);
+    }
+    function failure(tool, outcome) {
+        return jsonResult({
+            ok: false,
+            tool,
+            code: outcome.code ?? "worker_failure",
+            summary: outcome.message ?? "scene worker command failed",
+            exitCode: outcome.exitCode ?? null,
+            detail: outcome.detail ?? null,
+        }, true);
+    }
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+        const name = request.params.name;
+        const args = (request.params.arguments ?? {});
+        if (name === "scene_start") {
+            const packagePath = requireAbsoluteFile(args.package ?? args.scene, "package");
+            const id = newSessionId();
+            const workRoot = join(settings.workRoot, id);
+            mkdirSync(workRoot, { recursive: true });
+            const deviceName = typeof args.deviceName === "string" && args.deviceName.trim() ? args.deviceName.trim() : settings.deviceName;
+            const adapterIndex = typeof args.adapterIndex === "number" && Number.isFinite(args.adapterIndex) ? args.adapterIndex : settings.adapterIndex;
+            const config = {
+                python: settings.python,
+                script: settings.script,
+                godot: settings.godot,
+                productRoot: settings.productRoot,
+                workRoot,
+                sessionId: id,
+                timeoutSeconds: settings.timeoutSeconds,
+                device: settings.device,
+                adapterIndex,
+                deviceName,
+                width: typeof args.width === "number" ? args.width : settings.width,
+                height: typeof args.height === "number" ? args.height : settings.height,
+                msaa: typeof args.msaa === "number" ? args.msaa : settings.msaa,
+                readyTimeoutSeconds: settings.readyTimeoutSeconds,
+                exitTimeoutSeconds: settings.exitTimeoutSeconds,
+                jobTimeoutSeconds: settings.jobTimeoutSeconds,
+            };
+            let camera;
+            try {
+                camera = normalizeCamera(args.camera);
+            }
+            catch (error) {
+                return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
+            }
+            const outcome = await runWorker(config, "start", { scene: packagePath, camera });
+            if (!outcome.ok)
+                return failure(name, outcome);
+            const data = outcome.data ?? {};
+            const session = sessions.add(new SceneSession({
+                id,
+                workRoot,
+                scenePath: packagePath,
+                pid: typeof data.pid === "number" ? data.pid : null,
+                sessionDir: typeof data.session_dir === "string" ? data.session_dir : workRoot,
+                captureSize: Array.isArray(data.capture_size) ? [Number(data.capture_size[0]), Number(data.capture_size[1])] : null,
+                deviceName,
+            }));
+            return jsonResult({ ok: true, tool: name, sessionId: id, data: { ...data, session: session.snapshot() } });
+        }
+        if (name === "scene_world_capture") {
+            const configPath = args.configPath
+                ? requireAbsoluteFile(args.configPath, "configPath")
+                : (() => {
+                    const inline = args.config;
+                    if (!inline || typeof inline !== "object" || Array.isArray(inline))
+                        throw new Error("pass config or configPath");
+                    const file = join(inputs, `world-${Date.now()}.json`);
+                    writeFileSync(file, JSON.stringify(inline, null, 2), { flag: "wx" });
+                    return file;
+                })();
+            const base = {
+                python: settings.python,
+                script: settings.script,
+                godot: settings.godot,
+                productRoot: settings.productRoot,
+                workRoot: settings.workRoot,
+                sessionId: "world",
+                timeoutSeconds: settings.timeoutSeconds,
+                device: settings.device,
+                adapterIndex: settings.adapterIndex,
+                deviceName: settings.deviceName,
+                width: settings.width,
+                height: settings.height,
+                msaa: settings.msaa,
+                readyTimeoutSeconds: settings.readyTimeoutSeconds,
+                exitTimeoutSeconds: settings.exitTimeoutSeconds,
+                jobTimeoutSeconds: settings.jobTimeoutSeconds,
+            };
+            const outcome = await runWorker(base, "world-capture", { config: configPath, dryRun: args.dryRun === true });
+            if (!outcome.ok)
+                return failure(name, outcome);
+            const data = outcome.data ?? {};
+            const frames = Array.isArray(data.frames) ? data.frames : [];
+            const firstPng = frames[0]?.png?.path;
+            if (typeof firstPng === "string") {
+                try {
+                    return imageEnvelope(firstPng, { ok: true, tool: name, data });
+                }
+                catch {
+                    // fall through to the text result when the frame cannot be read inline
+                }
+            }
+            return jsonResult({ ok: true, tool: name, data });
+        }
+        if (name === "scene_view") {
+            const id = `sv_${Math.random().toString(16).slice(2, 10)}`;
+            const workRoot = join(settings.workRoot, id);
+            mkdirSync(workRoot, { recursive: true });
+            const records = Array.isArray(args.record) ? args.record.filter((entry) => typeof entry === "string" && entry.includes(":")) : [];
+            let camera;
+            try {
+                camera = normalizeCamera(args.camera ?? (args.eye || args.look_at || args.span
+                    ? { eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span }
+                    : undefined));
+            }
+            catch (error) {
+                return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
+            }
+            const config = {
+                python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
+                workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
+                adapterIndex: settings.adapterIndex, deviceName: settings.deviceName, width: settings.width,
+                height: settings.height, msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
+                exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
+            };
+            const outcome = await runWorker(config, "view", {
+                game: typeof args.game === "string" ? args.game : undefined,
+                xeditPid: typeof args.xeditPid === "number" ? args.xeditPid : undefined,
+                records,
+                root: typeof args.root === "string" ? args.root : undefined,
+                cdb: typeof args.cdb === "string" ? args.cdb : undefined,
+                exporter: typeof args.exporter === "string" ? args.exporter : undefined,
+                out: typeof args.out === "string" ? args.out : undefined,
+                camera,
+                keepSession: args.keepSession === true,
+                keepPackage: args.keepPackage === true,
+            });
+            if (!outcome.ok)
+                return failure(name, outcome);
+            const data = outcome.data ?? {};
+            const png = data.png?.path;
+            if (typeof png === "string") {
+                try {
+                    return imageEnvelope(png, { ok: true, tool: name, data });
+                }
+                catch {
+                    // fall through to the text result when the frame cannot be read inline
+                }
+            }
+            return jsonResult({ ok: true, tool: name, data });
+        }
+        if (name === "scene_status") {
+            const requested = typeof args.session === "string" ? args.session.trim() : "";
+            if (!requested && sessions.size !== 1) {
+                return jsonResult({
+                    ok: true,
+                    tool: name,
+                    data: { status: sessions.size === 0 ? "not_started" : "multiple", sessions: sessions.all().map((session) => session.snapshot()) },
+                    hint: sessions.size === 0 ? "Call scene_start with a package scene.json." : undefined,
+                });
+            }
+        }
+        const picked = sessions.resolve(args);
+        if (!picked.ok)
+            return sessionRefusal(picked.code, picked.requested);
+        const session = picked.session;
+        if (session.isClosed)
+            return jsonResult({ ok: false, tool: name, code: "session_closed", summary: `Session ${session.id} is already closed.` }, true);
+        const config = session.config();
+        switch (name) {
+            case "scene_camera": {
+                let camera;
+                try {
+                    camera = normalizeCamera(args.camera ?? {
+                        eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span,
+                    });
+                }
+                catch (error) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
+                }
+                if (!camera)
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass camera or eye/look_at/up/span" }, true);
+                const outcome = await runWorker(config, "camera", { camera });
+                if (!outcome.ok)
+                    return failure(name, outcome);
+                return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data });
+            }
+            case "scene_capture": {
+                const outcome = await runWorker(config, "capture");
+                if (!outcome.ok)
+                    return failure(name, outcome);
+                const data = outcome.data ?? {};
+                const png = data.png;
+                if (typeof png !== "string")
+                    return jsonResult({ ok: false, tool: name, code: "worker_contract", summary: "capture result has no png path" }, true);
+                if (Array.isArray(data.size))
+                    session.captureSize = [Number(data.size[0]), Number(data.size[1])];
+                return imageEnvelope(png, { ok: true, tool: name, sessionId: session.id, data });
+            }
+            case "scene_apply_records": {
+                const batchPath = args.batchPath
+                    ? requireAbsoluteFile(args.batchPath, "batchPath")
+                    : (() => {
+                        const inline = args.batch;
+                        if (!inline || typeof inline !== "object" || Array.isArray(inline))
+                            throw new Error("pass batch or batchPath");
+                        const file = join(session.workRoot, `batch-${Date.now()}.json`);
+                        writeFileSync(file, JSON.stringify(inline, null, 2), { flag: "wx" });
+                        return file;
+                    })();
+                const outcome = await runWorker(config, "apply-records", { batch: batchPath });
+                if (!outcome.ok)
+                    return failure(name, outcome);
+                return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data, batchPath });
+            }
+            case "scene_status": {
+                const outcome = await runWorker(config, "status");
+                if (!outcome.ok)
+                    return failure(name, outcome);
+                return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data });
+            }
+            case "scene_close": {
+                const outcome = await runWorker(config, "close");
+                session.markClosed();
+                sessions.delete(session.id);
+                if (!outcome.ok)
+                    return failure(name, outcome);
+                return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data });
+            }
+            default:
+                return jsonResult({ ok: false, tool: name, code: "unknown_tool", summary: `Unknown tool ${name}` }, true);
+        }
+    });
+    const shutdown = async () => {
+        for (const session of sessions.all()) {
+            if (session.isClosed)
+                continue;
+            await runWorker(session.config(), "close");
+            session.markClosed();
+            sessions.delete(session.id);
+        }
+        process.exit(0);
+    };
+    process.on("SIGINT", () => void shutdown());
+    process.on("SIGTERM", () => void shutdown());
+    await server.connect(new StdioServerTransport());
+}
+main().catch((error) => {
+    process.stderr.write(`bgs-scene-mcp failed: ${error.message}\n`);
+    process.exit(1);
+});
+//# sourceMappingURL=index.js.map

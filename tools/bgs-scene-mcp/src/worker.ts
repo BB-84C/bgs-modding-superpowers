@@ -1,0 +1,304 @@
+export const WORKER_COMMANDS = [
+  "start",
+  "camera",
+  "capture",
+  "apply-records",
+  "status",
+  "close",
+  "world-capture",
+  "view",
+] as const;
+
+export type WorkerCommand = (typeof WORKER_COMMANDS)[number];
+
+export interface Camera {
+  eye: [number, number, number];
+  look_at: [number, number, number];
+  up: [number, number, number];
+  span: number;
+}
+
+/** Immutable launch/execution settings for one worker session. */
+export interface WorkerConfig {
+  python: string;
+  script: string;
+  godot: string;
+  productRoot: string;
+  workRoot: string;
+  sessionId: string;
+  timeoutSeconds: number;
+  device: string;
+  adapterIndex: number;
+  deviceName: string;
+  width: number | null;
+  height: number | null;
+  msaa: number | null;
+  readyTimeoutSeconds: number;
+  exitTimeoutSeconds: number;
+  jobTimeoutSeconds: number;
+}
+
+export interface CommandExtras {
+  scene?: string;
+  game?: string;
+  xeditPid?: number;
+  records?: string[];
+  root?: string;
+  cdb?: string;
+  exporter?: string;
+  out?: string;
+  keepSession?: boolean;
+  keepPackage?: boolean;
+  camera?: Camera;
+  captureConfig?: string;
+  batch?: string;
+  config?: string;
+  dryRun?: boolean;
+}
+
+const sessionArgs = (config: WorkerConfig): string[] => [
+  "--work-root",
+  config.workRoot,
+  "--session-id",
+  config.sessionId,
+  "--timeout",
+  String(config.timeoutSeconds),
+];
+
+const cameraArgs = (camera: Camera): string[] => ["--camera", JSON.stringify(camera)];
+
+const joinPath = (base: string, name: string): string => `${base.replace(/[\\/]+$/, "")}\\${name}`;
+
+/**
+ * Build the exact argv for one worker CLI command. Pure so the MCP tool surface
+ * can be tested without launching Godot.
+ */
+export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, extras: CommandExtras = {}): string[] {
+  const argv = ["-B", config.script, command];
+  switch (command) {
+    case "start": {
+      if (!extras.scene) throw new Error("start requires a scene package path");
+      argv.push(...sessionArgs(config), "--scene", extras.scene, "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
+      if (config.godot) argv.push("--godot", config.godot);
+      if (config.productRoot) argv.push("--product-root", config.productRoot);
+      if (extras.captureConfig) argv.push("--capture-config", extras.captureConfig);
+      else {
+        if (config.width !== null) argv.push("--width", String(config.width));
+        if (config.height !== null) argv.push("--height", String(config.height));
+        if (config.msaa !== null) argv.push("--msaa", String(config.msaa));
+      }
+      if (extras.camera) argv.push(...cameraArgs(extras.camera));
+      argv.push("--ready-timeout", String(config.readyTimeoutSeconds));
+      return argv;
+    }
+    case "camera": {
+      if (!extras.camera) throw new Error("camera requires a camera object");
+      argv.push(...sessionArgs(config), ...cameraArgs(extras.camera));
+      return argv;
+    }
+    case "capture":
+    case "status":
+      argv.push(...sessionArgs(config));
+      return argv;
+    case "apply-records": {
+      if (!extras.batch) throw new Error("apply-records requires a record update batch file");
+      argv.push(...sessionArgs(config), "--batch", extras.batch);
+      return argv;
+    }
+    case "close":
+      argv.push(...sessionArgs(config), "--exit-timeout", String(config.exitTimeoutSeconds));
+      return argv;
+    case "view": {
+      const required = { game: extras.game, xeditPid: extras.xeditPid, records: extras.records, root: extras.root, exporter: extras.exporter };
+      for (const [field, value] of Object.entries(required)) {
+        if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
+          throw new Error(`view requires ${field}`);
+        }
+      }
+      argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid));
+      for (const record of extras.records as string[]) argv.push("--record", record);
+      argv.push("--root", extras.root as string);
+      if (extras.cdb) argv.push("--cdb", extras.cdb);
+      argv.push("--exporter", extras.exporter as string);
+      if (extras.camera) argv.push(...cameraArgs(extras.camera));
+      argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
+      if (config.godot) argv.push("--godot", config.godot);
+      if (config.productRoot) argv.push("--product-root", config.productRoot);
+      if (config.width !== null) argv.push("--width", String(config.width));
+      if (config.height !== null) argv.push("--height", String(config.height));
+      if (config.msaa !== null) argv.push("--msaa", String(config.msaa));
+      if (extras.keepSession) argv.push("--keep-session");
+      if (extras.keepPackage) argv.push("--keep-package");
+      return argv;
+    }
+    case "world-capture": {
+      if (!extras.config) throw new Error("world-capture requires a job config path");
+      argv.push("--config", extras.config, "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex));
+      if (config.godot) argv.push("--godot", config.godot);
+      if (config.productRoot) argv.push("--product-root", config.productRoot);
+      argv.push("--job-timeout", String(config.jobTimeoutSeconds));
+      if (extras.dryRun) argv.push("--dry-run");
+      return argv;
+    }
+  }
+}
+
+export interface WorkerFailure {
+  ok: false;
+  code: string;
+  message: string;
+  exitCode: number;
+  detail?: unknown;
+}
+
+const EXIT_CODES: Record<number, string> = {
+  2: "worker_usage",
+  3: "worker_rejected",
+  4: "worker_timeout",
+  5: "worker_process",
+};
+
+/** Parse the single JSON line the worker CLI prints on success. */
+export function parseWorkerStdout(stdout: string): Record<string, unknown> | undefined {
+  const lines = stdout.trim().split(/\r?\n/).filter((line) => line.trim().startsWith("{"));
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    try {
+      const value = JSON.parse(lines[index]) as unknown;
+      if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+    } catch {
+      // not the JSON line; try the previous one
+    }
+  }
+  return undefined;
+}
+
+/** Map a failed CLI invocation onto a stable MCP-facing error envelope. */
+export function classifyWorkerFailure(exitCode: number, stdout: string, stderr: string): WorkerFailure {
+  const lines = stderr.trim().split(/\r?\n/).filter(Boolean);
+  const last = lines.length ? lines[lines.length - 1] : "";
+  let message = last || `worker exited with code ${exitCode}`;
+  let code = EXIT_CODES[exitCode] ?? "worker_crash";
+  try {
+    const parsed = JSON.parse(last) as { code?: unknown; error?: unknown };
+    if (typeof parsed.code === "string" && parsed.code) code = parsed.code;
+    if (typeof parsed.error === "string" && parsed.error) message = parsed.error;
+  } catch {
+    // plain-text stderr keeps the legacy mapping and the last line
+  }
+  return {
+    ok: false,
+    code,
+    message,
+    exitCode,
+    detail: { stderrTail: lines.slice(-8) },
+  };
+}
+
+/** Normalize the accepted camera argument shapes. */
+export function normalizeCamera(input: unknown): Camera | undefined {
+  if (input === undefined || input === null) return undefined;
+  if (typeof input !== "object" || Array.isArray(input)) throw new Error("camera must be an object with eye/look_at/up/span");
+  const value = input as Record<string, unknown>;
+  const vector = (name: string): [number, number, number] => {
+    const raw = value[name];
+    if (Array.isArray(raw) && raw.length === 3 && raw.every((part) => typeof part === "number" && Number.isFinite(part))) {
+      return raw as [number, number, number];
+    }
+    if (typeof raw === "string") {
+      const parts = raw.split(",").map((part) => Number(part.trim()));
+      if (parts.length === 3 && parts.every((part) => Number.isFinite(part))) return parts as [number, number, number];
+    }
+    throw new Error(`camera.${name} needs three finite numbers (array or "x,y,z")`);
+  };
+  const span = value.span;
+  if (typeof span !== "number" || !Number.isFinite(span) || span <= 0) throw new Error("camera.span needs a finite positive number");
+  return { eye: vector("eye"), look_at: vector("look_at"), up: vector("up"), span };
+}
+
+export interface SessionLike {
+  readonly id: string;
+  snapshot(): unknown;
+}
+
+export type SessionPick<T extends SessionLike> =
+  | { ok: true; session: T }
+  | { ok: false; code: "session_required" | "ambiguous_session" | "unknown_session"; requested?: string; sessions: T[] };
+
+/**
+ * Registry of live worker sessions inside one MCP server process. Resolution is
+ * deliberately explicit: a missing selector is only accepted when exactly one
+ * session exists, so two agents can never silently share a renderer.
+ */
+export class SessionTable<T extends SessionLike> {
+  private readonly entries = new Map<string, T>();
+
+  add(session: T): T {
+    this.entries.set(session.id, session);
+    return session;
+  }
+
+  get(id: string): T | undefined {
+    return this.entries.get(id);
+  }
+
+  delete(id: string): boolean {
+    return this.entries.delete(id);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  all(): T[] {
+    return [...this.entries.values()];
+  }
+
+  ids(): string[] {
+    return [...this.entries.keys()];
+  }
+
+  resolve(args: Record<string, unknown>): SessionPick<T> {
+    const requested = typeof args.session === "string" ? args.session.trim() : "";
+    if (requested) {
+      const session = this.entries.get(requested);
+      if (session) return { ok: true, session };
+      return { ok: false, code: "unknown_session", requested, sessions: this.all() };
+    }
+    if (this.entries.size === 1) return { ok: true, session: this.all()[0] };
+    if (this.entries.size === 0) return { ok: false, code: "session_required", sessions: [] };
+    return { ok: false, code: "ambiguous_session", sessions: this.all() };
+  }
+}
+
+export function sessionRefusalSummary(code: "session_required" | "ambiguous_session" | "unknown_session", sessions: SessionLike[], requested?: string): string {
+  const known = sessions.map((session) => session.id).join(", ") || "(none)";
+  if (code === "session_required") return "No scene session exists. Call scene_start first.";
+  if (code === "ambiguous_session") return `More than one scene session exists (${known}); pass the session id explicitly.`;
+  return `Unknown scene session${requested ? ` '${requested}'` : ""}; known sessions: ${known}.`;
+}
+
+export interface ToolDefinitionLike {
+  name: string;
+  description?: string;
+  inputSchema?: unknown;
+  [key: string]: unknown;
+}
+
+export function withSessionSelector<T extends ToolDefinitionLike>(tools: T[]): T[] {
+  return tools.map((tool) => {
+    const schema = (tool.inputSchema ?? { type: "object", properties: {} }) as { type?: string; properties?: Record<string, unknown> };
+    return {
+      ...tool,
+      inputSchema: {
+        ...schema,
+        properties: {
+          ...(schema.properties ?? {}),
+          session: {
+            type: "string",
+            description: "Session id returned by scene_start. May be omitted only while exactly one session exists.",
+          },
+        },
+      },
+    };
+  });
+}

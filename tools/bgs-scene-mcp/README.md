@@ -1,0 +1,50 @@
+# bgs-scene-mcp
+
+MCP server for the BGS Godot scene worker (`tools/bgs-scene/scripts/bgs_scene_worker.py`).
+One resident Godot worker per session; each tool addresses a session id.
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `scene_start({ package, camera?, width?, height?, msaa?, deviceName?, adapterIndex? })` | Stage and launch a worker for a finished CPU scene package (`scene.json`); returns `sessionId`. Blocks until the worker publishes ready (default 300 s). |
+| `scene_camera({ camera \| eye/look_at/up/span })` | Apply one absolute camera to the running worker. |
+| `scene_capture()` | Capture the current frame and return the PNG **inline** (`image/png` content) plus its pins. Defaults to 1280×720/MSAA 0, so the image an agent receives is already 720p. |
+| `scene_apply_records({ batch \| batchPath })` | Apply one `bgs-scene-record-updates/v1` batch. |
+| `scene_status()` | Read session state; without a selector it lists every live session. |
+| `scene_close()` | Orderly close and prove the process exit code. |
+| `scene_world_capture({ config \| configPath, dryRun? })` | Run one `bgs-scene-world-capture/v1` job; the first frame is returned inline when present. |
+
+## Session rule
+
+Exactly like `xedit-mcp`: an explicit `session` must name a live session; without it a tool only
+defaults when exactly one session exists, and otherwise refuses with `session_required` /
+`ambiguous_session` / `unknown_session` instead of silently using another agent's renderer.
+
+## Configuration (host data, not bundle defaults)
+
+| Variable | Meaning |
+|---|---|
+| `BGS_SCENE_PRODUCT_ROOT` | The product `tools/bgs-scene` directory (defaults to the sibling checkout). |
+| `BGS_SCENE_SCRIPT` | Explicit worker script path (defaults to `<product>\scripts\bgs_scene_worker.py`). |
+| `BGS_SCENE_PYTHON` | Python executable used for the worker CLI. |
+| `BGS_SCENE_GODOT` | Qualified Godot GUI executable. |
+| `BGS_SCENE_WORK_ROOT` | Stable writable directory for per-session work roots. |
+| `BGS_SCENE_ADAPTER_INDEX` / `BGS_SCENE_DEVICE_NAME` | Qualified GPU adapter ordinal and exact adapter name. |
+| `BGS_SCENE_DEVICE` | `hardware` (default) or `software-regression`. |
+| `BGS_SCENE_WIDTH` / `BGS_SCENE_HEIGHT` / `BGS_SCENE_MSAA` | Capture settings; default 1280×720 with MSAA 0. |
+| `BGS_SCENE_READY_TIMEOUT_SECONDS` | Worker readiness budget (default 300). |
+| `BGS_SCENE_REQUEST_TIMEOUT_SECONDS` | Per-request budget for camera/capture/status (default 120). |
+| `BGS_SCENE_EXIT_TIMEOUT_SECONDS` | Close budget (default 60). |
+| `BGS_SCENE_JOB_TIMEOUT_SECONDS` | Whole world-capture job budget (default 3600). |
+
+## Error surface
+
+The server maps the worker CLI onto stable codes instead of guessing:
+
+- `worker_usage` (exit 2), `worker_rejected` / the worker's own `error.code` (exit 3),
+  `worker_timeout` (exit 4), `worker_process` (exit 5), `worker_contract` (no JSON result);
+- `invalid_request` for arguments rejected before spawning.
+
+A failed command returns `{ ok: false, code, summary, exitCode, detail }`; the session stays usable
+unless the worker process itself died (`process_exited`), which the worker reports for its own session.
