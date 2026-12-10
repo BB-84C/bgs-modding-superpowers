@@ -2,19 +2,15 @@ extends RefCounted
 ## Fallout 4 exterior LOD rings: parameterised layer assembly for the scene worker.
 ##
 ## Turns frozen fixture documents into a non-overlapping LOD stack:
-##   near cells (authored LAND, per-quadrant base pages, optional VTXT weights)
-##     -> LOD4 ring (whole BTR tiles, geometrically cut by the near footprint,
-##                   diffuse + optional _msn normal shading)
+##   near cells (authored LAND heights, per-quadrant base page + up to four VTXT alpha layers)
+##     -> LOD4 ring (whole BTR tiles, exact Sutherland-Hodgman cut against the near footprint)
 ##     -> LOD16 far field (tiles intersecting the ring footprint are hidden).
 ##
 ## The caller owns file access, texture decoding and the camera; this module only builds
-## meshes, shaders and visibility so the same policy runs in the worker and in tests.
-## Nothing here is engine-final: normals are projected with a world-axis tangent frame and
-## the near block is drawn last with depth test disabled so it wins its own footprint.
+## meshes, shaders and visibility, and reports what it did. Depth testing stays on everywhere:
+## overlapping layers are removed geometrically, never painted over.
 
-const SCHEMA := "bgs-scene-fo4-lod-rings/v1"
-const LOD4_GRID_STEP_BU := 384.0
-const NEAR_ON_TOP_PRIORITY := 10
+const SCHEMA := "bgs-scene-fo4-lod-rings/v2"
 
 const RING_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
@@ -36,15 +32,32 @@ void fragment() {
 """
 
 const NEAR_SHADER := """shader_type spatial;
-render_mode cull_disabled, unshaded, depth_test_disabled;
+render_mode cull_disabled, unshaded;
 uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer0_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer1_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer2_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer3_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool use_layers = true;
 uniform float tiling_bu = 1024.0;
 varying vec3 world_pos;
+varying vec4 layer_weights;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	layer_weights = COLOR;
 }
 void fragment() {
-	ALBEDO = texture(base_tex, world_pos.xz / tiling_bu).rgb;
+	vec2 uv = world_pos.xz / tiling_bu;
+	vec3 col = texture(base_tex, uv).rgb;
+	if (use_layers) {
+		float total = clamp(layer_weights.x + layer_weights.y + layer_weights.z + layer_weights.w, 0.0, 1.0);
+		col *= (1.0 - total);
+		col += texture(layer0_tex, uv).rgb * layer_weights.x;
+		col += texture(layer1_tex, uv).rgb * layer_weights.y;
+		col += texture(layer2_tex, uv).rgb * layer_weights.z;
+		col += texture(layer3_tex, uv).rgb * layer_weights.w;
+	}
+	ALBEDO = col;
 }
 """
 
@@ -57,43 +70,86 @@ static func _material(code: String) -> ShaderMaterial:
 	return material
 
 
-## A ring tile mesh with the near footprint removed geometrically.
-## Any triangle with a vertex inside `footprint` (x_min, x_max, z_min, z_max) is dropped, so
-## the ring can never poke through the finer layer; the caller fills that ground.
+static func _plane_value(point: Vector3, plane: int, rect: Array) -> float:
+	match plane:
+		0: return float(rect[0]) - point.x
+		1: return point.x - float(rect[1])
+		2: return float(rect[2]) - point.z
+		_: return point.z - float(rect[3])
+
+
+## One Sutherland-Hodgman pass over a polygon of {pos, uv} against one rectangle edge.
+static func _clip_polygon(poly: Array, plane: int, rect: Array, keep_outside: bool) -> Array:
+	var out: Array = []
+	if poly.is_empty():
+		return out
+	for i in poly.size():
+		var a: Dictionary = poly[i]
+		var b: Dictionary = poly[(i + 1) % poly.size()]
+		var da := _plane_value(a.pos, plane, rect)
+		var db := _plane_value(b.pos, plane, rect)
+		var a_keep := (da > 0.0) if keep_outside else (da <= 0.0)
+		var b_keep := (db > 0.0) if keep_outside else (db <= 0.0)
+		if a_keep:
+			out.append(a)
+		if a_keep != b_keep:
+			var t := da / (da - db)
+			out.append({"pos": (a.pos as Vector3).lerp(b.pos, t),
+				"uv": (a.uv as Vector2).lerp(b.uv, t)})
+	return out
+
+
+## A ring tile cut exactly against the footprint rectangle: crossing triangles are split at the
+## border and only the part outside the rectangle is emitted. No gap (the border is shared with
+## the finer layer), no overlap, and depth testing stays on.
 static func cut_ring_mesh(tile: Dictionary, footprint: Array) -> ArrayMesh:
 	var positions: Array = tile.get("positions", [])
-	var uvs: Array = tile.get("uvs", [])
+	var tile_uvs: Array = tile.get("uvs", [])
 	var indices: Array = tile.get("indices", [])
-	if positions.is_empty() or indices.is_empty() or uvs.size() != positions.size():
+	if positions.is_empty() or indices.is_empty() or tile_uvs.size() != positions.size():
 		return null
 	var vertices := PackedVector3Array()
-	vertices.resize(positions.size())
-	for i in positions.size():
-		var p: Array = positions[i]
-		vertices[i] = Vector3(float(p[0]), float(p[1]), float(p[2]))
-	var uv_array := PackedVector2Array()
-	uv_array.resize(uvs.size())
-	for i in uvs.size():
-		var uv: Array = uvs[i]
-		uv_array[i] = Vector2(float(uv[0]), float(uv[1]))
-	var inside := func(p: Vector3) -> bool:
-		return not footprint.is_empty() and p.x > float(footprint[0]) and p.x < float(footprint[1]) \
-			and p.z > float(footprint[2]) and p.z < float(footprint[3])
+	var uvs := PackedVector2Array()
 	var kept := PackedInt32Array()
 	for i in range(0, indices.size(), 3):
-		var a := vertices[int(indices[i])]
-		var b := vertices[int(indices[i + 1])]
-		var c := vertices[int(indices[i + 2])]
-		if inside.call(a) or inside.call(b) or inside.call(c):
+		var poly: Array = []
+		for k in 3:
+			var index := int(indices[i + k])
+			var p: Array = positions[index]
+			var u: Array = tile_uvs[index]
+			poly.append({"pos": Vector3(float(p[0]), float(p[1]), float(p[2])),
+				"uv": Vector2(float(u[0]), float(u[1]))})
+		if footprint.is_empty():
+			_fan(poly, vertices, uvs, kept)
 			continue
-		kept.append(int(indices[i]))
-		kept.append(int(indices[i + 1]))
-		kept.append(int(indices[i + 2]))
-	return mesh_from(vertices, kept, uv_array)
+		for plane in 4:
+			var piece: Array = poly
+			for earlier in plane:
+				piece = _clip_polygon(piece, earlier, footprint, false)
+				if piece.is_empty():
+					break
+			if piece.is_empty():
+				continue
+			piece = _clip_polygon(piece, plane, footprint, true)
+			_fan(piece, vertices, uvs, kept)
+	return _mesh_from(vertices, kept, uvs)
 
 
-## One flat-shaded surface (a LAND quadrant or a whole fixture surface).
-static func mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
+static func _fan(poly: Array, vertices: PackedVector3Array, uvs: PackedVector2Array,
+		indices: PackedInt32Array) -> void:
+	if poly.size() < 3:
+		return
+	var base := vertices.size()
+	for item in poly:
+		vertices.append(item.pos)
+		uvs.append(item.uv)
+	for i in range(1, poly.size() - 1):
+		indices.append(base)
+		indices.append(base + i + 1)
+		indices.append(base + i)
+
+
+static func _mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
 		uvs: PackedVector2Array = PackedVector2Array()) -> ArrayMesh:
 	var arrays: Array = []
 	arrays.resize(Mesh.ARRAY_MAX)
@@ -106,9 +162,7 @@ static func mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
 	return mesh
 
 
-## Add the LOD4 ring: one MeshInstance3D per tile, cut by the near footprint, shaded with the
-## tile's own diffuse and (when supplied) its `_msn` normal page.
-## Returns the per-tile report the worker writes into its evidence.
+## Add the LOD4 ring, one MeshInstance3D per tile, shaded with the tile diffuse (+ `_msn`).
 static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		textures: Dictionary, use_normals: bool = true) -> Array:
 	var report: Array = []
@@ -133,16 +187,17 @@ static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 	return report
 
 
-## Add the near LAND block drawn last (depth test disabled) so it owns its footprint and the
-## ring underneath can never interpenetrate it.
+## Add the near LAND block: one surface per cell quadrant, base page plus up to four VTXT
+## alpha pages weighted per vertex (fixture v2 supplies `layer_pages` and `weights`).
 static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
-		tiling_bu: float = 1024.0) -> Array:
+		tiling_bu: float = 1024.0, use_layers: bool = true) -> Array:
 	var report: Array = []
 	for key in cells.keys():
 		var cell: Dictionary = cells[key]
 		for surface in cell.get("surfaces", []):
 			var positions: Array = surface.get("positions", [])
 			var indices: Array = surface.get("indices", [])
+			var weights: Array = surface.get("weights", [])
 			if positions.is_empty() or indices.is_empty():
 				continue
 			var vertices := PackedVector3Array()
@@ -154,13 +209,30 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			index_array.resize(indices.size())
 			for i in indices.size():
 				index_array[i] = int(indices[i])
+			var colors := PackedColorArray()
+			colors.resize(positions.size())
+			for i in positions.size():
+				var w: Array = weights[i] if i < weights.size() else [0.0, 0.0, 0.0, 0.0]
+				colors[i] = Color(float(w[0]), float(w[1]), float(w[2]), float(w[3]))
+			var arrays: Array = []
+			arrays.resize(Mesh.ARRAY_MAX)
+			arrays[Mesh.ARRAY_VERTEX] = vertices
+			arrays[Mesh.ARRAY_COLOR] = colors
+			arrays[Mesh.ARRAY_INDEX] = index_array
+			var mesh := ArrayMesh.new()
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 			var node := MeshInstance3D.new()
 			node.name = "NEAR_%s_%d" % [str(key), int(surface.get("quadrant", 0))]
-			node.mesh = mesh_from(vertices, index_array)
+			node.mesh = mesh
 			var material := _material(NEAR_SHADER)
-			material.set_shader_parameter("base_tex", textures.get(str(surface.get("page", "")), null))
+			var base_page := str(surface.get("page", ""))
+			material.set_shader_parameter("base_tex", textures.get(base_page, null))
+			var layer_pages: Array = surface.get("layer_pages", [])
+			for slot in 4:
+				var page := str(layer_pages[slot]) if slot < layer_pages.size() else base_page
+				material.set_shader_parameter("layer%d_tex" % slot, textures.get(page, null))
+			material.set_shader_parameter("use_layers", use_layers and not layer_pages.is_empty())
 			material.set_shader_parameter("tiling_bu", tiling_bu)
-			material.render_priority = NEAR_ON_TOP_PRIORITY
 			node.material_override = material
 			parent.add_child(node)
 		report.append(str(key))
@@ -181,10 +253,6 @@ static func hide_overlapping_tiles(mesh_parent: Node, footprint: Array,
 			node.visible = false
 			hidden.append(str(node.name))
 	return hidden
-
-
-static func footprint_of_rect(near_rect: Array) -> Array:
-	return [float(near_rect[0]), float(near_rect[1]), float(near_rect[2]), float(near_rect[3])]
 
 
 static func _triangles(mesh: ArrayMesh) -> int:
