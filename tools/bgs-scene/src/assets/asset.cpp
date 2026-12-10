@@ -26,13 +26,18 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
         if(material_path.empty()) {
             // Texture-set shader admitted by the reader; slot0 diffuse / slot1 normal only.
             if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader]) {
-                // Neither a lighting shader nor a texture set authored a material here (an
-                // effect shader, or a shape the reader admitted as a default). Keep the draw
-                // as a constant neutral surface and record the substitution instead of
-                // losing the object: BSEffectShaderProperty road skirts are exactly this.
+            if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader]) {
+                // Effect meshes (mist, glow sheets, decal planes) are not a base-colour static
+                // draw; projecting a neutral opaque sheet over the room is worse than leaving
+                // them out, so they are named and dropped.
+                if(shape.effect_shader) {
+                    feature(result.unconsumed_features,"effect_geometry_not_drawn:block "+std::to_string(shape.block));
+                    continue;
+                }
+                // Otherwise neither a lighting shader nor a texture set authored a material here
+                // (or the reader admitted the shape as a default). Keep the draw as a constant
+                // neutral surface and record the substitution instead of losing the object.
                 inline_material=LocalMaterial{};
-                // The NIF is the material origin of a synthesized default: no separate
-                // material file is opened, so the receipt must not name one.
                 inline_material.source=source->source;
                 inline_material.alpha=1;inline_material.z_test=true;inline_material.z_write=true;
                 inline_material.metadata["material_mode"]="material_synthesized_default";
