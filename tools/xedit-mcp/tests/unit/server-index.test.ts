@@ -67,9 +67,10 @@ describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
       required?: string[];
     };
     expect(Object.keys(schema.properties).sort()).toEqual(
-      ["dataPath", "gameMode", "iKnowWhatImDoing", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
+      ["dataPath", "gameMode", "iKnowWhatImDoing", "launchMode", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
     );
     expect(schema.required ?? []).toEqual([]);
+    expect(schema.properties.launchMode).toMatchObject({ type: "string", enum: ["mo2", "stock-read-only"] });
     // iKnowWhatImDoing is the consent gate for mutating intent tools — must
     // be a boolean so callers can pass `iKnowWhatImDoing: true` without coercion.
     expect((schema.properties.iKnowWhatImDoing as { type: string }).type).toBe("boolean");
@@ -80,7 +81,7 @@ describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
     const tool = TOOL_DEFINITIONS.find((t) => t.name === "xedit_restart")!;
     const schema = tool.inputSchema as { properties: Record<string, unknown> };
     expect(Object.keys(schema.properties).sort()).toEqual(
-      ["dataPath", "force", "gameMode", "iKnowWhatImDoing", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
+      ["dataPath", "force", "gameMode", "iKnowWhatImDoing", "launchMode", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
     );
     expect((schema.properties.force as { type: string }).type).toBe("boolean");
     expect((schema.properties.iKnowWhatImDoing as { type: string }).type).toBe("boolean");

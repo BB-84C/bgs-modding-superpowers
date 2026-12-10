@@ -69,6 +69,10 @@ codex plugin marketplace upgrade bgs-modding-superpowers
 
 The repo carries the materialized plugin tree at `plugins/bgs-modding-superpowers/` (Codex's marketplace schema requires the subdirectory layout). Source-of-truth files at the repo root are mirrored there by `scripts/build-portable-plugin.ps1` on every release.
 
+### DeepSeek Harness (Windows)
+
+Follow the [DSH adapter guide](scripts/dsh/README.md) to prepare one local bundle for MO2, xEdit, the KB, and skills. Select the MO2 instance and xEdit target when calling the tools, not by installing a bundle for each game.
+
 ## First run
 
 Start any session in your modpack project directory and ask:
@@ -78,6 +82,8 @@ Start any session in your modpack project directory and ask:
 The `setting-up-bgs-modding-environment` skill will detect MO2, install the control plane, optionally fetch xEdit from [BB-84C/TES5Edit](https://github.com/BB-84C/TES5Edit), and initialize your dev-log + release-changelog.
 
 You can install MO2 yourself, ask the agent to install it (explicit consent), or run in "no MO2" mode for documentation-only work.
+
+For Starfield, [verify or start MO2 from the original Windows shortcut](skills/setting-up-bgs-modding-environment/SKILL.md#step-5---start-mo2-visibly) before the xEdit smoke test. Do not fall back to the direct `-p` route.
 
 ## Requirements
 

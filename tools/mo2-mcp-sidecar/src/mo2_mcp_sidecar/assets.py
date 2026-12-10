@@ -17,10 +17,10 @@ def init_assets(cache: WorldCache) -> None:
     _cache = cache
 
 
-def _world(profile_dir: str):
+def _world(profile_dir: str, *, projected_only: bool = False):
     if _cache is None:
         raise RuntimeError("assets module not initialized; init_assets() must run first")
-    return _cache.get(Path(profile_dir))
+    return _cache.get(Path(profile_dir), projected_only=projected_only)
 
 
 def _normalize_virtual_path(path: str) -> str:
@@ -127,23 +127,28 @@ def assets_conflicts(params: dict) -> dict:
 
 
 def assets_resolve_file(params: dict) -> dict:
-    """Resolve a single virtual_path to winner + loser providers."""
+    """Resolve enabled-mod projected files; a miss does not rule out archive members."""
     profile_dir = params["profile_dir"]
     virtual_path = params["virtual_path"]
     lookup_key = _normalize_virtual_path(virtual_path)
-    w = _world(profile_dir)
+    w = _world(profile_dir, projected_only=True)
     from mo2_assets_engine.conflict_resolver import resolve_tree  # type: ignore[import-not-found]
 
     resolved = resolve_tree(w.tree).get(lookup_key)
+    scope = {
+        "virtual_path": virtual_path,
+        "coverage": "enabled_mod_projected_loose_only",
+        "archive_member_winner": "unknown",
+    }
     if resolved is None:
         return {
-            "virtual_path": virtual_path,
+            **scope,
             "relative_path": lookup_key,
             "winner": None,
             "losers": [],
             "is_conflict": False,
         }
-    return {"virtual_path": virtual_path, **_resolved_to_wire(resolved)}
+    return {**scope, **_resolved_to_wire(resolved)}
 
 
 def assets_report_for_mod(params: dict) -> dict:

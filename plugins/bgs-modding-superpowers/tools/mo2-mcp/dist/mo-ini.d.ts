@@ -46,25 +46,19 @@ export interface MoIni {
  * The collected bytes are then decoded as UTF-8.
  */
 export declare function decodeIniValue(value: string): string;
-/**
- * Resolve the lowercase internal game KEY (e.g. "starfield", "fallout4") from
- * a parsed `[General]` section. Prefers an explicit `game=` field; falls back
- * to mapping `gameName=` (the modern-MO2 field that newer installs use); final
- * fallback is "fallout4" (legacy default to preserve existing behavior).
- */
 export declare function resolveGameKey(general: {
     game?: string;
     gameName?: string;
-}): string;
+}): string | undefined;
 /**
  * Resolve the TitleCase display NAME (e.g. "Starfield", "Fallout4") for
  * meta.ini `gameName=` field writes and for per-game INI filename prefixes
  * (e.g. `Starfield.ini`, `StarfieldPrefs.ini`). Prefers `gameName=` directly;
- * falls back to mapping `game=` (older MO2) via the reverse map; final
- * fallback is "Fallout4".
+ * falls back to mapping `game=` (older MO2) via the reverse map.
+ * A configuration with no known name remains unidentified.
  */
 export declare function resolveGameName(general: {
     game?: string;
     gameName?: string;
-}): string;
+}): string | undefined;
 export declare function readMoIni(path: string): Promise<MoIni>;

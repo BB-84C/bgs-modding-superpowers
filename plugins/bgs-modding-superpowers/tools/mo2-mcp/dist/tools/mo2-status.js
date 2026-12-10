@@ -10,7 +10,8 @@ import { registerTool } from "../tool-registry.js";
 import { detectMo2Running } from "../detection.js";
 import { readProfile } from "../profile-reader.js";
 import { readMoIni } from "../mo-ini.js";
-import { requireBoundContext, bindingSnapshot } from "../binding.js";
+import { requireBoundContext, bindingSnapshot, diskProfileDir } from "../binding.js";
+import { resolveGameKey } from "../mo-ini.js";
 const inputSchema = z.object({ profile: z.string().optional() });
 function nonEmpty(value) {
     return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -18,7 +19,7 @@ function nonEmpty(value) {
 function resolveActiveProfile(args, ctx, ini) {
     const bound = requireBoundContext(ctx);
     return (nonEmpty(args.profile) ??
-        nonEmpty(process.env.BGS_MO2_PROFILE) ??
+        nonEmpty(ctx.binding?.getSnapshot().profile) ??
         nonEmpty(ini.general.selectedProfile) ??
         nonEmpty(bound.config.allowedProfiles[0]) ??
         null);
@@ -46,11 +47,11 @@ registerTool({
                 result: null,
                 error: {
                     code: "no_profile_available",
-                    message: "No profile from args.profile, BGS_MO2_PROFILE, ModOrganizer.ini selected_profile, or allowed_profiles[0]",
+                    message: "No profile from args.profile, current binding, ModOrganizer.ini selected_profile, or allowed_profiles[0]",
                 },
             };
         }
-        const profileDir = join(bound.config.mo2Root, "profiles", profileName);
+        const profileDir = diskProfileDir(bound.config.mo2Root, ini, profileName);
         const detection = await detectMo2Running({
             mo2Root: bound.config.mo2Root,
             profileDir,
@@ -71,7 +72,7 @@ registerTool({
             ok: true,
             result: {
                 mo2_root: bound.config.mo2Root,
-                game: ini.general.game,
+                game: resolveGameKey(ini.general),
                 game_name: ini.general.gameName,
                 game_path: ini.general.gamePath,
                 profile: profile.name ?? profileName,
@@ -90,7 +91,7 @@ registerTool({
                     plugins_total: profile.plugins.length,
                     plugins_enabled: profile.plugins.filter((p) => p.enabled).length,
                 },
-                broker_connected: !!bound.pipeClient,
+                broker_connected: detection.online && !!bound.pipeClient?.isConnected(),
                 sidecar_ready: !!bound.sidecar,
             },
             error: null,

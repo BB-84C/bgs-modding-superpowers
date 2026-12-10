@@ -7,7 +7,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { statSync } from "node:fs";
 
 import type { DaemonAdapter } from "./daemon-adapter.js";
-import type { Envelope } from "./types.js";
+import type { Envelope, PoseEpoch } from "./types.js";
 import { createAuditLogger, type AuditLogger } from "./audit.js";
 import { defaultRegistry } from "./rules/registry.js";
 import { xeditSessionTool } from "./tools/session.js";
@@ -22,7 +22,7 @@ import { makeNavigateAncestryHandler } from "./tools/navigate-ancestry.js";
 import { makeCallHandler } from "./tools/call.js";
 import { refuse } from "./envelope.js";
 import { MCP_ERROR_CODES } from "./types.js";
-import { launchDaemon, type LaunchOptions, type LaunchedDaemon } from "./launch.js";
+import { launchDaemon, RetainedLaunchError, type LaunchOptions, type LaunchedDaemon } from "./launch.js";
 import {
   PendingSaveTracker,
   dirtyFileNames,
@@ -32,6 +32,8 @@ import {
 } from "./pending-save.js";
 import { hashArgs } from "./audit-line.js";
 import { makeFlushHandler, retryFailedFlushExit, type FlushSummary } from "./flush.js";
+import { stockOccupancy, openStockOwned, OwnedFailure, ownerEvidence } from "./owned.js";
+import { resolveSelection, resolveStockApproval, type TargetOverrides } from "./targets.js";
 import {
   dirtyProbeLifecycleDecision,
   launchKickoffDecision,
@@ -46,6 +48,7 @@ export interface ServerToolsetOptions {
   mcpModeActive?: boolean;
   pendingSaveTracker?: PendingSaveTracker;
   audit?: AuditLogger;
+  getPoseEpoch?: () => PoseEpoch | undefined;
 }
 
 export interface ServerToolset {
@@ -81,6 +84,7 @@ export function buildServerToolset(opts: ServerToolsetOptions): ServerToolset {
     registry,
     audit,
     getContext: getCtx,
+    getPoseEpoch: opts.getPoseEpoch,
     onSuccessfulSessionSave: (result) => opts.pendingSaveTracker?.observeSuccessfulSave(result),
   });
 
@@ -175,97 +179,11 @@ export function buildServerToolset(opts: ServerToolsetOptions): ServerToolset {
 // skill installs the Python plugin and launches MO2 visibly via
 // scripts/start-mo2.ps1.
 
-interface ResolvedLaunchOpts extends LaunchOptions {}
+type LaunchOverrides = TargetOverrides;
 
-interface LaunchOverrides {
-  moRoot?: string;
-  launcherPath?: string;
-  gameMode?: string;
-  dataPath?: string;
-  pluginsFile?: string;
-  moProfile?: string;
-  iKnowWhatImDoing?: boolean;
-  starfieldRedPill?: boolean;
-}
-
-function resolveLaunchOpts(overrides: LaunchOverrides = {}): ResolvedLaunchOpts | { error: string } {
-  const envClient = process.env.BGS_XEDIT_CLIENT_SCRIPT;
-  const envLauncher = process.env.BGS_XEDIT_LAUNCHER_PATH;
-  const envGameMode = process.env.BGS_XEDIT_GAME_MODE;
-  const envProfile = process.env.BGS_MO2_PROFILE ?? "Default";
-  const envDataPath = process.env.BGS_XEDIT_DATA_PATH;
-  const envPluginsFile = process.env.BGS_XEDIT_PLUGINS_FILE;
-  const envMoRoot = process.env.BGS_MO2_ROOT;
-
-  // Resolution priority: explicit overrides (from xedit_start args) > env vars > auto-detect.
-  const moRoot = overrides.moRoot ?? envMoRoot;
-  const gameMode = overrides.gameMode ?? envGameMode;
-  const moProfile = overrides.moProfile ?? envProfile;
-  const dataPath = overrides.dataPath ?? envDataPath;
-  const pluginsFile = overrides.pluginsFile ?? envPluginsFile;
-  // Consent is per-launch and explicit only. No env-var fallback by design:
-  // the dev workflow must opt into mutations via the MCP tool arg so the
-  // audit log captures the consent decision at the call site.
-  const iKnowWhatImDoing = overrides.iKnowWhatImDoing === true ? true : undefined;
-  const starfieldRedPill = overrides.starfieldRedPill === false ? false : undefined;
-  // launcherPath default: explicit override > env > <moRoot>/tools/xEdit/xEdit.exe
-  const launcherPath = overrides.launcherPath
-    ?? envLauncher
-    ?? (moRoot ? resolve(moRoot, "tools/xEdit/xEdit.exe") : undefined);
-
-  if (envClient && launcherPath && gameMode) {
-    return {
-      clientScript: envClient,
-      launcherPath,
-      gameMode,
-      moProfile,
-      moRoot,
-      dataPath,
-      pluginsFile,
-      iKnowWhatImDoing,
-      starfieldRedPill,
-    };
-  }
-
-  try {
-    const thisFile = fileURLToPath(import.meta.url);
-    const pluginRoot = resolve(dirname(thisFile), "..", "..", "..");
-    const candidateClient = envClient ?? resolve(pluginRoot, "tools/mo2-vfs-launcher/xedit-client.ps1");
-    // Dev-sandbox fallback: only honored when the .artifacts/mo2 tree actually
-    // exists. End-user clones don't have it, so this branch fails cleanly into
-    // the configuration error below.
-    const devSandboxLauncher = resolve(pluginRoot, ".artifacts/mo2/tools/xEdit/xEdit.exe");
-    const devSandboxMoRoot = resolve(pluginRoot, ".artifacts/mo2");
-    const candidateLauncher = launcherPath ?? devSandboxLauncher;
-    const candidateMoRoot = moRoot ?? devSandboxMoRoot;
-    statSync(candidateClient);
-    statSync(candidateLauncher);
-    return {
-      clientScript: candidateClient,
-      launcherPath: candidateLauncher,
-      gameMode: gameMode ?? "Fallout4",
-      moProfile,
-      moRoot: candidateMoRoot,
-      dataPath,
-      pluginsFile,
-      iKnowWhatImDoing,
-      starfieldRedPill,
-    };
-  } catch {
-    return {
-      error:
-        "xedit-mcp is not configured. The harness MCP server entry needs at minimum: " +
-        "BGS_MO2_ROOT (absolute path to the user's MO2 install root, i.e. the directory " +
-        "containing ModOrganizer.exe). With BGS_MO2_ROOT set, the xEdit launcher defaults " +
-        "to <BGS_MO2_ROOT>/tools/xEdit/xEdit.exe. " +
-        "Optional env vars: BGS_XEDIT_CLIENT_SCRIPT (path to xedit-client.ps1; auto-detected " +
-        "next to this MCP), BGS_XEDIT_LAUNCHER_PATH (override the xEdit.exe location), " +
-        "BGS_XEDIT_GAME_MODE (e.g. 'Fallout4'), BGS_MO2_PROFILE (default 'Default'), " +
-        "BGS_XEDIT_DATA_PATH (-D: flag, MO2 Data dir), BGS_XEDIT_PLUGINS_FILE (-P: flag). " +
-        "Or pass these as xedit_start({ moRoot, launcherPath, gameMode, dataPath, pluginsFile, moProfile, starfieldRedPill }) " +
-        "overrides at runtime.",
-    };
-  }
+function resolveLaunchOpts(overrides: LaunchOverrides): LaunchOptions | { error: string } {
+  const productRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+  return resolveSelection(overrides, process.env, resolve(productRoot, "tools/mo2-vfs-launcher/xedit-client.ps1"));
 }
 
 // IMPORTANT: every parameterized tool MUST declare its `properties` and (where the
@@ -279,6 +197,7 @@ function resolveLaunchOpts(overrides: LaunchOverrides = {}): ResolvedLaunchOpts 
 const FORM_ID_PATTERN = "^(0x)?[0-9a-fA-F]{1,8}$";
 
 const LAUNCH_OVERRIDE_PROPERTIES = {
+  launchMode: { type:"string" as const, enum:["mo2","stock-read-only"], description:"Explicit owner-attested read-only Stock route (requires a host-approved target), or the existing MO2 route." },
   moRoot: {
     type: "string" as const,
     description:
@@ -781,6 +700,7 @@ export function statusFields(
 }
 
 export async function main(): Promise<void> {
+  if (process.env.BGS_XEDIT_ACCESS_MODE) throw new Error("Remove obsolete BGS_XEDIT_ACCESS_MODE before initializing the generic server; no policy fallback occurred.");
   const server = new Server(
     { name: "xedit-mcp", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -790,15 +710,20 @@ export async function main(): Promise<void> {
   let toolset: ServerToolset | null = null;
   let daemonRef: LaunchedDaemon | null = null;
   let launchGeneration = 0;
+  let closing = false;
+  let ordinaryCloseUnconfirmed: LaunchedDaemon | RetainedLaunchError | undefined;
+  let stockResidual: object | undefined;
   const pendingSaveTracker = new PendingSaveTracker();
   let lastFlush: FlushSummary | undefined;
   const audit = createAuditLogger({ baseDir: join(tmpdir(), "xedit-mcp-audit") });
+  const notReadyHint = () => lifecycleNotReadyHint(state.status, daemonRef !== null, lastFlush);
 
   function clearRuntimeState(next: LaunchState = { status: "not_started" }) {
     launchGeneration += 1;
     state = next;
     toolset = null;
     daemonRef = null;
+    ordinaryCloseUnconfirmed = undefined;
     pendingSaveTracker.clearForSessionTransition();
   }
 
@@ -810,10 +735,13 @@ export async function main(): Promise<void> {
           ok: true,
           tool: "xedit_dirty",
           data: withPendingShutdownSave(
-            { ...statusFields(state, daemonRef, lastFlush), responsive: false },
+            {
+              ...statusFields(state, daemonRef, lastFlush), responsive: false,
+              observed: false, pendingShutdownSaveSource: "local_tracker",
+            },
             pendingSaveTracker.snapshot(),
           ),
-          hint: lifecycleNotReadyHint(state.status, daemonRef !== null, lastFlush),
+          hint: notReadyHint(),
         },
       };
     }
@@ -906,7 +834,23 @@ export async function main(): Promise<void> {
     // return immediately. State is mutated in the closures below.
     void (async () => {
       try {
-        const daemon = await launchDaemon(opts);
+        let daemon: LaunchedDaemon;
+        if (opts.launchMode === "stock-read-only") {
+          const approved = resolveStockApproval(opts, process.env);
+          const lease = stockOccupancy(approved.stateDir);
+          if (lease.retained()) throw new OwnedFailure(`Owned stock occupancy already retained: ${lease.file}`, "unknown");
+          lease.acquire();
+          try {
+            const v = await openStockOwned(approved);
+            daemon = { pid:v.owner.pid, adapter:v.adapter, readOnly:true, owner:ownerEvidence(v.owner), waitForExit: async () => false,
+              stop: async () => { await v.close(); lease.release(); } };
+            lease.update(daemon.owner ?? {});
+          } catch (e) {
+            if (e instanceof OwnedFailure && e.residual === "none") lease.release();
+            else { stockResidual = { occupancyFile:lease.file, detail:e instanceof OwnedFailure && e.owner ? ownerEvidence(e.owner) : undefined }; lease.update(stockResidual); }
+            throw e;
+          }
+        } else daemon = await launchDaemon(opts);
         if (launchGen !== launchGeneration) {
           try {
             await daemon.stop();
@@ -920,6 +864,10 @@ export async function main(): Promise<void> {
           adapter: daemon.adapter,
           sessionId: `mcp-${process.pid}-${Date.now()}`,
           daemonPid: daemon.pid,
+          getPoseEpoch: () => !closing && state.status === "ready" &&
+            launchGeneration === launchGen && daemonRef === daemon && state.pid === daemon.pid
+            ? { daemonPid: state.pid, readySince: state.since, launchGeneration: launchGen }
+            : undefined,
           pendingSaveTracker,
           audit,
         });
@@ -930,6 +878,7 @@ export async function main(): Promise<void> {
           return;
         }
         state = { status: "failed", error: msg, at: Date.now() };
+        if (err instanceof RetainedLaunchError) ordinaryCloseUnconfirmed = err;
         daemonRef = null;
         toolset = null;
       }
@@ -938,14 +887,25 @@ export async function main(): Promise<void> {
     return { kicked: true };
   }
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: TOOL_DEFINITIONS,
-  }));
-
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOL_DEFINITIONS }));
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const name = req.params.name;
     const args = (req.params.arguments ?? {}) as Record<string, unknown>;
-
+    if (closing) return jsonResult({ ok:false, tool:name, code:"lifecycle_busy", summary:"Waiting for owned daemon exit." }, true);
+    const closeRequest = name === "xedit_stop" || name === "xedit_restart";
+    if (closeRequest) closing = true;
+    try {
+    if (ordinaryCloseUnconfirmed) {
+      // Retain the original launcher identity until a later probe proves exit.
+      // Do not ask a recycled PID for dirty state or issue a second close after exit.
+      if (closeRequest || name === "xedit_health") {
+        if (await ordinaryCloseUnconfirmed.waitForExit(1_000)) clearRuntimeState();
+      }
+      if (ordinaryCloseUnconfirmed && (name === "xedit_start" || !daemonRef && closeRequest)) {
+        return jsonResult({ok:false, tool:name, code:"close_unconfirmed", summary:"Waiting for confirmed original xEdit exit.", data:statusFields(state,daemonRef,lastFlush)},true);
+      }
+    }
+    if (stockResidual) return jsonResult({ ok:false, tool:name, code:"retained_owned_process", data:{...statusFields(state,daemonRef,lastFlush), residual:stockResidual}, summary:"An owned read-only attempt remains unresolved; inspect the occupancy evidence. No new process was started." }, true);
     // ---- LIFECYCLE / HEALTH tools (always non-blocking) ----
 
     if (name === "xedit_status") {
@@ -955,6 +915,7 @@ export async function main(): Promise<void> {
     if (name === "xedit_start") {
       // Extract override args (all optional). Unknown extra keys ignored.
       const overrides: LaunchOverrides = {
+        launchMode: args.launchMode as LaunchOverrides["launchMode"],
         moRoot: typeof args.moRoot === "string" ? args.moRoot : undefined,
         launcherPath: typeof args.launcherPath === "string" ? args.launcherPath : undefined,
         gameMode: typeof args.gameMode === "string" ? args.gameMode : undefined,
@@ -1010,7 +971,7 @@ export async function main(): Promise<void> {
           ok: true,
           tool: name,
           data: { ...statusFields(state, daemonRef, lastFlush), responsive: false },
-          hint: lifecycleNotReadyHint(state.status, daemonRef !== null, lastFlush),
+          hint: notReadyHint(),
         });
       }
       try {
@@ -1044,6 +1005,9 @@ export async function main(): Promise<void> {
       return jsonResult(dirty.body, !dirty.body.ok);
     }
 
+    if (daemonRef?.readOnly && ((name === "xedit_stop" || name === "xedit_restart") && args.force === true || name === "xedit_flush")) {
+      return jsonResult({ok:false,tool:name,code:"readonly_policy_denied",summary:"Owned Stock sessions never force-close, flush or save."},true);
+    }
     if (name === "xedit_flush") {
       if (state.status !== "ready" || !daemonRef) {
         return jsonResult({
@@ -1151,6 +1115,7 @@ export async function main(): Promise<void> {
         }
       }
 
+      if (state.status === "starting") return jsonResult({ok:false,tool:name,code:"lifecycle_busy",summary:"Launch in progress; no second launch was started."},true);
       const current = daemonRef;
       if (pendingRisk && "abandonment" in pendingRisk) {
         await audit.append({
@@ -1176,14 +1141,14 @@ export async function main(): Promise<void> {
           dirtyStateProbeUnavailable: true,
         });
       }
-      clearRuntimeState();
       if (current) {
-        try {
-          await current.stop();
-        } catch {
-          /* best effort */
+        try { await current.stop(force); }
+        catch (e) {
+          if (!current.readOnly) ordinaryCloseUnconfirmed = current;
+          return jsonResult({ok:false,tool:name,code:current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed",summary:String(e),data:statusFields(state,daemonRef,lastFlush)},true);
         }
       }
+      clearRuntimeState();
       return jsonResult({
         ok: true,
         tool: name,
@@ -1229,6 +1194,7 @@ export async function main(): Promise<void> {
         return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
       }
       const overrides: LaunchOverrides = {
+        launchMode: args.launchMode as LaunchOverrides["launchMode"],
         moRoot: typeof args.moRoot === "string" ? args.moRoot : undefined,
         launcherPath: typeof args.launcherPath === "string" ? args.launcherPath : undefined,
         gameMode: typeof args.gameMode === "string" ? args.gameMode : undefined,
@@ -1255,6 +1221,7 @@ export async function main(): Promise<void> {
         }
       }
 
+      if (state.status === "starting") return jsonResult({ok:false,tool:name,code:"lifecycle_busy",summary:"Launch in progress; no second launch was started."},true);
       const current = daemonRef;
       if (pendingRisk && "abandonment" in pendingRisk) {
         await audit.append({
@@ -1280,14 +1247,14 @@ export async function main(): Promise<void> {
           dirtyStateProbeUnavailable: true,
         });
       }
-      clearRuntimeState();
       if (current) {
-        try {
-          await current.stop();
-        } catch {
-          /* best effort */
+        try { await current.stop(force); }
+        catch (e) {
+          if (!current.readOnly) ordinaryCloseUnconfirmed = current;
+          return jsonResult({ok:false,tool:name,code:current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed",summary:String(e),data:statusFields(state,daemonRef,lastFlush)},true);
         }
       }
+      clearRuntimeState();
       const kick = kickoffLaunch(overrides);
       return jsonResult({
         ok: true,
@@ -1322,7 +1289,7 @@ export async function main(): Promise<void> {
         ok: true,
         tool: name,
         data: statusFields(state, daemonRef, lastFlush),
-        hint: lifecycleNotReadyHint(state.status, daemonRef !== null, lastFlush),
+        hint: notReadyHint(),
       });
     }
 
@@ -1334,7 +1301,7 @@ export async function main(): Promise<void> {
         code: "not_ready",
         summary: `Daemon is not ready (status='${state.status}').`,
         data: statusFields(state, daemonRef, lastFlush),
-        hint: lifecycleNotReadyHint(state.status, daemonRef !== null, lastFlush),
+        hint: notReadyHint(),
       }, true);
     }
 
@@ -1344,6 +1311,9 @@ export async function main(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return jsonResult({ ok: false, tool: name, code: "internal_error", summary: msg, hint: msg }, true);
+    }
+    } finally {
+      if (closeRequest) closing = false;
     }
   });
 

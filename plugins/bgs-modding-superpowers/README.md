@@ -69,6 +69,10 @@ codex plugin marketplace upgrade bgs-modding-superpowers
 
 The repo carries the materialized plugin tree at `plugins/bgs-modding-superpowers/` (Codex's marketplace schema requires the subdirectory layout). Source-of-truth files at the repo root are mirrored there by `scripts/build-portable-plugin.ps1` on every release.
 
+### DeepSeek Harness (Windows)
+
+Follow the [DSH adapter guide](scripts/dsh/README.md) to prepare one local bundle for MO2, xEdit, the KB, and skills. Select the MO2 instance and xEdit target when calling the tools, not by installing a bundle for each game.
+
 ## First run
 
 Start any session in your modpack project directory and ask:

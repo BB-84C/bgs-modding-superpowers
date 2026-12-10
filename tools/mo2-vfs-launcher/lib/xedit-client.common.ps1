@@ -83,6 +83,18 @@ function Get-XeditClientMo2ProfilePluginsFilePath {
 
     if ([string]::IsNullOrWhiteSpace($Profile)) { return $null }
     $resolvedSandboxRoot = if ([string]::IsNullOrWhiteSpace($SandboxRoot)) { Get-XeditClientDefaultMo2SandboxRoot } else { $SandboxRoot }
+    $ini = Join-Path $resolvedSandboxRoot 'ModOrganizer.ini'
+    if (Test-Path -LiteralPath $ini -PathType Leaf) {
+        $text = [IO.File]::ReadAllText($ini)
+        $roots = [regex]::Matches($text, '(?im)^\s*(profiles_directory|base_directory)\s*=\s*([^\r\n]*)')
+        foreach ($setting in $roots) {
+            $value = $setting.Groups[2].Value.Trim().Trim('"').Replace('\', '/')
+            $isDefaultProfiles = $setting.Groups[1].Value -ieq 'profiles_directory' -and $value -in @('%BASE_DIR%/profiles', 'profiles')
+            $isDefaultBase = $setting.Groups[1].Value -ieq 'base_directory' -and $value.TrimEnd('/') -ieq $resolvedSandboxRoot.Replace('\', '/').TrimEnd('/')
+            # Do not guess Qt path expansion or choose a stale same-name profile.
+            if (-not ($isDefaultProfiles -or $isDefaultBase)) { throw 'MO2 has a custom profiles_directory/base_directory; pass --plugins-file with the actual profile roster.' }
+        }
+    }
     return Join-Path (Join-Path (Join-Path $resolvedSandboxRoot 'profiles') $Profile) 'plugins.txt'
 }
 
@@ -113,12 +125,14 @@ function Get-XeditClientResolvedPluginSource {
         }
     }
 
-    $profilePluginFilePath = Get-XeditClientMo2ProfilePluginsFilePath -Profile $MoProfile -SandboxRoot $SandboxRoot
-    if ([string]::IsNullOrWhiteSpace($profilePluginFilePath)) {
-        $profilePluginFilePath = Get-XeditClientDefaultPluginsFilePath -GameMode $GameMode
-    }
-
     try {
+        $profilePluginFilePath = $null
+        if ($null -eq $pluginsFilePath) {
+            $profilePluginFilePath = Get-XeditClientMo2ProfilePluginsFilePath -Profile $MoProfile -SandboxRoot $SandboxRoot
+            if ([string]::IsNullOrWhiteSpace($profilePluginFilePath)) {
+                $profilePluginFilePath = Get-XeditClientDefaultPluginsFilePath -GameMode $GameMode
+            }
+        }
         return Resolve-XeditClientPluginSource -PluginFilePath $pluginsFilePath -ProfilePluginFilePath $profilePluginFilePath
     }
     catch {

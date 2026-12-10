@@ -107,7 +107,7 @@ export function createPowershellAdapter(opts: PowershellAdapterOptions): DaemonA
 
 function runPwsh(pwsh: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(pwsh, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(pwsh, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d.toString()));

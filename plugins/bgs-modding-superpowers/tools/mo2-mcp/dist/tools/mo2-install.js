@@ -361,7 +361,7 @@ const handler = {
         // back to reverse-mapping `game=` (older MO2).
         const meta = [
             "[General]",
-            `gameName=${resolveGameName(ini.general)}`,
+            ...(resolveGameName(ini.general) ? [`gameName=${resolveGameName(ini.general)}`] : []),
             `modid=${args.nexus_mod_id ?? 0}`,
             `version=${args.version ?? ""}`,
             `installationFile=${basename(archivePath)}`,

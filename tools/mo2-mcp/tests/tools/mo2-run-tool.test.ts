@@ -161,4 +161,38 @@ describe("mo2_run_tool", () => {
     );
     expect(child.unref).toHaveBeenCalledOnce();
   });
+
+  // Live-broker defect (2026-12-09): mobase returns INVALID_HANDLE_VALUE on a
+  // refused launch. Over JSON that is 2**64-1, which the old code accepted as a
+  // handle, so a failed start reported "applied" while no process existed.
+  it.each([
+    ["INVALID_HANDLE_VALUE", 2 ** 64 - 1],
+    ["zero", 0],
+    ["negative", -1],
+  ])("apply live rejects a %s start handle instead of reporting success", async (_label, handle) => {
+    const { ctx } = await _fixture();
+    ctx.pipeClient = {
+      call: async (method: string) => {
+        if (method === "organizer.start_application") {
+          return { ok: true, result: { handle, executable: "xEdit" } };
+        }
+        throw new Error(`unmocked: ${method}`);
+      },
+      close: () => {},
+      discoverAndConnect: async () => {},
+      isConnected: () => true,
+    } as unknown as ToolContext["pipeClient"];
+    const tool = getTool("mo2_run_tool")!;
+    const plan = (await tool.handler(
+      { mode: "plan", title: "xEdit" },
+      ctx,
+    )) as { ok: boolean; result: { planId: string; lease_token: string } };
+
+    await expect(
+      tool.handler(
+        { mode: "apply", plan_id: plan.result.planId, lease_token: plan.result.lease_token },
+        ctx,
+      ),
+    ).rejects.toThrow(/start_application_invalid_handle/);
+  });
 });

@@ -1,5 +1,5 @@
 import { loadConfig, type Config } from "./config.js";
-import { readMoIni } from "./mo-ini.js";
+import { readMoIni, type MoIni } from "./mo-ini.js";
 import { detectMo2Running } from "./detection.js";
 import { PipeClient } from "./pipe-client.js";
 import { SidecarClient } from "./sidecar-client.js";
@@ -8,7 +8,9 @@ export interface BindingSnapshot {
     state: BindingState;
     mo2Root?: string;
     game?: string;
+    gamePath?: string;
     profile?: string;
+    profileDir?: string;
     pipeConnected?: boolean;
     sidecarReady?: boolean;
     error?: {
@@ -78,3 +80,4 @@ export declare class BindingManager {
     private tryConnectPipe;
     private cleanupCurrent;
 }
+export declare function diskProfileDir(root: string, ini: MoIni, profile: string): string;

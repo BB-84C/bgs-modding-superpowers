@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import configparser
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,11 +25,27 @@ def read_archive_lists(ini_paths: list[Path]) -> IniArchiveLists:
     explicit: list[str] = []
     seen: set[str] = set()
     for ini_path in ini_paths:
-        if not ini_path.exists():
+        try:
+            data = ini_path.read_bytes()
+        except FileNotFoundError:
             continue
+        # Windows profile INIs may be UTF-16 with a BOM. An undecodable file
+        # remains an error: replacement characters could invent archive names.
+        encoding = "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
         parser = configparser.ConfigParser(strict=False, interpolation=None)
         parser.optionxform = str.lower  # type: ignore[method-assign]
-        parser.read(ini_path, encoding="utf-8-sig")
+        # Feed only the section this reader owns. Keep original line offsets
+        # so a malformed line within [Archive] still produces a precise error.
+        in_archive = False
+        lines = []
+        for line in data.decode(encoding).splitlines(keepends=True):
+            header = parser.SECTCRE.match(line.strip())
+            if header:
+                in_archive = header.group("header").casefold() == "archive"
+                lines.append("[Archive]\n" if in_archive else "\n")
+            else:
+                lines.append(line if in_archive else "\n")
+        parser.read_file(lines, source=str(ini_path))
         if not parser.has_section("Archive"):
             continue
         for key, value in parser.items("Archive"):
