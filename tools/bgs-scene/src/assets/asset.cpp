@@ -25,12 +25,26 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
         const LocalMaterial* material_ptr=nullptr;
         if(material_path.empty()) {
             // Texture-set shader admitted by the reader; slot0 diffuse / slot1 normal only.
-            if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader])
-                throw Error("malformed_input","texture-set material",Json::Object{{"block_index",shape.block}});
-            inline_material=*nif.inline_materials[shape.shader];
-            inline_material.metadata["material_mode"]="texture_set_material_admitted_as_default";
-            feature(result.unconsumed_features,"texture_set_material_admitted_as_default");
-            material_ptr=&inline_material;
+            if(shape.shader>=nif.inline_materials.size()||!nif.inline_materials[shape.shader]) {
+                // Neither a lighting shader nor a texture set authored a material here (an
+                // effect shader, or a shape the reader admitted as a default). Keep the draw
+                // as a constant neutral surface and record the substitution instead of
+                // losing the object: BSEffectShaderProperty road skirts are exactly this.
+                inline_material=LocalMaterial{};
+                // The NIF is the material origin of a synthesized default: no separate
+                // material file is opened, so the receipt must not name one.
+                inline_material.source=source->source;
+                inline_material.alpha=1;inline_material.z_test=true;inline_material.z_write=true;
+                inline_material.metadata["material_mode"]="material_synthesized_default";
+                feature(result.unconsumed_features,"material_synthesized_default:block "+std::to_string(shape.block));
+                material_ptr=&inline_material;
+            } else {
+                inline_material=*nif.inline_materials[shape.shader];
+                inline_material.source=source->source;
+                inline_material.metadata["material_mode"]="texture_set_material_admitted_as_default";
+                feature(result.unconsumed_features,"texture_set_material_admitted_as_default");
+                material_ptr=&inline_material;
+            }
         } else {
             if(!materials.contains(material_path)) {
                 auto material_file=required(material_path);
@@ -40,18 +54,25 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
             material_ptr=&materials.at(material_path);
         }
         const auto& material=*material_ptr;
-        if(!textures.contains(material.diffuse_logical)) {
-            auto texture_file=required(material.diffuse_logical);
-            try{textures.emplace(material.diffuse_logical,read_dds(texture_file));}
-            catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"detail",e.context()}});}
+        std::shared_ptr<const DdsTexture> diffuse;
+        if(!material.diffuse_logical.empty()) {
+            if(!textures.contains(material.diffuse_logical)) {
+                auto texture_file=required(material.diffuse_logical);
+                try{textures.emplace(material.diffuse_logical,read_dds(texture_file));}
+                catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"detail",e.context()}});}
+            }
+            diffuse=textures.at(material.diffuse_logical);
         }
         Surface s;s.block_index=shape.block;s.name=shape.name;s.world=instance.world;
         s.vertices=shape.vertices;s.indices=shape.indices;s.metadata=shape.metadata;
-        s.material=material;s.diffuse=textures.at(material.diffuse_logical);
+        // Same-parse BSVertexData frames; empty only when the descriptor carried no
+        // normal/tangent lanes, never "present but dropped".
+        s.frames=shape.frames;s.uv_absent=shape.uv_absent;
+        s.material=material;s.diffuse=diffuse;
         auto probes=Json::array();
         for(const auto& vertex:s.vertices) {
             expand_bounds(result.world_bounds,transform_point(s.world,vertex.position));
-            probes.push_back(sample_probe(*s.diffuse,vertex.uv,s.material));
+            if(s.diffuse)probes.push_back(sample_probe(*s.diffuse,vertex.uv,s.material));
         }
         s.metadata["diffuse_cpu_probes"]=std::move(probes);result.surfaces.push_back(std::move(s));
     }
