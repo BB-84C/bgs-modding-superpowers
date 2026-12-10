@@ -20,11 +20,14 @@ from pathlib import Path
 
 from .bgs_archive import normalize_logical_path
 
-_DDS_IN_BYTES = re.compile(rb"[ -~]{4,260}?\.dds", re.IGNORECASE)
+_ASSET_IN_BYTES = re.compile(rb"[ -~]{4,260}?\.(dds|bgsm|bgem|mat)", re.IGNORECASE)
 _PATH_PREFIX = "textures"
-# A NIF string can carry a stray leading character from the surrounding length
-# prefix; keep only the part starting at `textures` (case-insensitive).
+_MATERIAL_PREFIXES = ("materials/",)
+# A record string can carry a stray leading character from the surrounding length
+# prefix; keep only the part starting at the expected root directory.
 _TEXTURES_MARKER = re.compile(r"textures[\\/]", re.IGNORECASE)
+_MATERIAL_MARKER = re.compile(r"materials[\\/]", re.IGNORECASE)
+_MATERIAL_SUFFIXES = (".bgsm", ".bgem", ".mat")
 
 
 def extract_texture_paths(nif_path: Path) -> list[str]:
@@ -34,19 +37,51 @@ def extract_texture_paths(nif_path: Path) -> list[str]:
 
 
 def extract_texture_paths_from_bytes(data: bytes) -> list[str]:
+    return _extract_by_kind(data, _TEXTURES_MARKER, (".dds",), _PATH_PREFIX)
+
+
+def extract_material_paths_from_bytes(data: bytes) -> list[str]:
+    """Material files a model references (`.bgsm` / `.bgem` / `.mat`).
+
+    Fallout 4 models carry a `materials\\\\...\\\\foo.bgsm` reference instead of texture
+    slots; Skyrim models can also reference `.mat`-style materials in newer versions,
+    and Starfield's `.mat` files are JSON keyed by GUID.
+    """
+    return _extract_by_kind(data, _MATERIAL_MARKER, _MATERIAL_SUFFIXES, "materials")
+
+
+def extract_material_paths(path: Path) -> list[str]:
+    return extract_material_paths_from_bytes(Path(path).read_bytes())
+
+
+def extract_asset_paths_from_bytes(data: bytes) -> dict[str, list[str]]:
+    """Everything a model or material file references, split by kind."""
+    return {
+        "textures": extract_texture_paths_from_bytes(data),
+        "materials": extract_material_paths_from_bytes(data),
+    }
+
+
+def _extract_by_kind(
+    data: bytes,
+    marker: re.Pattern[str],
+    suffixes: tuple[str, ...],
+    required_prefix: str,
+) -> list[str]:
     seen: dict[str, None] = {}
-    for match in _DDS_IN_BYTES.finditer(data):
+    for match in _ASSET_IN_BYTES.finditer(data):
         raw = match.group(0).decode("ascii", errors="ignore")
-        marker = _TEXTURES_MARKER.search(raw)
-        if marker is None:
+        found = marker.search(raw)
+        if found is None:
             continue
-        candidate = raw[marker.start() :].strip()
-        if not candidate.lower().endswith(".dds"):
+        candidate = raw[found.start() :].strip()
+        lowered = candidate.lower()
+        suffix = next((item for item in suffixes if lowered.endswith(item)), None)
+        if suffix is None:
             continue
-        logical = normalize_logical_path(candidate)
-        if not logical.startswith(f"{_PATH_PREFIX}/"):
+        if not lowered.startswith(required_prefix):
             continue
-        seen.setdefault(logical, None)
+        seen.setdefault(normalize_logical_path(candidate), None)
     return list(seen)
 
 

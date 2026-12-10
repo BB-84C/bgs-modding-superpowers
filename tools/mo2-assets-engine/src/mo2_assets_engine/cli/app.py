@@ -334,15 +334,40 @@ def resolve_assets(
     resolutions = resolver.resolve(logical_paths, collect_losers=collect_losers)
     texture_report: dict[str, Any] | None = None
     if include_nif_textures:
-        texture_paths, per_nif = resolver.nif_texture_paths(resolutions)
-        if texture_paths:
-            texture_resolutions = resolver.resolve(texture_paths, collect_losers=collect_losers)
-            resolutions = [*resolutions, *texture_resolutions]
-            texture_report = {
-                "nifs": len(per_nif),
-                "textures": len(texture_paths),
-                "per_nif": per_nif,
-            }
+        # Level 1: models (NIF / Starfield .mesh) reference textures directly, or a
+        # material file (FO4 BGSM/BGEM, Starfield .mat). Level 2: those materials
+        # reference their own texture slots. Starfield materials are CDB-keyed, so
+        # their texture resolution belongs to starfield-world; we only carry the file.
+        first = resolver.referenced_assets(resolutions)
+        extra_paths: list[str] = [*first["textures"], *first["materials"]]  # type: ignore[list-item]
+        per_file: dict[str, Any] = dict(first["per_file"])  # type: ignore[arg-type]
+        material_files: list[str] = list(first["materials"])  # type: ignore[arg-type]
+        if material_files:
+            material_resolutions = resolver.resolve(material_files, collect_losers=collect_losers)
+            resolutions = [*resolutions, *material_resolutions]
+            second = resolver.referenced_assets(material_resolutions)
+            for logical, found in second["per_file"].items():  # type: ignore[union-attr]
+                per_file[logical] = found
+            extra_paths.extend(second["textures"])  # type: ignore[arg-type]
+        texture_paths = sorted({path for path in extra_paths if path.endswith(".dds")})
+        other_paths = sorted({path for path in extra_paths if not path.endswith(".dds")})
+        referenced = [*other_paths, *texture_paths]
+        if referenced:
+            referenced_resolutions = resolver.resolve(referenced, collect_losers=collect_losers)
+            resolutions = [*resolutions, *referenced_resolutions]
+        texture_report = {
+            "nifs": len(per_file),
+            "textures": len(texture_paths),
+            "materials": len(material_files),
+            "per_nif": per_file,
+        }
+    # A path can be reached twice (a model reference and an explicit request); keep
+    # the first occurrence so the report has one row per logical path.
+    if resolutions:
+        unique: dict[str, Any] = {}
+        for resolution in resolutions:
+            unique.setdefault(resolution.logical, resolution)
+        resolutions = list(unique.values())
     if frozen_root is not None:
         resolver.frozen_root = frozen_root
         resolver.compare_frozen_root(resolutions)

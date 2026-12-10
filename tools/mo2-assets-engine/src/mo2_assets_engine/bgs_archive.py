@@ -40,6 +40,11 @@ class ArchiveToolError(RuntimeError):
 class ArchiveMember:
     path: str  # normalized: lowercase, forward slashes, no leading data/
     size: int | None
+    # The archive's own spelling. `bgs-archive extract --filter` matches the stored
+    # path case-sensitively, and FO4 BA2s store mixed case
+    # (`Meshes/Landscape/Grass/GSCrackedMudGrass01.nif`), so extraction has to use
+    # this rather than the normalized key.
+    original_path: str | None = None
 
 
 def normalize_logical_path(path: str) -> str:
@@ -73,6 +78,8 @@ class BgsArchiveReader:
         self.timeout_seconds = timeout_seconds
         self._runner = runner
         self._list_cache: dict[tuple[str, int, int], list[ArchiveMember]] = {}
+        # archive key -> {normalized path: stored path}, pruned to keep memory bounded
+        self._original_names: dict[str, dict[str, str]] = {}
 
     # -- public API -----------------------------------------------------
     def list_members(self, archive_path: Path) -> list[ArchiveMember]:
@@ -90,6 +97,7 @@ class BgsArchiveReader:
         if not isinstance(rows, list):
             raise ArchiveToolError(f"bgs-archive list returned no data for {archive_path}")
         members: list[ArchiveMember] = []
+        originals: dict[str, str] = {}
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -97,22 +105,46 @@ class BgsArchiveReader:
             if not isinstance(raw_path, str) or not raw_path:
                 continue
             size = row.get("size")
+            normalized = normalize_logical_path(raw_path)
+            originals.setdefault(normalized, raw_path)
             members.append(
                 ArchiveMember(
-                    path=normalize_logical_path(raw_path),
+                    path=normalized,
                     size=size if isinstance(size, int) else None,
+                    original_path=raw_path,
                 )
             )
+        self._remember_originals(str(archive_path).lower(), originals)
         self._list_cache[key] = members
         return members
+
+    def _remember_originals(self, key: str, originals: dict[str, str]) -> None:
+        while len(self._original_names) >= 8:
+            self._original_names.pop(next(iter(self._original_names)))
+        self._original_names[key] = originals
+
+    def original_path_for(self, archive_path: Path, logical_path: str) -> str:
+        """Stored spelling of a member (what `extract --filter` matches)."""
+        key = str(archive_path).lower()
+        normalized = normalize_logical_path(logical_path)
+        mapping = self._original_names.get(key)
+        if mapping is None:
+            mapping = {}
+            for member in self.list_members(archive_path):
+                mapping.setdefault(member.path, member.original_path or member.path)
+            self._remember_originals(key, mapping)
+        return mapping.get(normalized, logical_path)
 
     def extract_member(self, archive_path: Path, logical_path: str, out_dir: Path) -> Path:
         """Extract one member into `out_dir` and return the written file path."""
         archive_path = Path(archive_path)
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        # The stored spelling matters: `extract --filter` is case-sensitive and FO4
+        # BA2s keep the original case.
+        stored_path = self.original_path_for(archive_path, logical_path)
         payload = self._invoke(
-            ["extract", "--json", "--out", str(out_dir), "--filter", logical_path, str(archive_path)]
+            ["extract", "--json", "--out", str(out_dir), "--filter", stored_path, str(archive_path)]
         )
         data = payload.get("data")
         count = data.get("extracted_count") if isinstance(data, dict) else None

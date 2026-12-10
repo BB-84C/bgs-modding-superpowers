@@ -366,3 +366,119 @@ def test_index_cache_reuses_unchanged_mods_and_archives(tmp_path: Path) -> None:
     os.utime(profile / "modlist.txt", (time.time() + 5, time.time() + 5))
     rebuilt = AssetResolver.from_instance(root=root, reader=reader, cache_dir=cache_dir)  # type: ignore[arg-type]
     assert rebuilt.cache_stats.mods_rescanned >= 1
+
+# --- multi-game specifics ----------------------------------------------------
+
+
+def test_archive_stored_case_is_used_for_extraction(tmp_path: Path) -> None:
+    """FO4 BA2s store mixed case; extract --filter matches the stored spelling."""
+    from mo2_assets_engine.bgs_archive import BgsArchiveReader
+
+    calls: list[list[str]] = []
+
+    def runner(command: list[str]) -> str:
+        calls.append(command)
+        if command[1] == "list":
+            return json.dumps(
+                {"ok": True, "data": [{"path": "Meshes/Landscape/Grass/GSCrackedMudGrass01.nif", "size": 3387}]}
+            )
+        out_dir = Path(command[command.index("--out") + 1])
+        stored = command[command.index("--filter") + 1]
+        target = out_dir / stored.replace("/", "\\")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"NIF-CONTENT")
+        return json.dumps({"ok": True, "data": {"extracted_count": 1, "paths": [stored]}})
+
+    archive = tmp_path / "Test - Main.ba2"
+    archive.write_bytes(b"stub")
+    reader = BgsArchiveReader(runner=runner)
+    extracted = reader.extract_member(
+        archive, "meshes/landscape/grass/gscrackedmudgrass01.nif", tmp_path / "out"
+    )
+    assert extracted.read_bytes() == b"NIF-CONTENT"
+    extract_call = next(call for call in calls if call[1] == "extract")
+    assert extract_call[extract_call.index("--filter") + 1] == "Meshes/Landscape/Grass/GSCrackedMudGrass01.nif"
+
+
+def test_material_references_are_extracted_from_fo4_models() -> None:
+    from mo2_assets_engine.nif_textures import extract_asset_paths_from_bytes
+
+    payload = (
+        b"Gamebryo File Format, Version 20.2.0.7\x00"
+        b"\x2b\x00materials\\landscape\\ground\\glowingseacrackedmud01.bgsm\x00"
+        b"\x1d\x00textures\\landscape\\ground\\glowingseacrackedmud01_d.dds\x00"
+    )
+    refs = extract_asset_paths_from_bytes(payload)
+    assert refs["materials"] == ["materials/landscape/ground/glowingseacrackedmud01.bgsm"]
+    assert refs["textures"] == ["textures/landscape/ground/glowingseacrackedmud01_d.dds"]
+
+
+def test_bgsm_texture_slots_are_extracted_from_the_material() -> None:
+    from mo2_assets_engine.nif_textures import extract_texture_paths_from_bytes
+
+    # A BGSM stores its slots as path strings; the versioned binary header is opaque.
+    bgsm = (
+        b"BGSM\x02\x00\x00\x00"
+        + b"\x00" * 40
+        + b"textures\\landscape\\ground\\glowingseacrackedmud01_d.dds\x00"
+        + b"textures\\landscape\\ground\\glowingseacrackedmud01_n.dds\x00"
+    )
+    assert extract_texture_paths_from_bytes(bgsm) == [
+        "textures/landscape/ground/glowingseacrackedmud01_d.dds",
+        "textures/landscape/ground/glowingseacrackedmud01_n.dds",
+    ]
+
+
+def test_starfield_archives_come_from_game_root_ini(tmp_path: Path) -> None:
+    """Starfield's archive inventory lives in <game>/Starfield.ini, not the profile."""
+    root = tmp_path / "SFMO2"
+    game = root / "game"
+    data = game / "Data"
+    data.mkdir(parents=True)
+    for name in ("Starfield - MeshesPatch.ba2", "Starfield - Textures01.ba2", "Mod - Main.ba2"):
+        (data / name).write_bytes(b"stub")
+    (game / "Starfield.ini").write_text(
+        "[Archive]\n"
+        "SResourceArchiveList=Starfield - MeshesPatch.ba2\n"
+        "sResourceIndexFileList=Starfield - Textures01.ba2\n",
+        encoding="utf-8",
+    )
+    (root / "ModOrganizer.ini").write_text(
+        "[General]\n"
+        "gameName=Starfield\n"
+        f"gamePath=@ByteArray({str(game).replace(chr(92), chr(92) * 2)})\n"
+        "selected_profile=@ByteArray(Default)\n",
+        encoding="utf-8",
+    )
+    profile = root / "profiles" / "Default"
+    profile.mkdir(parents=True)
+    (profile / "modlist.txt").write_text("+Mod\n", encoding="utf-8")
+    (profile / "plugins.txt").write_text("*Mod.esm\n", encoding="utf-8")
+    (profile / "StarfieldCustom.ini").write_text(
+        "[Archive]\nAutomaticArchiveInvalidation=true\n", encoding="utf-8"
+    )
+    mod = root / "mods" / "Mod"
+    mod.mkdir(parents=True)
+    (mod / "Mod.esm").write_bytes(b"TES4")
+    (mod / "Mod - Main.ba2").write_bytes(b"stub")
+
+    reader = FakeArchiveReader(
+        {
+            "Starfield - MeshesPatch.ba2": {"meshes/rocks/rock01.nif": b"NIF"},
+            "Starfield - Textures01.ba2": {"textures/rocks/rock01_d.dds": b"DDS"},
+        }
+    )
+    resolver = AssetResolver.from_instance(root=root, reader=reader)  # type: ignore[arg-type]
+    assert resolver.game.value == "starfield"
+    names = [source.name for source in resolver.archive_sources]
+    assert "Starfield - MeshesPatch.ba2" in names
+    assert "Starfield - Textures01.ba2" in names
+    [resolved] = resolver.resolve(["meshes/rocks/rock01.nif"])
+    assert resolved.winner is not None and resolved.winner.archive == "Starfield - MeshesPatch.ba2"
+
+
+def test_bytearray_values_are_decoded_from_qt_escapes() -> None:
+    from mo2_assets_engine.instance import _decode_byte_array
+
+    assert _decode_byte_array(r"\xe6\xb5\x8b\xe8\xaf\x95") == "测试"
+    assert _decode_byte_array(r"C:\\Games\\Skyrim") == r"C:\Games\Skyrim"
