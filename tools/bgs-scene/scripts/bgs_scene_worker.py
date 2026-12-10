@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import godot_session  # noqa: E402  (sibling module; no package install)
+import bgs_scene_reconnect as reconnect  # noqa: E402
 from starfield_ref_math import placement_matrix  # noqa: E402
 
 SCHEMA_CONTROL = "bgs-scene-worker-control/v1"
@@ -764,6 +765,29 @@ def command_capture(args):
     return {"ok": True, "status": "completed", "sequence": int(response["sequence"]), "state_revision": int(response["state_revision"]), **shot}
 
 
+def apply_record_batch(layout, control, batch_value, *, reason, timeout, session=None, generation=None, batch_pin=None):
+    """Validate one record-update batch and submit it as a single atomic state.apply."""
+    batch = validate_record_batch(batch_value, control.get("instances") or ())
+    require(batch["expected_state_revision"] == int(control["state_revision"]), "batch_revision",
+            f"batch expects revision {batch['expected_state_revision']} but the worker is at "
+            f"{control['state_revision']}; re-read and rebuild the batch")
+    response = exchange(control, layout, "state.apply",
+                        {"expected_state_revision": batch["expected_state_revision"],
+                         "placements": batch["placements"]}, timeout)
+    control = load_control(layout)
+    control["last_records"] = {
+        "batch": batch_pin,
+        "sequence": int(response["sequence"]),
+        "state_revision": int(response["state_revision"]),
+        "reason": reason,
+        "generation": generation,
+        "session": session,
+        "updates": [{"instance_id": update["instance_id"], "record": update["record"]} for update in batch["updates"]],
+    }
+    save_control(layout, control)
+    return batch, response
+
+
 def command_apply_records(args):
     """Apply one batch of xEdit record updates (raw f32 leaves) to the running worker."""
     layout = existing_session_layout(args.work_root, args.session_id)
@@ -771,36 +795,83 @@ def command_apply_records(args):
     batch_path = Path(godot_session.ordinary_path(args.batch))
     require(batch_path.is_file(), "batch_file", "--batch must be an existing file")
     raw = read_bounded(batch_path, 1024 * 1024)
-    batch = validate_record_batch(godot_session.strict_json(raw), control.get("instances") or ())
-    require(batch["expected_state_revision"] == int(control["state_revision"]), "batch_revision",
-            f"batch expects revision {batch['expected_state_revision']} but the worker is at "
-            f"{control['state_revision']}; re-read and rebuild the batch")
-    response = exchange(control, layout, "state.apply",
-                        {"expected_state_revision": batch["expected_state_revision"],
-                         "placements": batch["placements"]}, args.timeout)
-    control = load_control(layout)
-    control["last_records"] = {
-        "batch": pin(batch_path, raw),
-        "sequence": int(response["sequence"]),
-        "state_revision": int(response["state_revision"]),
-        "updates": [{"instance_id": update["instance_id"], "record": update["record"]} for update in batch["updates"]],
-    }
-    save_control(layout, control)
+    batch, response = apply_record_batch(layout, control, godot_session.strict_json(raw),
+                                         reason="manual", timeout=args.timeout, batch_pin=pin(batch_path, raw))
     return {
         "ok": True,
         "status": "applied",
         "sequence": int(response["sequence"]),
         "state_revision": int(response["state_revision"]),
-        "batch": control["last_records"]["batch"],
+        "batch": pin(batch_path, raw),
         "updates": [{"instance_id": update["instance_id"], "record": update["record"],
                      "placement": batch["placements"][update["instance_id"]]} for update in batch["updates"]],
     }
+
+
+def command_reconnect(args):
+    """Feed one xEdit session observation to the resident worker through the reconnect machine."""
+    layout = existing_session_layout(args.work_root, args.session_id)
+    control = load_control(layout)
+    state_path = layout["session_dir"] / "reconnect.json"
+    state = read_json(state_path) if os.path.lexists(state_path) else reconnect.empty_state()
+    observation_path = Path(godot_session.ordinary_path(args.observation))
+    require(observation_path.is_file(), "observation_file", "--observation must be an existing file")
+    observation_raw = read_bounded(observation_path, 1024 * 1024)
+    observation = godot_session.strict_json(observation_raw)
+    require(isinstance(observation, dict) and set(observation) == {"schema", "observed_at_ms", "session", "records"},
+            "observation_shape", "observation needs exactly schema/observed_at_ms/session/records")
+    require(observation["schema"] == reconnect.SCHEMA_OBSERVATION, "observation_schema",
+            f"observation schema must be {reconnect.SCHEMA_OBSERVATION}")
+    session = reconnect.validate_session(observation["session"])
+    records = observation["records"]
+    require(isinstance(records, list) and records, "observation_records", "observation needs at least one record")
+    probe = {"schema": reconnect.SCHEMA_BATCH, "expected_state_revision": int(control["state_revision"]),
+             "updates": records}
+    validate_record_batch(probe, control.get("instances") or ())  # record shape/binding only; not applied yet
+    records_sha = reconnect.records_digest(records)
+    decision = reconnect.decide(state, session, records_sha, observation["observed_at_ms"])
+    summary = {"ok": decision["op"] != "reject", "op": decision["op"], "reason": decision["reason"],
+               "generation": decision["generation"],
+               "session": {"pid": session["pid"], "created_time": session["created_time"],
+                           "profile": session["profile"], "contract": session["contract"],
+                           "dirty": session["dirty"], "pending": session["pending"]},
+               "records_sha256": records_sha,
+               "state_revision": int(control["state_revision"])}
+    if args.dry_run:
+        summary["dry_run"] = True
+        return summary
+    applied = None
+    if decision["op"] in reconnect.APPLY_OPS:
+        batch, response = apply_record_batch(layout, control, probe, reason=f"reconnect:{decision['op']}",
+                                             timeout=args.timeout,
+                                             session={key: session[key] for key in
+                                                      ("pid", "created_time", "profile", "contract")},
+                                             generation=decision["generation"],
+                                             batch_pin=pin(observation_path, observation_raw))
+        applied = {"sequence": int(response["sequence"]), "state_revision": int(response["state_revision"]),
+                   "records_sha256": records_sha}
+        summary.update({"sequence": int(response["sequence"]),
+                        "state_revision": int(response["state_revision"]),
+                        "updates": [{"instance_id": update["instance_id"], "record": update["record"]}
+                                    for update in batch["updates"]]})
+    state = reconnect.advance(state, decision, applied)
+    write_atomic_json(state_path, state)
+    summary["reconnect_state"] = {"path": str(state_path), "generation": state["generation"],
+                                  "binding": state["binding"], "last_applied": state["last_applied"]}
+    if decision["op"] == "reject":
+        raise WorkerError("reconnect_reject",
+                          f"new xEdit session is incompatible ({decision['reason']}): contract/profile/plugin digest "
+                          "differ from the one this worker was loaded under; restart the worker with a package "
+                          "exported from the current load order", exit_code=EXIT_PROCESS)
+    return summary
 
 
 def command_status(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
     status = make_client(control).status()
+    state_path = layout["session_dir"] / "reconnect.json"
+    reconnect_state = read_json(state_path) if os.path.lexists(state_path) else None
     return {
         "ok": True,
         "session_id": control["session_id"],
@@ -815,6 +886,11 @@ def command_status(args):
         "closed": status["closed"] is not None,
         "last": control.get("last"),
         "last_capture": control.get("last_capture"),
+        "reconnect": None if reconnect_state is None else {
+            "generation": reconnect_state.get("generation"),
+            "binding": reconnect_state.get("binding"),
+            "last_decision": reconnect_state.get("last_decision"),
+        },
     }
 
 
@@ -932,6 +1008,14 @@ def build_parser():
     _add_session_arguments(records)
     records.add_argument("--batch", required=True, type=Path, help="bgs-scene-record-updates/v1 JSON file")
 
+    reconnect_parser = commands.add_parser(
+        "reconnect", help="attach/refresh/reconnect the resident worker to the current xEdit session")
+    _add_session_arguments(reconnect_parser)
+    reconnect_parser.add_argument("--observation", required=True, type=Path,
+                                  help="bgs-scene-xedit-session/v1 session observation JSON")
+    reconnect_parser.add_argument("--dry-run", action="store_true",
+                                  help="decide only; submit nothing and persist nothing")
+
     status = commands.add_parser("status", help="read session state without changing it")
     _add_session_arguments(status)
 
@@ -953,6 +1037,7 @@ HANDLERS = {
     "camera": command_camera,
     "capture": command_capture,
     "apply-records": command_apply_records,
+    "reconnect": command_reconnect,
     "status": command_status,
     "close": command_close,
     "demo": command_demo,
