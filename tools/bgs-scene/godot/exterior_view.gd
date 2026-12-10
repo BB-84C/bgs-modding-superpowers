@@ -423,7 +423,10 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
 			texture_key = str(binding.texture_id)
 			break
-	var key := texture_key + ("|cut" if alpha_cut else "")
+	var tint := _material_tint(material_row)
+	# Every value that reaches a shader uniform belongs in the key: sharing one material
+	# between two tints is invisible in code and obvious only in the rendered frame.
+	var key := "%s|%s|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), tint.r, tint.g, tint.b]
 	if _material_cache.has(key):
 		return _material_cache[key]
 	if _object_shader == null:
@@ -431,15 +434,39 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 		_object_shader.code = OBJECT_SHADER
 	var material := ShaderMaterial.new()
 	material.shader = _object_shader
-	if texture != null:
-		material.set_shader_parameter("diffuse_tex", texture)
-	else:
-		# A surface with no colour page (synthesized constant material) draws in the
-		# authored mid grey instead of sampling an unbound texture as black.
-		material.set_shader_parameter("tint", Color(0.45, 0.45, 0.45))
+	material.set_shader_parameter("diffuse_tex", texture if texture != null else _neutral_page())
+	material.set_shader_parameter("tint", tint)
 	material.set_shader_parameter("alpha_cut", alpha_cut)
 	_material_cache[key] = material
 	return material
+
+
+## Tint from the package: a constant-colour surface carries its authored linear colour, and a
+## surface with neither a colour page nor a tint keeps the mid-grey fill the viewer always used.
+func _material_tint(material_row: Dictionary) -> Color:
+	var raw: Variant = material_row.get("tint")
+	if raw == null:
+		raw = material_row.get("constant_color")
+	if raw is Array and (raw as Array).size() >= 3:
+		var values: Array = raw
+		var alpha := float(values[3]) if values.size() > 3 else 1.0
+		return Color(float(values[0]), float(values[1]), float(values[2]), alpha)
+	if raw is Color:
+		return raw
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
+			return Color(1.0, 1.0, 1.0)
+	return Color(0.45, 0.45, 0.45)
+
+
+func _neutral_page() -> Texture2D:
+	if _images.has("object_neutral") and _images["object_neutral"] != null:
+		return _images["object_neutral"]
+	var image := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	image.fill(Color(1.0, 1.0, 1.0))
+	var texture := ImageTexture.create_from_image(image)
+	_images["object_neutral"] = texture
+	return texture
 
 
 func _tangent_stream(tangents: PackedVector3Array, normals: PackedVector3Array) -> PackedFloat32Array:

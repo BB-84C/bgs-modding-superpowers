@@ -227,6 +227,7 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                          "indices": {"file_id": ifile, "count": len(indices)}},
             "material": {"bindings": [{"role": "color", "texture_id": texture_id}],
                          "raster": {"alpha_test": False},
+                         "tint": constant,
                          "constant_color": constant},
         })
         draws.append({"surface_id": surface_id, "mesh": mesh_key})
@@ -237,8 +238,17 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                           "surface_id": surface_of[str(inst["mesh"])],
                           "effective_world_source": godot_to_native_matrix(
                               [float(v) for v in inst["matrix"]])})
+    textured_surfaces = sum(1 for row in surfaces
+                            if any(b.get("texture_id") for b in row["material"]["bindings"]))
+    tinted_surfaces = sum(1 for row in surfaces if row["material"].get("tint"))
+    surface_textured = {row["surface_id"]: bool(
+        any(b.get("texture_id") for b in row["material"]["bindings"])) for row in surfaces}
+    textured_draws = sum(1 for row in draw_rows if surface_textured.get(row["surface_id"]))
     package = {"schema": PACKAGE_SCHEMA, "files": files, "textures": textures,
-               "surfaces": surfaces, "draws": draw_rows}
+               "surfaces": surfaces, "draws": draw_rows,
+               "summary": {"surfaces": len(surfaces), "texturedSurfaces": textured_surfaces,
+                            "tintedSurfaces": tinted_surfaces, "draws": len(draw_rows),
+                            "texturedDraws": textured_draws}}
     path = out_dir / "scene.json"
     path.write_text(json.dumps(package), encoding="utf-8")
     return path
