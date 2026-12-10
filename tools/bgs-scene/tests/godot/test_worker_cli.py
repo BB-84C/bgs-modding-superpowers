@@ -5,6 +5,7 @@ belongs to an owned run directory, not to this suite.
 """
 import hashlib
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -325,9 +326,12 @@ class CellRosterTests(unittest.TestCase):
         self.assertEqual(source, "cell.references")
         self.assertEqual([row["refr"] for row in rows], ["0010FEDB", "0010FED8"])
         self.assertEqual(rows[0]["translation"], [1.0, 2.0, 3.0])
-        self.assertEqual(rows[1]["angles"], [0.1, 0.2, 0.3])
+        # `cell.references` reports degrees; the package dialect takes radians, so the
+        # worker converts exactly once (measured unit, contract 0.31/0.32).
+        self.assertEqual(rows[1]["angles"],
+                         [math.radians(0.1), math.radians(0.2), math.radians(0.3)])
         self.assertEqual(rows[1]["scale"], 3.95)
-        self.assertEqual(rows[1]["model"], "BlackPlane01.nif")
+        # The native command carries both spellings; the logical path is preferred so the\n        # package keeps one spelling per asset (older daemons only send "model").\n        self.assertEqual(rows[1]["model"], "meshes/blackplane01.nif")
         self.assertEqual([call[0] for call in pipe.calls], ["cell.references", "cell.references"])
         self.assertEqual(pipe.calls[1][1]["offset"], 1)
         self.assertNotIn("scripts.write", [call[0] for call in pipe.calls])
