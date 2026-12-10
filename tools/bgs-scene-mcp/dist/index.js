@@ -3,10 +3,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildWorkerArgv, classifyWorkerFailure, normalizeCamera, parseWorkerStdout, sessionRefusalSummary, SessionTable, withSessionSelector, } from "./worker.js";
+import { isPidAlive, materializeAssetRoot, readRoster, readXeditSession, resolveViewGame, xeditRegistryRoot, } from "./zero-config.js";
 const settings = (() => {
     const env = process.env;
     const productRoot = env.BGS_SCENE_PRODUCT_ROOT?.trim()
@@ -26,7 +27,12 @@ const settings = (() => {
         script: env.BGS_SCENE_SCRIPT?.trim() || join(productRoot, "scripts", "bgs_scene_worker.py"),
         python: env.BGS_SCENE_PYTHON?.trim() || "python",
         godot: env.BGS_SCENE_GODOT?.trim() || "",
-        workRoot: env.BGS_SCENE_WORK_ROOT?.trim() || join(tmpdir(), "bgs-scene-mcp"),
+        // Never default a work root into the system temp tree: the exporter refuses
+        // temp work roots, this host's TEMP is an 8.3 short name (C:\Users\ADMINI~1\...)
+        // that the pin comparison would reject, and workspace scratch does not belong
+        // in %TEMP%. A per-user local application directory is the ordinary place.
+        workRoot: env.BGS_SCENE_WORK_ROOT?.trim()
+            || join(env.LOCALAPPDATA?.trim() || homedir(), "bgs-scene-mcp", "work"),
         device: env.BGS_SCENE_DEVICE?.trim() || "hardware",
         adapterIndex: number(env.BGS_SCENE_ADAPTER_INDEX, 1),
         deviceName: env.BGS_SCENE_DEVICE_NAME?.trim() || "NVIDIA GeForce RTX 4090",
@@ -37,6 +43,12 @@ const settings = (() => {
         timeoutSeconds: number(env.BGS_SCENE_REQUEST_TIMEOUT_SECONDS, 120),
         exitTimeoutSeconds: number(env.BGS_SCENE_EXIT_TIMEOUT_SECONDS, 60),
         jobTimeoutSeconds: number(env.BGS_SCENE_JOB_TIMEOUT_SECONDS, 3600),
+        // Same release build as the product, so the exporter contract and the Godot
+        // budget validator can never drift apart (toolchain ships it with -BuildSceneExporter).
+        exporter: env.BGS_SCENE_EXPORTER?.trim() || join(productRoot, "bin", "bgs-scene-export.exe"),
+        assetsEngineSrc: env.BGS_SCENE_ASSETS_ENGINE_SRC?.trim()
+            || join(productRoot, "..", "mo2-assets-engine", "src"),
+        assetsTimeoutSeconds: number(env.BGS_SCENE_ASSETS_TIMEOUT_SECONDS, 1800),
     };
 })();
 const jsonResult = (body, isError = false) => ({
@@ -226,12 +238,14 @@ const TOOL_DEFINITIONS = [
         inputSchema: {
             type: "object",
             properties: {
-                game: { type: "string", description: "starfield | fallout4 | skyrim-se-classic | skyrim-ng" },
-                xeditPid: { type: "number", description: "xEdit daemon pid that owns the automation pipe." },
+                session: { type: "string", description: "Live xEdit session id (xs_...). The daemon pid, game and Data directory are read from that session; pass it and the render needs nothing else." },
+                cell: { type: "string", description: "CELL form id (e.g. \"000133C6\"): render every REFR in that cell instead of explicit records." },
+                game: { type: "string", description: "starfield | fallout4 | skyrim-se-classic | skyrim-ng (default: from the xEdit session)." },
+                xeditPid: { type: "number", description: "xEdit daemon pid (default: from the xEdit session)." },
                 record: { type: "array", items: { type: "string" }, description: "One or more FILE:FORMID records, e.g. [\"Skyrim.esm:0001A2B3\"]." },
-                root: { type: "string", description: "Frozen asset root for the exporter." },
+                root: { type: "string", description: "Frozen asset root (default: materialized on demand from the session's archives)." },
                 cdb: { type: "string", description: "CDB file (starfield only)." },
-                exporter: { type: "string", description: "bgs-scene-export.exe path." },
+                exporter: { type: "string", description: "bgs-scene-export.exe path (default: the release build in <tools>/bgs-scene/bin)." },
                 camera: { type: "object", description: "{eye:[x,y,z],look_at:[x,y,z],up:[x,y,z],span}." },
                 eye: { type: "array", items: { type: "number" } },
                 look_at: { type: "array", items: { type: "number" } },
@@ -403,7 +417,68 @@ async function main() {
             const id = `sv_${Math.random().toString(16).slice(2, 10)}`;
             const workRoot = join(settings.workRoot, id);
             mkdirSync(workRoot, { recursive: true });
-            const records = Array.isArray(args.record) ? args.record.filter((entry) => typeof entry === "string" && entry.includes(":")) : [];
+            let records = Array.isArray(args.record) ? args.record.filter((entry) => typeof entry === "string" && entry.includes(":")) : [];
+            const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
+            const xeditSessionId = typeof args.session === "string" && args.session.trim().startsWith("xs_") ? args.session.trim() : "";
+            let resolvedGame = typeof args.game === "string" ? args.game : undefined;
+            let resolvedPid = typeof args.xeditPid === "number" ? args.xeditPid : undefined;
+            let resolvedRoot = typeof args.root === "string" ? args.root : undefined;
+            let resolvedExporter = typeof args.exporter === "string" ? args.exporter : settings.exporter;
+            let derived;
+            if (xeditSessionId) {
+                const sessionRecord = readXeditSession(xeditSessionId);
+                if (!sessionRecord) {
+                    return jsonResult({
+                        ok: false, tool: name, code: "unknown_session",
+                        summary: `No live xEdit session ${xeditSessionId} is registered (registry ${xeditRegistryRoot()}). Start one with xedit_start first.`,
+                    }, true);
+                }
+                if (!isPidAlive(sessionRecord.daemonPid)) {
+                    return jsonResult({
+                        ok: false, tool: name, code: "session_dead",
+                        summary: `xEdit session ${xeditSessionId} registered daemon pid ${sessionRecord.daemonPid}, which is no longer running.`,
+                    }, true);
+                }
+                resolvedGame = resolvedGame ?? resolveViewGame(sessionRecord);
+                if (!resolvedGame) {
+                    return jsonResult({
+                        ok: false, tool: name, code: "unsupported_game",
+                        summary: `Session ${xeditSessionId} runs gameMode "${sessionRecord.gameMode}", which has no scene product profile.`,
+                    }, true);
+                }
+                resolvedPid = resolvedPid ?? sessionRecord.daemonPid;
+                derived = { session: xeditSessionId, pid: resolvedPid, game: resolvedGame, launchMode: sessionRecord.launchMode };
+                if (!resolvedRoot) {
+                    try {
+                        const roster = await readRoster({
+                            python: settings.python, script: settings.script, game: resolvedGame,
+                            xeditPid: resolvedPid,
+                            record: records.length > 0 ? records : undefined,
+                            cell: wantsCell ? String(args.cell).trim() : undefined,
+                        });
+                        const materialized = await materializeAssetRoot({
+                            python: settings.python, assetsEngineSrc: settings.assetsEngineSrc,
+                            workRoot, sessionKey: id, game: resolvedGame, session: sessionRecord,
+                            nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
+                        });
+                        resolvedRoot = materialized.root;
+                        derived = {
+                            ...derived,
+                            assets: { root: materialized.root, files: roster.nifs.length, missing: materialized.missing.length, stats: materialized.stats },
+                            roster: { kind: roster.cell ? "cell" : "records", nifs: roster.nifs.length },
+                        };
+                    }
+                    catch (error) {
+                        return jsonResult({
+                            ok: false, tool: name, code: "assets",
+                            summary: `Could not prepare the asset root for ${xeditSessionId}: ${error.message}`,
+                        }, true);
+                    }
+                }
+                if (!wantsCell && records.length === 0) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass record or cell with the xEdit session" }, true);
+                }
+            }
             let camera;
             try {
                 camera = normalizeCamera(args.camera ?? (args.eye || args.look_at || args.span
@@ -421,12 +496,13 @@ async function main() {
                 exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
             };
             const outcome = await runWorker(config, "view", {
-                game: typeof args.game === "string" ? args.game : undefined,
-                xeditPid: typeof args.xeditPid === "number" ? args.xeditPid : undefined,
+                game: resolvedGame,
+                xeditPid: resolvedPid,
                 records,
-                root: typeof args.root === "string" ? args.root : undefined,
+                cell: wantsCell ? String(args.cell).trim() : undefined,
+                root: resolvedRoot,
                 cdb: typeof args.cdb === "string" ? args.cdb : undefined,
-                exporter: typeof args.exporter === "string" ? args.exporter : undefined,
+                exporter: resolvedExporter,
                 out: typeof args.out === "string" ? args.out : undefined,
                 rootBlock: typeof args.rootBlock === "number" ? args.rootBlock : undefined,
                 diagnostic: typeof args.diagnostic === "string" ? args.diagnostic : undefined,
@@ -434,9 +510,11 @@ async function main() {
                 keepSession: args.keepSession === true,
                 keepPackage: args.keepPackage === true,
             });
-            if (!outcome.ok)
-                return failure(name, outcome);
-            const data = outcome.data ?? {};
+            if (!outcome.ok) {
+                const failed = failure(name, outcome);
+                return derived ? jsonResult({ ok: false, tool: name, code: outcome.code, summary: outcome.message, resolved: derived }, true) : failed;
+            }
+            const data = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
             const png = data.png?.path;
             if (typeof png === "string") {
                 try {

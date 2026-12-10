@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAuditLogger } from "./audit.js";
 import { SessionTable, sessionRefusalSummary, withSessionSelector } from "./session-table.js";
+import { reclaimOrphanedOwnedDaemons } from "./reclaim.js";
 import { jsonResult, XeditSessionRuntime } from "./runtime.js";
 export { buildServerToolset, statusFields } from "./runtime.js";
 // Zod schemas in `src/tools/*.ts`. Tools with no inputs use the explicit empty
@@ -530,6 +531,11 @@ export async function main() {
     };
     process.on("SIGINT", () => void shutdown("SIGINT"));
     process.on("SIGTERM", () => void shutdown("SIGTERM"));
+    // A restarted MCP process leaves its owned daemons running (they are pinned, not
+    // children). Reclaim the ones our receipts prove, before answering any call.
+    void reclaimOrphanedOwnedDaemons().catch((error) => {
+        process.stderr.write(`xedit-mcp orphan reclaim failed: ${String(error)}\n`);
+    });
     await server.connect(new StdioServerTransport());
 }
 // Detect "invoked as the main entry" cross-platform. On Windows, naive string

@@ -56,6 +56,44 @@ The game's own `Data` directory participates as the lowest-priority loose provid
 (`<game data>`), so `Skyrim.esm`, `interface/*.swf` and other vanilla files resolve
 too — a mod shipping the same path still wins.
 
+## Resolving assets by MO2 priority
+
+Under an MO2 instance the resolver reproduces the VFS precedence: mod loose files beat
+archive members, and archives load in game-INI order then by plugin attachment, later
+rank winning. `--root <instance> --profile <name>` is the MO2 mode; `--data-dir` is the
+**stock / Data-only mode** (no MO2 at all), documented under "Two modes" below.
+
+## Two modes
+
+- **MO2 instance**: `--root <instance> [--profile <name>]` — mods, their loose files and
+  their archives participate in precedence.
+- **Bare game Data** (stock session, no MO2 at all): `--data-dir <game>\Data
+  [--plugins plugins.txt]`. Data itself is the whole virtual file system: its loose
+  files (`Skyrim.esm`, `interface/*.swf`) and its BSA/BA2 archives resolve, and
+  plugin-named archives (`<plugin>.bsa`, `<plugin> - Textures.bsa`) are attached in
+  the order the plugins file lists. Without a plugins file, archives rank by the game
+  INI lists, then by name.
+
+```
+mo2-assets resolve-assets --data-dir "B:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data" \
+    --plugins <profile>\plugins.txt --paths-file <paths> --materialize <dir>
+```
+
+## Archive-list fallbacks
+
+Reading the archive inventory takes this order and stops at the first source that
+enumerates anything:
+
+1. profile INIs (`Skyrim.ini`, `SkyrimCustom.ini`, `Fallout4.ini`, …, `StarfieldCustom.ini`);
+2. game install INIs (`<game>\Skyrim.ini`, `<game>\Starfield.ini`, …) and MO2's pristine
+   copy (`<game>\Skyrim_Default.ini`, which a portable Stock Game carries);
+3. `%USERPROFILE%\Documents\My Games\<game>\<game>.ini`;
+4. plugin-named archives for the enabled plugins;
+5. every archive in Data, by name.
+
+Steps 2–3 matter because a bare profile (Classic `Default`) has no game INI of its own:
+without the fallback it resolved 0 archives and therefore 0 assets.
+
 ## Games
 
 | Game | Archive inventory source | Notes |

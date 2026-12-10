@@ -1,0 +1,265 @@
+/**
+ * Zero-configuration scene rendering.
+ *
+ * A caller should not have to know the daemon pid, the Data directory, the game
+ * code, the exporter path or the frozen asset root. Given a live xEdit session id
+ * (`xs_...`) this module resolves all of them:
+ *
+ *  - session facts come from the shared registry the xedit MCP publishes;
+ *  - the exporter defaults to the same release build as the product
+ *    (`<tools>/bgs-scene/bin/bgs-scene-export.exe`);
+ *  - the asset root is materialized on demand through the team's asset resolver
+ *    (MO2 priority for an MO2 session, the game's own BSA/BA2 set for a stock
+ *    session), into a scratch directory owned by the scene work root.
+ */
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+export const VIEW_GAMES = ["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"];
+export function xeditRegistryRoot(env = process.env) {
+    const configured = env.BGS_XEDIT_SESSION_REGISTRY?.trim();
+    return configured && configured.length > 0 ? configured : join(tmpdir(), "xedit-mcp-sessions");
+}
+export function readXeditSession(sessionId, env = process.env) {
+    const target = join(xeditRegistryRoot(env), `${sessionId}.json`);
+    if (!existsSync(target))
+        return undefined;
+    try {
+        const value = JSON.parse(readFileSync(target, "utf8"));
+        if (value?.sessionId !== sessionId)
+            return undefined;
+        return value;
+    }
+    catch {
+        return undefined;
+    }
+}
+export function isPidAlive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        return error.code === "EPERM";
+    }
+}
+/** Map an xEdit daemon's game mode (and its Data root) onto the scene product's game code. */
+export function resolveViewGame(record) {
+    const mode = (record.gameMode ?? "").toLowerCase();
+    const data = (record.dataPath ?? "").toLowerCase().replace(/\\/g, "/");
+    if (mode.includes("starfield"))
+        return "starfield";
+    if (mode.includes("fallout4") || mode.includes("fallout 4") || mode === "fo4")
+        return "fallout4";
+    if (mode.includes("skyrim") || mode.includes("tes5") || mode.includes("sse")) {
+        // Skyrim SE exists as two data generations with different record formats; the
+        // NG tree keeps its own game folder, the classic stock tree keeps 1.5.97.
+        if (/(^|\/)skyrim ng|steamlibrary\/steamapps\/common\/skyrim special edition/.test(data))
+            return "skyrim-ng";
+        return "skyrim-se-classic";
+    }
+    return undefined;
+}
+const DEFAULT_INI = {
+    starfield: "Starfield.ini",
+    fallout4: "Fallout4_Default.ini",
+    "skyrim-se-classic": "Skyrim_Default.ini",
+    "skyrim-ng": "Skyrim_Default.ini",
+};
+const ARCHIVE_KEY = {
+    starfield: ["sResourceArchiveList", "sResourceArchiveList2", "sResourceIndexFileList"],
+    fallout4: ["sResourceArchiveList", "sResourceArchiveList2", "sResourceStartUpArchiveList"],
+    "skyrim-se-classic": ["sResourceArchiveList", "sResourceArchiveList2", "SArchiveList"],
+    "skyrim-ng": ["sResourceArchiveList", "sResourceArchiveList2", "SArchiveList"],
+};
+const GAME_NAME = {
+    starfield: "Starfield",
+    fallout4: "Fallout 4",
+    "skyrim-se-classic": "Skyrim Special Edition",
+    "skyrim-ng": "Skyrim Special Edition",
+};
+const PROFILE_INI = {
+    starfield: "StarfieldCustom.ini",
+    fallout4: "Fallout4Custom.ini",
+    "skyrim-se-classic": "Skyrim.ini",
+    "skyrim-ng": "Skyrim.ini",
+};
+function archiveSection(game, gameRoot) {
+    const iniPath = join(gameRoot, DEFAULT_INI[game]);
+    if (!existsSync(iniPath))
+        return undefined;
+    const lines = readFileSync(iniPath, "utf8").split(/\r?\n/);
+    const collected = [];
+    let inArchive = false;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("[")) {
+            inArchive = trimmed.toLowerCase() === "[archive]";
+            continue;
+        }
+        if (!inArchive || trimmed === "" || trimmed.startsWith(";"))
+            continue;
+        const key = trimmed.split("=")[0]?.trim().toLowerCase() ?? "";
+        if (ARCHIVE_KEY[game].some((candidate) => candidate.toLowerCase() === key))
+            collected.push(trimmed);
+    }
+    return collected.length > 0 ? collected.join("\n") : undefined;
+}
+function synthesizeArchiveList(game, dataPath) {
+    const suffixes = game === "fallout4" || game === "starfield" ? [".ba2"] : [".bsa"];
+    let names;
+    try {
+        names = readdirSync(dataPath)
+            .filter((name) => suffixes.some((suffix) => name.toLowerCase().endsWith(suffix)))
+            .sort((left, right) => left.localeCompare(right));
+    }
+    catch {
+        return undefined;
+    }
+    if (names.length === 0)
+        return undefined;
+    const key = game === "fallout4" || game === "starfield" ? "sResourceArchiveList" : "SArchiveList";
+    return `${key}=${names.join(", ")}`;
+}
+/**
+ * Build a config-only MO2 instance that has no mods and points at one game Data
+ * directory, so the shared resolver can answer "which BSA/BA2 carries this path"
+ * for a stock session (which has no MO2 instance of its own).
+ */
+export function buildStockInstance(options) {
+    const { instanceDir, game, dataPath, pluginsFile } = options;
+    const gameRoot = join(dataPath, "..");
+    rmSync(instanceDir, { recursive: true, force: true });
+    mkdirSync(join(instanceDir, "profiles", "Default"), { recursive: true });
+    mkdirSync(join(instanceDir, "mods"), { recursive: true });
+    writeFileSync(join(instanceDir, "ModOrganizer.ini"), [
+        "[General]",
+        `gameName=${GAME_NAME[game]}`,
+        `gamePath=${gameRoot}`,
+        "selected_profile=Default",
+        "modDirectory=mods",
+        "",
+    ].join("\r\n"), "utf8");
+    writeFileSync(join(instanceDir, "profiles", "Default", "modlist.txt"), "", "utf8");
+    writeFileSync(join(instanceDir, "profiles", "Default", "plugins.txt"), pluginsFile && existsSync(pluginsFile) ? readFileSync(pluginsFile, "utf8") : "", "utf8");
+    const archive = archiveSection(game, gameRoot) ?? synthesizeArchiveList(game, dataPath);
+    writeFileSync(join(instanceDir, "profiles", "Default", PROFILE_INI[game]), archive ? `[Archive]\r\n${archive}\r\n` : "[Archive]\r\n", "utf8");
+    return instanceDir;
+}
+function run(command, args, env, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, args, { env, windowsHide: true });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error(`asset resolution timed out after ${timeoutMs} ms`));
+        }, timeoutMs);
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => { stdout += chunk; });
+        child.stderr.on("data", (chunk) => { stderr += chunk; });
+        child.on("error", (error) => { clearTimeout(timer); reject(error); });
+        child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? -1, stdout, stderr }); });
+    });
+}
+/**
+ * Materialize the winning bytes for every logical NIF (and the textures each NIF
+ * references) into `<workRoot>/<sessionKey>-root`, which is what the exporter
+ * consumes as its frozen root.
+ */
+export async function materializeAssetRoot(options) {
+    const { python, assetsEngineSrc, workRoot, sessionKey, game, session, nifs } = options;
+    // The worker owns `<sessionKey>-root` (its cell asset mirror) and `<sessionKey>-assets`
+    // (its archive freeze target); this root must not collide with either.
+    const instanceDir = join(workRoot, `${sessionKey}-instance`);
+    const root = join(workRoot, `${sessionKey}-frozen`);
+    const pathsFile = join(workRoot, `${sessionKey}-frozen-paths.txt`);
+    const reportPath = join(workRoot, `${sessionKey}-frozen-resolve.json`);
+    const useRealInstance = session.launchMode === "mo2" && session.moRoot && existsSync(join(session.moRoot, "ModOrganizer.ini"));
+    if (!useRealInstance) {
+        if (!session.dataPath)
+            throw new Error(`session ${session.sessionId} has no Data directory to resolve assets from`);
+        buildStockInstance({ instanceDir, game, dataPath: session.dataPath, pluginsFile: session.pluginsFile });
+    }
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root, { recursive: true });
+    writeFileSync(pathsFile, `${nifs.join("\n")}\n`, { encoding: "utf8" });
+    const shared = [
+        "--paths-file", pathsFile,
+        "--include-nif-textures",
+        "--materialize", root,
+        "--json-out", reportPath,
+        "--cache-dir", join(workRoot, "assets-cache"),
+    ];
+    const env = { ...process.env, PYTHONPATH: assetsEngineSrc, PYTHONUTF8: "1" };
+    const resolve = async (source) => {
+        const args = ["-B", "-m", "mo2_assets_engine.cli.app", "resolve-assets", ...source, ...shared];
+        return run(python, args, env, options.timeoutMs ?? 1_800_000);
+    };
+    let result;
+    if (useRealInstance) {
+        const profile = session.moProfile;
+        result = await resolve(["--root", session.moRoot, ...(profile ? ["--profile", profile] : [])]);
+    }
+    else {
+        // Preferred: the resolver's own Data-only mode (the game's Data directory is the
+        // whole virtual file system). Older engin builds lack it, so fall back to a
+        // config-only MO2 instance that points at the same Data directory.
+        result = await resolve([
+            "--data-dir", session.dataPath,
+            ...(session.pluginsFile && existsSync(session.pluginsFile) ? ["--plugins", session.pluginsFile] : []),
+        ]);
+        if (result.code !== 0) {
+            const message = `${result.stderr}\n${result.stdout}`;
+            if (/no such option|unexpected argument|unknown option|invalid value|Usage:/i.test(message)) {
+                if (!session.dataPath)
+                    throw new Error(`session ${session.sessionId} has no Data directory to resolve assets from`);
+                buildStockInstance({ instanceDir, game, dataPath: session.dataPath, pluginsFile: session.pluginsFile });
+                result = await resolve(["--root", instanceDir, "--profile", "Default"]);
+            }
+        }
+    }
+    if (result.code !== 0) {
+        throw new Error(`asset resolution failed (${result.code}): ${(result.stderr || result.stdout).slice(-600)}`);
+    }
+    let stats;
+    const missing = [];
+    if (existsSync(reportPath)) {
+        try {
+            const report = JSON.parse(readFileSync(reportPath, "utf8"));
+            stats = report.stats ?? undefined;
+            const rows = Array.isArray(report.missing) ? report.missing : [];
+            for (const row of rows) {
+                const logical = typeof row === "string" ? row : row?.logical;
+                if (typeof logical === "string")
+                    missing.push(logical);
+            }
+        }
+        catch {
+            // The materialized root is still usable when only the report is unreadable.
+        }
+    }
+    return { root, report: reportPath, stats, missing };
+}
+/** Ask the worker module for the logical NIFs a record or a whole cell needs. */
+export async function readRoster(options) {
+    const args = ["-B", options.script, "roster", "--game", options.game, "--xedit-pid", String(options.xeditPid)];
+    for (const record of options.record ?? [])
+        args.push("--record", record);
+    if (options.cell)
+        args.push("--cell", options.cell);
+    const result = await run(options.python, args, { ...process.env, PYTHONUTF8: "1" }, options.timeoutMs ?? 300_000);
+    if (result.code !== 0) {
+        throw new Error(`roster failed (${result.code}): ${(result.stderr || result.stdout).slice(-400)}`);
+    }
+    const line = result.stdout.trim().split(/\r?\n/).filter((entry) => entry.startsWith("{")).pop();
+    if (!line)
+        throw new Error("roster printed no JSON line");
+    const payload = JSON.parse(line);
+    if (!Array.isArray(payload.nifs))
+        throw new Error("roster output has no nifs list");
+    return payload;
+}
+//# sourceMappingURL=zero-config.js.map

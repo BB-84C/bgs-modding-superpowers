@@ -134,6 +134,10 @@ const handler = {
 registerTool({
     name: "mo2_assets_materialize",
     tier: "T2",
+    // Writes only into the caller-provided target directory; it never changes MO2
+    // state (no modlist, meta.ini, plugin or profile writes), so a read-only ceiling
+    // is sufficient - requiring metadata-editable blocked offline consumers.
+    requiredCeiling: "read-only",
     description: "Write the winning asset bytes for logical Data paths (loose files and BSA/BA2 members, resolved by MO2 priority) into target_dir, laid out as a virtual Data root. Plan reports counts/bytes/missing; apply performs the copy. Offline: needs the profile on disk, not a running MO2.",
     inputSchema,
     handler: (args, ctx) => routeToPlanApply(handler, args, ctx, ctx.plans, ctx.snapshots),
