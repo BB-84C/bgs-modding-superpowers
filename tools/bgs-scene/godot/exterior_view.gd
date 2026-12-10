@@ -13,18 +13,30 @@ const LodRingLayer = preload("res://lod_ring_layer.gd")
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
 
-const OBJECT_SHADER := """
-shader_type spatial;
-render_mode cull_back, depth_draw_opaque;
+const OBJECT_SHADER := """shader_type spatial;
+render_mode cull_disabled, unshaded;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
+uniform float ambient = 0.45;
+uniform vec2 uv_scale = vec2(1.0, 1.0);
+uniform vec2 uv_offset = vec2(0.0, 0.0);
 uniform bool alpha_cut = false;
-uniform bool unshaded = false;
-uniform vec3 tint = vec3(1.0);
+varying vec3 world_pos;
+void vertex() {
+	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
 void fragment() {
-	vec4 sampled = texture(diffuse_tex, UV);
-	if (alpha_cut && sampled.a < 0.35) { discard; }
-	ALBEDO = sampled.rgb * tint;
-	if (unshaded) { ALBEDO *= 0.85; }
+	vec2 uv = vec2(UV) * uv_scale + uv_offset;
+	vec4 sampled = texture(diffuse_tex, uv);
+	if (alpha_cut && sampled.a < 0.5) {
+		discard;
+	}
+	vec3 albedo = sampled.rgb;
+	// The package carries an authored shading frame, but the preview lights from the
+	// geometric face normal so a stale frame cannot black a surface out.
+	vec3 n = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
+	ALBEDO = albedo * light;
 }
 """
 
@@ -103,7 +115,7 @@ func _build_environment() -> void:
 	material.sky_horizon_color = Color(0.76, 0.82, 0.88)
 	material.ground_bottom_color = Color(0.24, 0.22, 0.19)
 	material.ground_horizon_color = Color(0.64, 0.65, 0.62)
-	sky.material = material
+	sky.sky_material = material
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
 	env.ambient_light_energy = float(_config.get("ambient_energy", 0.8))
@@ -187,11 +199,26 @@ func _normalise_land(doc: Dictionary) -> Dictionary:
 
 
 func _placeholder_pages(doc: Dictionary, size: int) -> Dictionary:
-	## TES5 layers name an LTEX record; the LTEX -> TXST -> DDS chain is not resolved here,
-	## so every page draws as one authored neutral ground page and the receipt says so.
-	var image := Image.create(size, size, false, Image.FORMAT_RGBA8)
-	image.fill(Color(0.42, 0.40, 0.34))
-	var texture := ImageTexture.create_from_image(image)
+	## TES5 layers name an LTEX record; the LTEX -> TXST -> DDS chain is not resolved by this
+	## job yet, so every page draws the one ground page the caller pins (or a neutral fill).
+	var texture: Texture2D = null
+	var page_path := str(_config.get("terrain_page_path", ""))
+	if not page_path.is_empty():
+		var bytes := FileAccess.get_file_as_bytes(page_path)
+		if bytes.size() > 8:
+			var image := Image.new()
+			var loaded := false
+			if page_path.to_lower().ends_with(".dds"):
+				loaded = image.load_dds_from_buffer(bytes) == OK and image.get_width() > 0
+			else:
+				loaded = image.load_png_from_buffer(bytes) == OK
+			if loaded and image.get_width() > 0:
+				image.generate_mipmaps()
+				texture = ImageTexture.create_from_image(image)
+	if texture == null:
+		var image := Image.create(size, size, false, Image.FORMAT_RGBA8)
+		image.fill(Color(0.42, 0.40, 0.34))
+		texture = ImageTexture.create_from_image(image)
 	var page := "exterior_neutral_ground"
 	_images[page] = texture
 	var pages: Dictionary = {}
