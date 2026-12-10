@@ -655,6 +655,7 @@ func _shoot() -> void:
 const BTD_TERRAIN_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D index_tex : filter_nearest;
+uniform sampler2D weight_tex : filter_linear;
 uniform sampler2D tex0 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex1 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex2 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
@@ -685,9 +686,12 @@ void fragment() {
 	vec2 native = vec2(wp.x, -wp.z);
 	vec2 idx_uv = (native - vec2(world_origin)) / (sample_step * grid_size);
 	vec4 layers = texture(index_tex, idx_uv);
+	// Layer indices stay per-sample, but the blend weight is read from its own linearly filtered
+	// page so the two materials cross-fade between samples instead of stepping between squares.
+	float weight = texture(weight_tex, idx_uv).r;
 	vec2 uv_tile = native / tiling;
 	vec3 albedo = mix(pick(floor(layers.r * 255.0 + 0.5), uv_tile),
-		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), layers.b);
+		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), weight);
 	// Same unshaded model as the object shader: geometric face normal against a fixed sun,
 	// so the viewer needs no light rig for either input.
 	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
@@ -710,6 +714,9 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 		return {}
 	var index_raw := _pinned(index_pin, "btd_index")
 	if index_raw.is_empty():
+		return {}
+	var weight_raw := _pinned(cfg.get("weight", {}), "btd_weight")
+	if weight_raw.is_empty():
 		return {}
 	var heights_raw := _pinned(heights_pin, "btd_heights")
 	if heights_raw.is_empty():
@@ -784,6 +791,15 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 		_fail("btd_index_image", 65)
 		return {}
 	material.set_shader_parameter("index_tex", ImageTexture.create_from_image(image))
+	if weight_raw.size() != width * height:
+		_fail("btd_weight_size", 65)
+		return {}
+	var weight_image := Image.create_from_data(width, height, false, Image.FORMAT_R8, weight_raw)
+	if weight_image == null or weight_image.is_empty():
+		_fail("btd_weight_image", 65)
+		return {}
+	material.set_shader_parameter("weight_tex",
+		ImageTexture.create_from_image(weight_image))
 	var pages: Array = cfg.get("materials", [])
 	for slot in mini(pages.size(), 7):
 		var page_raw := _pinned(pages[slot], "btd_material")

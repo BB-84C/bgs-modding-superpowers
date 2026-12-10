@@ -300,6 +300,11 @@ def main() -> int:
     mesh_path.write_bytes(blob)
     index_path = work / "terrain_index.bin"
     index_path.write_bytes((a.terrain_assets / "terrain_index.bin").read_bytes())
+    # The weight rides in its own 8-bit page so the shader can filter it linearly while the layer
+    # indices stay nearest: hard per-sample material steps become a smooth blend.
+    index_raw = (a.terrain_assets / "terrain_index.bin").read_bytes()
+    weight_path = work / "terrain_weight.bin"
+    weight_path.write_bytes(bytes(index_raw[i] for i in range(2, len(index_raw), 4)))
     materials = [pin(a.terrain_assets / str(row["file"])) for row in terrain["materials"]]
     package_path = None
     if a.scene is not None:
@@ -315,6 +320,7 @@ def main() -> int:
             "source": "btd_surface",
             "mesh": pin(mesh_path),
             "index": pin(index_path),
+            "weight": pin(weight_path),
             "heights": pin(heights_path),
             "materials": materials,
             "grid": {"width": grid, "height": grid, "cells": 25,

@@ -907,6 +907,13 @@ def main() -> int:
     refs_total = len(modelled)
     if a.shard:
         modelled = modelled[shard_index::shard_count]
+    if not a.merge and not a.recolour:
+        print("  selection: refs=%d inside25=%d modelled=%d (bases with model=%d)" % (
+            len(refs), len(inside), refs_total,
+            sum(1 for v in bases.values() if isinstance(v, dict) and v.get("modl"))), flush=True)
+        if refs_total < 5000:
+            print("  WARNING: fewer modelled references than the 25 cells carry (%d); "
+                  "check --bases is a full scan" % refs_total, flush=True)
 
     outdir = WORK / "scene"
     if a.shard:
