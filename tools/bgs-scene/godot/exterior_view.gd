@@ -157,6 +157,15 @@ func _build_environment() -> void:
 	sun.directional_shadow_max_distance = float(sun_cfg.get("shadow_distance", 420.0))
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	_world.add_child(sun)
+	# fo4-world's ring/near shaders are self-lit from one shared tuple; hand them the same sun the
+	# objects use so the three layers cannot drift apart. They own those materials, we only set it.
+	# Dynamic lookup: the setter lives in fo4-world's branch of lod_ring_layer.gd, so this file must
+	# still load against a tree that has not merged it yet.
+	var setter := Callable(LodRingLayer, "set_scene_light")
+	if setter.is_valid():
+		setter.call(Vector3(-sin(deg_to_rad(float(angles[1]))), -sin(deg_to_rad(float(angles[0]))), -1.0).normalized() * -1.0,
+			sun.light_color * sun.light_energy,
+			Color(float(colour[0]), float(colour[1]), float(colour[2])))
 
 
 func _load() -> void:
