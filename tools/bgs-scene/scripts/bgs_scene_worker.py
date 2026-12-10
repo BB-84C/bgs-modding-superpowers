@@ -1216,9 +1216,10 @@ def _world_bounds(matrix_rows):
                 for z in (bounds["min"][2], bounds["max"][2]):
                     corners.append((x, y, z))
         for x, y, z in corners:
-            wx = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]
-            wy = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]
-            wz = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]
+            # Row-major rows with column vectors: translation sits at indices 3, 7 and 11.
+            wx = matrix[0] * x + matrix[1] * y + matrix[2] * z + matrix[3]
+            wy = matrix[4] * x + matrix[5] * y + matrix[6] * z + matrix[7]
+            wz = matrix[8] * x + matrix[9] * y + matrix[10] * z + matrix[11]
             for axis, world in enumerate((wx, wy, wz)):
                 lo[axis] = min(lo[axis], world)
                 hi[axis] = max(hi[axis], world)
@@ -1239,42 +1240,44 @@ def frame_camera(bounds):
         return None
     direction = [-0.36, -0.76, 0.54]
     length = math.sqrt(sum(value * value for value in direction))
-    eye = [center[i] + direction[i] / length * radius * 3.0 for i in range(3)]
-    return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": radius * 2.8}
+    eye = [center[i] + direction[i] / length * radius * 3.1 for i in range(3)]
+    return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": radius * 2.7}
 
 
-def package_vertex_bounds(scene_path):
-    """Model-space bounds straight from the exported package vertex streams, keyed by NIF path."""
+def package_world_bounds(scene_path):
+    """World-space AABB of every drawn surface, using each draw's effective world matrix."""
     value = read_json(scene_path)
     package_dir = Path(scene_path).parent
     files = {row["file_id"]: row["path"] for row in value.get("files") or []}
-    models = {row["model_id"]: row for row in value.get("models") or []}
     surfaces = {row["surface_id"]: row for row in value.get("surfaces") or []}
-    bounds = {}
-    for surface in surfaces.values():
-        model = models.get(surface.get("model_id"))
-        if model is None:
+    lo = [math.inf, math.inf, math.inf]
+    hi = [-math.inf, -math.inf, -math.inf]
+    for draw in value.get("draws") or []:
+        surface = surfaces.get(draw.get("surface_id"))
+        matrix = draw.get("effective_world_source")
+        if surface is None or not (isinstance(matrix, list) and len(matrix) == 16):
             continue
-        logical = model.get("logical_nif")
         vertices = (surface.get("geometry") or {}).get("vertices") or {}
         file_id = vertices.get("file_id")
-        if logical in bounds or file_id not in files:
+        if file_id is None or file_id not in files:
             continue
         path = package_dir / files[file_id]
         if not path.is_file():
             continue
         raw = read_bounded(path, MAX_FILE)
         count = int(vertices.get("count", 0))
-        lo = [math.inf, math.inf, math.inf]
-        hi = [-math.inf, -math.inf, -math.inf]
         for index in range(count):
             x, y, z = struct.unpack_from("<3f", raw, index * 20)
-            for axis, coordinate in enumerate((x, y, z)):
-                lo[axis] = min(lo[axis], coordinate)
-                hi[axis] = max(hi[axis], coordinate)
-        if all(math.isfinite(coordinate) for coordinate in lo + hi):
-            bounds[logical] = {"min": lo, "max": hi}
-    return bounds
+            # Row-major rows with column vectors: translation sits at indices 3, 7 and 11.
+            wx = matrix[0] * x + matrix[1] * y + matrix[2] * z + matrix[3]
+            wy = matrix[4] * x + matrix[5] * y + matrix[6] * z + matrix[7]
+            wz = matrix[8] * x + matrix[9] * y + matrix[10] * z + matrix[11]
+            for axis, world in enumerate((wx, wy, wz)):
+                lo[axis] = min(lo[axis], world)
+                hi[axis] = max(hi[axis], world)
+    if not all(math.isfinite(coordinate) for coordinate in lo + hi):
+        return None
+    return {"min": lo, "max": hi}
 
 
 def command_view(args):
@@ -1339,7 +1342,7 @@ def command_view(args):
             block, bounds = _resolve_root_block(diagnostic, args.game, root, row["nif"], args.root_block)
             model_blocks[row["nif"]] = block
             if bounds is not None:
-                model_bounds[row["nif"]] = bounds
+                model_bounds[model_ids[row["nif"]]] = bounds
             argv.extend(["--model", model_ids[row["nif"]], row["nif"], str(block)])
         instance_id = "refr-" + row["record"]["formId"][-6:]
         argv.extend(["--place-matrix", instance_id, model_ids[row["nif"]]])
@@ -1351,10 +1354,7 @@ def command_view(args):
     scene = package_dir / "scene.json"
     require(scene.is_file(), "export", "exporter reported success without scene.json")
     if camera is None:
-        if not model_bounds:
-            model_bounds = package_vertex_bounds(scene)
-        world = _world_bounds([(row["placement"], model_bounds[row["nif"]])
-                               for row in read if row["nif"] in model_bounds])
+        world = package_world_bounds(scene)
         camera = frame_camera(world)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
