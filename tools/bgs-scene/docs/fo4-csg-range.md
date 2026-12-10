@@ -2,7 +2,7 @@
 
 `bgs-scene-csg read-range` is a standalone CPU-only, opt-in diagnostic. It opens one explicitly named regular `.csg` file for reading. It does not discover or copy a container, mount an archive, read records, reconstruct a NIF, or open a renderer. The existing commands and default build do not depend on this reader.
 
-Configure from a caller-owned build directory. `BGS_SCENE_BUILD_FO4_CSG=ON` enables the target and requires an available x64 zlib (1.2.9 or newer; `uncompress2`); set `ZLIB_ROOT` as needed for your local toolchain. If linking dynamically, supply the matched zlib DLL at runtime. This optional target does not download dependencies.
+Configure from a caller-owned build directory. `BGS_SCENE_BUILD_FO4_CSG=ON` enables the target and requires an available x64 zlib (1.2.9 or newer; `uncompress2`); point `-DZLIB_ROOT=<zlib-prefix>` (or `-DBGS_SCENE_ZLIB_ROOT`, or activate a conda/venv prefix) at one install whose headers and import library match, as described in [starfield-btd-inspect.md](starfield-btd-inspect.md). If linking dynamically, supply the matched zlib DLL at runtime. This optional target does not download dependencies.
 
 ```text
 cmake -S <bgs-scene-source> -B <owned-build-directory> -DBGS_SCENE_BUILD_FO4_CSG=ON

@@ -9,6 +9,39 @@ namespace {
 constexpr size_t grid = 5, side = 128, height_bytes = side * side * 2, frame_bytes = height_bytes * 2;
 constexpr size_t parents = 1 + 4 + 9, cells = grid * grid;
 struct Chunk { uint32_t offset, count; };
+// Reject anything outside the supported centered 5x5 profile rather than extrapolating.
+void require_file_cell(int32_t file_cell, std::string_view field) {
+    if(file_cell < starfield_btd_file_cell_origin || file_cell > -starfield_btd_file_cell_origin)
+        throw Error("cell_out_of_range","Signed file cell label is outside [-2,2]",
+            Json::Object{{std::string(field),file_cell}});
+}
+void require_local_sample(int32_t local, std::string_view field) {
+    if(local < 0 || local > starfield_btd_local_last_sample)
+        throw Error("sample_out_of_range","Local sample index is outside [0,128]",
+            Json::Object{{std::string(field),local}});
+}
+void require_header_range(double lo, double hi) {
+    if(!std::isfinite(lo) || !std::isfinite(hi) || lo >= hi)
+        throw Error("invalid_header_range","BTDB header interval must be finite and increasing");
+}
+// The native world frame of one cell, carried in the cell payload itself.
+Json world_block(int32_t x, int32_t y, double lo, double hi) {
+    return Json::Object{
+        {"schema","bgs-scene-starfield-btd-world/v1"},
+        {"cell_xy",Json::Array{x,y}},
+        {"cell_world_origin_xy",Json::Array{starfield_btd_sample_world_x(x,0),
+            starfield_btd_sample_world_y(y,0)}},
+        {"cell_world_last_xy",Json::Array{
+            starfield_btd_sample_world_x(x,starfield_btd_local_last_sample),
+            starfield_btd_sample_world_y(y,starfield_btd_local_last_sample)}},
+        {"sample_step",starfield_btd_sample_step()},
+        {"height_code_span",starfield_btd_height_code_span},
+        {"world_z_at_code_0",starfield_btd_height_world_z(lo,hi,0)},
+        {"world_z_at_code_max",starfield_btd_height_world_z(lo,hi,
+            static_cast<uint16_t>(starfield_btd_height_code_span))},
+        {"horizontal_units","native world units of the owning WRLD, not metres"},
+        {"frame",starfield_btd_world_frame()}};
+}
 [[noreturn]] void malformed(std::string_view field, size_t offset, std::string message) {
     throw Error("malformed_input", std::move(message), Json::Object{{"field",field},{"source_offset",offset}});
 }
@@ -80,7 +113,8 @@ Json decode(const FileData& file, int32_t x, int32_t y, Plane plane) {
             {"compressed_sha256",sha256(std::span(file.bytes).subspan(offset,c.count))},{"surface_u16le_sha256",sha256(raw)},
             {"quadrant_u8_sha256",sha256(selected)},{"ltex_u32le_sha256",sha256(ltex)},
             {"surface_codes",Json(std::move(codes))},{"quadrants",Json(std::move(rows))},{"ltex_form_ids",Json(std::move(ltex_ids))},
-            {"scope","Raw fixed-scene BTD second plane, quadrant rows and LTEX IDs only; no weights, slot binding, material or blending"}};
+            {"world",world_block(x,y,lo,hi)},
+            {"scope","Raw fixed-scene BTD second plane, quadrant rows, LTEX IDs and the native world frame; no weights, slot binding, material or blending"}};
     }
     return Json::Object{{"schema","bgs-scene-starfield-btd-cell/v1"},{"game","starfield"},{"version",6},{"lod",0},
         {"cell_xy",Json::Array{x,y}},{"file_cell_xy",Json::Array{u,v}},{"file_cell_origin_xy",Json::Array{-2,-2}},
@@ -90,7 +124,8 @@ Json decode(const FileData& file, int32_t x, int32_t y, Plane plane) {
             {"chunk_index",index},{"compressed_offset",offset},{"compressed_bytes",c.count},{"inflated_bytes",frame_bytes},
             {"height_plane_offset_in_frame",0},{"height_plane_bytes",height_bytes}}},
         {"compressed_sha256",sha256(std::span(file.bytes).subspan(offset,c.count))},{"height_u16le_sha256",sha256(raw)},
-        {"height_codes",Json(std::move(codes))},{"scope","Raw fixed-scene BTD height codes only; no world Z, placement, collision, material or blending"}};
+        {"height_codes",Json(std::move(codes))},{"world",world_block(x,y,lo,hi)},
+        {"scope","Raw fixed-scene BTD height codes with the native world frame; no placement, collision, material or blending"}};
 }
 Json inspect_cell(ResourceProvider& provider,std::string_view key,int32_t x,int32_t y,Plane plane) {
     const auto logical=normalize_logical_path(key);
@@ -111,4 +146,38 @@ Json inspect_starfield_btd_cell(ResourceProvider& p,std::string_view key,int32_t
 Json inspect_starfield_btd_surface_cell(ResourceProvider& p,std::string_view key,int32_t x,int32_t y) {
     return inspect_cell(p,key,x,y,Plane::Surface);
 }
+double starfield_btd_sample_step() {
+    return starfield_btd_cell_units / starfield_btd_quads_per_cell;
 }
+double starfield_btd_sample_world_x(int32_t file_cell_x, int32_t local_u) {
+    require_file_cell(file_cell_x,"file_cell_x");
+    require_local_sample(local_u,"local_u");
+    return starfield_btd_cell_units * file_cell_x + starfield_btd_sample_step() * local_u;
+}
+double starfield_btd_sample_world_y(int32_t file_cell_y, int32_t local_v) {
+    require_file_cell(file_cell_y,"file_cell_y");
+    require_local_sample(local_v,"local_v");
+    return starfield_btd_cell_units * file_cell_y + starfield_btd_sample_step() * local_v;
+}
+double starfield_btd_height_world_z(double header_lo, double header_hi, uint16_t code) {
+    require_header_range(header_lo,header_hi);
+    return header_lo + (header_hi - header_lo) * (static_cast<double>(code) / starfield_btd_height_code_span);
+}
+Json starfield_btd_world_frame() {
+    return Json::Object{
+        {"schema","bgs-scene-starfield-btd-world-frame/v1"},
+        {"cell_units",starfield_btd_cell_units},
+        {"quads_per_cell",starfield_btd_quads_per_cell},
+        {"sample_step",starfield_btd_sample_step()},
+        {"file_cell_origin",starfield_btd_file_cell_origin},
+        {"local_last_sample",starfield_btd_local_last_sample},
+        {"height_code_span",starfield_btd_height_code_span},
+        {"height_range_source","the BTDB header interval of the file itself"},
+        {"world_x","cell_units*file_cell_x + sample_step*local_u"},
+        {"world_y","cell_units*file_cell_y + sample_step*local_v"},
+        {"world_z","header_lo + (header_hi-header_lo)*code/65535"},
+        {"file_cell_equals_cell_grid",true},
+        {"provenance","WRLD 0x0017910E placed-reference fit 2026-12-09: r2 0.9352 vs <=0.008 for mirror/transpose/cell shift"}};
+}
+}
+
