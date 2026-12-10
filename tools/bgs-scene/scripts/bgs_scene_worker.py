@@ -1164,6 +1164,141 @@ def _run_exporter(exporter, argv):
     return payload.get("data") or {}
 
 
+def _diagnostic_bounds(diagnostic, game, root, nif, root_block):
+    """Ask the product diagnostic scene command for one model's footer root and model-space bounds."""
+    argv = [str(diagnostic), "inspect-diagnostic-scene", "--game", game, "--root", str(root),
+            "--model", "probe", nif, str(root_block),
+            "--place", "inst", "probe", "0", "0", "0", "0", "0", "0", "1", "--json"]
+    completed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=600)
+    stdout = (completed.stdout or "").strip()
+    try:
+        reply = json.loads(stdout.splitlines()[-1]) if stdout else {}
+    except json.JSONDecodeError:
+        return None
+    if completed.returncode != 0 or reply.get("ok") is not True:
+        return None
+    scene = ((reply.get("data") or {}).get("scene") or {})
+    bounds = scene.get("preview_bounds") or {}
+    lo, hi = bounds.get("min"), bounds.get("max")
+    if not (isinstance(lo, list) and isinstance(hi, list) and len(lo) == 3 and len(hi) == 3):
+        return None
+    return {"min": lo, "max": hi}
+
+
+def _resolve_root_block(diagnostic, game, root, nif, requested):
+    """Pick the footer root the caller did not name; starfield needs an explicit one."""
+    if requested is not None:
+        return int(requested), None
+    if game != "starfield":
+        return 0, None
+    if diagnostic is None or not Path(diagnostic).is_file():
+        raise WorkerError("view_diagnostic",
+                          "starfield needs --diagnostic (bgs-scene.exe) to discover the NIF footer root")
+    bounds = _diagnostic_bounds(diagnostic, game, root, nif, 0)
+    if bounds is not None:
+        return 0, bounds
+    for candidate in range(1, 32):
+        bounds = _diagnostic_bounds(diagnostic, game, root, nif, candidate)
+        if bounds is not None:
+            return candidate, bounds
+    raise WorkerError("view_root_block", f"no explicit footer root accepted for {nif}")
+
+
+def _world_bounds(matrix_rows):
+    """Union of model-space AABBs transformed by row-major column-vector placement matrices."""
+    lo = [math.inf, math.inf, math.inf]
+    hi = [-math.inf, -math.inf, -math.inf]
+    for matrix, bounds in matrix_rows:
+        corners = []
+        for x in (bounds["min"][0], bounds["max"][0]):
+            for y in (bounds["min"][1], bounds["max"][1]):
+                for z in (bounds["min"][2], bounds["max"][2]):
+                    corners.append((x, y, z))
+        for x, y, z in corners:
+            # Row-major rows with column vectors: translation sits at indices 3, 7 and 11.
+            wx = matrix[0] * x + matrix[1] * y + matrix[2] * z + matrix[3]
+            wy = matrix[4] * x + matrix[5] * y + matrix[6] * z + matrix[7]
+            wz = matrix[8] * x + matrix[9] * y + matrix[10] * z + matrix[11]
+            for axis, world in enumerate((wx, wy, wz)):
+                lo[axis] = min(lo[axis], world)
+                hi[axis] = max(hi[axis], world)
+    if not all(math.isfinite(value) for value in lo + hi):
+        return None
+    return {"min": lo, "max": hi}
+
+
+def frame_camera(bounds, target_fill=1.0):
+    """Three-quarter camera whose projected AABB fills the requested fraction of the frame."""
+    if bounds is None:
+        return None
+    lo, hi = bounds["min"], bounds["max"]
+    center = [(lo[i] + hi[i]) / 2.0 for i in range(3)]
+    direction = [-0.36, -0.76, 0.54]
+    length = math.sqrt(sum(value * value for value in direction))
+    forward = [value / length for value in direction]
+    world_up = [0.0, 0.0, 1.0]
+    dot_up = sum(forward[i] * world_up[i] for i in range(3))
+    cam_up = [world_up[i] - forward[i] * dot_up for i in range(3)]
+    up_length = math.sqrt(sum(value * value for value in cam_up))
+    cam_up = [value / up_length for value in cam_up]
+    cam_right = [forward[1] * cam_up[2] - forward[2] * cam_up[1],
+                 forward[2] * cam_up[0] - forward[0] * cam_up[2],
+                 forward[0] * cam_up[1] - forward[1] * cam_up[0]]
+    half_height = 0.0
+    half_width = 0.0
+    for x in (lo[0], hi[0]):
+        for y in (lo[1], hi[1]):
+            for z in (lo[2], hi[2]):
+                offset = [x - center[0], y - center[1], z - center[2]]
+                half_height = max(half_height, abs(sum(offset[i] * cam_up[i] for i in range(3))))
+                half_width = max(half_width, abs(sum(offset[i] * cam_right[i] for i in range(3))))
+    if not math.isfinite(half_height) or half_height <= 0:
+        return None
+    span = 2.0 * half_height / target_fill
+    if half_width > 0:
+        span = max(span, 2.0 * half_width / 1.0)
+    distance = max(span, max(hi[i] - lo[i] for i in range(3)) * 2.0)
+    eye = [center[i] + forward[i] * distance for i in range(3)]
+    return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": span}
+
+
+def package_world_bounds(scene_path):
+    """World-space AABB of every drawn surface, using each draw's effective world matrix."""
+    value = read_json(scene_path)
+    package_dir = Path(scene_path).parent
+    files = {row["file_id"]: row["path"] for row in value.get("files") or []}
+    surfaces = {row["surface_id"]: row for row in value.get("surfaces") or []}
+    lo = [math.inf, math.inf, math.inf]
+    hi = [-math.inf, -math.inf, -math.inf]
+    for draw in value.get("draws") or []:
+        surface = surfaces.get(draw.get("surface_id"))
+        matrix = draw.get("effective_world_source")
+        if surface is None or not (isinstance(matrix, list) and len(matrix) == 16):
+            continue
+        vertices = (surface.get("geometry") or {}).get("vertices") or {}
+        file_id = vertices.get("file_id")
+        if file_id is None or file_id not in files:
+            continue
+        path = package_dir / files[file_id]
+        if not path.is_file():
+            continue
+        raw = read_bounded(path, MAX_FILE)
+        count = int(vertices.get("count", 0))
+        for index in range(count):
+            x, y, z = struct.unpack_from("<3f", raw, index * 20)
+            # Row-major rows with column vectors: translation sits at indices 3, 7 and 11.
+            wx = matrix[0] * x + matrix[1] * y + matrix[2] * z + matrix[3]
+            wy = matrix[4] * x + matrix[5] * y + matrix[6] * z + matrix[7]
+            wz = matrix[8] * x + matrix[9] * y + matrix[10] * z + matrix[11]
+            for axis, world in enumerate((wx, wy, wz)):
+                lo[axis] = min(lo[axis], world)
+                hi[axis] = max(hi[axis], world)
+    if not all(math.isfinite(coordinate) for coordinate in lo + hi):
+        return None
+    return {"min": lo, "max": hi}
+
+
 def command_view(args):
     """Read records from a live xEdit daemon, export their package, render one camera, return the PNG."""
     require(args.game in VIEW_GAMES, "view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
@@ -1216,11 +1351,18 @@ def command_view(args):
     argv = ["export-scene-package", "--game", args.game, "--root", str(root)]
     if args.cdb is not None:
         argv.extend(["--cdb", godot_session.ordinary_path(str(args.cdb))])
+    diagnostic = Path(godot_session.ordinary_path(str(args.diagnostic))) if args.diagnostic else None
     model_ids = {}
+    model_blocks = {}
+    model_bounds = {}
     for row in read:
         if row["nif"] not in model_ids:
             model_ids[row["nif"]] = _model_id(row["nif"])
-            argv.extend(["--model", model_ids[row["nif"]], row["nif"], str(args.root_block)])
+            block, bounds = _resolve_root_block(diagnostic, args.game, root, row["nif"], args.root_block)
+            model_blocks[row["nif"]] = block
+            if bounds is not None:
+                model_bounds[model_ids[row["nif"]]] = bounds  # reported only
+            argv.extend(["--model", model_ids[row["nif"]], row["nif"], str(block)])
         instance_id = "refr-" + row["record"]["formId"][-6:]
         argv.extend(["--place-matrix", instance_id, model_ids[row["nif"]]])
         argv.extend("%.17g" % value for value in row["placement"])
@@ -1230,6 +1372,8 @@ def command_view(args):
     _run_exporter(exporter, argv)
     scene = package_dir / "scene.json"
     require(scene.is_file(), "export", "exporter reported success without scene.json")
+    if camera is None:
+        camera = frame_camera(package_world_bounds(scene))
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
@@ -1270,6 +1414,7 @@ def command_view(args):
         "package": {"path": str(scene), "sha256": pin(scene)["sha256"], "bytes": scene.stat().st_size,
                     "exporter": pin(exporter)["sha256"]},
         "manifest": pin(manifest),
+        "root_blocks": {nif: block for nif, block in model_blocks.items()},
         "camera": camera,
         "worker": {"start": started, "capture": shot, "close": closed},
     }
@@ -1459,7 +1604,10 @@ def build_parser():
     view.add_argument("--root", required=True, type=Path, help="frozen asset root the exporter reads")
     view.add_argument("--cdb", type=Path, help="explicit CDB (starfield only)")
     view.add_argument("--exporter", required=True, type=Path, help="bgs-scene-export executable")
-    view.add_argument("--root-block", type=int, default=0, help="NIF root block index handed to the exporter")
+    view.add_argument("--root-block", type=int,
+                      help="explicit NIF footer root; omitted = auto (starfield discovers it with --diagnostic)")
+    view.add_argument("--diagnostic", type=Path,
+                      help="bgs-scene.exe used to discover starfield footer roots and model bounds")
     view.add_argument("--camera", help="one JSON object with eye/look_at/up/span")
     view.add_argument("--eye")
     view.add_argument("--look-at", dest="look_at")
