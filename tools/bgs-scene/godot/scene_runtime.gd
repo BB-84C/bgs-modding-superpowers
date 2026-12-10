@@ -474,6 +474,9 @@ func _material(s: Dictionary) -> ShaderMaterial:
 	var src = s.material
 	var two = src.kind=="fixed-opaque-two-layer-v1"
 	var mat = ShaderMaterial.new(); mat.shader = _shader
+	# Flat-normal (native dialect) surfaces shade the side that faces the camera: NIF winding
+	# differs per game, and a geometric substitute must not be culled into darkness.
+	mat.set_shader_parameter("two_sided_normals", int(s.geometry.frames.count)==0)
 	var constants = PackedVector4Array(); constants.resize(10)
 	var transforms = PackedVector4Array([Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0)])
 	var modes = PackedVector4Array([Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0)])
@@ -539,9 +542,18 @@ func _assemble() -> bool:
 	_world = Node3D.new(); _world.name="Scene"; _viewport.add_child(_world)
 	var world_env = WorldEnvironment.new(); var env = Environment.new()
 	env.background_mode=Environment.BG_COLOR; env.background_color=Color(0,0,0.04)
-	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1); env.ambient_light_energy=0.25
+	# Native dialects have no CDB lighting: they render geometry + the NIF texture set only, so
+	# the substitute key light is tuned for readable surfaces. Starfield keeps the accepted
+	# defaults byte-for-byte.
+	var native_dialect: bool = str(_v.scene.get("game","")) != "starfield"
+	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1)
+	env.ambient_light_energy=0.9 if native_dialect else 0.25
 	world_env.environment=env; _world.add_child(world_env)
-	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0); light.light_energy=1.5; _world.add_child(light)
+	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0)
+	light.light_energy=4.0 if native_dialect else 1.5; _world.add_child(light)
+	if native_dialect:
+		var fill = DirectionalLight3D.new(); fill.rotation_degrees=Vector3(-25,150,0)
+		fill.light_energy=1.2; fill.light_color=Color(1.0,0.96,0.9); _world.add_child(fill)
 	_camera=Camera3D.new(); _camera.projection=Camera3D.PROJECTION_ORTHOGONAL; _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
 	for s in _scene.surfaces:
 		var mesh = _mesh(s)

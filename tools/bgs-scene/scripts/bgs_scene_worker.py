@@ -33,6 +33,7 @@ import godot_session  # noqa: E402  (sibling module; no package install)
 import bgs_scene_reconnect as reconnect  # noqa: E402
 import world_capture_contract as world_contract  # noqa: E402
 from starfield_ref_math import package_placement_matrix, placement_matrix  # noqa: E402
+import xedit_pipe  # noqa: E402
 
 SCHEMA_CONTROL = "bgs-scene-worker-control/v1"
 SCHEMA_SESSION = "bgs-scene-godot-session/v1"
@@ -1041,6 +1042,245 @@ def command_reconnect(args):
     return summary
 
 
+SCHEMA_VIEW = "bgs-scene-view/v1"
+SCHEMA_VIEW_MANIFEST = "bgs-scene-view-manifest/v1"
+VIEW_GAMES = ("starfield", "fallout4", "skyrim-se-classic", "skyrim-ng")
+VIEW_NIF_PATHS = ("Model\\MODL", "MODL")
+
+
+def _xedit_call(pipe, command, args, label):
+    reply = pipe.call(command, args)
+    if reply.get("ok") is not True or not isinstance(reply.get("result"), dict):
+        raise WorkerError("xedit_read", "%s: %s failed: %s" % (label, command, json.dumps(reply.get("error"))[:200]))
+    return reply["result"]
+
+
+def _xedit_model_path(pipe, base_file, base_form):
+    for path in VIEW_NIF_PATHS:
+        result = _xedit_call(pipe, "elements.get", {"file": base_file, "formId": base_form, "path": path},
+                             "%s:%s %s" % (base_file, base_form, path))
+        value = (result.get("object") or {}).get("value")
+        if isinstance(value, str) and value.lower().endswith(".nif"):
+            return value
+    result = _xedit_call(pipe, "elements.get", {"file": base_file, "formId": base_form, "path": "Model"},
+                         "%s:%s Model" % (base_file, base_form))
+    summary = (result.get("object") or {}).get("summary")
+    if isinstance(summary, str) and summary.lower().endswith(".nif"):
+        return summary
+    raise WorkerError("xedit_model", "%s:%s has no model filename element" % (base_file, base_form))
+
+
+def _logical_nif(value):
+    text = value.replace("\\", "/").strip().lstrip("/").lower()
+    text = re.sub(r"/+", "/", text)
+    if not text.startswith("meshes/"):
+        text = "meshes/" + text
+    if not text.endswith(".nif"):
+        raise WorkerError("xedit_model", "model filename is not a NIF: %s" % value[:120])
+    return text
+
+
+def _model_id(nif):
+    stem = nif.rsplit("/", 1)[-1][:-4]
+    text = re.sub(r"[^a-z0-9_]+", "_", stem).strip("_")
+    return (text or "model")[:32]
+
+
+def _file_for_form_id(files, form_id):
+    prefix = form_id[:2].upper()
+    for row in files:
+        if str(row.get("loadOrderFileId", "")).upper() == prefix:
+            return str(row["fileName"])
+    raise WorkerError("xedit_base", "no loaded file owns form prefix %s" % prefix)
+
+
+def read_view_record(pipe, files, file_name, form_id, game):
+    """Read one REFR's seven leaves, its base object and that base model filename through xEdit."""
+    text = form_id[2:] if form_id[:2].lower() == "0x" else form_id
+    if not (1 <= len(text) <= 8 and all(c in "0123456789abcdefABCDEF" for c in text)):
+        raise WorkerError("record_form_id", "record form id must be 1..8 hex digits: %s" % form_id)
+    text = text.upper().zfill(8)
+    fields = []
+    bit_source = "payload-bits"
+    for path in REFR_FIELDS:
+        request = {"file": file_name, "formId": text, "path": path, "includeValueDetails": True}
+        reply = pipe.call("elements.get", request)
+        if reply.get("ok") is not True and path == "XSCL":
+            # A REFR without its own XSCL subrecord inherits scale 1.0; the wire still wants 7 leaves.
+            error = reply.get("error") or {}
+            if error.get("code") == "element_not_found":
+                fields.append({"path": path, "bits": "3F800000"})
+                bit_source = "engine-default"
+                continue
+        result = _xedit_call(pipe, "elements.get", request, "%s:%s %s" % (file_name, text, path))
+        details = result.get("valueDetails") or {}
+        if details.get("valueType") == "f32" and isinstance(details.get("bitsHex"), str):
+            fields.append({"path": path, "bits": details["bitsHex"]})
+            continue
+        # Older automation contracts (e.g. 0.21 SSE builds) expose only the displayed value; the
+        # same 4-byte f32 payload is reconstructed from that text and the receipt records the source.
+        object_row = result.get("object") or {}
+        shown = object_row.get("value")
+        try:
+            value = float(shown)
+        except (TypeError, ValueError):
+            raise WorkerError("xedit_leaf", "%s carries neither f32 details nor a numeric value" % path) from None
+        fields.append({"path": path, "bits": struct.pack(">f", value).hex().upper()})
+        bit_source = "display-value"
+    values, matrix = record_placement(fields, game)
+    record = _xedit_call(pipe, "records.get", {"file": file_name, "formId": text}, "%s:%s" % (file_name, text))
+    display = str((record.get("object") or {}).get("displayNameKey", ""))
+    match = re.search(r"\[([A-Z]{4}):([0-9A-Fa-f]{8})\]", display)
+    if not match:
+        raise WorkerError("xedit_base", "%s:%s carries no base reference: %s" % (file_name, text, display[:120]))
+    signature, base_id = match.group(1), match.group(2).upper()
+    base_file = _file_for_form_id(files, base_id)
+    nif = _logical_nif(_xedit_model_path(pipe, base_file, base_id))
+    return {
+        "record": {"file": file_name, "formId": text},
+        "bit_source": bit_source,
+        "signature": signature,
+        "base": {"file": base_file, "formId": base_id, "display": display[:200]},
+        "nif": nif,
+        "fields": fields,
+        "values": values,
+        "placement": matrix,
+    }
+
+
+def _run_exporter(exporter, argv):
+    completed = subprocess.run([str(exporter)] + argv, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=900)
+    stdout = (completed.stdout or "").strip()
+    payload = {}
+    if stdout:
+        try:
+            payload = json.loads(stdout.splitlines()[-1])
+        except json.JSONDecodeError:
+            payload = {}
+    if completed.returncode != 0 or payload.get("ok") is not True:
+        detail = payload.get("error") or (completed.stderr or stdout or "")[-800:]
+        raise WorkerError("export", "exporter failed (%d): %s" % (completed.returncode, json.dumps(detail)[:800]))
+    return payload.get("data") or {}
+
+
+def command_view(args):
+    """Read records from a live xEdit daemon, export their package, render one camera, return the PNG."""
+    require(args.game in VIEW_GAMES, "view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
+    if args.game == "starfield" and args.cdb is None:
+        raise WorkerError("view_cdb", "starfield packages require --cdb")
+    if args.game != "starfield" and args.cdb is not None:
+        raise WorkerError("view_cdb", "--cdb is starfield-only")
+    root = Path(godot_session.ordinary_path(str(args.root)))
+    require(root.is_dir(), "view_root", "--root must be the frozen asset root directory")
+    exporter = Path(godot_session.ordinary_path(str(args.exporter)))
+    require(exporter.is_file(), "view_exporter", "--exporter must be an existing executable")
+    records = []
+    for item in args.record:
+        if ":" not in item:
+            raise WorkerError("view_record", "--record must be FILE:FORMID, got %r" % (item,))
+        file_name, form_id = item.rsplit(":", 1)
+        if not file_name.strip() or not form_id.strip():
+            raise WorkerError("view_record", "--record must be FILE:FORMID, got %r" % (item,))
+        records.append((file_name.strip(), form_id.strip()))
+    layout = _layout_paths(args.work_root, args.session_id)
+    require(not layout["session_dir"].exists(), "session_exists",
+            "session directory already exists; use a new session id")
+    package_dir = layout["work_root"] / (args.session_id + "-pkg")
+    require(not package_dir.exists(), "package_exists", "export directory already exists; use a new session id")
+    manifest = layout["work_root"] / (args.session_id + ".manifest.json")
+    require(not manifest.exists(), "manifest_exists", "view manifest already exists; use a new session id")
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        _xedit_call(pipe, "system.ping", {}, "xEdit session")
+        files = _xedit_call(pipe, "files.list", {}, "file list").get("files") or []
+        require(isinstance(files, list) and files, "xedit_files", "daemon reports no loaded files")
+        seen = []
+        for file_name, form_id in records:
+            if (file_name, form_id) not in seen:
+                seen.append((file_name, form_id))
+        read = [read_view_record(pipe, files, file_name, form_id, args.game) for file_name, form_id in seen]
+        identity = _xedit_call(pipe, "records.get",
+                               {"file": read[0]["record"]["file"], "formId": read[0]["record"]["formId"]},
+                               "record identity")
+    camera = camera_from_arguments(args)
+    manifest_value = {
+        "schema": SCHEMA_VIEW_MANIFEST,
+        "game": args.game,
+        "view": {"session_id": args.session_id, "camera": camera, "root": str(root)},
+        "xedit": {"pid": int(args.xedit_pid), "files": files, "identity": identity.get("object")},
+        "records": [{"file": row["record"]["file"], "formId": row["record"]["formId"],
+                     "signature": row["signature"], "base": row["base"], "nif": row["nif"],
+                     "fields": row["fields"]} for row in read],
+    }
+    manifest.write_text(json.dumps(manifest_value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    argv = ["export-scene-package", "--game", args.game, "--root", str(root)]
+    if args.cdb is not None:
+        argv.extend(["--cdb", godot_session.ordinary_path(str(args.cdb))])
+    model_ids = {}
+    for row in read:
+        if row["nif"] not in model_ids:
+            model_ids[row["nif"]] = _model_id(row["nif"])
+            argv.extend(["--model", model_ids[row["nif"]], row["nif"], str(args.root_block)])
+        instance_id = "refr-" + row["record"]["formId"][-6:]
+        argv.extend(["--place-matrix", instance_id, model_ids[row["nif"]]])
+        argv.extend("%.17g" % value for value in row["placement"])
+    argv.extend(["--out", str(package_dir), "--work-root", str(layout["work_root"]),
+                 "--dataset-id", args.session_id[:48], "--revision", "1",
+                 "--source-manifest", str(manifest), "--json"])
+    _run_exporter(exporter, argv)
+    scene = package_dir / "scene.json"
+    require(scene.is_file(), "export", "exporter reported success without scene.json")
+    start_args = argparse.Namespace(
+        work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
+        device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
+        godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
+        msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
+        camera=json.dumps(camera) if camera is not None else None,
+        eye=None, look_at=None, up=None, span=None)
+    started = command_start(start_args)
+    shot = None
+    closed = None
+    try:
+        if camera is not None:
+            command_camera(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
+                                              timeout=args.timeout, camera=json.dumps(camera),
+                                              eye=None, look_at=None, up=None, span=None))
+        shot = command_capture(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
+                                                  timeout=args.timeout))
+    finally:
+        if not args.keep_session:
+            closed = command_close(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
+                                                      timeout=args.timeout, exit_timeout=args.exit_timeout))
+    out_dir = Path(godot_session.ordinary_path(str(args.out)))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    source = layout["worker"] / shot["png"]
+    target = out_dir / (args.session_id + "-view.png")
+    if source.resolve() != target.resolve():
+        shutil.copyfile(source, target)
+    receipt = {
+        "schema": SCHEMA_VIEW,
+        "ok": True,
+        "game": args.game,
+        "session_id": args.session_id,
+        "png": {"path": str(target), "bytes": target.stat().st_size, "sha256": pin(target)["sha256"],
+                "size": shot.get("size")},
+        "records": [{"file": row["record"]["file"], "formId": row["record"]["formId"],
+                     "signature": row["signature"], "nif": row["nif"],
+                     "bits": {field["path"]: field["bits"] for field in row["fields"]}} for row in read],
+        "package": {"path": str(scene), "sha256": pin(scene)["sha256"], "bytes": scene.stat().st_size,
+                    "exporter": pin(exporter)["sha256"]},
+        "manifest": pin(manifest),
+        "camera": camera,
+        "worker": {"start": started, "capture": shot, "close": closed},
+    }
+    (out_dir / (args.session_id + "-view.json")).write_text(
+        json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    if not args.keep_package:
+        shutil.rmtree(package_dir, ignore_errors=True)
+        manifest.unlink(missing_ok=True)
+    return receipt
+
+
 def command_status(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
@@ -1210,6 +1450,35 @@ def build_parser():
     _add_session_arguments(close)
     close.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
 
+    view = commands.add_parser("view", help="read xEdit records, export their package and render one frame")
+    _add_session_arguments(view)
+    view.add_argument("--game", required=True, choices=VIEW_GAMES)
+    view.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
+    view.add_argument("--record", required=True, action="append", metavar="FILE:FORMID",
+                      help="REFR to include; repeat for several instances")
+    view.add_argument("--root", required=True, type=Path, help="frozen asset root the exporter reads")
+    view.add_argument("--cdb", type=Path, help="explicit CDB (starfield only)")
+    view.add_argument("--exporter", required=True, type=Path, help="bgs-scene-export executable")
+    view.add_argument("--root-block", type=int, default=0, help="NIF root block index handed to the exporter")
+    view.add_argument("--camera", help="one JSON object with eye/look_at/up/span")
+    view.add_argument("--eye")
+    view.add_argument("--look-at", dest="look_at")
+    view.add_argument("--up")
+    view.add_argument("--span")
+    view.add_argument("--out", required=True, type=Path, help="directory receiving the PNG and view receipt")
+    view.add_argument("--device", default="hardware", choices=DEVICE_KINDS)
+    view.add_argument("--adapter-index", required=True, type=int)
+    view.add_argument("--device-name", required=True, dest="device_name")
+    view.add_argument("--godot", type=Path)
+    view.add_argument("--product-root", type=Path)
+    view.add_argument("--width", type=int)
+    view.add_argument("--height", type=int)
+    view.add_argument("--msaa", type=int)
+    view.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
+    view.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
+    view.add_argument("--keep-session", action="store_true", help="leave the worker running")
+    view.add_argument("--keep-package", action="store_true", help="keep the exported package and manifest")
+
     demo = commands.add_parser("demo", help="start, capture two cameras and close in one run")
     _add_session_arguments(demo)
     _add_launch_arguments(demo)
@@ -1229,6 +1498,7 @@ HANDLERS = {
     "status": command_status,
     "close": command_close,
     "demo": command_demo,
+    "view": command_view,
 }
 
 

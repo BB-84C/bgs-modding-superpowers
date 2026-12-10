@@ -470,13 +470,16 @@ func _geometry_schema() -> bool:
 		if not keys(s.geometry,["vertices","frames","indices","rgba8","uv2"],p+"/geometry"):
 			return false
 		var total = 0
-		var frames_expect: int = 0 if _native_dialect() else int(s.vertex_count)
+		# A native dialect may ship decoded TBN frames or none at all (flat substitute).
+		var frames_expect: int = -2 if _native_dialect() else int(s.vertex_count)
 		for row in [["vertices",20,int(s.vertex_count)],["frames",28,frames_expect],["indices",4,int(s.index_count)],["rgba8",4,-1],["uv2",8,-1]]:
 			var stream = s.geometry[row[0]]
 			var q = p+"/geometry/"+row[0]
 			if not keys(stream,["file_id","count","stride_bytes"],q) or not uint(stream.count,0,2147483647,q) or not eq_u(stream.stride_bytes,row[1],q):
 				return false
 			var count = int(stream.count)
+			if row[2] == -2 and count != 0 and count != int(s.vertex_count):
+				return fail(q,"stream_count","Native frames must be complete or absent")
 			if row[2] >= 0 and count != row[2]:
 				return fail(q,"stream_count","Required stream count mismatch")
 			if row[2] < 0 and count != 0 and count != int(s.vertex_count):
