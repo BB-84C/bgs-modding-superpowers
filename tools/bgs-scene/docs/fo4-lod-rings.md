@@ -119,9 +119,12 @@ in, while the object tree gets one `-PI/2` X rotation from the package's z-up co
 
 Degradations this frame records (both are visible in the receipt):
 
-1. **One ground page for every layer.** The FO4 LTEX -> TXST -> DDS chain is not resolved by the
-   job, so all nine cells share the single pinned page; a real run resolves each
-   `layers[].texture.formId` to its page.
+1. **Ground pages come from the `terrain-pages` step.** `bgs_scene_worker.py terrain-pages`
+   walks every LAND layer's LTEX -> TNAM -> TXST, reads the diffuse slot (TES5 `TX00 - Diffuse`,
+   FO4 `Textures (RGB/A)` struct or the `MNAM - Material` BGSM whose slot-0 DDS is the real page),
+   materialises the DDS from the stock archives and pins it as `terrain_pages`. Without that pin
+   the job still falls back to the single pinned page; with it the receipt reports
+   `page_source: resolved` and the number of loaded pages.
 2. **No LOD4 ring / LOD16 far field.** `LodRingLayer.add_ring` + `cut_mesh_outside` are ready to
    consume `bgs-scene-lod4-tiles/v1`, but the product has no FO4 LOD-tile input yet: the tiles
    have to come from `Commonwealth.4.{4,8}.{4,8}.BTR` (the `lod4_to_json.py` conversion used
@@ -137,3 +140,38 @@ python tools/bgs-scene/scripts/bgs_scene_worker.py exterior-view \
 
 The job exits with a receipt (`capture.json`) that pins every input, the device, the terrain and
 object counts, and per-frame PNG bytes/sha256.
+
+## Layered ground pages (TES5 and FO4 share one step, 2026-12-10)
+
+`terrain.land_layers` names an LTEX per layer; the page that actually gets sampled is two or three
+records away. `bgs_scene_worker.py terrain-pages` resolves that chain once per document and pins
+the result for the job:
+
+```text
+python tools/bgs-scene/scripts/bgs_scene_worker.py terrain-pages \
+  --xedit-pid <daemon> --land <land_layers>.json --out <pages>.json --assets-out <dir> \
+  --file Fallout4.esm --bgs-archive <bgs-archive.exe> --asset-archive <archive> ...
+```
+
+Resolution rules (game-agnostic, one reader):
+
+| game | diffuse slot | note |
+|---|---|---|
+| TES5 | `TX00 - Diffuse` subrecord value | path is relative to `textures/` |
+| FO4 | `Textures (RGB/A)` **struct summary** | the path lives in the element summary, not its value |
+| FO4 | `MNAM - Material` naming a `.bgsm` | the BGSM's slot-0 DDS path is the page (`landscape\ground\NF_Dirt01.BGSM`) |
+
+The output is `{"schema": "bgs-scene-terrain-pages/v1", "pages": {ltexFormId: {status, page,
+path, bytes, sha256, logical[, bgsm]}}}`; the job pins it by bytes and sha256 under
+`terrain_pages` and maps each LTEX id to one loaded page (`_resolved_pages` in
+`exterior_view.gd`, falling back to `_placeholder_pages` when the pin is absent).
+
+Two page-level degradations are recorded rather than hidden:
+
+1. **Base mip only.** Bethesda BSAs declare `dwMipMapCount` levels while Godot's DDS loader
+   validates `count + 1`; every intermediate header repair either fails the size check or loads
+   an empty image. Pages are therefore flattened to their top mip (`dwMipMapCount = 1`, payload
+   trimmed to the base block size), which Godot loads as a plain texture. Distant terrain can
+   shimmer without a mip chain.
+2. **Unresolved slots stay pinned.** A layer whose slot names neither a DDS nor a readable BGSM
+   keeps its `status` and is left to the single-page fallback; the receipt's page count shows it.
