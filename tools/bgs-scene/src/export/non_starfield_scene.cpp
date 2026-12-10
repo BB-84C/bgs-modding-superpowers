@@ -42,6 +42,14 @@ void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
             std::to_string(surface.block_index));
         (void)game;
     }
+    // An authored opacity that is not blended and not tested never reaches the frame
+    // buffer as coverage: the draw is opaque, so the surface is admitted with full
+    // alpha and the authored value is recorded instead of silently ignored.
+    if(m.alpha!=1.0f&&!m.alpha_blend&&!m.alpha_test) {
+        m.alpha=1.0f;
+        base.unconsumed_features.push_back(std::string("authored_alpha_admitted_as_opaque:block ")+
+            std::to_string(surface.block_index));
+    }
 }
 // The projected material of this domain is the opaque NIF-embedded diffuse arm.
 // Four BS100 reader notes describe alpha/shader inputs that arm deliberately does
@@ -84,6 +92,8 @@ constexpr std::string_view accepted_notes[]{
     // A header whose extended caps are not interpretable is read the same way, with the
     // mip chain still validated against the declared format and dimensions.
     "texture_unknown_caps_first_slice:",
+    // An unblended, untested authored opacity is drawn opaque; the value is recorded.
+    "authored_alpha_admitted_as_opaque:block ",
     // A texture set that does not declare the authored nine lighting slots is read for
     // the slots it does declare.
     "classic texture-set slot count admitted:",
