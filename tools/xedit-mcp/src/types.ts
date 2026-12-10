@@ -100,6 +100,8 @@ export interface Finding {
 export interface ToolContext {
   daemonPid?: number;
   loadOrder?: string[];
+  /** Plugins this session created in memory; they are read-only until saved. */
+  createdFiles?: string[];
   consentEnabled?: boolean;
   mcpModeActive?: boolean;
   capabilities?: CapabilitiesSnapshot;
