@@ -201,6 +201,23 @@ game-agnostic; FO4 needs only a tile set and its pages:
    `fog_density` (already a config knob) at 4e-6 fades that edge into the sky without muting the
    near block.
 
+## Near-block footprint of `lod_ring` (units and order)
+
+`LodRingLayer.cut_mesh_outside` reads its rect as **[x_min, x_max, z_min, z_max]** in the
+terrain module's y-up frame (plane 0 keeps `x < rect[0]`, plane 1 keeps `x > rect[1]`,
+plane 2 keeps `z < rect[2]`, plane 3 keeps `z > rect[3]`). `_load_lod_ring` converts a
+job-supplied native footprint to that rect with
+
+    ring_rect = [footprint[0], footprint[1], -footprint[3], -footprint[2]]
+
+so the job must pass **`footprint = [x_min, x_max, y_min, y_max]` in native BU**. For the
+(7,7) 3x3 block that is `[24576.0, 36864.0, 24576.0, 36864.0]` (cells 6..8, 4096 BU per cell).
+
+Passing the intuitive `[x0, y0, x1, y1]` instead produces a degenerate rect, which silently
+leaves **every** ring triangle in place: the near block then shows coarse LOD terrain
+interleaved with the layered near ground. The top-down check pose is the fastest proof —
+inside the footprint the frame must contain only the near terrain pages.
+
 Receipt (`terrain.ring`): `tiles`, `tiles_loaded`, `textures`, `triangles_in`,
 `triangles_drawn` (the difference is the near-block clip) and `skipped`.
 
