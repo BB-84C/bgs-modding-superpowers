@@ -103,3 +103,13 @@ reports every skipped model as <nif>:<code>:<message>; when the message ends wit
 path, iew freezes that path into the asset root and re-exports until no new dependency shows
 up. cell.degraded in the receipt is that ledger, and cell.frozen_dependencies lists what the
 freezer added.
+
+## REFR list 单位约定（2026-12-10 定）
+
+`--refr-list` 每行是 `instance_id logical_nif x y z rotx roty rotz scale`，其中**旋转的单位是弧度**。
+
+- 数据源头 `cell.references` 给的是**角度**（契约 0.33 起回复里带 `rotationUnit: "degrees"` 显式标出），
+  所以写 refr-list 的那一步必须把角度转成弧度，**恰好转一次**。
+- exporter 的 `native_placement(Vec3 translation, Vec3 rotation_radians, float scale)` 按弧度直接用，
+  **不做任何单位转换**。漏转 = 所有朝向几乎不转；转两次 = 朝向 ×57.3。
+- `--place-matrix` 走的是十六个已经带好旋转的矩阵元素，不受这条约定影响。
