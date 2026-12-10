@@ -9,6 +9,7 @@
 import { spawn } from "node:child_process";
 import { z } from "zod";
 import { join } from "node:path";
+import { classifyToolItem } from "../tool-item-warnings.js";
 import { registerTool } from "../tool-registry.js";
 import { routeToPlanApply, type PlanApplyHandler } from "../plan-apply.js";
 import { readMoIni } from "../mo-ini.js";
@@ -67,10 +68,12 @@ const handler: PlanApplyHandler = {
         )})`,
       );
     }
+    const classification = await classifyToolItem(String(args.title), exe.binary ?? "");
     return {
       diff: `Run ${exe.binary} ${exe.arguments ?? ""} via MO2 VFS (wait=${String(args.wait ?? false)})`,
       affectedFiles: [],
       targets: [],
+      warnings: classification.warnings,
     };
   },
   async applyMutation(plan, ctx) {
