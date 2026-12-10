@@ -198,6 +198,13 @@ LitExportScene load_non_starfield_lit_scene_for_export(ResourceProvider& provide
     LitExportScene result;result.explicit_cdb=false;
     detail::LitExportBudgetState budget{policy,result.stats};budget.observe();
     result.scene=detail::load_starfield_lit_scene_impl(provider,nullptr,models,instances,limits,&budget,loader);
+    // A roster whose every model was skipped still has to say why: the empty-scene
+    // request check would otherwise mask the recorded skip reasons.
+    if(result.scene.models.empty()&&!result.scene.skipped.empty()) {
+        Json::Array notes;for(const auto& s:result.scene.skipped)notes.push_back(s);
+        throw Error("unsupported_feature","Every model in the roster was skipped",
+            Json::Object{{"skipped",std::move(notes)}});
+    }
     (void)make_lit_export_view(result);
     return result;
 }

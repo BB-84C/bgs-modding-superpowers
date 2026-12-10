@@ -149,7 +149,7 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
                 "Scene aggregate draw budget exceeded");
             result.models.push_back({std::move(spec),found->second});
         }catch(const Error& error) {
-            if(budget) {result.skipped.push_back(spec.logical_nif+":"+error.code());continue;}
+            if(budget) {result.skipped.push_back(spec.logical_nif+":"+error.code()+":"+error.what());continue;}
             model_error(error,spec,i);
         }
     }
