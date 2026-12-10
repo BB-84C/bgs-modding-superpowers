@@ -37,6 +37,7 @@ import "./pipeline/rules/CEILING001-permission-ceiling.js"; // side-effect: regi
 import "./tools/target-observation.js";
 import "./tools/mo2-session.js"; // side-effect: register mo2_session
 import "./tools/mo2-status.js"; // side-effect: register mo2_status
+import "./tools/mo2-dismiss-dialog.js"; // side-effect: register mo2_dismiss_dialog
 import "./tools/mo2-machine-contract.js"; // side-effect: register mo2_machine_contract
 import "./tools/mo2-modlist.js"; // side-effect: register mo2_modlist
 import "./tools/mo2-pluginlist.js"; // side-effect: register mo2_pluginlist
@@ -462,3 +463,4 @@ function _flattenUnionBranches(branches: unknown[]): unknown[] {
   }
   return flat;
 }
+

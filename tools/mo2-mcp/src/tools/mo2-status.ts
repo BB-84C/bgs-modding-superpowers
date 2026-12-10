@@ -13,6 +13,12 @@ import { readMoIni, type MoIni } from "../mo-ini.js";
 import type { ToolContext } from "../types.js";
 import { requireBoundContext, bindingSnapshot, diskProfileDir } from "../binding.js";
 import { resolveGameKey } from "../mo-ini.js";
+import {
+  readBlockingDialogs,
+  readDialogEvents,
+  readStartupErrors,
+  watcherLiveness,
+} from "../mo2-dialog-state.js";
 
 const inputSchema = z.object({ profile: z.string().optional() });
 
@@ -79,6 +85,45 @@ registerTool({
         error: { code: "profile_not_found", message: `${profileName}: ${message}` },
       };
     }
+    // Startup diagnostics: the machine-level watchdog owns the live view of MO2
+    // (dialogs + the E/W lines of the current run), so these fields are read
+    // from its snapshot instead of probing a second time. Every read is
+    // best-effort: a missing/absent watchdog must never break mo2_status.
+    const [startupErrors, blockingDialogs, dialogEvents, watcher] = await Promise.all([
+      readStartupErrors(bound.config.mo2Root).catch((e: unknown) => ({
+        available: false as const,
+        source: "unavailable" as const,
+        mo2_running: false,
+        pid: null,
+        instance: null,
+        main_window_visible: false,
+        state: null,
+        window_start_utc: null,
+        log_path: null,
+        snapshot_age_seconds: null,
+        error_count: 0,
+        warning_count: 0,
+        records: [],
+        hint: `startup diagnostics unavailable: ${e instanceof Error ? e.message : String(e)}`,
+      })),
+      readBlockingDialogs(bound.config.mo2Root).catch(() => ({
+        available: false as const,
+        dialogs: [],
+        main_window_visible: false,
+        main_window_title: null,
+        state: null,
+        snapshot_age_seconds: null,
+        hint: "startup diagnostics unavailable",
+      })),
+      readDialogEvents(bound.config.mo2Root, 10).catch(() => []),
+      watcherLiveness().catch(() => ({
+        running: false,
+        lastSnapshotAgeSeconds: null,
+        lastEventAgeSeconds: null,
+        stateDir: "",
+        hint: "watcher liveness unavailable",
+      })),
+    ]);
     return {
       ok: true,
       result: {
@@ -102,6 +147,22 @@ registerTool({
           plugins_total: profile.plugins.length,
           plugins_enabled: profile.plugins.filter((p) => p.enabled).length,
         },
+        // A dialog that needs a human decision blocks MO2 exactly like a crash:
+        // report it at the top level so a caller cannot miss it while waiting for
+        // the broker/sidecar to come up.
+        blocked_by_dialog: blockingDialogs.dialogs.length > 0,
+        blockingDialogs: blockingDialogs.dialogs,
+        blockingDialogsState: {
+          available: blockingDialogs.available,
+          state: blockingDialogs.state,
+          main_window_visible: blockingDialogs.main_window_visible,
+          main_window_title: blockingDialogs.main_window_title,
+          snapshot_age_seconds: blockingDialogs.snapshot_age_seconds,
+          ...(blockingDialogs.hint ? { hint: blockingDialogs.hint } : {}),
+        },
+        startupErrors,
+        dialogEvents,
+        startupWatcher: watcher,
         broker_connected: detection.online && !!bound.pipeClient?.isConnected(),
         sidecar_ready: !!bound.sidecar,
       },
