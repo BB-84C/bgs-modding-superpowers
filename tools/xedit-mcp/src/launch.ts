@@ -69,6 +69,13 @@ export interface LaunchOptions {
    * upstream save-unlock trio (-ItJustWorksTM -ThisIsFine -GiveMeTheRedPill).
    */
   starfieldRedPill?: boolean;
+  /**
+   * Default false. Passes xEdit's `-buildrefs`, which makes the daemon build its
+   * reference table at startup; without it `records.referenced_by` refuses with
+   * `references_not_built`. The build costs startup time (a large load order can
+   * spend minutes here), so the default stays off and the caller opts in per launch.
+   */
+  buildRefs?: boolean;
   /** Post-launch budget for daemon-ready + plugins-loaded; defaults to 180 seconds. */
   readyTimeoutMs?: number;
   /** PowerShell executable; defaults to "pwsh". */
@@ -226,6 +233,11 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
     }
     if (opts.starfieldRedPill === false) {
       launchArgs.push("--no-starfield-redpill", "1");
+    }
+    if (opts.buildRefs) {
+      // Value-less switch: "1" mirrors the other PS-side sentinels; the client
+      // appends xEdit's own -buildrefs to the spawned argv.
+      launchArgs.push("--build-refs", "1");
     }
     let launchError: PwshExitError | undefined;
     const launchOut = await runPwshCapture(pwsh, launchArgs).catch(error => {

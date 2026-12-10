@@ -128,6 +128,11 @@ export async function launchDaemon(opts) {
         if (opts.starfieldRedPill === false) {
             launchArgs.push("--no-starfield-redpill", "1");
         }
+        if (opts.buildRefs) {
+            // Value-less switch: "1" mirrors the other PS-side sentinels; the client
+            // appends xEdit's own -buildrefs to the spawned argv.
+            launchArgs.push("--build-refs", "1");
+        }
         let launchError;
         const launchOut = await runPwshCapture(pwsh, launchArgs).catch(error => {
             if (!(error instanceof PwshExitError))

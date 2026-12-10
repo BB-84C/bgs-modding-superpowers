@@ -93,7 +93,7 @@ export function resolveSelection(o, env, defaultClient) {
     if (launchMode === "mo2" && !abs(moRoot))
         return { error: "Supply moRoot for the MO2 target." };
     void generatedRoster;
-    return { launchMode, clientScript: loc(clientScript), launcherPath: loc(launcherPath), gameMode, moRoot, dataPath: loc(dataPath), pluginsFile: pluginsFile && loc(pluginsFile), moProfile: profile ?? "Default", iKnowWhatImDoing: o.iKnowWhatImDoing === true, starfieldRedPill: o.starfieldRedPill };
+    return { launchMode, clientScript: loc(clientScript), launcherPath: loc(launcherPath), gameMode, moRoot, dataPath: loc(dataPath), pluginsFile: pluginsFile && loc(pluginsFile), moProfile: profile ?? "Default", iKnowWhatImDoing: o.iKnowWhatImDoing === true, starfieldRedPill: o.starfieldRedPill, buildRefs: o.buildRefs === true };
 }
 /** One trusted executable and physical root scope per host, not an approval per roster.
  * Freeze the actual caller-selected roster for launch; do not trust a stale env profile. */
@@ -107,8 +107,24 @@ export function resolveStockApproval(o, env) {
     const image = canonical(exe);
     const data = canonical(o.dataPath);
     const plugins = canonical(o.pluginsFile);
-    if (!same(image, o.launcherPath) || !same(data, o.dataPath) || !same(plugins, o.pluginsFile) || win32.basename(data).toLowerCase() !== "data" || !roots.some(p => same(win32.dirname(data), canonical(p))))
-        throw new Error("Target executable or canonical Data is outside the trusted Stock scope.");
+    const allowedRoots = roots.map(p => {
+        if (!existsSync(p))
+            throw new Error(`Configured allowed Stock root does not exist: ${loc(p)}`);
+        return canonical(p);
+    });
+    const listedRoots = allowedRoots.map(p => loc(p)).join(", ");
+    // Name the check that failed and list the roots: "outside the trusted scope" alone
+    // gave a user nothing to correct, and Windows compares these paths case-insensitively.
+    if (!same(image, o.launcherPath))
+        throw new Error(`Stock executable resolves to ${image}, which differs from the requested launcherPath ${loc(o.launcherPath)}.`);
+    if (!same(data, o.dataPath))
+        throw new Error(`Stock Data resolves to ${data}, which differs from the requested dataPath ${loc(o.dataPath)}.`);
+    if (!same(plugins, o.pluginsFile))
+        throw new Error(`Stock plugins list resolves to ${plugins}, which differs from the requested pluginsFile ${loc(o.pluginsFile)}.`);
+    if (win32.basename(data).toLowerCase() !== "data")
+        throw new Error(`Stock Data directory must be named "Data"; got "${win32.basename(data)}".`);
+    if (!allowedRoots.some(p => same(win32.dirname(data), p)))
+        throw new Error(`Data parent "${win32.dirname(data)}" is not one of the host's allowed Stock roots: ${listedRoots}. Paths compare case-insensitively, so check the drive letter and folder spelling against that list.`);
     // Mirrors xedit-client.common.ps1's supported game mode spellings, not a target allowlist.
     const nativeModes = { fallout4: "gmFO4", skyrim: "gmTES5", skyrimse: "gmSSE", starfield: "gmSF1" };
     const nativeMode = nativeModes[o.gameMode.toLowerCase()];
@@ -124,6 +140,6 @@ export function resolveStockApproval(o, env) {
     const secs = Number(env.BGS_XEDIT_READY_TIMEOUT_SECONDS ?? 900);
     if (!Number.isInteger(secs) || secs < 1 || secs > 900)
         throw new Error("Readiness timeout must be 1–900 seconds.");
-    return { executable: image, executableSha256: sha(readFileSync(image)), data, plugins, pluginsSha256: sha(list), nativeMode, game: o.gameMode, requiredFiles: active, client: o.clientScript, stateDir: canonical(scratch), readyTimeoutSeconds: secs, mutationConsent: o.launchMode === "stock-owned-edit" };
+    return { executable: image, executableSha256: sha(readFileSync(image)), data, plugins, pluginsSha256: sha(list), nativeMode, game: o.gameMode, requiredFiles: active, client: o.clientScript, stateDir: canonical(scratch), readyTimeoutSeconds: secs, mutationConsent: o.launchMode === "stock-owned-edit", buildRefs: o.buildRefs === true };
 }
 //# sourceMappingURL=targets.js.map

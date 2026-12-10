@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, realpathSync, writeFileS
 import { win32 } from "node:path";
 import type { LaunchOptions } from "./launch.js";
 
-export type TargetOverrides = Partial<Pick<LaunchOptions, "launchMode" | "moRoot" | "launcherPath" | "gameMode" | "moProfile" | "dataPath" | "pluginsFile" | "iKnowWhatImDoing" | "starfieldRedPill">>;
+export type TargetOverrides = Partial<Pick<LaunchOptions, "launchMode" | "moRoot" | "launcherPath" | "gameMode" | "moProfile" | "dataPath" | "pluginsFile" | "iKnowWhatImDoing" | "starfieldRedPill" | "buildRefs">>;
 const abs = (p: unknown): p is string => typeof p === "string" && /^[A-Z]:[\\/][^\x00-\x1f]+$/i.test(p);
 const loc = (p: string) => win32.normalize(p).replace(/\\$/, "");
 const same = (a: unknown, b: string) => abs(a) && loc(a).toLowerCase() === loc(b).toLowerCase();
@@ -83,12 +83,14 @@ export function resolveSelection(o: TargetOverrides, env: NodeJS.ProcessEnv, def
   if (launchMode === "stock-owned-edit" && (!explicit || !pluginsFile || o.moRoot !== undefined || o.moProfile !== undefined || !o.iKnowWhatImDoing || o.starfieldRedPill === true)) return { error:"Stock owned-edit requires an explicit Data, exe, roster and iKnowWhatImDoing:true; no MO2 root/profile or save-unlock flags." };
   if (launchMode === "mo2" && !abs(moRoot)) return { error:"Supply moRoot for the MO2 target." };
   void generatedRoster;
-  return { launchMode, clientScript:loc(clientScript), launcherPath:loc(launcherPath), gameMode, moRoot, dataPath:loc(dataPath), pluginsFile:pluginsFile && loc(pluginsFile), moProfile:profile ?? "Default", iKnowWhatImDoing:o.iKnowWhatImDoing === true, starfieldRedPill:o.starfieldRedPill };
+  return { launchMode, clientScript:loc(clientScript), launcherPath:loc(launcherPath), gameMode, moRoot, dataPath:loc(dataPath), pluginsFile:pluginsFile && loc(pluginsFile), moProfile:profile ?? "Default", iKnowWhatImDoing:o.iKnowWhatImDoing === true, starfieldRedPill:o.starfieldRedPill, buildRefs:o.buildRefs === true };
 }
 
 export interface StockApproval {
   client: string; executable: string; executableSha256: string; game: string; nativeMode: string;
   data: string; plugins: string; pluginsSha256: string; requiredFiles: string[]; stateDir: string; readyTimeoutSeconds: number; mutationConsent: boolean;
+  /** Opt-in xEdit `-buildrefs`; without it `records.referenced_by` refuses. */
+  buildRefs: boolean;
 }
 
 /** One trusted executable and physical root scope per host, not an approval per roster.
@@ -102,7 +104,18 @@ export function resolveStockApproval(o: LaunchOptions, env: NodeJS.ProcessEnv): 
   const image = canonical(exe);
   const data = canonical(o.dataPath);
   const plugins = canonical(o.pluginsFile);
-  if (!same(image,o.launcherPath) || !same(data,o.dataPath) || !same(plugins,o.pluginsFile) || win32.basename(data).toLowerCase() !== "data" || !roots.some(p => same(win32.dirname(data),canonical(p)))) throw new Error("Target executable or canonical Data is outside the trusted Stock scope.");
+  const allowedRoots = roots.map(p => {
+    if (!existsSync(p)) throw new Error(`Configured allowed Stock root does not exist: ${loc(p)}`);
+    return canonical(p);
+  });
+  const listedRoots = allowedRoots.map(p => loc(p)).join(", ");
+  // Name the check that failed and list the roots: "outside the trusted scope" alone
+  // gave a user nothing to correct, and Windows compares these paths case-insensitively.
+  if (!same(image,o.launcherPath)) throw new Error(`Stock executable resolves to ${image}, which differs from the requested launcherPath ${loc(o.launcherPath)}.`);
+  if (!same(data,o.dataPath)) throw new Error(`Stock Data resolves to ${data}, which differs from the requested dataPath ${loc(o.dataPath)}.`);
+  if (!same(plugins,o.pluginsFile)) throw new Error(`Stock plugins list resolves to ${plugins}, which differs from the requested pluginsFile ${loc(o.pluginsFile)}.`);
+  if (win32.basename(data).toLowerCase() !== "data") throw new Error(`Stock Data directory must be named "Data"; got "${win32.basename(data)}".`);
+  if (!allowedRoots.some(p => same(win32.dirname(data),p))) throw new Error(`Data parent "${win32.dirname(data)}" is not one of the host's allowed Stock roots: ${listedRoots}. Paths compare case-insensitively, so check the drive letter and folder spelling against that list.`);
   // Mirrors xedit-client.common.ps1's supported game mode spellings, not a target allowlist.
   const nativeModes: Record<string,string> = {fallout4:"gmFO4",skyrim:"gmTES5",skyrimse:"gmSSE",starfield:"gmSF1"};
   const nativeMode = nativeModes[o.gameMode.toLowerCase()];
@@ -114,5 +127,5 @@ export function resolveStockApproval(o: LaunchOptions, env: NodeJS.ProcessEnv): 
   if (!active.length || !active.every(v=>/^[^\\/:\x00-\x1f]+\.(?:esm|esl|esp)$/i.test(v) && statSync(win32.join(data,v)).isFile()) || new Set(active.map(v=>v.toLowerCase())).size!==active.length) throw new Error("Stock plugins list does not identify distinct physical plugin files.");
   const secs = Number(env.BGS_XEDIT_READY_TIMEOUT_SECONDS ?? 900);
   if (!Number.isInteger(secs) || secs < 1 || secs > 900) throw new Error("Readiness timeout must be 1–900 seconds.");
-  return { executable:image, executableSha256:sha(readFileSync(image)), data, plugins, pluginsSha256:sha(list), nativeMode, game:o.gameMode, requiredFiles:active, client:o.clientScript, stateDir:canonical(scratch), readyTimeoutSeconds:secs, mutationConsent:o.launchMode === "stock-owned-edit" };
+  return { executable:image, executableSha256:sha(readFileSync(image)), data, plugins, pluginsSha256:sha(list), nativeMode, game:o.gameMode, requiredFiles:active, client:o.clientScript, stateDir:canonical(scratch), readyTimeoutSeconds:secs, mutationConsent:o.launchMode === "stock-owned-edit", buildRefs:o.buildRefs === true };
 }

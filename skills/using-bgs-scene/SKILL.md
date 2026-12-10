@@ -86,11 +86,11 @@ What you must pass on a stock route is only:
 
 The host already sets the trusted executable, the permitted game roots and the state directory (`BGS_XEDIT_STOCK_EXECUTABLE` / `BGS_XEDIT_ALLOWED_STOCK_ROOTS` / `BGS_XEDIT_STOCK_STATE_DIR`) — **do not set those yourself**; if the MCP reports "Host must configure trusted Stock executable…", that is a host configuration problem: report the exact message, do not invent a path. A stock route cannot be combined with `moRoot` / `moProfile`.
 
-If a field is genuinely missing the error names that field (`No dataPath: …`, `No gameMode: …`), so read the message instead of re-sending the same call with random extras.
+If a field is genuinely missing the error names that field (`No dataPath: …`, `No gameMode: …`), so read the message instead of re-sending the same call with random extras. Paths are normalized before they are compared (surrounding quotes, trailing separators and mixed slashes are tolerated; Windows compares them case-insensitively), and a scope refusal names the path it rejected and lists the roots the host allows.
 
 `xedit_start` returns `sessionId: "xs_…"` and launches in the background. Poll `xedit_status({ "session": "xs_…" })` until `data.status === "ready"`.
 
-**Then call `xedit_session({ "session": "xs_…" })` once.** `xedit_call` refuses with `state_violation: Call xedit_session first` until you do, and `xedit_session` is also where you confirm `consentEnabled: true` for an editing session.
+**Then call `xedit_session({ "session": "xs_…" })` once the status is `ready`.** The session context is built from the live daemon, so an `xedit_session` call made while it is still `starting` builds nothing — it returns the current status and `contextEstablished: false`. The other domain tools re-observe automatically when the daemon is ready (the receipt then carries `contextAutoObserved: true`), so a lost context is not a dead end; `xedit_session` is still where you confirm `consentEnabled: true` for an editing session and read `referencesBuilt`.
 
 Always pass `session` to every later call. Several sessions can exist (yours and other agents'); omitting it gives `ambiguous_session`.
 
@@ -150,9 +150,12 @@ Notes that save a round trip:
 
 ```json
 scene_capture({ "session": "sc_…" })
+scene_capture({ "session": "sc_…", "out": "D:\\RE\\.dsh\\artifacts\\my-task" })  // keep a copy
 ```
 
 Returns the PNG inline. Hot captures are fast (about 0.6–1.5 s on this host); a **5 s per-frame budget** is the acceptance bar, so a capture that takes tens of seconds means something is wrong (see Errors).
+
+`out` (on `scene_start` and on `scene_capture`) is an **absolute** directory that receives a copy of the PNG, named `<sc_id>-<timestamp>.png` and reported back as `outFile`. Without it the frame stays inside the session work root, which `scene_close` deletes — so pass `out` whenever the image must outlive the session.
 
 ### 5. Edit a record, then push only that record
 
@@ -204,16 +207,25 @@ scene_close({ "session": "sc_…" })
 xedit_stop({ "session": "xs_…" })
 ```
 
-`scene_close` exits the worker and drops the session. `xedit_stop` closes the daemon. It **refuses while the session has unsaved or pending-shutdown state** (`xedit_dirty` shows it) — `force: true` abandons that state and is never proof of durability. Under `stock-owned-edit` there is no pending save at all: the edits are in-memory and stop discards them (no save dialog, nothing written). If the same Data directory is shared with other agents, stop promptly — a live daemon blocks the next editor on that Data.
+`scene_close` exits the worker, drops the session, deletes its registry record **and removes the session work directory** (`<BGS_SCENE_WORK_ROOT>\\<sc_…>`, which holds the package, the frames and the worker logs — one interactive session can be a few hundred megabytes). A directory you named with `out` is left alone; the receipt reports `cleanup.removed`. If close fails the worker may still be alive, so the record and the directory are kept for the next process to adopt or reclaim.
+
+**A worker outlives the MCP.** If the MCP restarts (plugin reload, crash), the next process reads the on-disk session registry (`<BGS_SCENE_WORK_ROOT>\\sessions\\<sc_…>.json`), re-attaches a worker that still answers, and keeps the same `sc_…` id; a session whose worker and MCP are both gone is closed best-effort, its work directory removed, and it is listed under `reclaimedAtStartup` in `scene_status`. So after a restart, run `scene_status({})` and look for `adoptedAtStartup` / the session list before starting a new session — starting a second worker on the same GPU is avoidable.
+
+`xedit_stop` closes the daemon. It **refuses while the session has unsaved or pending-shutdown state** (`xedit_dirty` shows it) — `force: true` abandons that state and is never proof of durability. Under `stock-owned-edit` there is no pending save at all: the edits are in-memory and stop discards them (no save dialog, nothing written). If the same Data directory is shared with other agents, stop promptly — a live daemon blocks the next editor on that Data.
 
 ## Common Errors
 
 | Error you see | What it means | What to do |
 |---|---|---|
 | `refused … pid N holds the same Data directory` on `xedit_start` | Another daemon already holds that Data (yours from a previous turn, another agent's, or an adopted session after an MCP restart) | `xedit_status({})` (or `xedit_status({"session":"xs_…"})`) to find the live session, `xedit_stop` the one you own, then start again. Never kill an xEdit process by name. |
+| `Data parent "…" is not one of the host's allowed Stock roots: …` | The Data directory's parent is outside the roots this host approved (or the path is spelled differently from the approved one) | The message lists the approved roots; use the Data directory under one of them. Do not edit the host's allow-list from inside a task. |
 | `code: "invalid_frame"`, `sessionClosed: true` on `scene_capture` | The frame had no visible shaded geometry — a camera move or a record edit took everything out of view. The worker closed itself; the `sc_…` session is gone | `scene_camera({ "look_at": "<the record you moved>" })` or `preset: "interior"` first; if the session is already closed, `scene_start` again. For edits, keep the movement small enough that the object stays in frame. |
 | `mutation_not_allowed` | You tried to edit a game master | Patch plugin + `records.copy_into` override (step 5), then edit the override. |
-| `state_violation: Call xedit_session first` | `xedit_call` was used before the session was observed | Call `xedit_session({ "session": "xs_…" })`. |
+| `state_violation: Call xedit_session first` | The session had no live daemon context to read: the daemon is not ready, or the context was lost when the toolset was rebuilt (adoption after an MCP restart, a relaunch). Domain tools re-observe automatically when the daemon is ready, so seeing this means the daemon itself is not ready | `xedit_status({ "session": "xs_…" })`; wait for `status === "ready"`, then call `xedit_session` again. |
+| `code: "restart_required"` on `xedit_start` | `buildRefs` was passed to an already-ready session; the reference build is chosen at launch | `xedit_restart({ "session": "xs_…", "buildRefs": true, "force": true })`, or `xedit_start` a fresh session with the flag. |
+| `references_not_built` from `records.referenced_by` | The daemon was launched without xEdit's `-buildrefs`, so it has no reference table | Only when you actually need reference counts: `xedit_start({ …, "buildRefs": true })`. It costs startup time on a large load order; `xedit_session` reports `referencesBuilt` (null = the daemon's contract does not say). |
+| `xedit_start` refused with `[xedit pid N was closed …]` | The launch never reached readiness; the client closed that process in the same call and named its pid | Read the `reason:` in the message and fix that (wrong Data, pin mismatch, held target). Nothing is left holding the Data directory. |
+| `code: "retained_owned_process"` | An earlier owned attempt left a process whose close was not confirmed; the latch is held | Inspect the `residual` evidence in the receipt (`occupancyFile`, pid); stop that session (`xedit_stop`) or, if it is not in any session table, close it by its recorded pid — never by process name. |
 | `ambiguous_session` | More than one xEdit session exists and `session` was omitted | Pass `session: "xs_…"` explicitly. |
 | `unknown_session` / `session_dead` on a scene call | The xEdit session was stopped, or its daemon died | `xedit_status({})`; start a new session; the scene session must be restarted too. |
 | First frame takes 20–140 s | Materialization + package export + Godot cold start. Normal | Do not lower timeouts; wait for the receipt. Hot captures afterwards are sub-second to a couple of seconds. If it is slow on every new session, the materialization cache is not being reused (same session + same asset list should hit). |

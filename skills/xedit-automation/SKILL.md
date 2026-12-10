@@ -307,6 +307,23 @@ Never do any of the following. Each ban is encoded as an MCP rule or daemon-side
 4. **Do not page `system.capabilities` every session.** The digest in `xedit_list_capabilities` already carries the curated map; only call live capabilities once to check drift.
 5. **Do not delete or mark-deleted a record that is referenced by other plugins** without first calling `xedit_call records.referenced_by` and accepting the consequences. Snapshot does not cleanly recover deletions.
 
+## Reference lookups need a launch-time reference build
+
+`records.referenced_by` (and anything that needs the reverse-reference index) answers
+only from a daemon that xEdit built a reference table for. That build is opt-in,
+because on a large load order it adds minutes to startup:
+
+```
+xedit_start({ iKnowWhatImDoing: true, buildRefs: true, ...other overrides })
+```
+
+Without it the command refuses with `code: "references_not_built"` and the MCP says
+which flag to pass. The build is fixed at launch, so changing it on a live session
+is `xedit_restart({ buildRefs: true, force: true })`, not `xedit_start`.
+`xedit_session` reports `referencesBuilt` together with `referencesSource`
+(`null` / `not_reported` means the daemon's contract does not expose the fact —
+that is not evidence the table is missing).
+
 ## Enabling consent (`-IKnowWhatImDoing`)
 
 Mutating intent tools (`xedit_create_child_record`, `xedit_call records.create`,

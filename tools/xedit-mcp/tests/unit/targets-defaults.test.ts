@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { resolveSelection } from "../../src/targets.js";
+import { resolveSelection, resolveStockApproval } from "../../src/targets.js";
 
 const CLIENT = "C:\\RE\\tools\\mo2-vfs-launcher\\xedit-client.ps1";
 
@@ -82,5 +82,54 @@ describe("explicit launch target resolution", () => {
       CLIENT,
     );
     expect((resolved as { error: string }).error).toMatch(/Cannot synthesize a roster/);
+  });
+});
+
+describe("buildRefs opt-in", () => {
+  it("is off unless the caller asks for it", () => {
+    const data = makeData(["Skyrim.esm"]);
+    const scratch = mkdtempSync(join(tmpdir(), "xedit-state-"));
+    const envs = env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\RE\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: scratch });
+    const off = resolveSelection({ launchMode: "stock-read-only", gameMode: "SkyrimSE", dataPath: data }, envs, CLIENT);
+    expect((off as { buildRefs: boolean }).buildRefs).toBe(false);
+    const on = resolveSelection({ launchMode: "stock-read-only", gameMode: "SkyrimSE", dataPath: data, buildRefs: true }, envs, CLIENT);
+    expect((on as { buildRefs: boolean }).buildRefs).toBe(true);
+  });
+
+  it("reaches the Stock binding that the launcher call is built from", () => {
+    const data = makeData(["Skyrim.esm"]);
+    const exe = join(mkdtempSync(join(tmpdir(), "xedit-exe-")), "xEdit.exe");
+    writeFileSync(exe, "");
+    const roster = join(mkdtempSync(join(tmpdir(), "xedit-roster-")), "plugins.txt");
+    writeFileSync(roster, "*Skyrim.esm\r\n");
+    const scratch = mkdtempSync(join(tmpdir(), "xedit-state-"));
+    const envs = env({
+      BGS_XEDIT_STOCK_EXECUTABLE: exe,
+      BGS_XEDIT_STOCK_STATE_DIR: scratch,
+      BGS_XEDIT_ALLOWED_STOCK_ROOTS: JSON.stringify([join(data, "..")]),
+    });
+    const binding = resolveStockApproval(
+      { launchMode: "stock-read-only", clientScript: CLIENT, launcherPath: exe, gameMode: "SkyrimSE", dataPath: data, pluginsFile: roster, buildRefs: true },
+      envs,
+    );
+    expect(binding.buildRefs).toBe(true);
+  });
+
+  it("lists the allowed roots when the Data parent is outside them", () => {
+    const data = makeData(["Skyrim.esm"]);
+    const exe = join(mkdtempSync(join(tmpdir(), "xedit-exe-")), "xEdit.exe");
+    writeFileSync(exe, "");
+    const roster = join(mkdtempSync(join(tmpdir(), "xedit-roster-")), "plugins.txt");
+    writeFileSync(roster, "*Skyrim.esm\r\n");
+    const otherRoot = mkdtempSync(join(tmpdir(), "xedit-other-"));
+    const envs = env({
+      BGS_XEDIT_STOCK_EXECUTABLE: exe,
+      BGS_XEDIT_STOCK_STATE_DIR: mkdtempSync(join(tmpdir(), "xedit-state-")),
+      BGS_XEDIT_ALLOWED_STOCK_ROOTS: JSON.stringify([otherRoot]),
+    });
+    expect(() => resolveStockApproval(
+      { launchMode: "stock-read-only", clientScript: CLIENT, launcherPath: exe, gameMode: "SkyrimSE", dataPath: data, pluginsFile: roster },
+      envs,
+    )).toThrow(new RegExp(`not one of the host's allowed Stock roots: ${otherRoot.replace(/\\/g, "\\\\")}`));
   });
 });

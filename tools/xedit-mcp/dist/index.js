@@ -48,6 +48,10 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
         type: "boolean",
         description: "Starfield only: pass the upstream save-unlock trio (-ItJustWorksTM -ThisIsFine -GiveMeTheRedPill) to xEdit. Default true — required to save small/medium/localized ESMs in SF1 mode. Set false to opt out. Side effects when on: window title shows ItJustWorks[TM] Edition; files.create no longer auto-adds Starfield.esm as master (pass initialMasters explicitly).",
     },
+    buildRefs: {
+        type: "boolean",
+        description: "Default false. Passes xEdit's -buildrefs so the daemon builds its reference table at startup; without it records.referenced_by refuses with code references_not_built. The build costs startup time on a large load order, so opt in per launch (xedit_start) and use xedit_restart to change it on a live session.",
+    },
 };
 /** Attach the owning session id to a tool envelope so callers can keep routing. */
 export function annotateSessionId(result, sessionId) {

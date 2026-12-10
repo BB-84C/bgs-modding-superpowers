@@ -15,8 +15,24 @@ public static class XeditOwnedNative {
 }
 
 function Get-XeditClientOwnedFullPath([string]$Path) {
-    if (-not [IO.Path]::IsPathFullyQualified($Path) -or $Path -match '[\x00-\x1f]') { throw 'Invalid owned lifecycle path' }
-    return [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
+    # A caller that pastes a Windows path often brings a wrapping quote, trailing
+    # space or a doubled separator along ("C:\Softwares\...\Data\", '\"C:\...\Data\"').
+    # Normalize those before the fully-qualified test instead of refusing a path
+    # that is in fact absolute; the error still names what was rejected.
+    $candidate = $Path
+    if ($null -ne $candidate) {
+        $candidate = $candidate.Trim()
+        while ($candidate.Length -ge 2 -and (($candidate[0] -eq '"' -and $candidate[-1] -eq '"') -or ($candidate[0] -eq "'" -and $candidate[-1] -eq "'"))) {
+            $candidate = $candidate.Substring(1, $candidate.Length - 2).Trim()
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($candidate) -or -not [IO.Path]::IsPathFullyQualified($candidate) -or $candidate -match '[\x00-\x1f]') {
+        $shown = if ([string]::IsNullOrWhiteSpace($Path)) { '<empty>' } elseif ($Path.Length -gt 160) { $Path.Substring(0, 160) + '...' } else { $Path }
+        throw "Invalid owned lifecycle path (expected an absolute Windows path): '$shown'"
+    }
+    # Collapse doubled separators and mixed slashes before comparison; the identity
+    # checks compare case-insensitively because Windows paths are case-insensitive.
+    return [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($candidate.Replace('/', '\')))
 }
 
 function Assert-XeditClientOwnedNoFixtures {
@@ -241,9 +257,12 @@ function Invoke-XeditClientProcessLaunchOwned([string[]]$Arguments) {
     $process = $null; $receipt = $null; $session = $null; $residual = 'none'
     try {
         Assert-XeditClientOwnedNoFixtures
-        # --mutation-consent is a value-less switch: strip it before the strict pair parsing.
+        # --mutation-consent and --build-refs are value-less switches: strip them
+        # before the strict pair parsing.
         $mutationConsent = @($Arguments | Where-Object { $_ -ieq '--mutation-consent' }).Count -gt 0
         if ($mutationConsent) { $Arguments = @($Arguments | Where-Object { $_ -ine '--mutation-consent' }) }
+        $buildRefs = @($Arguments | Where-Object { $_ -ieq '--build-refs' }).Count -gt 0
+        if ($buildRefs) { $Arguments = @($Arguments | Where-Object { $_ -ine '--build-refs' }) }
         $names = @('--launcher-path','--executable-sha256','--game-mode','--native-mode','--plugins-file','--plugins-sha256','--data-path','--owner-token')
         $o = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames $names
         if ($o.Count -ne $names.Count -or $Arguments.Count -ne $names.Count*2) { throw 'Requires explicit Stock target pins and no other flags' }
@@ -268,7 +287,7 @@ function Invoke-XeditClientProcessLaunchOwned([string[]]$Arguments) {
         if ($settings) { [IO.File]::WriteAllText([IO.Path]::ChangeExtension($session.SessionPluginsFilePath,$settings),"[Options]`r`nSimpleRecords=0`r`n") }
         $receiptPath = Join-Path $sp 'owner-lifecycle.json';$psi = [Diagnostics.ProcessStartInfo]::new($img)
         $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sp; $psi.CreateNoWindow = $true
-        foreach ($arg in @($mode,'-automation-serve') + $(if ($mutationConsent) { @('-IKnowWhatImDoing') } else { @('-View') }) + @('-DontCache',('-D:'+$data+'\'),('-P:'+$session.SessionPluginsFilePath),"-T:$sp","-B:$sp\backup","-O:$sp\output","-S:$sp\scripts","-M:$sp\profile","-G:$sp\saves","-I:$sp\local.ini","-CustomIni:$sp\local-custom.ini","-R:$sp\xedit.log")) { $psi.ArgumentList.Add($arg) }
+        foreach ($arg in @($mode,'-automation-serve') + $(if ($mutationConsent) { @('-IKnowWhatImDoing') } else { @('-View') }) + $(if ($buildRefs) { @('-buildrefs') } else { @() }) + @('-DontCache',('-D:'+$data+'\'),('-P:'+$session.SessionPluginsFilePath),"-T:$sp","-B:$sp\backup","-O:$sp\output","-S:$sp\scripts","-M:$sp\profile","-G:$sp\saves","-I:$sp\local.ini","-CustomIni:$sp\local-custom.ini","-R:$sp\xedit.log")) { $psi.ArgumentList.Add($arg) }
         $residual = 'unknown'; $process = [Diagnostics.Process]::Start($psi)
         if ($null -eq $process) { throw 'No owned process handle' }
         $pin = Open-XeditClientOwnedProcess -ProcessId $process.Id -Image $img
@@ -284,8 +303,26 @@ function Invoke-XeditClientProcessLaunchOwned([string[]]$Arguments) {
         $next = "$receiptPath.ready"; [IO.File]::WriteAllText($next,($receipt|ConvertTo-Json -Compress)); [IO.File]::Move($next,$receiptPath,$true)
         Write-Host 'status: ok'; Write-Host 'owned-launch-mode: stock-read-only'; Write-Host ('mutation-consent: ' + $(if ($mutationConsent) {'enabled'} else {'disabled'})); Write-XeditClientOwnerFields $receipt $receiptPath;return 0
     } catch {
-        if ($null -ne $process -and $process.HasExited) { $residual='none' }
+        # A start that never reached readiness can still be running and holding the
+        # Data directory. Close it here in the same call: close-owned refuses a
+        # not-ready receipt, so this is the only place that can reap it, and the
+        # pid goes into the refusal so a leftover is never anonymous.
+        $reaped = 'no'
+        if ($null -ne $process) {
+            try {
+                if ($process.HasExited) { $reaped = 'yes' }
+                else {
+                    $process.Kill()
+                    if ($process.WaitForExit(10000)) { $reaped = 'yes' }
+                }
+            } catch { $reaped = 'no' }
+        }
+        if ($reaped -ceq 'yes') { $residual = 'none' }
         if ($null -ne $receipt -and [IO.File]::Exists($receiptPath)) { Write-XeditClientOwnerFields $receipt $receiptPath }
+        # The receipt already carries xedit-pid; printing it twice would make the
+        # caller's strict receipt parser reject the refusal as a duplicate field.
+        if ($null -eq $receipt -and $null -ne $process) { Write-Host "xedit-pid: $($process.Id)" }
+        Write-Host "reaped: $reaped"
         Write-Host 'status: refused';Write-Host "residual: $residual";Write-Host "reason: $($_.Exception.Message)";Write-Host $_.Exception.Message;return 1
     } finally { if ($null -ne $process) { $process.Dispose() } }
 }
