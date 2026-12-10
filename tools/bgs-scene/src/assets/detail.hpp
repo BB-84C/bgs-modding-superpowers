@@ -66,6 +66,10 @@ struct Shape {
     // BSEffectShaderProperty whose additive blend is not projected yet; the export
     // path leaves those surfaces out instead of drawing them as opaque planes.
     bool effect_shader{};
+    // NiAlphaProperty declares an alpha test (flags bit 9). Trees and foliage depend
+    // on it: without the test the leaf cards draw as opaque rectangles whose
+    // transparent texels are black, which is the floating black blob in the frame.
+    bool alpha_test{};
 };
 struct Nif {
     std::vector<Shape> shapes;

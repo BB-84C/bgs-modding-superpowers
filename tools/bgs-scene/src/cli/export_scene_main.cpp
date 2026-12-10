@@ -38,7 +38,15 @@ struct Request {
 // the reading every non-starfield record path already uses. Writing it here keeps
 // one formula: rotation = Rz*Ry*Rx written as-is, scale applied, translation in
 // slots 3/7/11, and the final affine must keep a positive determinant.
-Mat4 native_placement(Vec3 translation,Vec3 rotation_radians,float scale) {
+// `cell.references` reports REFR rotation in degrees (0..360), and the REFR list copies
+// that verbatim, which is also what the --instance help text means by degrees. The scene
+// package wants radians, so convert exactly once here: a missing conversion multiplies
+// every heading by 57.3 and leaves the objects "almost right".
+Mat4 native_placement(Vec3 translation,Vec3 rotation_degrees,float scale) {
+    constexpr double degrees_to_radians=3.14159265358979323846/180.0;
+    const Vec3 rotation_radians{float(double(rotation_degrees.x)*degrees_to_radians),
+        float(double(rotation_degrees.y)*degrees_to_radians),
+        float(double(rotation_degrees.z)*degrees_to_radians)};
     const auto cx=float(std::cos(double(rotation_radians.x))),sx=float(std::sin(double(rotation_radians.x)));
     const auto cy=float(std::cos(double(rotation_radians.y))),sy=float(std::sin(double(rotation_radians.y)));
     const auto cz=float(std::cos(double(rotation_radians.z))),sz=float(std::sin(double(rotation_radians.z)));

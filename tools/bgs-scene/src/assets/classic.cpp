@@ -19,12 +19,14 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     // so it keeps a neutral authored-grey surface: the material source stays this
     // NIF (the export contract requires every surface to originate in its own NIF)
     // and the degradation is recorded per block.
+    uint32_t effect_shader_skipped=0;
     for(const auto& instance:nif.instances) {
         const auto& shape=nif.shapes.at(instance.shape);
         if(shape.effect_shader) {
             // Fog cards, light shafts and glow rings: their additive blend is not
             // projected yet, and drawing them as opaque planes paints the street white.
             feature(result.unsupported_features,"effect_shader_not_drawn:block "+std::to_string(shape.block));
+            ++effect_shader_skipped;
             continue;
         }
         LocalMaterial synthesized;
@@ -39,7 +41,13 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
             feature(result.unsupported_features,"material_synthesized_default:block "+std::to_string(shape.block));
             feature(result.unsupported_features,"material_constant_grey:block "+std::to_string(shape.block));
         }
-        const auto& material=inline_shader?*nif.inline_materials[shape.shader]:synthesized;
+        LocalMaterial material=inline_shader?*nif.inline_materials[shape.shader]:synthesized;
+        if(shape.alpha_test&&!material.alpha_test) {
+            // NiAlphaProperty asked for a cutout. The draw arm already carries an
+            // authored cutout mask, so the test is projected instead of refused.
+            material.alpha_test=true;
+            feature(result.unsupported_features,"alpha_test_projected_from_nif:block "+std::to_string(shape.block));
+        }
         if(!material.diffuse_logical.empty()&&!textures.contains(material.diffuse_logical)) {
             try {
                 auto file=provider.read(material.diffuse_logical);
@@ -70,7 +78,10 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
         }
         surface.metadata["diffuse_cpu_probes"]=std::move(probes);result.surfaces.push_back(std::move(surface));
     }
-    if(result.surfaces.empty())throw Error("unsupported_feature","No supported reachable BS100 draw surfaces");
+    if(result.surfaces.empty())throw Error("unsupported_feature",
+        "No supported reachable BS100 draw surfaces: instances="+std::to_string(nif.instances.size())+
+        " shapes="+std::to_string(nif.shapes.size())+
+        " effect_shader_skipped="+std::to_string(effect_shader_skipped));
     result.metadata=Json::Object{{"mode","base-color-local-v1"},{"provider_scope",provider.scope()},{"nif",std::move(nif.metadata)},
         {"material_kind","embedded_nif_lighting"},{"required_resource_policy","NIF and each embedded slot0 DDS only; no external BGSM or unused lighting texture loads"},
         {"color_policy","explicit diffuse-role sRGB sampling and sRGB output; legacy DDS does not encode sRGB"},
