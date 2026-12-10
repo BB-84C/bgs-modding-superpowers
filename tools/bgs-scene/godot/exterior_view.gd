@@ -351,8 +351,18 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		var tiles := _load_ring_tiles(level_cfg, skipped)
 		if tiles.is_empty():
 			continue
+		var stitch_enabled: bool = bool(ring_cfg.get("stitch_boundary", true))
+		var feather_bu: float = float(ring_cfg.get("feather_bu", 1024.0))
+		var overlap_bu: float = float(ring_cfg.get("overlap_bu", 0.0))
+		if index > 0 and overlap_bu > 0.0:
+			# Keep the coarse level a little inside the finer level's rect: the two surfaces overlap
+			# for `overlap_bu` and the depth buffer decides, so the cut line never shows.
+			ring_rect = [float(ring_rect[0]) + overlap_bu, float(ring_rect[1]) - overlap_bu,
+				float(ring_rect[2]) + overlap_bu, float(ring_rect[3]) - overlap_bu]
+		var stitch_here: bool = stitch_enabled and not (index > 0 and overlap_bu > 0.0)
 		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
-			near_heights if index == 0 else {}, false, profiles)
+			near_heights if (index == 0 and stitch_here) else {}, false,
+			profiles if stitch_here else [], feather_bu if stitch_here else 0.0)
 		var level_drawn := 0
 		var level_in := 0
 		var level_inside := 0

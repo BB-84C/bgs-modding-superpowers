@@ -356,7 +356,7 @@ static func edge_profiles(tiles: Dictionary, rect: Array) -> Array:
 			var c := Vector3(float(positions[int(indices[i + 2])][0]),
 				float(positions[int(indices[i + 2])][1]), float(positions[int(indices[i + 2])][2]))
 			var normal := (b - a).cross(c - a)
-			if normal.length() <= 0.0 or absf(normal.normalized().y) < SKIRT_NORMAL_Y:
+			if normal.length() <= 0.0 or normal.normalized().y < -SKIRT_NORMAL_Y:
 				continue
 			for entry in [a, b, c]:
 				var point: Vector3 = entry
@@ -382,6 +382,48 @@ static func profile_height(profiles: Array, plane: int, point: Vector3) -> float
 	if plane < 0 or plane >= profiles.size():
 		return NAN
 	var rows: Array = profiles[plane]
+	if rows.is_empty():
+		return NAN
+	var param := point.x if plane < 2 else point.z
+	if param <= float(rows[0][0]):
+		return float(rows[0][1])
+	if param >= float(rows[-1][0]):
+		return float(rows[-1][1])
+	var low := 0
+	var high := rows.size() - 1
+	while high - low > 1:
+		var middle := (low + high) / 2
+		if float(rows[middle][0]) <= param:
+			low = middle
+		else:
+			high = middle
+	var a: Array = rows[low]
+	var b: Array = rows[high]
+	var span := float(b[0]) - float(a[0])
+	if span <= 0.0:
+		return float(a[1])
+	return lerpf(float(a[1]), float(b[1]), (param - float(a[0])) / span)
+
+
+## Nearest rect edge (plane index) and the perpendicular distance to it.
+static func _nearest_plane(point: Vector3, bounds: Array) -> Array:
+	var best := -1
+	var best_distance := INF
+	for plane in 4:
+		var distance := 0.0
+		match plane:
+			0: distance = absf(point.x - float(bounds[0]))
+			1: distance = absf(point.x - float(bounds[1]))
+			2: distance = absf(point.z - float(bounds[2]))
+			_: distance = absf(point.z - float(bounds[3]))
+		if distance < best_distance:
+			best_distance = distance
+			best = plane
+	return [best, best_distance]
+
+
+## Interpolate the recorded snap delta for a vertex from one plane's sorted (param, delta) table.
+static func _delta_at(rows: Array, point: Vector3, plane: int) -> float:
 	if rows.is_empty():
 		return NAN
 	var param := point.x if plane < 2 else point.z
@@ -481,7 +523,7 @@ static func _emit_triangle(out_vertices: PackedVector3Array, out_uvs: PackedVect
 ## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
 ## the near heights (bilinear sample of the 33x33 grids).
 static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {},
-		stitch_profiles: Array = []) -> ArrayMesh:
+		stitch_profiles: Array = [], feather_bu: float = 0.0) -> ArrayMesh:
 	var positions: Array = tile.get("positions", [])
 	var tile_uvs: Array = tile.get("uvs", [])
 	var indices: Array = tile.get("indices", [])
@@ -499,7 +541,8 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			poly.append({"pos": Vector3(float(p[0]), float(p[1]), float(p[2])),
 				"uv": Vector2(float(u[0]), float(u[1]))})
 		var normal: Vector3 = (poly[1].pos - poly[0].pos).cross(poly[2].pos - poly[0].pos)
-		if normal.length() > 0.0 and absf(normal.normalized().y) < SKIRT_NORMAL_Y:
+		# Only downward faces are BTR undersides/skirts; vertical triangles are real cliffs.
+		if normal.length() > 0.0 and normal.normalized().y < -SKIRT_NORMAL_Y:
 			continue
 		if footprint.is_empty():
 			_fan(poly, vertices, uvs, kept)
@@ -530,24 +573,49 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 		vertices = densified[0]
 		uvs = densified[1]
 		kept = densified[2]
+		# Snap the boundary, remembering each snap delta so it can be feathered inwards.
+		var deltas: Array = [[], [], [], []]
 		for i in vertices.size():
 			var vertex := vertices[i]
-			if _boundary_plane(vertex, footprint, STITCH_DISTANCE_BU) < 0:
+			var plane := _boundary_plane(vertex, footprint, STITCH_DISTANCE_BU)
+			if plane < 0:
 				continue
 			var height: float = height_fn.call(vertex)
-			if not is_nan(height):
-				vertex.y = height
+			if is_nan(height):
+				continue
+			var delta := height - vertex.y
+			var param := vertex.x if plane < 2 else vertex.z
+			deltas[plane].append([param, delta])
+			vertex.y = height
+			vertices[i] = vertex
+		if feather_bu > 0.0:
+			for plane in 4:
+				var rows: Array = deltas[plane]
+				rows.sort_custom(func(x, y): return float(x[0]) < float(y[0]))
+				deltas[plane] = rows
+			for i in vertices.size():
+				var vertex := vertices[i]
+				var nearest := _nearest_plane(vertex, footprint)
+				var plane: int = int(nearest[0])
+				var distance: float = float(nearest[1])
+				if plane < 0 or distance <= 0.0 or distance >= feather_bu:
+					continue
+				var delta := _delta_at(deltas[plane], vertex, plane)
+				if is_nan(delta):
+					continue
+				var weight := 1.0 - distance / feather_bu
+				vertex.y += delta * weight * weight
 				vertices[i] = vertex
 	return _mesh_from(vertices, kept, uvs)
 
 
 static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		textures: Dictionary, near_heights: Dictionary = {}, use_normals: bool = true,
-		stitch_profiles: Array = []) -> Array:
+		stitch_profiles: Array = [], feather_bu: float = 0.0) -> Array:
 	var report: Array = []
 	for name in tiles.keys():
 		var tile: Dictionary = tiles[name]
-		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles)
+		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu)
 		if mesh == null:
 			continue
 		var node := MeshInstance3D.new()
