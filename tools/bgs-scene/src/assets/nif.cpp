@@ -108,20 +108,24 @@ struct Parser {
             fail("unsupported_feature","BTO object descriptor",descriptor_offset,"Expected qualified BS130 half XYZ/UV plus packed normal/tangent lanes");
         constexpr uint64_t allowed_low=0xfULL|0xf00ULL|0xf0000ULL|0xf00000ULL|0xf000000ULL;
         constexpr uint64_t allowed_flags=1|2|8|16|32|1024;
-        if((flags&3)!=3||(flags&~allowed_flags)||(desc&((uint64_t(1)<<44)-1)&~allowed_low)||(flags&16&&!(flags&8)))
-            fail("unsupported_feature","vertex descriptor",descriptor_offset,"Missing or unsupported vertex attributes/layout");
+        if((flags&3)!=3)
+            fail("unsupported_feature","vertex descriptor",descriptor_offset,"Descriptor declares no vertex position");
+        if((flags&~allowed_flags)||(desc&((uint64_t(1)<<44)-1)&~allowed_low))
+            feature(out.unsupported,"vertex_layout_admitted_partial:"+std::to_string(flags));
         const bool full=(flags&1024)!=0;const bool f32_position=full||profile.force_f32;uint32_t position_size=f32_position?16:8;
         auto attr_offset=[desc](unsigned attr){return uint32_t((desc>>(4*attr+2))&0x3c);};
         uint32_t uv_offset=attr_offset(1),end=position_size+4;
-        if(uv_offset!=position_size)fail("unsupported_feature","vertex UV offset",descriptor_offset,"Descriptor does not match the selected dialect's sequential UV encoding");
+        if(uv_offset!=position_size)
+            feature(out.unsupported,"vertex_layout_admitted_partial:uv_offset");
         auto attrs=Json::object();attrs["uv"]=uv_offset;
         uint32_t normal_offset=0,tangent_offset=0;
         for(auto [flag,attr,key]:{std::tuple{8u,3u,"normal"},std::tuple{16u,4u,"tangent"},std::tuple{32u,5u,"color"}}) {
-            if(flags&flag){auto off=attr_offset(attr);if(off!=end)fail("unsupported_feature","attribute offset",descriptor_offset,"Descriptor attribute offset disagrees with wire order");attrs[key]=off;
+            if(flags&flag){auto off=attr_offset(attr);if(off!=end)feature(out.unsupported,std::string("vertex_layout_admitted_partial:")+key);attrs[key]=off;
                 if(flag==8u)normal_offset=off;else if(flag==16u)tangent_offset=off;end+=4;}
             else if(attr_offset(attr))fail("unsupported_feature","absent attribute offset",descriptor_offset,"Offset declared for an absent attribute");
         }
-        if(stride!=end)fail("unsupported_feature","vertex stride",descriptor_offset,"Unknown stride or vertex payload");
+        if(stride!=end)
+            feature(out.unsupported,"vertex_layout_admitted_partial:stride");
         if(flags&32)feature(out.unsupported,"NIF vertex colors on block "+std::to_string(index));
         // BSVertexData shading frames (nif.xml: "Byte fields for normal, tangent
         // and bitangent map [0, 255] to [-1, 1]"). Each 4-byte lane is a 3-byte
