@@ -122,3 +122,21 @@ it with the same --work-root and --session-id. Do not change that contract for p
 iew --reuse-worker opts into that last behaviour: the worker started by the first view is left
 alive, and later views of the same cached package drive it directly. Receipts carry a 	imings
 object with one entry per phase plus cache_hit_* flags.
+
+## Interior defaults, rosters and empty frames
+
+- An interior iew --cell renders with a perspective camera at 75 degrees vertical FOV unless
+  --projection/--fov say otherwise; outside --cell, or with --frame auto, the preview keeps
+  the orthographic default. The preview side file is written through command_start, so the
+  projection only takes effect when start actually receives it (a bug fixed 2026-12-10: earlier
+  frames claimed perspective but were staged without preview.json and rendered orthographic).
+- The roster comes from the daemon's cell.references command (contract 0.31+); the Pascal
+  gs_cell_roster.pas script is only the fallback for older runtimes and the receipt records
+  cell.roster_source. The daemon reports raw radians, the package dialect wants degrees.
+- An empty or invalid shading frame degrades instead of failing: the worker publishes the frame,
+  sets capture.diagnostic.degraded / diagnostic_degraded with covered/invalid counts and
+  keeps the session alive. A resident session therefore survives edits that move every object out
+  of the camera; callers must read the coverage numbers to tell "nothing in frame" from
+  "renderer broke". Only genuine contract violations (wrong size/revision/PNG bytes) still fail.
+- The cached interior camera is keyed by a CAMERA_LOGIC_VERSION; bump it whenever the framing
+  math changes so warm packages do not replay an old camera.

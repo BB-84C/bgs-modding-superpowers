@@ -236,7 +236,12 @@ func _on_diagnostic(value: Dictionary) -> void:
 		"draw_to_capture_us":value.draw_to_capture_us,"scope":"normal red/green shader diagnostic; no diagnostic image published"}
 	_diagnostic_raw_sha256=_v.sha(raw)
 	_diagnostic_quality=value.quality_after.duplicate(true)
-	if bad!=0 or covered==0: _terminal("shader_diagnostic",_error("diagnostic","Invalid visible normal/shader output bad=%d covered=%d"%[bad,covered]),79); return
+	# An empty frame is a degraded frame, not a fatal session error: after an edit, every object can
+	# legitimately sit outside the camera. Publish the frame and record the coverage numbers in the
+	# receipt so the caller can see why it is empty; the resident session must stay usable.
+	if bad!=0 or covered==0:
+		_diagnostic["degraded"]=true
+		_diagnostic["degraded_reason"]="empty_or_invalid_shading"
 	_runtime.set_diagnostic(false)
 	# Callback can be invoked after the shared runtime has cleared its single
 	# in-flight flag. Defer the next draw without admitting any next request.
@@ -269,7 +274,8 @@ func _on_colour(value: Dictionary) -> void:
 	var result=_state_result()
 	result["capture"]={"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,"request_id":_prepared.request_id,
 		"state_revision":_revision,"scene":_scene,"members_before":_members_before,"members_after":value.members,
-		"diagnostic":_diagnostic,"diagnostic_raw_sha256":_diagnostic_raw_sha256,"manual_draw_count":2,
+		"diagnostic":_diagnostic,"diagnostic_raw_sha256":_diagnostic_raw_sha256,
+		"diagnostic_degraded":bool(_diagnostic.get("degraded",false)),"manual_draw_count":2,
 		"raw":{"path":_capture_dir+"/colour.rgba8","bytes":raw.size(),"sha256":_v.sha(raw)},
 		"png":{"path":_capture_dir+"/colour.png","bytes":png.size(),"sha256":_v.sha(png)},
 		"png_decoded_raw_sha256":_v.sha(decoded.get_data()),"png_decoded_size":[decoded.get_width(),decoded.get_height()],
