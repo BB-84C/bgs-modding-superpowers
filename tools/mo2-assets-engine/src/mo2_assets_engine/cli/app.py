@@ -277,8 +277,22 @@ def _collect_paths(paths: list[str] | None, paths_file: Path | None) -> list[str
 
 @app.command("resolve-assets")
 def resolve_assets(
-    root: Annotated[Path, typer.Option("--root", help="MO2 instance root (contains ModOrganizer.ini)")],
+    root: Annotated[
+        Path | None,
+        typer.Option("--root", help="MO2 instance root (contains ModOrganizer.ini); omit with --data-dir"),
+    ] = None,
     profile: Annotated[str | None, typer.Option("--profile", help="profile name (default: selected_profile)")] = None,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--data-dir",
+            help="resolve straight from this game Data directory instead of an MO2 instance (stock mode)",
+        ),
+    ] = None,
+    plugins: Annotated[
+        Path | None,
+        typer.Option("--plugins", help="plugins.txt used to attach plugin-named archives in --data-dir mode"),
+    ] = None,
     path_option: Annotated[
         list[str] | None,
         typer.Option("--path", help="logical Data path (repeatable; comma-separated accepted)"),
@@ -318,16 +332,34 @@ def resolve_assets(
     ] = False,
     output_format: FormatOpt = OutputFormat.JSON,
 ) -> None:
-    """Resolve logical Data paths to their winning mod/archive, offline."""
+    """Resolve logical Data paths to their winning mod/archive, offline.
+
+    Two modes: an MO2 instance (`--root` + optional `--profile`, mods and their
+    archives participate) or a bare game Data directory (`--data-dir`, optional
+    `--plugins`), which is what a stock session without MO2 needs.
+    """
+    if data_dir is not None and root is not None:
+        raise typer.BadParameter("use either --root (MO2 instance) or --data-dir, not both")
+    if data_dir is None and root is None:
+        raise typer.BadParameter("one of --root or --data-dir is required")
     logical_paths = _collect_paths(path_option, paths_file)
     try:
-        resolver = AssetResolver.from_instance(
-            root=root,
-            profile=profile,
-            game=game,
-            cache_dir=cache_dir,
-            use_cache=not rebuild_cache,
-        )
+        if data_dir is not None:
+            resolver = AssetResolver.from_data_dir(
+                data_dir=data_dir,
+                plugins_file=plugins,
+                game=game,
+                cache_dir=cache_dir,
+                use_cache=not rebuild_cache,
+            )
+        else:
+            resolver = AssetResolver.from_instance(
+                root=root,  # type: ignore[arg-type]
+                profile=profile,
+                game=game,
+                cache_dir=cache_dir,
+                use_cache=not rebuild_cache,
+            )
     except (AssetResolutionError, FileNotFoundError, ValueError) as error:
         raise typer.BadParameter(str(error)) from error
 
