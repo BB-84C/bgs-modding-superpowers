@@ -219,7 +219,7 @@ void project_object_color(Consumer& c,const State& material,const std::array<dou
 // This is a typed consumer projection, not a second CDB parser or an inspection
 // JSON adapter. The same Database/replay instance supplies the old safety gates
 // and the new channel payloads. Component insertion order is handler order.
-void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,StarfieldLitMaterial& out) {
+void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,StarfieldLitMaterial& out,bool decal_admitted,bool opacity_admitted) {
     constexpr std::array<unsigned,5> slots{0,1,3,4,5};
     constexpr std::array<std::string_view,5> roles{"color","normal","roughness","metalness","occlusion"};
     constexpr std::array<uint32_t,21> defaults{
@@ -349,6 +349,7 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
             {"reference_default",1},{"authority",strength_raw?"observed-local-or-inherited":"reference constructor; NOT observed"},
             {"diagnostic_override",Json()},{"source","material.cpp:117; matcomps.cpp:1836-1848 at 380631a4"}}},
         {"texture_set_component_order",std::move(order)},{"ignored_unconsumed_channels",std::move(ignored_channels)},
+        {"decal_admitted_as_opaque",decal_admitted},{"opacity_admitted_as_opaque",opacity_admitted},
         {"engine_lighting_claim",false},{"complete_pbr_claim",false},
         {"game_shader_claim",false},{"diagnostic_overrides_applied",false}};
     if(c.object_color_mode)out.evidence["unconsumed_curvature"]=std::move(curvature);
@@ -411,14 +412,19 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
         else if(named(p.name,{"BSComponentDB::CTName","BSMaterial::LayerID","BSMaterial::BlenderID","BSMaterial::LODMaterialID","BSMaterial::LevelOfDetailSettings","BSMaterial::LayeredEmissivityComponent","BSMaterial::EmissiveSettingsComponent","BSMaterial::TranslucencySettingsComponent","BSMaterial::DetailBlenderSettingsComponent","BSMaterial::ParamBool"}))c.ignored_component(c.target,p,"not an RGB writer or source-ignored slot in this static opaque baseMap expression; not a full shader claim");
         else c.reject("unclassified active root component",p.value);
     }
-    // One guard per condition: a refusal names the exact trigger instead of an aggregate label.
-    c.guard(shader==11||shader==21||shader==27||shader==30||shader==31||shader==54,
+    // 12 = 1LayerStandardDecal, the dominant static-architecture model in the shipped data.
+    c.guard(shader==11||shader==12||shader==21||shader==27||shader==30||shader==31||shader==54,
         std::string("ShaderModel is not in the checked static standard/BaseMaterial/TwoSided subset: ")+
         std::string(shader<std::size(shader_names)?shader_names[shader]:"<out of range>"));
     c.guard(route==0,"shader route is Deferred");
-    c.guard(!is_decal,"material has DecalSettingsComponent decal enabled");
+    // Owner ruling 2026-12-10: decal- and opacity-flagged static materials project their base
+    // color/PBR as an OPAQUE surface. Decal projection and blending are not implemented; the
+    // consumer decides alpha from the DDS alpha channel (alpha-scissor). Both are recorded.
+    c.fact("root.decal_admitted_as_opaque",is_decal,{},
+        "owner ruling: decal materials project as opaque base color; no decal blending claim");
+    c.fact("root.opacity_admitted_as_opaque",has_opacity,{},
+        "owner ruling: opacity-flagged materials keep their bindings; consumer decides alpha");
     c.guard(!projected_parallax,"material has projected parallax");
-    c.guard(!has_opacity,"material has active opacity");
     c.guard(!dither,"material has dither enabled");
     unsigned mask=0;for(size_t i=0;i<layers.size();++i)if(layers[i])mask|=1U<<i;
     if(lit) {c.guard(mask==1,"lit layer mask must equal 1; later RGB-disabled layers can still write PBR channels");c.guard(!emissive&&!layered_emissive,"no active emissive or layered emissivity");}
@@ -471,7 +477,7 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
     c.guard(address<=1,"Wrap or Clamp required; Mirror/Border not representable");
     auto set=c.object(set_id,"TextureSet");std::string diffuse,height;
     if(lit) {
-        project_lit_channels(c,set_id,set,*lit);diffuse=lit->bindings[0].logical_path;
+        project_lit_channels(c,set_id,set,*lit,is_decal,has_opacity);diffuse=lit->bindings[0].logical_path;
     } else for(const auto& p:set.components) {
         if(named(p.name,{"BSMaterial::TextureFile","BSMaterial::MRTextureFile"})) {
             auto n=at(p.value,0);if(!n)continue;std::string path=c.text(n,"",p.slot==0?"Layer0.diffuse":"Layer0.height","matcomps.cpp:readTextureFile/readMRTextureFile; filebuf.cpp:188-227");

@@ -260,7 +260,11 @@ RootState root_flags(Projection& p,const State& state) {
         } else if(named(c.name,{"BSMaterial::LODMaterialID","BSMaterial::LevelOfDetailSettings","BSMaterial::CollisionComponent"}))p.ignored(p.root,c,"selected current material reference: LOD/physics metadata is not evaluated");
         else p.fail("unclassified/unsupported active root component",p.root,c.name,c.value);
     }
-    p.need(route==0&&!opacity&&!dither&&!emissive&&!layered_emissive&&!translucency&&!vegetation&&!decal&&!parallax,"two-layer reference requires static Deferred opaque, no emission/SSS/decal/animation/opacity",p.root);
+    // Owner ruling 2026-12-10: decal- and opacity-flagged two-layer materials project as an
+    // opaque surface too; the consumer decides alpha from the DDS alpha channel.
+    p.need(route==0&&!dither&&!emissive&&!layered_emissive&&!translucency&&!vegetation&&!parallax,"two-layer reference requires static Deferred, no emission/SSS/animation/parallax",p.root);
+    p.fact("root.decal_admitted_as_opaque",decal,{},"owner ruling: decal materials project as opaque base color; no decal blending claim");
+    p.fact("root.opacity_admitted_as_opaque",opacity,{},"owner ruling: opacity-flagged materials keep their bindings; consumer decides alpha");
     return out;
 }
 struct LayerLinks {uint32_t material=0,uv=0;};
