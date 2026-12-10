@@ -1259,6 +1259,30 @@ def build_cell_scene(rows):
     return models, instances, markers
 
 
+def _raster_degradations(scene):
+    """Surfaces the preview projects with a simpler raster state than the package authored.
+
+    The v1 draw arm is opaque: an authored alpha below 1 or a blend/test request is rendered without
+    the blend (and both faces are drawn), which is a deliberately accepted projection rather than a
+    package rejection.
+    """
+    rows = []
+    for surface in scene.get("surfaces") or []:
+        raster = (surface.get("material") or {}).get("raster") or {}
+        alpha = raster.get("alpha", 1)
+        notes = []
+        if isinstance(alpha, (int, float)) and float(alpha) < 1.0:
+            notes.append("alpha->opaque")
+        if raster.get("alpha_blend") is True:
+            notes.append("alpha_blend->opaque")
+        if raster.get("alpha_test") is True:
+            notes.append("alpha_test->opaque")
+        if notes:
+            rows.append({"surface_id": surface.get("surface_id"),
+                         "logical_material": surface.get("logical_material"), "notes": notes})
+    return rows
+
+
 def _skipped_ledger(payload):
     """Skipped-model ledger lines from a success receipt or a fully-skipped error envelope."""
     data = payload.get("data") or {}
@@ -1421,27 +1445,55 @@ def room_floor_z(instances):
     return float(max(counts.items(), key=lambda pair: (pair[1], -abs(pair[0])))[0])
 
 
-def interior_camera(bounds, floor_z=0.0, fill=0.62):
-    """Eye-height camera inside a room's bounds, looking across the floor toward the far side.
+FURNITURE_HINTS = ("furniture", "clutter", "barrel", "table", "bench", "counter")
+FOCUS_HINTS = ("lhfirepit", "firepit", "hearth", "farmintinnbar")
 
-    A whole CELL is a box of walls, floor and roof; the exterior three-quarter camera then sits
-    outside and photographs the roof. This places the eye at the near corner just above chest
-    height and aims at the opposite side of the floor.
+
+def _median(values):
+    ordered = sorted(values)
+    if not ordered:
+        return 0.0
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[middle])
+    return (ordered[middle - 1] + ordered[middle]) / 2.0
+
+
+def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
+    """A standing-in-the-room camera: furniture cluster centre, chest height, aimed at the hearth.
+
+    An AABB centre is useless for a room whose bounds are dominated by the roof and the cellar; the
+    furniture cluster is where a person actually stands. The look target prefers the hearth or the
+    bar because that makes the hall readable, and falls back to the room's long axis.
     """
-    if bounds is None:
-        return None
-    lo, hi = bounds["min"], bounds["max"]
-    center = [(lo[i] + hi[i]) / 2.0 for i in range(3)]
-    span_x, span_y = hi[0] - lo[0], hi[1] - lo[1]
-    floor = floor_z
-    # Chest height is fixed in world units: a room's 1618-unit value span is dominated by the
-    # roof and hanging props, so a fraction of it puts the eye above the roof and photographs it.
-    eye_z = floor + 170.0
-    look_z = floor + 110.0
-    eye = [center[0] - 0.34 * span_x, center[1] - 0.34 * span_y, eye_z]
-    look_at = [center[0], center[1], look_z]
-    span = max(span_x, span_y) * fill * 0.8
-    return {"eye": eye, "look_at": look_at, "up": [0.0, 0.0, 1.0], "span": span}
+    near_floor = [item for item in instances
+                  if abs(item["translation"][2] - floor_z) <= 96.0]
+    furniture = [item for item in near_floor
+                 if any(hint in item["logical"].lower() for hint in FURNITURE_HINTS)]
+    points = furniture or near_floor or list(instances)
+    center_x = _median([item["translation"][0] for item in points])
+    center_y = _median([item["translation"][1] for item in points])
+
+    focus = [item for item in near_floor
+             if any(hint in item["logical"].lower() for hint in FOCUS_HINTS)]
+    if focus:
+        focus_x = _median([item["translation"][0] for item in focus])
+        focus_y = _median([item["translation"][1] for item in focus])
+    else:
+        lo, hi = bounds["min"], bounds["max"]
+        if hi[0] - lo[0] >= hi[1] - lo[1]:
+            focus_x = center_x + max(hi[0] - lo[0], 1.0) * 0.35
+            focus_y = center_y
+        else:
+            focus_x = center_x
+            focus_y = center_y + max(hi[1] - lo[1], 1.0) * 0.35
+
+    eye = [center_x, center_y, floor_z + 120.0]
+    look_at = [focus_x, focus_y, floor_z + 90.0]
+    distance = max(((look_at[0] - eye[0]) ** 2 + (look_at[1] - eye[1]) ** 2) ** 0.5, 1.0)
+    span = 2.0 * distance * math.tan(math.radians(fov_degrees) / 2.0)
+    return {"eye": eye, "look_at": look_at, "up": [0.0, 0.0, 1.0],
+            "span": max(span, 120.0)}
 
 
 def frame_camera(bounds, target_fill=1.0):
@@ -1672,11 +1724,15 @@ def command_view(args):
     else:
         _run_exporter(exporter, argv)
     scene = package_dir / "scene.json"
+    _scene_document = json.loads(scene.read_text(encoding="utf-8"))
+    raster_degraded = _raster_degradations(_scene_document)
+    if raster_degraded and cell_view is not None:
+        cell_view["raster_degraded"] = raster_degraded
     require(scene.is_file(), "export", "exporter reported success without scene.json")
     if camera is None:
         bounds = package_world_bounds(scene)
         inside = cell_view is not None and args.frame == "interior"
-        camera = (interior_camera(bounds, room_floor_z(instances)) if inside
+        camera = (interior_camera(bounds, instances, room_floor_z(instances)) if inside
                   else frame_camera(bounds))
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
