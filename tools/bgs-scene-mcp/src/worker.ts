@@ -56,6 +56,7 @@ export interface CommandExtras {
   batch?: string;
   config?: string;
   dryRun?: boolean;
+  cell?: string;
 }
 
 const sessionArgs = (config: WorkerConfig): string[] => [
@@ -111,14 +112,19 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       argv.push(...sessionArgs(config), "--exit-timeout", String(config.exitTimeoutSeconds));
       return argv;
     case "view": {
-      const required = { game: extras.game, xeditPid: extras.xeditPid, records: extras.records, root: extras.root, exporter: extras.exporter };
+      const required = { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
       for (const [field, value] of Object.entries(required)) {
         if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
           throw new Error(`view requires ${field}`);
         }
       }
+      const hasRecords = Array.isArray(extras.records) && extras.records.length > 0;
+      const hasCell = typeof extras.cell === "string" && extras.cell.trim() !== "";
+      if (!hasRecords && !hasCell) throw new Error("view requires records or cell");
+      if (hasRecords && hasCell) throw new Error("view accepts records or cell, not both");
       argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid));
-      for (const record of extras.records as string[]) argv.push("--record", record);
+      for (const record of (extras.records ?? []) as string[]) argv.push("--record", record);
+      if (hasCell) argv.push("--cell", String(extras.cell));
       argv.push("--root", extras.root as string);
       if (extras.cdb) argv.push("--cdb", extras.cdb);
       argv.push("--exporter", extras.exporter as string);

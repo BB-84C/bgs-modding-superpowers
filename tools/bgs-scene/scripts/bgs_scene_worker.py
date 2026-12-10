@@ -1149,6 +1149,61 @@ def read_view_record(pipe, files, file_name, form_id, game):
     }
 
 
+def command_roster(args):
+    """Read-only: report the logical NIFs one record or one whole cell needs, without exporting.
+
+    A caller that must prepare an asset root (resolve NIFs plus their textures) needs the
+    logical paths before the export runs; this keeps that read in the same module that
+    already owns the record/roster wire so the two never drift apart.
+    """
+    require(args.game in VIEW_GAMES, "view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
+    if not args.record and not args.cell:
+        raise WorkerError("view_input", "give --record FILE:FORMID or --cell FORMID")
+    if args.record and args.cell:
+        raise WorkerError("view_input", "--record and --cell are alternatives; give only one")
+    payload = {"ok": True, "game": args.game, "xedit": {"pid": int(args.xedit_pid)}}
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        _xedit_call(pipe, "system.ping", {}, "xEdit session")
+        files = _xedit_call(pipe, "files.list", {}, "file list").get("files") or []
+        require(isinstance(files, list) and files, "xedit_files", "daemon reports no loaded files")
+        payload["xedit"]["files"] = len(files)
+        if args.cell:
+            cell_id = args.cell[2:] if args.cell[:2].lower() == "0x" else args.cell
+            if not (1 <= len(cell_id) <= 8 and all(c in "0123456789abcdefABCDEF" for c in cell_id)):
+                raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
+            cell_id = cell_id.upper().zfill(8)
+            cell_file = _file_for_form_id(files, cell_id)
+            rows = read_cell_roster(pipe, cell_file, cell_id)
+            require(bool(rows), "cell_roster",
+                    "the roster script found no REFR under %s:%s" % (cell_file, cell_id))
+            models, instances, markers = build_cell_scene(rows)
+            payload["kind"] = "cell"
+            payload["cell"] = {"file": cell_file, "formId": cell_id, "rows": len(rows),
+                               "markers": markers, "instances": len(instances)}
+            payload["nifs"] = sorted(models)
+        else:
+            records = []
+            nifs = []
+            seen = []
+            for item in args.record or []:
+                if ":" not in item:
+                    raise WorkerError("view_record", "--record must be FILE:FORMID, got %r" % (item,))
+                file_name, form_id = item.rsplit(":", 1)
+                key = (file_name.strip().lower(), form_id.strip().upper())
+                if key in seen:
+                    continue
+                seen.append(key)
+                row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game)
+                records.append({"file": row["record"]["file"], "formId": row["record"]["formId"],
+                                "signature": row["signature"], "nif": row["nif"]})
+                if row["nif"] not in nifs:
+                    nifs.append(row["nif"])
+            payload["kind"] = "records"
+            payload["records"] = records
+            payload["nifs"] = nifs
+    return payload
+
+
 def preflight_cell_models(exporter, root, game, models, work_root, manifest, threads=6,
                           freezer=None, freeze_attempts=12, dependency_oracle=None):
     """Probe every distinct NIF on its own and return the ones the exporter cannot load.
@@ -1894,6 +1949,13 @@ def build_parser():
     _add_session_arguments(close)
     close.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
 
+    roster = commands.add_parser("roster",
+                                  help="read-only: list the logical NIFs one record or one cell needs")
+    roster.add_argument("--game", required=True, choices=VIEW_GAMES)
+    roster.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
+    roster.add_argument("--record", action="append", metavar="FILE:FORMID")
+    roster.add_argument("--cell", help="CELL form id; the command reads that cell's own REFR roster")
+
     view = commands.add_parser("view", help="read xEdit records, export their package and render one frame")
     _add_session_arguments(view)
     view.add_argument("--game", required=True, choices=VIEW_GAMES)
@@ -1959,6 +2021,7 @@ HANDLERS = {
     "close": command_close,
     "demo": command_demo,
     "view": command_view,
+    "roster": command_roster,
 }
 
 
