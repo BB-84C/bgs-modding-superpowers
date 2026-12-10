@@ -418,7 +418,8 @@ async function main(): Promise<void> {
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
 
     if (name === "scene_start") {
-      const xeditSelector = typeof args.session === "string" && args.session.trim().startsWith("xs_") ? args.session.trim() : "";
+      const xeditArg = typeof args.xeditSession === "string" ? args.xeditSession : args.session;
+      const xeditSelector = typeof xeditArg === "string" && xeditArg.trim().startsWith("xs_") ? xeditArg.trim() : "";
       if (xeditSelector) {
         // Zero-configuration start: everything (pid, game, assets, cache) comes from
         // the xEdit session; the worker is left resident and becomes a sc_ session.
@@ -738,7 +739,7 @@ async function main(): Promise<void> {
         const selector = isRecordSelector(args.look_at) ? (args.look_at as string).trim() : "";
         let camera: Camera | undefined;
         try {
-          camera = normalizeCamera(args.camera ?? (args.eye || literalLookAt || args.span
+          camera = normalizeCamera(args.camera ?? (args.eye || literalLookAt
             ? { eye: args.eye, look_at: literalLookAt, up: args.up ?? [0, 0, 1], span: args.span }
             : undefined));
         } catch (error) {
@@ -777,14 +778,18 @@ async function main(): Promise<void> {
           }
           camera = framePosition(position, session.lastCamera);
         }
-        if (!camera && (args.orbit || args.move)) {
+        if (!camera && (args.orbit || args.move || typeof args.span === "number")) {
           const current = session.lastCamera;
           if (!current) {
-            return jsonResult({ ok: false, tool: name, code: "camera_unset", summary: "orbit/move need a current camera; set one first or use preset: interior" }, true);
+            return jsonResult({ ok: false, tool: name, code: "camera_unset", summary: "orbit/move/span need a current camera; set one first or use preset: interior" }, true);
           }
           camera = args.orbit
             ? orbitCamera(current, args.orbit as { yaw?: number; pitch?: number; distance?: number })
-            : moveCamera(current, args.move as { right?: number; up?: number; forward?: number });
+            : args.move
+              ? moveCamera(current, args.move as { right?: number; up?: number; forward?: number })
+              : current;
+          // A relative move and a new span are two independent adjustments; allow both.
+          if (typeof args.span === "number") camera = { ...camera, span: args.span };
         }
         if (!camera) {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass camera, eye/look_at/up/span, preset, look_at: <record> or orbit/move" }, true);

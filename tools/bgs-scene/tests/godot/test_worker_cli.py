@@ -4,6 +4,7 @@ The live end-to-end proof (start → two cameras → two 720p PNG → orderly cl
 belongs to an owned run directory, not to this suite.
 """
 import hashlib
+import math
 import json
 import sys
 import tempfile
@@ -325,7 +326,8 @@ class CellRosterTests(unittest.TestCase):
         self.assertEqual(source, "cell.references")
         self.assertEqual([row["refr"] for row in rows], ["0010FEDB", "0010FED8"])
         self.assertEqual(rows[0]["translation"], [1.0, 2.0, 3.0])
-        self.assertEqual(rows[1]["angles"], [0.1, 0.2, 0.3])
+        # cell.references reports degrees; the roster converts to radians exactly once.
+        self.assertEqual(rows[1]["angles"], [math.radians(0.1), math.radians(0.2), math.radians(0.3)])
         self.assertEqual(rows[1]["scale"], 3.95)
         self.assertEqual(rows[1]["model"], "BlackPlane01.nif")
         self.assertEqual([call[0] for call in pipe.calls], ["cell.references", "cell.references"])

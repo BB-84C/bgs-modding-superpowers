@@ -31,6 +31,16 @@ Everything is zero-configuration once you pass the xEdit **session id** (`xs_…
 - Anything that must persist. `bgs-scene` never saves plugins. In-memory edits die with the xEdit session.
 - MO2 asset-priority questions — that is `mo2_assets_resolve`.
 
+**Two kinds of session, two prefixes.** `xs_…` is an **xEdit** session (`xedit_start`); `sc_…` is a **scene** session (`scene_start`). A scene call that needs both names the scene session in `session`, and `scene_start` also accepts the xEdit session as `xeditSession` (`scene_start {xeditSession: "xs_…", cell: "000133C6"}` is the same as `session: "xs_…"`).
+
+**Rotation units.** `cell.references` reports rotation in **degrees** (explicit in the reply since contract 0.33); a `bgs-scene-cpu-package` takes **radians**. Convert exactly once — miss it and orientation is ~57× too large, do it twice and the object barely turns. `xedit_read_record` on a REFR already returns radians.
+
+**What the render is not.** Lighting, weather, sun/sky, imagespace, post-processing and FX are not simulated; the renderer uses a flat default setup, so an evenly lit or flat-looking frame is expected rather than a broken bake. `preset: "interior"` is a local rig just inside the cell (doorway height), not a panorama camera; widen with `scene_camera {orbit: {distance: 340, pitch: -6}}` or an absolute `camera`.
+
+**Changing only the span.** `span` may go alone or together with `orbit`/`move`, e.g. `{"session": "sc_…", "orbit": {"yaw": 25, "distance": 340}, "span": 520}`.
+
+**Overrides are skeletons by default.** `records.copy_into` copies the record header only; the body stays empty until you copy it explicitly (`copyRecordBody: true`, else the body-copy command). Empty-looking override fields are this default, not a failed write.
+
 ## Prerequisites
 
 1. **The `bgs-xedit` MCP must be up.** `xedit_status({})` must answer (it launches nothing).

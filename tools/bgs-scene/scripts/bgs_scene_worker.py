@@ -1340,7 +1340,9 @@ def read_cell_references(pipe, file_name, cell_form):
             rotation = entry.get("rotation") if isinstance(entry.get("rotation"), dict) else {}
             try:
                 translation = [float(position.get(axis, 0.0)) for axis in ("x", "y", "z")]
-                angles = [float(rotation.get(axis, 0.0)) for axis in ("x", "y", "z")]
+                # Contract 0.30+ reports degrees (labelled since 0.33); the package wants
+                # radians, so convert exactly once here.
+                angles = [math.radians(float(rotation.get(axis, 0.0))) for axis in ("x", "y", "z")]
                 scale = float(entry.get("scale") if entry.get("scale") is not None else 1.0)
             except (TypeError, ValueError):
                 raise WorkerError("cell_roster", "unreadable cell.references row: %s" % json.dumps(entry)[:160]) from None
