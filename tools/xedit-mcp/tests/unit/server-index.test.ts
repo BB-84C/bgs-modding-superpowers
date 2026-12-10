@@ -70,7 +70,7 @@ describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
       ["dataPath", "gameMode", "iKnowWhatImDoing", "launchMode", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
     );
     expect(schema.required ?? []).toEqual([]);
-    expect(schema.properties.launchMode).toMatchObject({ type: "string", enum: ["mo2", "stock-read-only"] });
+    expect(schema.properties.launchMode).toMatchObject({ type: "string", enum: ["mo2", "stock-read-only", "stock-owned-edit"] });
     // iKnowWhatImDoing is the consent gate for mutating intent tools — must
     // be a boolean so callers can pass `iKnowWhatImDoing: true` without coercion.
     expect((schema.properties.iKnowWhatImDoing as { type: string }).type).toBe("boolean");
