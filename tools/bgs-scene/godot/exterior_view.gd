@@ -489,7 +489,7 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	if ring_cfg.has("levels"):
 		return _load_lod_ring_levels(near_cells)
 	var loaded_textures := 0
-	for page in ring_cfg.get("textures", []):
+	for page in band.get("textures", []):
 		var name := str(page.get("page", ""))
 		var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
 		if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
@@ -510,10 +510,7 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var fallback_page := ""
 	if _images.has("exterior_neutral_ground"):
 		fallback_page = "exterior_neutral_ground"
-	var near_heights: Dictionary = {}
-	for key in near_cells.keys():
-		near_heights[key] = near_cells[key].get("heights", [])
-	var footprint: Array = ring_cfg.get("footprint", [])
+	var footprint: Array = band.get("footprint", [])
 	var ring_rect: Array = []
 	if footprint.size() == 4:
 		ring_rect = [float(footprint[0]), float(footprint[1]),
@@ -521,17 +518,20 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	# The footprint must match the near block's own bounding box. A wrong order (e.g.
 	# [x0, y0, x1, y1] instead of [x_min, x_max, y_min, y_max]) yields a degenerate rect that
 	# silently cuts nothing, so the coarse ring then interleaves with the near ground.
-	var expected := _near_block_rect(near_cells)
 	var degenerate := ring_rect.size() != 4 or float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
 		or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0
-	if degenerate or expected.is_empty() or not _rect_matches(ring_rect, expected):
+	if degenerate:
+		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect, "near_block_rect": expected}
+		_fail("footprint_degenerate", 65)
+		return {}
+	if require_near_match and (expected.is_empty() or not _rect_matches(ring_rect, expected)):
 		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
 			"near_block_rect": expected}
 		_fail("footprint_degenerate", 65)
 		return {}
 	var tiles: Dictionary = {}
 	var skipped: Array = []
-	for entry in ring_cfg.get("tiles", []):
+	for entry in band.get("tiles", []):
 		var tile_name := str(entry.get("tile", ""))
 		var origin := _tile_origin(str(entry.get("logical_path", "")))
 		if origin.is_empty():
@@ -598,7 +598,7 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 		drawn += int(row.get("triangles_drawn", 0))
 		triangles_in += int(row.get("triangles_in", 0))
 		inside += int(row.get("triangles_inside", 0))
-	# The ring is cut around the near block; a surviving triangle means the clip failed.
+	# The band is cut around its footprint; a surviving triangle means the clip failed.
 	if inside != 0:
 		_fail_detail = {"triangles_inside": inside, "footprint": footprint}
 		_fail("lod_ring_inside_near_block", 65)
