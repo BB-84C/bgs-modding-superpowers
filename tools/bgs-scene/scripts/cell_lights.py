@@ -38,6 +38,20 @@ SCHEMA = "bgs-scene-lights/v1"
 LIGHT_ROW_SCHEMA = "bgs-scene-light-list/v1"
 FLAG_BITS = {"dynamic": 1, "negative": 2, "flicker": 4, "shadow": 8}
 MAX_WALK_DEPTH = 5
+# A light REFR only contributes its XRDS radius override, which is a direct child of the
+# record: no recursion at all.
+LIGHT_REF_DEPTH = 0
+# Only these structs are worth a round trip. Anything else (record header, object bounds,
+# the position/rotation block, the flag name list) is a leaf for this module's purposes.
+CONTAINERS = (
+    "data - data", "color", "flicker effect",
+    "xcll - lighting", "ambient color", "directional color", "fog color near",
+    "fog color far", "specular", "data - lighting template", "ambient colors",
+)
+# Element subtrees that carry nothing this module reads. `Ambient Colors|Directional` is the
+# six-way authored cube that no consumer of a light list needs; the reachability walk used to
+# descend into it and cost ~40 round trips per cell.
+PRUNED_PATHS = ("ambient colors|directional",)
 
 
 # --------------------------------------------------------------------------- element tree
@@ -45,6 +59,15 @@ MAX_WALK_DEPTH = 5
 
 def _segments(key):
     return [part.strip().lower() for part in key.split("|")]
+
+
+def _descend(key):
+    """Only a whitelisted struct, without prune hits, is worth another round trip."""
+    segments = _segments(key)
+    joined = "|".join(segments)
+    if any(blocked in joined for blocked in PRUNED_PATHS):
+        return False
+    return segments[-1] in CONTAINERS
 
 
 def _flatten(children, file, form_id, path="", prefix="", depth=0, max_depth=MAX_WALK_DEPTH, out=None):
@@ -62,8 +85,10 @@ def _flatten(children, file, form_id, path="", prefix="", depth=0, max_depth=MAX
         if value is None:
             value = obj.get("editValue")
         if value is not None:
+            # A node that carries a value is a leaf for this purpose: recursing into it
+            # (the flag name list, the Inherits list) costs a round trip and adds nothing.
             out[key] = value
-        if depth < max_depth:
+        elif depth < max_depth and _descend(key):
             _flatten(children, file, form_id, sub, key, depth + 1, max_depth, out)
     return out
 
@@ -199,7 +224,10 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
         if ligh_id not in ligh_cache:
             ligh_cache[ligh_id] = parse_ligh(fields_of(ligh_id))
         data = ligh_cache[ligh_id]
-        ref_fields = fields_of(ref["formId"])
+        # A light REFR is only read for its XRDS radius override, which is a direct child of
+        # the record. Walking the rest of the placement record cost ~4 extra round trips per
+        # light and found nothing.
+        ref_fields = _flatten(children, cell_file, ref["formId"], max_depth=LIGHT_REF_DEPTH)
         xrds = number(find(ref_fields, "xrds"))
         radius, radius_source = data["radius"], "ligh_data"
         if xrds is not None and abs(xrds) > 1.0:
