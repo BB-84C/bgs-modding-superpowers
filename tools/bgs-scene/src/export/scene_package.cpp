@@ -167,6 +167,25 @@ fs::path opened_path(HANDLE handle) {
     else if(text.starts_with(L"\\\\?\\"))text=text.substr(4);
     return fs::path(text);
 }
+// The caller's spelling of a pinned file can legitimately be an 8.3 short name
+// (this host's TEMP is C:\Users\ADMINI~1\AppData\Local\Temp) while the opened
+// handle reports the long name. Compare against the long form so a real swap
+// still fails and a plain alias does not. Falls back to the input when Windows
+// cannot expand it, which keeps the strict comparison below unchanged.
+fs::path long_path(const fs::path& p) {
+    const std::array<fs::path,2> candidates{p,extended(p)};
+    for(const auto& candidate:candidates) {
+        const auto source=candidate.native();
+        const DWORD count=GetLongPathNameW(source.c_str(),nullptr,0);
+        if(count==0)continue;
+        std::wstring text(count,L'\0');
+        const auto n=GetLongPathNameW(source.c_str(),text.data(),count);
+        if(n==0||n>=count)continue;
+        text.resize(n);
+        return fs::path(text);
+    }
+    return p;
+}
 void crypto(NTSTATUS s){require(s>=0,"BCrypt streaming hash failed","io_error");}
 class Hash {
     BCRYPT_ALG_HANDLE algorithm_{};BCRYPT_HASH_HANDLE hash_{};std::vector<uint8_t> object_;
@@ -414,7 +433,9 @@ ScenePackageFilePin pin_scene_package_file(const std::filesystem::path& path,uin
     Handle file(CreateFileW(extended(p).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
     require(file.h!=INVALID_HANDLE_VALUE,"Cannot open pinned file","io_error");BY_HANDLE_FILE_INFORMATION info{};
     require(GetFileInformationByHandle(file.h,&info)!=0&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),"Pinned file is not plain","unsafe_path");
-    const auto actual=opened_path(file.h);require(path_is_within(actual,p)&&path_is_within(p,actual),"Opened file path changed","unsafe_path");
+    const auto actual=opened_path(file.h);
+    const auto expected=long_path(p);
+    require(path_is_within(actual,expected)&&path_is_within(expected,actual),"Opened file path changed","unsafe_path");
     const uint64_t size=(uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
     require(size<=max_bytes&&size<=exact_integer,"Pinned file exceeds budget","resource_limit");
     Hash hash;std::array<uint8_t,65536> chunk{};uint64_t read=0;
