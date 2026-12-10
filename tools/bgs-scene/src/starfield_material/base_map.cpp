@@ -305,8 +305,19 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
             {"sampled",false},{"authority","reference-not-game"},
             {"disposition","unconsumed extra channel; recorded, never sampled or defaulted"}});
     }
-    if(c.object_color_mode)c.guard(!paths[0].empty()||enabled[0],"object color requires actual DDS path or enabled authored replacement; no reference default/failure fallback");
-    else c.guard(!paths[0].empty(),"lit color requires an actual DDS path, never a replacement/default file");
+    // Owner ruling 2026-12-10 (same class as decal/opacity/vertex tint, and the standing
+    // "admit and degrade rather than refuse the object" rule): a material with neither a
+    // base-color DDS nor an authored replacement colour is a constant-colour surface. Refusing it
+    // dropped whole objects from the scene, so the surface is projected with a neutral white base
+    // colour -- which the material's own Layer0 tint transform still modulates -- and the
+    // degradation is recorded. The colour is never presented as observed.
+    const bool constant_color_surface=c.object_color_mode&&paths[0].empty()&&!enabled[0];
+    c.fact("root.constant_color_surface",constant_color_surface,{},
+        "owner ruling: no base-color DDS and no authored replacement; project a neutral white base colour and record it instead of refusing the object");
+    if(!constant_color_surface) {
+        if(c.object_color_mode)c.guard(!paths[0].empty()||enabled[0],"object color requires actual DDS path or enabled authored replacement; no reference default/failure fallback");
+        else c.guard(!paths[0].empty(),"lit color requires an actual DDS path, never a replacement/default file");
+    }
     for(size_t role=0;role<slots.size();++role) {
         const auto slot=slots[role];auto& binding=out.bindings[role];
         binding.logical_path=paths[slot];
@@ -342,6 +353,16 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
             binding.evidence["conversion"]="clamp/nearest-even RGBA8 pack then normalized DDSTexture16::srgbExpand polynomial RGB; alpha unpacked unchanged";
             binding.evidence["color_reference_source"]="glproperty.cpp:896-907 mode2; ddstxt16.hpp:425-433 at 380631a4";
         }
+        if(role==0&&constant_color_surface) {
+            // A fileless authored constant is the only shape the assembler accepts for a layer
+            // colour without a DDS, so the neutral degrade rides that channel and says so.
+            binding.kind=LitBindingKind::authored_constant;
+            binding.constant={1.0f,1.0f,1.0f,1.0f};
+            binding.evidence["constant_color_surface"]=true;
+            binding.evidence["authority"]="owner ruling: constant-colour surface; neutral white base colour, no base-color DDS and no authored replacement";
+            binding.evidence["conversion"]="none; neutral white is a shader-domain constant, not a decoded colour";
+            binding.evidence["color_reference_source"]="diagnostic neutral white; NOT an observed colour and NOT a reference constructor default";
+        }
     }
     out.normal_strength=float(normal_strength);
     out.evidence=Json::Object{{"mode","reference-studio-ggx-v1"},{"authority","reference-not-game"},
@@ -350,6 +371,7 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
             {"diagnostic_override",Json()},{"source","material.cpp:117; matcomps.cpp:1836-1848 at 380631a4"}}},
         {"texture_set_component_order",std::move(order)},{"ignored_unconsumed_channels",std::move(ignored_channels)},
         {"decal_admitted_as_opaque",decal_admitted},{"opacity_admitted_as_opaque",opacity_admitted},
+        {"constant_color_surface",constant_color_surface},
         {"engine_lighting_claim",false},{"complete_pbr_claim",false},
         {"game_shader_claim",false},{"diagnostic_overrides_applied",false}};
     if(c.object_color_mode)out.evidence["unconsumed_curvature"]=std::move(curvature);

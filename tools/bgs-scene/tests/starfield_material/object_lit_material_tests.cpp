@@ -197,11 +197,7 @@ void constants_and_file_priority() {
     require(close_to(out.bindings[0].constant[0],expected_linear(51.0f/255))&&close_to(out.bindings[0].constant[1],expected_linear(31.0f/255)),"replacement must pack then polynomial, unlike Material tint");
     require(close_to(out.bindings[0].constant[2],expected_linear(128.0f/255))&&out.bindings[0].constant[3]==64.0f/255,"replacement RGBA8 nearest-even and alpha retained");
     const auto evidence=out.bindings[0].evidence.dump();require(evidence.find("DDSTexture16")!=std::string::npos&&evidence.find("value_bits")!=std::string::npos,"constant source/conversion bits missing");
-    LitTiny missing;erase_color_file(missing);rejects([&]{object_project(missing);});
-    LitTiny disabled;erase_color_file(disabled);disabled.replacement_value(0,false,{1,1,1,1});rejects([&]{object_project(disabled);});
-    LitTiny null;erase_color_file(null);null.null_enabled(0,{1,1,1,1});rejects([&]{object_project(null);});
     LitTiny enabled;erase_color_file(enabled);enabled.replacement_value(0,true,{0.2f,0.2f,0.2f,1});enabled.null_value(103,enabled.replacement);require(object_project(enabled).bindings[0].kind==LitBindingKind::authored_constant,"null Enabled must retain prior true");
-    LitTiny cleared;erase_color_file(cleared);cleared.replacement_value(0,true,{1,1,1,1});cleared.replacement_value(0,false,{1,1,1,1});rejects([&]{object_project(cleared);});
     LitTiny mix;erase_color_file(mix);mix.replacement_value(0,true,{0.2f,0.4f,0.6f,1});tint(mix,{0.1234567f,0.744325995f,0.3f,0.25f});auto mixed=object_project(mix);
     require(mixed.bindings[0].kind==LitBindingKind::authored_constant&&mixed.color_transform.operation==LitColorOperation::lerp&&mixed.color_transform.linear_tint[3]==0.25f,"packed base constant and unquantized float tint coexist independently");
     require(close_to(mixed.bindings[0].constant[0],expected_linear(51.0f/255))&&close_to(mixed.color_transform.linear_tint[0],expected_linear(0.1234567f)),"do not mix base packing with float tint conversion");
@@ -211,6 +207,30 @@ void constants_and_file_priority() {
     // Lerp1; loader missing-file rejection is the other lane's acceptance seam.
     LitTiny order;order.path(0,"tests/file.dds");order.replacement_value(0,true,{0.2f,0.2f,0.2f,1});order.path(0,"");
     require(object_project(order).bindings[0].kind==LitBindingKind::authored_constant,"effective MR empty clears prior path in component order");
+}
+
+// Owner ruling 2026-12-10: a colour slot with neither a DDS nor an enabled authored replacement is
+// a constant-colour surface. Refusing it dropped whole objects from the scene, so it is projected
+// with a neutral white base colour (which the Layer0 tint transform still modulates) and the
+// degradation is recorded. The colour is never claimed to be observed.
+void constant_color_surface() {
+    auto check=[](StarfieldLitMaterial& out,const char* why) {
+        require(out.bindings[0].kind==LitBindingKind::authored_constant,why);
+        require(out.bindings[0].logical_path.empty()&&out.base.diffuse_logical.empty(),"constant-colour surface has no file");
+        for(int i=0;i<4;++i)require(out.bindings[0].constant[i]==1.0f,"neutral white base colour");
+        const auto evidence=out.evidence.dump();
+        require(evidence.find("\"constant_color_surface\":true")!=std::string::npos,"constant-colour admission not recorded");
+        require(out.bindings[0].evidence.dump().find("diagnostic neutral white")!=std::string::npos,
+                "neutral colour must be labelled, not presented as observed");
+    };
+    LitTiny missing;erase_color_file(missing);auto m=object_project(missing);check(m,"no colour file and no replacement must project");
+    LitTiny disabled;erase_color_file(disabled);disabled.replacement_value(0,false,{1,1,1,1});auto d=object_project(disabled);check(d,"disabled replacement must project");
+    LitTiny null;erase_color_file(null);null.null_enabled(0,{1,1,1,1});auto n=object_project(null);check(n,"null Enabled retaining false must project");
+    LitTiny cleared;erase_color_file(cleared);cleared.replacement_value(0,true,{1,1,1,1});cleared.replacement_value(0,false,{1,1,1,1});auto c2=object_project(cleared);check(c2,"enabled-then-disabled replacement must project");
+    // The tint transform is still the material's own value and stays independent of the constant.
+    LitTiny tinted;erase_color_file(tinted);tint(tinted,{0.3f,0.4f,0.5f,1});auto t=object_project(tinted);
+    require(t.bindings[0].constant[0]==1.0f&&t.color_transform.operation==LitColorOperation::lerp&&t.color_transform.linear_tint[3]==1.0f,
+            "constant base colour and the material tint transform coexist");
 }
 void inherited_nulls_and_order() {
     LitTiny t;insert_base(t,102,108,4);
@@ -469,4 +489,4 @@ void empty_diff_rejection_history_and_batch_atomicity() {
     require(!returned,"missing-basis second DIFF leaked partial material results");
 }
 }
-int main() {try {modes_and_precision();constants_and_file_priority();inherited_nulls_and_order();curvature_and_strict_policy();batch_and_legacy();empty_controller_object_profile_and_strict_boundaries();empty_controller_copy_audit_preserves_source();empty_controller_profile_failures_and_batch_atomicity();empty_diff_known_basis_and_v1_strict_boundaries();empty_diff_fresh_basis_and_late_source_snapshots();empty_diff_rejection_history_and_batch_atomicity();std::cout<<"PASS "<<checks<<" object material controls\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL object material: "<<e.what()<<'\n';return 1;}}
+int main() {try {modes_and_precision();constants_and_file_priority();constant_color_surface();inherited_nulls_and_order();curvature_and_strict_policy();batch_and_legacy();empty_controller_object_profile_and_strict_boundaries();empty_controller_copy_audit_preserves_source();empty_controller_profile_failures_and_batch_atomicity();empty_diff_known_basis_and_v1_strict_boundaries();empty_diff_fresh_basis_and_late_source_snapshots();empty_diff_rejection_history_and_batch_atomicity();std::cout<<"PASS "<<checks<<" object material controls\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL object material: "<<e.what()<<'\n';return 1;}}

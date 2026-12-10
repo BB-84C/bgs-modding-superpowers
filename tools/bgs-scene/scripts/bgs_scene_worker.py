@@ -78,6 +78,8 @@ CLOSURE = (
 
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
+EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
+                    "scene_json_admission.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -1332,24 +1334,55 @@ def _is_marker_nif(logical_nif):
 GAME_BY_MASTER = {"Starfield.esm": "starfield", "Fallout4.esm": "fallout4"}
 
 
+def _plugin_hedr_version(path):
+    """HEDR version of a plugin file (1.70 classic SE, 1.71 NG, 1.0 FO4, 0.96 Starfield)."""
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(24)
+            if header[0:4] != b"TES4":
+                return None
+            size = struct.unpack("<I", header[4:8])[0]
+            body = handle.read(size)
+    except OSError:
+        return None
+    offset = 0
+    while offset + 6 <= len(body):
+        signature = body[offset:offset + 4]
+        length = struct.unpack("<H", body[offset + 4:offset + 6])[0]
+        if signature == b"HEDR" and length >= 4:
+            return struct.unpack("<f", body[offset + 6:offset + 10])[0]
+        offset += 6 + length
+    return None
+
+
 def infer_game(pipe, files):
-    """Name the game from the session's master list; Skyrim needs the Data install to pick a dialect."""
+    """Name the game from the running daemon.
+
+    `system.describe` names the app and its Data directory (contract 0.31); the Skyrim dialect then
+    comes from the master's HEDR version, because 1.5.97 classic and 1.6.x NG both report gmSSE.
+    """
     names = {str(row.get("name") or row.get("fileName") or row.get("file") or "").lower(): True
              for row in files}
+    describe = {}
+    try:
+        describe = _xedit_call(pipe, "system.describe", {}, "game inference") or {}
+    except WorkerError:
+        describe = {}
+    app = str(describe.get("appName") or "").lower()
+    mode = str(describe.get("gameMode") or "").lower()
+    if "fallout4" in app or "fo4" in app or "gmfo4" in mode:
+        return "fallout4"
+    if "starfield" in app or app in {"sF1".lower(), "sf1"} or "gmsf1" in mode:
+        return "starfield"
+    if "skyrim" in app or "sse" in app or "gmssse" in mode or "gmsse" in mode:
+        data_path = str(describe.get("dataPath") or "")
+        version = _plugin_hedr_version(Path(data_path) / "Skyrim.esm") if data_path else None
+        if version is not None:
+            return "skyrim-ng" if version > 1.705 else "skyrim-se-classic"
     for master, game in GAME_BY_MASTER.items():
         if master.lower() in names:
             return game
     if "skyrim.esm" in names:
-        probe = None
-        for command in ("session.info", "system.info"):
-            try:
-                probe = _xedit_call(pipe, command, {}, "game inference")
-                break
-            except WorkerError:
-                continue
-        text = json.dumps(probe or {}).lower()
-        if "ng" in text or "1.7." in text or "special edition" in text and "1.5.97" not in text:
-            return "skyrim-ng"
         return "skyrim-se-classic"
     raise WorkerError("game_inference", "cannot name the game from the session's master files")
 
@@ -1381,28 +1414,30 @@ def read_cell_references(pipe, file_name, cell_form):
                 return None
             raise WorkerError("xedit_read", "cell.references failed: %s"
                               % json.dumps(reply.get("error"))[:200])
-        result = reply.get("result") or {}
-        references = result.get("references")
-        require(isinstance(references, list), "cell_roster",
-                "cell.references returned no references array")
-        for entry in references:
-            require(isinstance(entry, dict), "cell_roster", "cell.references returned a non-object row")
-            base = entry.get("base") if isinstance(entry.get("base"), dict) else {}
-            position = entry.get("position") if isinstance(entry.get("position"), dict) else {}
-            rotation = entry.get("rotation") if isinstance(entry.get("rotation"), dict) else {}
-            try:
-                translation = [float(position.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")]
-                angles = [float(rotation.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")]
-                scale = float(entry.get("scale") if entry.get("scale") not in (None, "", "-") else 1.0)
-            except (TypeError, ValueError):
-                raise WorkerError("cell_roster",
-                                  "unreadable cell.references row: %s" % json.dumps(entry)[:160]) from None
-            if scale <= 0:
-                scale = 1.0
-            rows.append({"refr": str(entry.get("formId") or "").upper().zfill(8),
-                         "base": str(base.get("formId") or "").upper().zfill(8),
-                         "model": str(base.get("model") or base.get("modelLogical") or ""),
-                         "translation": translation, "angles": angles, "scale": scale})
+        result = reply["result"]
+        references = result.get("references") or []
+        for row in references:
+            if row.get("deleted") or row.get("initiallyDisabled"):
+                continue
+            base = row.get("base") or {}
+            model = base.get("modelLogical") or base.get("model") or ""
+            position = row.get("position") or {}
+            rotation = row.get("rotation") or {}
+            translation = [float(position.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")]
+            # Measured on contract 0.31 across TES5 classic/NG, FO4 and Starfield: the command
+            # reports degrees (0..360). The package dialect stores radians, which is also what the
+            # Pascal roster script emitted, so convert once here.
+            angles = [math.radians(float(rotation.get(axis, 0.0) or 0.0))
+                      for axis in ("x", "y", "z")]
+            scale = row.get("scale")
+            xscale = 1.0 if scale in (None, "", "-") else float(scale)
+            if xscale <= 0:
+                xscale = 1.0
+            rows.append({"refr": str(row.get("formId", "")).upper().zfill(8), "base": str(
+                base.get("formId", "")).upper().zfill(8), "model": model,
+                "translation": translation, "angles": angles, "scale": xscale})
+        if not result.get("hasMore") or not references:
+            break
         offset += len(references)
         if not references or not result.get("hasMore"):
             break
@@ -1536,7 +1571,7 @@ def _tree_digest(root, limit=20000):
     return digest.hexdigest()
 
 
-CAMERA_LOGIC_VERSION = "2"
+CAMERA_LOGIC_VERSION = "3"
 
 
 def cached_camera(cache_root, key, frame):
@@ -1816,6 +1851,7 @@ def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
 
     focus = [item for item in near_floor
              if any(hint in item["logical"].lower() for hint in FOCUS_HINTS)]
+    has_landmark = bool(focus)
     if focus:
         focus_x = _median([item["translation"][0] for item in focus])
         focus_y = _median([item["translation"][1] for item in focus])
@@ -1828,9 +1864,13 @@ def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
             focus_x = center_x
             focus_y = center_y + max(hi[1] - lo[1], 1.0) * 0.35
 
-    # Stand a little back and slightly higher: with a 75-degree perspective camera this keeps the
-    # hearth, the long table and the benches in the same frame instead of filling the floor with logs.
-    eye = [center_x + (focus_x - center_x) * 0.12, center_y + (focus_y - center_y) * 0.12, floor_z + 155.0]
+    # With a landmark (a hearth, a bar) stand just short of the furniture cluster and look at it.
+    # Without one — a house or a shop whose props name nothing we know — stand on the far side of
+    # the cluster and look across the room, otherwise the camera ends up inside a wall.
+    # A 75-degree perspective camera needs that distance to keep a whole room in frame.
+    approach = 0.12 if has_landmark else -0.32
+    eye = [center_x + (focus_x - center_x) * approach, center_y + (focus_y - center_y) * approach,
+           floor_z + 155.0]
     look_at = [focus_x, focus_y, floor_z + 108.0]
     distance = max(((look_at[0] - eye[0]) ** 2 + (look_at[1] - eye[1]) ** 2) ** 0.5, 1.0)
     span = 2.0 * distance * math.tan(math.radians(fov_degrees) / 2.0)
@@ -2063,7 +2103,21 @@ def command_view(args):
                                          instances, aliases)
         export_root = asset_mirror
         argv[argv.index("--root") + 1] = str(export_root)
-        argv.extend(["--refr-list", str(refr_list)])
+        if args.game == "starfield":
+            # The Starfield writer takes explicit model/instance lists and a whole cell does not fit
+            # in a Windows command line, so hand them over in one input file instead.
+            input_path = layout["work_root"] / (args.session_id + ".scene-input.json")
+            input_path.write_text(json.dumps({
+                "schema": "bgs-scene-export-input/v1",
+                "models": [{"id": model_id, "logical_nif": logical, "root_block": 0}
+                          for logical, model_id in models.items()],
+                "instances": [{"id": item["refr"], "model": item["model"],
+                                "matrix": item["matrix"]} for item in instances],
+            }), encoding="utf-8")
+            argv.extend(["--place-matrix-file", str(input_path)])
+            cell_view["scene_input"] = str(input_path)
+        else:
+            argv.extend(["--refr-list", str(refr_list)])
         if getattr(args, "asset_source", None):
             roster_digest = _file_digest(refr_list)
             source_key = _cache_key("materialize", args.asset_source, roster_digest)
@@ -2104,7 +2158,7 @@ def command_view(args):
                  "--dataset-id", args.session_id[:48], "--revision", "1",
                  "--source-manifest", str(manifest), "--json",
                  "--max-scene-models", str(args.max_models),
-                 "--max-scene-instances", str(args.max_models),
+                 "--max-scene-instances", str(getattr(args, "max_instances", None) or args.max_models),
                  "--max-scene-draws", str(args.max_draws)])
     degraded = []
     if cell_view is not None:
@@ -2290,6 +2344,51 @@ def command_view(args):
     return receipt
 
 
+def command_terrain_pages(args):
+    """Resolve the document's LTEX ids to pinned DDS pages (the exterior job's page pin)."""
+    import terrain_pages
+    document = read_json(Path(godot_session.ordinary_path(args.land)))
+    file_name = args.file
+    if not file_name:
+        for cell in document.get("cells", []):
+            locator = cell.get("locator") or {}
+            if locator.get("file"):
+                file_name = str(locator["file"])
+                break
+    require(bool(file_name), "terrain_pages", "the document names no plugin and --file is unset")
+    assets = Path(godot_session.ordinary_path(args.assets_out))
+    assets.mkdir(parents=True, exist_ok=True)
+    freezer = None
+    if args.asset_archive:
+        require(args.bgs_archive is not None, "terrain_pages",
+                "--asset-archive needs --bgs-archive to read the archives")
+        import scene_asset_freeze
+        freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, [str(path) for path in args.asset_archive])
+        freezer.prefill()
+
+    def extract(logical):
+        if freezer is None:
+            return None
+        try:
+            return str(freezer.extract(assets, logical))
+        except RuntimeError:
+            return None
+
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        _xedit_call(pipe, "system.ping", {}, "xEdit session")
+        table = terrain_pages.resolve_pages(caller=_xedit_call, pipe=pipe, file_name=file_name,
+                                            document=document, extract=extract, assets_root=assets)
+    out = Path(godot_session.ordinary_path(args.out))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_new_json(out, table)
+    rows = table["pages"]
+    resolved = [row for row in rows.values() if row.get("status") == "resolved"]
+    unresolved = {key: row.get("status") for key, row in rows.items() if row.get("status") != "resolved"}
+    return {"ok": True, "status": "resolved", "file": file_name, "pages": len(rows),
+            "resolved": len(resolved), "unresolved": unresolved, "out": str(out),
+            "pin": pin(out)}
+
+
 def command_status(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
@@ -2404,6 +2503,114 @@ def _add_launch_arguments(sub):
     sub.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
 
 
+def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config_pin):
+    """Finite exterior-view argv: normal render loop, its own entry script."""
+    return [
+        str(godot), "--path", str(stage), "--rendering-driver", "d3d12",
+        "--rendering-method", "mobile", "--gpu-index", str(adapter_index),
+        "--audio-driver", "Dummy", "--xr-mode", "off", "--accessibility", "disabled",
+        "--script", "res://exterior_view.gd", "--log-file", str(log_path), "--",
+        "--exterior-view", str(config_path), str(config_pin["bytes"]), config_pin["sha256"],
+    ]
+
+
+def command_exterior_view(args):
+    """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
+    layout = new_session_layout(args.work_root, args.session_id)
+    require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
+            "--adapter-index must be a non-negative integer")
+    godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
+    require(str(godot) not in ("", ".") and godot.is_file(), "godot",
+            "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
+    product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
+    job = read_json(Path(godot_session.ordinary_path(args.config)))
+    require(str(job.get("schema")) == "bgs-scene-exterior-view/v1", "exterior_schema",
+            "config schema must be bgs-scene-exterior-view/v1")
+    require(str(job.get("device_name")) == args.device_name, "exterior_device",
+            f"config device_name != --device-name {args.device_name!r}")
+    def check_pin(label, pin):
+        path = Path(str(pin["path"]))
+        require(path.is_absolute() and path.is_file(), "exterior_pin", f"{label} pin is not an absolute file")
+        data = read_bounded(path, 268435456)
+        require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
+                "exterior_pin", f"{label} pin does not match the file bytes")
+
+    for key in ("land", "package", "terrain_page"):
+        pin = job.get(key)
+        if pin is not None:
+            check_pin(key, pin)
+    # TES5 LOD4 far ring: every tile envelope and every page is pinned like the near block.
+    ring = job.get("lod_ring")
+    if isinstance(ring, dict):
+        for entry in ring.get("tiles", []):
+            check_pin(f"lod_ring tile {entry.get('tile', '?')}", entry)
+        for entry in ring.get("textures", []):
+            check_pin(f"lod_ring texture {entry.get('page', '?')}", entry)
+    # The Starfield BTD grid is a second terrain source: {source, mesh, index, heights,
+    # materials[], grid}. Its pins are checked here exactly like the land document so a
+    # stale terrain cannot reach the viewer.
+    terrain = job.get("terrain")
+    if isinstance(terrain, dict):
+        for key in ("mesh", "index", "heights"):
+            pin = terrain.get(key)
+            if isinstance(pin, dict):
+                check_pin("terrain." + key, pin)
+        for index, pin in enumerate(terrain.get("materials") or []):
+            if isinstance(pin, dict):
+                check_pin(f"terrain.materials[{index}]", pin)
+    layout["session_dir"].mkdir(parents=True)
+    output = layout["job"] / "output"
+    output.mkdir(parents=True, exist_ok=True)
+    staged = dict(job)
+    staged["output"] = str(output)
+    staged_pin = write_new_json(layout["staged_config"], staged)
+    stage_pins = stage_project(product_root, layout["stage"], EXTERIOR_CLOSURE)
+    prepare_profile(layout)
+    argv = exterior_job_argv(godot, layout["stage"], args.adapter_index, layout["log"],
+                             layout["staged_config"], staged_pin)
+    if args.dry_run:
+        return {"ok": True, "status": "validated", "dry_run": True,
+                "poses": [pose["id"] for pose in job.get("poses", [])],
+                "resolution": job.get("resolution"), "argv": argv, "stage_pins": stage_pins}
+    started = time.time()
+    process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
+    hide_process_windows(process.pid)
+    try:
+        exit_code = process.wait(timeout=args.job_timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise WorkerError("timeout", f"exterior job still running after {args.job_timeout:.0f}s; "
+                                     f"log tail: {_last_lines(layout['log'])}", exit_code=EXIT_TIMEOUT)
+    elapsed = time.time() - started
+    if exit_code != 0:
+        failed_path = output / "failed.json"
+        detail = {}
+        if failed_path.is_file():
+            try:
+                detail = read_json(failed_path)
+            except WorkerError:
+                detail = {"error": "failed.json unreadable"}
+        raise WorkerError("exterior_failed",
+                          f"exterior job exited {exit_code}; detail {detail}; log tail: {_last_lines(layout['log'])}",
+                          exit_code=EXIT_PROCESS)
+    receipt_path = output / "capture.json"
+    require(receipt_path.is_file(), "exterior_receipt", "exterior job wrote no capture.json")
+    receipt = read_json(receipt_path)
+    require(receipt.get("ok") is True, "exterior_receipt", "capture.json is not ok")
+    for frame in receipt.get("frames", []):
+        path = Path(str(frame["path"]))
+        require(path.is_file(), "exterior_frame", f"frame {frame.get('id')} missing")
+        require(path.stat().st_size == int(frame["bytes"]), "exterior_frame",
+                f"frame {frame.get('id')} byte count differs from the receipt")
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == str(frame["sha256"]), "exterior_frame",
+                f"frame {frame.get('id')} sha256 differs from the receipt")
+    return {"ok": True, "status": "captured", "session_id": args.session_id, "elapsed_s": round(elapsed, 3),
+            "receipt": str(receipt_path),
+            "frames": [{"id": f["id"], "path": f["path"], "bytes": f["bytes"]} for f in receipt.get("frames", [])],
+            "terrain": receipt.get("terrain"), "objects": receipt.get("objects")}
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -2444,6 +2651,31 @@ def build_parser():
     reconnect_parser.add_argument("--dry-run", action="store_true",
                                   help="decide only; submit nothing and persist nothing")
 
+    exterior = commands.add_parser("exterior-view",
+                                   help="run the finite near-LAND plus object-package exterior capture job")
+    _add_session_arguments(exterior)
+    exterior.add_argument("--config", required=True, type=Path, help="bgs-scene-exterior-view/v1 job config")
+    exterior.add_argument("--device-name", required=True, type=str, help="exact qualified adapter name")
+    exterior.add_argument("--adapter-index", required=True, type=int,
+                          help="qualified GPU ordinal from a fresh adapter inventory")
+    exterior.add_argument("--godot", type=Path)
+    exterior.add_argument("--product-root", type=Path)
+    exterior.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT)
+    exterior.add_argument("--dry-run", action="store_true")
+
+    pages = commands.add_parser(
+        "terrain-pages",
+        help="resolve terrain.land_layers LTEX ids to pinned DDS pages (LTEX->TXST->TX00)")
+    pages.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
+    pages.add_argument("--land", required=True, type=Path, help="terrain.land_layers document")
+    pages.add_argument("--out", required=True, type=Path, help="new page-table JSON path")
+    pages.add_argument("--assets-out", required=True, type=Path,
+                       help="directory the resolved DDS pages are materialised into")
+    pages.add_argument("--file", help="plugin holding the LTEX records (default: the document's own)")
+    pages.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
+    pages.add_argument("--asset-archive", action="append", type=Path,
+                       help="archive searched for the resolved DDS pages (repeatable)")
+
     world = commands.add_parser("world-capture",
                                 help="run the finite portable-world capture job and verify its receipt")
     _add_session_arguments(world)
@@ -2478,12 +2710,16 @@ def build_parser():
                       help="REFR to include; repeat for several instances")
     view.add_argument("--cell", help="CELL form id; the command reads that cell's own REFR roster")
     view.add_argument("--max-models", type=int, default=512,
-                      help="model/instance ceiling handed to the exporter (default 512)")
+                      help="model ceiling handed to the exporter (default 512)")
+    view.add_argument("--max-instances", type=int, default=None,
+                      help="instance ceiling handed to the exporter (defaults to --max-models)")
     view.add_argument("--max-draws", type=int, default=8192,
                       help="draw ceiling handed to the exporter (default 8192)")
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
-    view.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
+    view.add_argument("--bgs-archive", type=Path,
+                      default=Path(r"D:\RE\.dsh\tools\bgs-archive\bgs-archive.exe"),
+                      help="bgs-archive executable for --asset-archive")
     view.add_argument("--frame", choices=("auto", "interior"), default="interior",
                       help="auto = exterior three-quarter camera; interior = eye-height room camera "
                            "(default, used by --cell)")
@@ -2537,6 +2773,8 @@ HANDLERS = {
     "apply-records": command_apply_records,
     "reconnect": command_reconnect,
     "world-capture": command_world_capture,
+    "exterior-view": command_exterior_view,
+    "terrain-pages": command_terrain_pages,
     "status": command_status,
     "close": command_close,
     "demo": command_demo,
@@ -2561,3 +2799,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

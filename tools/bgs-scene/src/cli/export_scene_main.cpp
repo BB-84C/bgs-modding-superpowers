@@ -38,6 +38,9 @@ struct Request {
 // the reading every non-starfield record path already uses. Writing it here keeps
 // one formula: rotation = Rz*Ry*Rx written as-is, scale applied, translation in
 // slots 3/7/11, and the final affine must keep a positive determinant.
+// `--refr-list` carries rotation in RADIANS (contract): the worker roster converts the
+// daemon's degrees exactly once when it writes the list. `native_placement` does no unit
+// conversion at all; converting here would rotate every object twice.
 Mat4 native_placement(Vec3 translation,Vec3 rotation_radians,float scale) {
     const auto cx=float(std::cos(double(rotation_radians.x))),sx=float(std::sin(double(rotation_radians.x)));
     const auto cy=float(std::cos(double(rotation_radians.y))),sy=float(std::sin(double(rotation_radians.y)));

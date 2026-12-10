@@ -95,6 +95,15 @@ constexpr std::string_view accepted_notes[]{
     // decal material is drawn as a depth-tested opaque layer. Both are recorded.
     "BGSM bAlphaTest: ",
     "BGSM bDecal: ",
+    // A dissolve/fade BGSM value scales an effect the opaque single-layer arm does not
+    // animate; the draw keeps the authored base colour.
+    "BGSM bDissolveFade: ",
+    // Animation and blend interpolators move a value over time; a still projection keeps
+    // the shape where the NIF places it.
+    "NIF block type NiBlendFloatInterpolator at ",
+    "NIF block type NiBlendBoolInterpolator at ",
+    "NIF block type NiBlendPoint3Interpolator at ",
+    "NIF block type NiBlendTransformInterpolator at ",
     // FO4 object descriptors do not always carry decompressed per-vertex frames/UVs:
     // the export derives a frame from the triangle geometry and a planar UV from the
     // model position, and records exactly which shape needed it.
@@ -107,8 +116,17 @@ constexpr std::string_view accepted_notes[]{
     // authored bind pose; bones and weights are not evaluated.
     "NIF skin dependency on block ",
     "skinned_geometry_admitted_bind_pose:block ",
+    "skinned_strip_triangle_count:block ",
+    // A NiAlphaProperty cutout is projected as an alpha test instead of an opaque card.
+    "alpha_test_projected_from_nif:block ",
+    // Trees declare wind animation, premultiplied/screendoor alpha and projected UVs on
+    // their lighting shader. A still draw keeps the authored diffuse and the alpha test;
+    // the animation terms have no meaning in a bind-pose frame.
+    "classic tree animation/premultiplied or screendoor alpha/projected UV on block ",
     // A shape's per-particle stream is not drawn; its static triangles are.
     "particle_geometry_not_drawn:block ",
+    "effect_shader_not_drawn:block ",
+    "material_constant_grey:block ",
     // A cube or volume texture is projected from its first face.
     "texture_cube_first_face:",
     // A header whose extended caps are not interpretable is read the same way, with the
