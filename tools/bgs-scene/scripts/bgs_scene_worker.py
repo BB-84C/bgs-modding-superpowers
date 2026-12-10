@@ -1150,7 +1150,7 @@ def read_view_record(pipe, files, file_name, form_id, game):
 
 
 def preflight_cell_models(exporter, root, game, models, work_root, manifest, threads=6,
-                          freezer=None, freeze_attempts=12):
+                          freezer=None, freeze_attempts=12, dependency_oracle=None):
     """Probe every distinct NIF on its own and return the ones the exporter cannot load.
 
     Re-exporting the whole cell once per rejected model is far too slow for a real interior; a
@@ -1162,7 +1162,7 @@ def preflight_cell_models(exporter, root, game, models, work_root, manifest, thr
     probe_root.mkdir(parents=True, exist_ok=True)
     rejected = {}
 
-    def probe(item):
+    def probe(item, binary=None):
         logical, model_id = item
         out = probe_root / model_id
         shutil.rmtree(out, ignore_errors=True)
@@ -1173,7 +1173,7 @@ def preflight_cell_models(exporter, root, game, models, work_root, manifest, thr
                 "--out", str(out), "--work-root", str(work_root), "--dataset-id", "cell-preflight",
                 "--revision", "1", "--source-manifest", str(manifest)]
         for _attempt in range(freeze_attempts):
-            payload = _exporter_payload(exporter, argv)
+            payload = _exporter_payload(binary or exporter, argv)
             shutil.rmtree(out, ignore_errors=True)
             if payload.get("ok") is True:
                 return logical, None
@@ -1186,6 +1186,11 @@ def preflight_cell_models(exporter, root, game, models, work_root, manifest, thr
             freezer.ensure(root, missing)
         return logical, {"code": "freeze_exhausted", "detail": "dependencies kept appearing"}
 
+    # A newer exporter can skip an unreadable model without naming its missing dependency, so an
+    # older binary that still reports the dependency runs first and fills the frozen root.
+    if dependency_oracle is not None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+            list(pool.map(lambda item: probe(item, dependency_oracle), list(models.items())))
     with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
         for logical, failure in pool.map(probe, list(models.items())):
             if failure is not None:
@@ -1430,11 +1435,15 @@ def interior_camera(bounds, fill=0.62):
         return None
     lo, hi = bounds["min"], bounds["max"]
     center = [(lo[i] + hi[i]) / 2.0 for i in range(3)]
-    span_x, span_y, span_z = (hi[i] - lo[i] for i in range(3))
+    span_x, span_y = hi[0] - lo[0], hi[1] - lo[1]
     floor = lo[2]
-    eye = [lo[0] + 0.16 * span_x, lo[1] + 0.16 * span_y, floor + 0.55 * span_z]
-    look_at = [center[0] + 0.12 * span_x, center[1] + 0.12 * span_y, floor + 0.42 * span_z]
-    span = max(span_x, span_y) * fill
+    # Chest height is fixed in world units: a room's 1618-unit value span is dominated by the
+    # roof and hanging props, so a fraction of it puts the eye above the roof and photographs it.
+    eye_z = floor + 210.0
+    look_z = floor + 120.0
+    eye = [center[0] - 0.34 * span_x, center[1] - 0.34 * span_y, eye_z]
+    look_at = [center[0], center[1], look_z]
+    span = max(span_x, span_y) * fill * 0.8
     return {"eye": eye, "look_at": look_at, "up": [0.0, 0.0, 1.0], "span": span}
 
 
@@ -1633,7 +1642,8 @@ def command_view(args):
     degraded = []
     if cell_view is not None:
         rejected = preflight_cell_models(exporter, export_root, args.game, models,
-                                         layout["work_root"], manifest, freezer=freezer)
+                                         layout["work_root"], manifest, freezer=freezer,
+                                         dependency_oracle=args.freeze_exporter)
         for logical, failure in rejected.items():
             dropped = [item for item in instances if item["logical"] == logical]
             instances = [item for item in instances if item["logical"] != logical]
@@ -1898,6 +1908,8 @@ def build_parser():
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
     view.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
+    view.add_argument("--freeze-exporter", type=Path,
+                      help="older exporter used only to report missing asset paths while freezing")
     view.add_argument("--frame", choices=("auto", "interior"), default="interior",
                       help="auto = exterior three-quarter camera; interior = eye-height room camera "
                            "(default, used by --cell)")
