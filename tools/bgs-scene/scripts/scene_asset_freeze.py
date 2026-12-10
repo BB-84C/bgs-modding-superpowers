@@ -1,0 +1,155 @@
+"""Fill a frozen asset root from the game's BSA/BA2 archives.
+
+The scene exporter only reads loose files under a frozen root, so a package that needs an asset the
+root does not carry fails with a structured `missing_asset` error that names the logical path. This
+module turns that path into a real file by asking `bgs-archive` to list and extract the owning
+archive; it is also the freezer used by `view --cell` when a whole cell's assets are still in the
+game archives.
+
+Usage as a library:
+
+    index = ArchiveIndex(bgs_archive, archives)
+    index.ensure(root, "meshes/architecture/farmhouse/...nif")
+
+Usage from the command line:
+
+    python scene_asset_freeze.py index --bgs-archive PATH --archive ARCHIVE [--archive ...] --out FILE
+    python scene_asset_freeze.py ensure --bgs-archive PATH --archive PATH --root ROOT \
+        --path meshes/...nif [--path ...]
+"""
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _run(argv, timeout=1800):
+    completed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=timeout)
+    return completed
+
+
+class ArchiveIndex:
+    """Find and extract logical paths from a set of archives, using list --filter lookups."""
+
+    def __init__(self, bgs_archive, archives):
+        self.bgs_archive = str(bgs_archive)
+        self.archives = [str(Path(archive)) for archive in archives]
+        self.found = {}
+        self.searched = set()
+
+    def locate(self, logical_path):
+        wanted = logical_path.replace("\\", "/").lower()
+        if wanted in self.found:
+            return self.found[wanted]
+        basename = wanted.rsplit("/", 1)[-1]
+        for archive in self.archives:
+            key = (archive, basename)
+            if key in self.searched:
+                continue
+            completed = _run([self.bgs_archive, "list", archive, "--filter", "*" + basename + "*",
+                              "--json", "--allow-game-data"])
+            if completed.returncode != 0:
+                self.searched.add(key)
+                continue
+            payload = _parse_envelope(completed.stdout)
+            for row in payload:
+                path = str(row.get("path") or "").replace("\\", "/").lower()
+                if path:
+                    self.found[path] = archive
+            self.searched.add(key)
+            if wanted in self.found:
+                return self.found[wanted]
+        return None
+
+    def extract(self, root, logical_path):
+        """Extract one logical path into root, returning the absolute target path."""
+        archive = self.locate(logical_path)
+        if archive is None:
+            raise RuntimeError("no archive under the configured set carries " + logical_path)
+        completed = _run([self.bgs_archive, "extract", archive, "--filter", logical_path,
+                          "--out", str(root), "--allow-game-data"])
+        if completed.returncode != 0:
+            raise RuntimeError("extract failed for " + logical_path + ": " +
+                               (completed.stderr or completed.stdout)[:300])
+        target = Path(root) / logical_path.replace("\\", "/")
+        if not target.is_file():
+            raise RuntimeError("extract reported success but " + str(target) + " is missing")
+        return target
+
+    def ensure(self, root, logical_paths):
+        """Extract every missing logical path; returns the list that was extracted."""
+        created = []
+        for logical in logical_paths:
+            target = Path(root) / logical.replace("\\", "/")
+            if target.is_file():
+                continue
+            self.extract(root, logical)
+            created.append(logical)
+        return created
+
+
+def _parse_envelope(stdout):
+    text = (stdout or "").strip()
+    if not text:
+        return []
+    try:
+        envelope = json.loads(text.splitlines()[-1])
+    except json.JSONDecodeError:
+        return []
+    if isinstance(envelope, dict) and envelope.get("ok") is True:
+        data = envelope.get("data")
+        return data if isinstance(data, list) else []
+    return []
+
+
+def missing_logical_paths(error):
+    """Collect `logical_path` / `required_dependency` values from an exporter error envelope."""
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("logical_path", "required_dependency") and isinstance(value, str):
+                    found.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(error)
+    ordered = []
+    for value in found:
+        if value not in ordered:
+            ordered.append(value)
+    return ordered
+
+
+def command_ensure(options):
+    index = ArchiveIndex(options.bgs_archive, options.archive)
+    created = index.ensure(options.root, options.path)
+    print(json.dumps({"ok": True, "created": created, "root": str(options.root)}, sort_keys=True))
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    ensure_parser = commands.add_parser("ensure", help="extract missing logical paths into a root")
+    ensure_parser.add_argument("--bgs-archive", required=True, type=Path)
+    ensure_parser.add_argument("--archive", required=True, action="append", type=Path)
+    ensure_parser.add_argument("--root", required=True, type=Path)
+    ensure_parser.add_argument("--path", required=True, action="append")
+    ensure_parser.set_defaults(handler=command_ensure)
+    return parser
+
+
+def main(argv=None):
+    options = build_parser().parse_args(argv)
+    return options.handler(options)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
