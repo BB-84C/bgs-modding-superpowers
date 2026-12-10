@@ -107,8 +107,17 @@ constexpr std::string_view accepted_notes[]{
     // authored bind pose; bones and weights are not evaluated.
     "NIF skin dependency on block ",
     "skinned_geometry_admitted_bind_pose:block ",
+    "skinned_strip_triangle_count:block ",
+    // A NiAlphaProperty cutout is projected as an alpha test instead of an opaque card.
+    "alpha_test_projected_from_nif:block ",
+    // Trees declare wind animation, premultiplied/screendoor alpha and projected UVs on
+    // their lighting shader. A still draw keeps the authored diffuse and the alpha test;
+    // the animation terms have no meaning in a bind-pose frame.
+    "classic tree animation/premultiplied or screendoor alpha/projected UV on block ",
     // A shape's per-particle stream is not drawn; its static triangles are.
     "particle_geometry_not_drawn:block ",
+    "effect_shader_not_drawn:block ",
+    "material_constant_grey:block ",
     // A cube or volume texture is projected from its first face.
     "texture_cube_first_face:",
     // A header whose extended caps are not interpretable is read the same way, with the

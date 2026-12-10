@@ -180,6 +180,20 @@ struct Parser {
             s.frames.push_back(frame);
         }
     }
+    // NiAlphaProperty: flags u16 then threshold u8 (nif.xml; nifly reads the same two
+    // fields in NiAlphaProperty::Sync). Bit 9 is the alpha-test enable. Only that bit
+    // changes this projection: a blended surface is still drawn opaque with the
+    // authored cutout mask, which is what the foliage needs.
+    bool alpha_test_property(uint32_t alpha_ref,Json& j) {
+        if(alpha_ref==no_ref||alpha_ref>=blocks.size()||blocks[alpha_ref].type!="NiAlphaProperty")return false;
+        Reader ar(std::span(file.bytes).subspan(blocks[alpha_ref].offset,blocks[alpha_ref].size),"NiAlphaProperty");
+        const auto alpha_flags=ar.u16();const auto threshold8=ar.u8();
+        const bool tested=(alpha_flags&512)!=0;
+        j["alpha_property"]=Json::Object{{"block_index",alpha_ref},{"flags",alpha_flags},
+            {"alpha_test",tested},{"blend",bool(alpha_flags&1)},{"test_func",(alpha_flags>>10)&7},
+            {"threshold_8bit",threshold8},{"evaluated",true}};
+        return tested;
+    }
     void shape(Reader& r,const Block& b,Object& o,uint32_t index,Json j,bool terrain_land=false,bool object_lod=false,bool diagnostic_model=false) {
         o.shape=true;o.shape_index=out.shapes.size();Shape s;s.block=index;s.name=o.name;s.local=o.local;
         auto bounds=Json::array();auto bounds_offset=b.offset+r.offset();for(unsigned k=0;k<4;++k)bounds.push_back(finite(r));
@@ -187,6 +201,8 @@ struct Parser {
         o.skin_ref=skin;
         if(skin!=no_ref)feature(out.unsupported,"NIF skin dependency on block "+std::to_string(index));
         if(alpha!=no_ref&&!object_lod)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
+        s.alpha_test=alpha_test_property(alpha,j);
+        if(shader!=no_ref&&shader<blocks.size()&&blocks[shader].type=="BSEffectShaderProperty")s.effect_shader=true;
         if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))feature(out.unsupported,"shader_property_missing_admitted_as_default"); // default opaque material
         auto descriptor_offset=b.offset+r.offset();auto desc=r.u64();auto flags=desc>>44;uint32_t stride=uint32_t(desc&15)*4;
         if(terrain_land) {
@@ -340,29 +356,82 @@ struct Parser {
             s.vertices.reserve(vertex_count);
             decode_vertices(raw.data(),vertex_count,layout,"NiSkinPartition",s,vertex_offset);
             s.indices.clear();
-            uint32_t base_vertex=0;
+            // Field order mirrored from nifly NiSkinPartition::Sync (src/Skin.cpp) for
+            // user version 12 / stream 100, which is what both Skyrim lines use. The
+            // whole vertex buffer lives in this block and nifly sets bMappedIndices to
+            // false for this version pair, so a partition's triangles index that buffer
+            // directly: they are global vertex indices, not partition-local ones. Per
+            // partition, in file order:
+            //   u16 numVertices, numTriangles, numBones, numStrips, numWeightsPerVertex
+            //   u16 bones[numBones]
+            //   u8 hasVertexMap      -> u16 vertexMap[numVertices]
+            //   u8 hasVertexWeights  -> VertexWeight[numVertices]   (4 f32 = 16 bytes)
+            //   u16 stripLengths[numStrips]
+            //   u8 hasFaces          -> u16 strips[numStrips][length]
+            //   Triangle triangles[numTriangles] when numStrips == 0 and hasFaces
+            //   u8 hasBoneIndices    -> BoneIndices[numVertices]    (4 u8 = 4 bytes)
+            //   u8 lodLevel, u8 globalVB
+            //   u64 vertexDesc
+            //   Triangle trueTriangles[numTriangles]
+            // sizeof(VertexWeight) and sizeof(BoneIndices) are fixed by their structs,
+            // never by numWeightsPerVertex; using the count there is what shifted every
+            // partition after the first one in the earlier attempt.
             for(uint32_t p=0;p<partition_count;++p) {
                 const auto vertices=r.u16(),triangles=r.u16(),bones=r.u16(),strips=r.u16(),weights=r.u16();
+                (void)weights;
                 r.skip(size_t(bones)*2);
                 const auto has_map=r.u8();
-                std::vector<uint16_t> map;
-                if(has_map) {map.reserve(vertices);for(uint16_t k=0;k<vertices;++k)map.push_back(r.u16());}
-                if(r.u8())r.skip(size_t(vertices)*weights*4);
-                r.skip(size_t(strips)*2);
-                r.u8(); // Has Faces: a partition without faces contributes no triangle
-                if(strips)fail("unsupported_feature","skinned strips",pb.offset,"Strip partitions are not covered");
-                for(size_t k=0;k<size_t(triangles)*3;++k) {
-                    const auto local=r.u16();
-                    const auto mapped=has_map?(local<map.size()?uint32_t(map[local]):UINT32_MAX):
-                        base_vertex+uint32_t(local);
-                    if(mapped>=s.vertices.size())
-                        fail("malformed_input","skinned triangle index",pb.offset,"Partition index exceeds its vertex buffer");
-                    s.indices.push_back(mapped);
+                if(has_map)r.skip(size_t(vertices)*2);
+                const auto has_weights=r.u8();
+                if(has_weights)r.skip(size_t(vertices)*16);
+                std::vector<uint16_t> strip_lengths;
+                strip_lengths.reserve(strips);
+                for(uint16_t k=0;k<strips;++k)strip_lengths.push_back(r.u16());
+                const auto has_faces=r.u8();
+                std::vector<uint16_t> strip_indices;
+                if(strips) {
+                    for(const auto length:strip_lengths) {
+                        std::vector<uint16_t> strip;
+                        strip.reserve(length);
+                        for(uint16_t k=0;k<length;++k)strip.push_back(r.u16());
+                        // nifly GenerateTrianglesFromStrips alternates the winding per
+                        // step; the draw is two-sided so only the vertex set matters.
+                        for(size_t k=2;k<strip.size();++k) {
+                            if(k%2==0) {
+                                strip_indices.push_back(strip[k-2]);
+                                strip_indices.push_back(strip[k-1]);
+                                strip_indices.push_back(strip[k]);
+                            } else {
+                                strip_indices.push_back(strip[k-1]);
+                                strip_indices.push_back(strip[k-2]);
+                                strip_indices.push_back(strip[k]);
+                            }
+                        }
+                    }
+                    if(strip_indices.size()!=size_t(triangles)*3)
+                        feature(out.unsupported,"skinned_strip_triangle_count:block "+std::to_string(s.block)+
+                            ":partition "+std::to_string(p));
+                } else if(has_faces) {
+                    strip_indices.reserve(size_t(triangles)*3);
+                    for(size_t k=0;k<size_t(triangles)*3;++k)strip_indices.push_back(r.u16());
                 }
-                if(r.u8())r.skip(size_t(vertices)*weights);
-                r.skip(8);            // the partition's own vertex descriptor (SSE)
-                r.skip(size_t(triangles)*6); // Triangles Copy (SSE)
-                base_vertex+=vertices;
+                const auto has_bone_indices=r.u8();
+                if(has_bone_indices)r.skip(size_t(vertices)*4);
+                r.u8();              // per-partition LOD level
+                r.u8();              // global vertex buffer flag
+                r.u64();             // the partition's own vertex descriptor
+                std::vector<uint16_t> true_indices;
+                true_indices.reserve(size_t(triangles)*3);
+                for(size_t k=0;k<size_t(triangles)*3;++k)true_indices.push_back(r.u16());
+                const auto& chosen=true_indices.empty()?strip_indices:true_indices;
+                for(const auto index:chosen) {
+                    if(index>=s.vertices.size())
+                        fail("malformed_input","skinned triangle index",pb.offset,
+                            "Partition triangle index "+std::to_string(index)+
+                            " exceeds the partition vertex buffer of "+std::to_string(s.vertices.size())+
+                            " (partition "+std::to_string(p)+" of "+std::to_string(partition_count)+")");
+                    s.indices.push_back(index);
+                }
             }
             feature(out.unsupported,"skinned_geometry_admitted_bind_pose:block "+std::to_string(s.block));
         }
@@ -383,11 +452,14 @@ struct Parser {
         // uses.
         r.skip(8);r.u8();
         auto shader=ref(r,b.offset,"shader"),alpha=ref(r,b.offset,"alpha");
+        if(shader!=no_ref&&shader<blocks.size()&&blocks[shader].type=="BSEffectShaderProperty")
+            s.effect_shader=true;
         if(shader==no_ref||shader>=blocks.size()||blocks[shader].type!="BSLightingShaderProperty") {
             feature(out.unsupported,"shader_property_missing_admitted_as_default");
             shader=no_ref;
         }
         if(alpha!=no_ref)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
+        s.alpha_test=alpha_test_property(alpha,j);
         // A LOD shape appends its three level sizes, which a static draw does not use.
         if(b.type=="BSLODTriShape")r.skip(12);
         if(r.remaining())fail("malformed_input","classic shape extent",b.offset+r.offset(),"Unexpected NiTriShape tail");
@@ -689,7 +761,13 @@ struct Parser {
             const auto& b=blocks[index];auto& o=objects[index];Reader r(std::span(file.bytes).subspan(b.offset,b.size),b.type);
             Json entry=Json::Object{{"block_index",index},{"type",b.type},{"source_offset",b.offset},{"size",b.size},{"sha256",sha256(std::span(file.bytes).subspan(b.offset,b.size))}};
             try {
-                if(b.type=="NiNode"||b.type=="BSFadeNode"||b.type=="BSOrderedNode"||b.type=="NiSwitchNode") {
+                // BSTreeNode/BSMultiBoundNode/NiBillboardNode derive from NiNode and put
+                // their children in the same slot, so the walk reaches a standing tree's
+                // shapes through its tree-node root. Their type-specific tails (bone refs,
+                // the multi-bound ref) are named as a block tail by the generic check
+                // below instead of being interpreted.
+                if(b.type=="NiNode"||b.type=="BSFadeNode"||b.type=="BSOrderedNode"||b.type=="NiSwitchNode"||
+                    b.type=="BSTreeNode"||b.type=="BSMultiBoundNode"||b.type=="NiBillboardNode") {
                     o.node=true;auto j=av(r,b,o,index);auto n=r.u32();count(r,n,4,"node children");auto children=Json::array();
                     for(uint32_t k=0;k<n;++k){auto child=ref(r,b.offset,"node child");o.children.push_back(child);children.push_back(child);}
                     if(profile.node_effects) {
@@ -719,6 +797,7 @@ struct Parser {
                     if(profile.embedded_material)classic_shader(r,b,o,index);else shader(r,b,o,index);
                 }
                 else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData"||
+                    b.type=="BSMultiBound"||b.type=="BSMultiBoundOBB"||b.type=="BSMultiBoundAABB"||
                     b.type=="NiParticleSystem"||inert_particle_block(b.type)) {
                     // Inert for a static bind-pose projection: a partition's geometry is
                     // read by resolve_skinned_shapes, the rest is skin weights, animation

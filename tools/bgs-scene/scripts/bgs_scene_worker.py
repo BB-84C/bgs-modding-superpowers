@@ -78,6 +78,8 @@ CLOSURE = (
 
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
+EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
+                    "scene_json_admission.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -2456,6 +2458,100 @@ def _add_launch_arguments(sub):
     sub.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
 
 
+def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config_pin):
+    """Finite exterior-view argv: normal render loop, its own entry script."""
+    return [
+        str(godot), "--path", str(stage), "--rendering-driver", "d3d12",
+        "--rendering-method", "mobile", "--gpu-index", str(adapter_index),
+        "--audio-driver", "Dummy", "--xr-mode", "off", "--accessibility", "disabled",
+        "--script", "res://exterior_view.gd", "--log-file", str(log_path), "--",
+        "--exterior-view", str(config_path), str(config_pin["bytes"]), config_pin["sha256"],
+    ]
+
+
+def command_exterior_view(args):
+    """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
+    layout = new_session_layout(args.work_root, args.session_id)
+    require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
+            "--adapter-index must be a non-negative integer")
+    godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
+    require(str(godot) not in ("", ".") and godot.is_file(), "godot",
+            "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
+    product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
+    job = read_json(Path(godot_session.ordinary_path(args.config)))
+    require(str(job.get("schema")) == "bgs-scene-exterior-view/v1", "exterior_schema",
+            "config schema must be bgs-scene-exterior-view/v1")
+    require(str(job.get("device_name")) == args.device_name, "exterior_device",
+            f"config device_name != --device-name {args.device_name!r}")
+    pins = []
+    for key in ("land", "package", "terrain_page"):
+        if job.get(key) is not None:
+            pins.append((key, job[key]))
+    ring = job.get("lod_ring")
+    if isinstance(ring, dict):
+        for entry in ring.get("tiles", []):
+            pins.append((f"lod_ring tile {entry.get('tile', '?')}", entry))
+        for entry in ring.get("textures", []):
+            pins.append((f"lod_ring texture {entry.get('page', '?')}", entry))
+    for key, pin in pins:
+        path = Path(str(pin["path"]))
+        require(path.is_absolute() and path.is_file(), "exterior_pin", f"{key} pin is not an absolute file")
+        data = read_bounded(path, 268435456)
+        require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
+                "exterior_pin", f"{key} pin does not match the file bytes")
+    layout["session_dir"].mkdir(parents=True)
+    output = layout["job"] / "output"
+    output.mkdir(parents=True, exist_ok=True)
+    staged = dict(job)
+    staged["output"] = str(output)
+    staged_pin = write_new_json(layout["staged_config"], staged)
+    stage_pins = stage_project(product_root, layout["stage"], EXTERIOR_CLOSURE)
+    prepare_profile(layout)
+    argv = exterior_job_argv(godot, layout["stage"], args.adapter_index, layout["log"],
+                             layout["staged_config"], staged_pin)
+    if args.dry_run:
+        return {"ok": True, "status": "validated", "dry_run": True,
+                "poses": [pose["id"] for pose in job.get("poses", [])],
+                "resolution": job.get("resolution"), "argv": argv, "stage_pins": stage_pins}
+    started = time.time()
+    process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
+    hide_process_windows(process.pid)
+    try:
+        exit_code = process.wait(timeout=args.job_timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise WorkerError("timeout", f"exterior job still running after {args.job_timeout:.0f}s; "
+                                     f"log tail: {_last_lines(layout['log'])}", exit_code=EXIT_TIMEOUT)
+    elapsed = time.time() - started
+    if exit_code != 0:
+        failed_path = output / "failed.json"
+        detail = {}
+        if failed_path.is_file():
+            try:
+                detail = read_json(failed_path)
+            except WorkerError:
+                detail = {"error": "failed.json unreadable"}
+        raise WorkerError("exterior_failed",
+                          f"exterior job exited {exit_code}; detail {detail}; log tail: {_last_lines(layout['log'])}",
+                          exit_code=EXIT_PROCESS)
+    receipt_path = output / "capture.json"
+    require(receipt_path.is_file(), "exterior_receipt", "exterior job wrote no capture.json")
+    receipt = read_json(receipt_path)
+    require(receipt.get("ok") is True, "exterior_receipt", "capture.json is not ok")
+    for frame in receipt.get("frames", []):
+        path = Path(str(frame["path"]))
+        require(path.is_file(), "exterior_frame", f"frame {frame.get('id')} missing")
+        require(path.stat().st_size == int(frame["bytes"]), "exterior_frame",
+                f"frame {frame.get('id')} byte count differs from the receipt")
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == str(frame["sha256"]), "exterior_frame",
+                f"frame {frame.get('id')} sha256 differs from the receipt")
+    return {"ok": True, "status": "captured", "session_id": args.session_id, "elapsed_s": round(elapsed, 3),
+            "receipt": str(receipt_path),
+            "frames": [{"id": f["id"], "path": f["path"], "bytes": f["bytes"]} for f in receipt.get("frames", [])],
+            "terrain": receipt.get("terrain"), "objects": receipt.get("objects")}
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -2495,6 +2591,18 @@ def build_parser():
                                   help="bgs-scene-xedit-session/v1 session observation JSON")
     reconnect_parser.add_argument("--dry-run", action="store_true",
                                   help="decide only; submit nothing and persist nothing")
+
+    exterior = commands.add_parser("exterior-view",
+                                   help="run the finite near-LAND plus object-package exterior capture job")
+    _add_session_arguments(exterior)
+    exterior.add_argument("--config", required=True, type=Path, help="bgs-scene-exterior-view/v1 job config")
+    exterior.add_argument("--device-name", required=True, type=str, help="exact qualified adapter name")
+    exterior.add_argument("--adapter-index", required=True, type=int,
+                          help="qualified GPU ordinal from a fresh adapter inventory")
+    exterior.add_argument("--godot", type=Path)
+    exterior.add_argument("--product-root", type=Path)
+    exterior.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT)
+    exterior.add_argument("--dry-run", action="store_true")
 
     world = commands.add_parser("world-capture",
                                 help="run the finite portable-world capture job and verify its receipt")
@@ -2593,6 +2701,7 @@ HANDLERS = {
     "apply-records": command_apply_records,
     "reconnect": command_reconnect,
     "world-capture": command_world_capture,
+    "exterior-view": command_exterior_view,
     "status": command_status,
     "close": command_close,
     "demo": command_demo,
@@ -2617,3 +2726,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
