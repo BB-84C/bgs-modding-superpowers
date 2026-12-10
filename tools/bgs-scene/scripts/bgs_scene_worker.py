@@ -1224,15 +1224,16 @@ def command_view(args):
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
-        camera=args.camera, eye=args.eye, look_at=args.look_at, up=args.up, span=args.span)
+        camera=json.dumps(camera) if camera is not None else None,
+        eye=None, look_at=None, up=None, span=None)
     started = command_start(start_args)
     shot = None
     closed = None
     try:
         if camera is not None:
             command_camera(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
-                                              timeout=args.timeout, camera=args.camera,
-                                              eye=args.eye, look_at=args.look_at, up=args.up, span=args.span))
+                                              timeout=args.timeout, camera=json.dumps(camera),
+                                              eye=None, look_at=None, up=None, span=None))
         shot = command_capture(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
                                                   timeout=args.timeout))
     finally:
@@ -1258,6 +1259,7 @@ def command_view(args):
         "package": {"path": str(scene), "sha256": pin(scene)["sha256"], "bytes": scene.stat().st_size,
                     "exporter": pin(exporter)["sha256"]},
         "manifest": pin(manifest),
+        "camera": camera,
         "worker": {"start": started, "capture": shot, "close": closed},
     }
     (out_dir / (args.session_id + "-view.json")).write_text(
