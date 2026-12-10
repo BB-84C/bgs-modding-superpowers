@@ -1213,6 +1213,31 @@ def _is_marker_nif(logical_nif):
             or logical_nif.startswith("meshes/markers/"))
 
 
+GAME_BY_MASTER = {"Starfield.esm": "starfield", "Fallout4.esm": "fallout4"}
+
+
+def infer_game(pipe, files):
+    """Name the game from the session's master list; Skyrim needs the Data install to pick a dialect."""
+    names = {str(row.get("name") or row.get("fileName") or row.get("file") or "").lower(): True
+             for row in files}
+    for master, game in GAME_BY_MASTER.items():
+        if master.lower() in names:
+            return game
+    if "skyrim.esm" in names:
+        probe = None
+        for command in ("session.info", "system.info"):
+            try:
+                probe = _xedit_call(pipe, command, {}, "game inference")
+                break
+            except WorkerError:
+                continue
+        text = json.dumps(probe or {}).lower()
+        if "ng" in text or "1.7." in text or "special edition" in text and "1.5.97" not in text:
+            return "skyrim-ng"
+        return "skyrim-se-classic"
+    raise WorkerError("game_inference", "cannot name the game from the session's master files")
+
+
 def read_cell_roster(pipe, file_name, cell_form):
     """Run the roster script on one CELL and return its REFR rows."""
     source = VIEW_CELL_SCRIPT.read_text(encoding="utf-8")
@@ -1307,16 +1332,19 @@ def materialize_mo2_assets(source, refr_list, destination):
     if not root:
         root, profile = raw, "Default"
     engine = Path(os.environ.get("BGS_MO2_ASSETS_ENGINE", str(MO2_ASSETS_ENGINE)))
-    require(engine.is_dir(), "asset_source", "MO2 asset engine source not found: " + str(engine))
+    installed = shutil.which("mo2-assets")
+    require(installed is not None or engine.is_dir(), "asset_source",
+            "MO2 asset resolver not found (install mo2-assets or set BGS_MO2_ASSETS_ENGINE)")
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
-    argv = [sys.executable, "-B", "-m", "mo2_assets_engine", "resolve-assets",
+    launcher = [installed] if installed else [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"]
+    argv = launcher + ["resolve-assets",
             "--root", root, "--profile", profile or "Default",
             "--paths-file", str(refr_list), "--include-nif-textures",
             "--materialize", str(destination),
             "--json-out", str(destination / "resolve.json")]
     resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
-                              cwd=str(engine))
+                              cwd=str(engine) if engine.is_dir() else None)
     require(resolved.returncode == 0, "asset_source",
             "MO2 asset resolution failed: " + (resolved.stdout[-1200:] + resolved.stderr[-1200:]))
     return destination
@@ -1527,8 +1555,8 @@ def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
             focus_x = center_x
             focus_y = center_y + max(hi[1] - lo[1], 1.0) * 0.35
 
-    eye = [center_x, center_y, floor_z + 120.0]
-    look_at = [focus_x, focus_y, floor_z + 150.0]
+    eye = [center_x + (focus_x - center_x) * 0.25, center_y + (focus_y - center_y) * 0.25, floor_z + 140.0]
+    look_at = [focus_x, focus_y, floor_z + 95.0]
     distance = max(((look_at[0] - eye[0]) ** 2 + (look_at[1] - eye[1]) ** 2) ** 0.5, 1.0)
     span = 2.0 * distance * math.tan(math.radians(fov_degrees) / 2.0)
     return {"eye": eye, "look_at": look_at, "up": [0.0, 0.0, 1.0],
@@ -1608,13 +1636,14 @@ def package_world_bounds(scene_path):
 
 def command_view(args):
     """Read records from a live xEdit daemon, export their package, render one camera, return the PNG."""
-    require(args.game in VIEW_GAMES, "view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
-    if args.game == "starfield" and args.cdb is None:
-        raise WorkerError("view_cdb", "starfield packages require --cdb")
-    if args.game != "starfield" and args.cdb is not None:
-        raise WorkerError("view_cdb", "--cdb is starfield-only")
-    root = Path(godot_session.ordinary_path(str(args.root)))
-    require(root.is_dir(), "view_root", "--root must be the frozen asset root directory")
+    if args.game is not None and args.game not in VIEW_GAMES:
+        raise WorkerError("view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
+    root = None
+    if args.root is not None:
+        root = Path(godot_session.ordinary_path(str(args.root)))
+        require(root.is_dir(), "view_root", "--root must be the frozen asset root directory")
+    elif not args.asset_source:
+        raise WorkerError("view_root", "give --root, --asset-archive or --asset-source")
     exporter = Path(godot_session.ordinary_path(str(args.exporter)))
     require(exporter.is_file(), "view_exporter", "--exporter must be an existing executable")
     if not args.record and not args.cell:
@@ -1643,6 +1672,12 @@ def command_view(args):
         _xedit_call(pipe, "system.ping", {}, "xEdit session")
         files = _xedit_call(pipe, "files.list", {}, "file list").get("files") or []
         require(isinstance(files, list) and files, "xedit_files", "daemon reports no loaded files")
+        if args.game is None:
+            args.game = infer_game(pipe, files)
+        if args.game == "starfield" and args.cdb is None:
+            raise WorkerError("view_cdb", "starfield packages require --cdb")
+        if args.game != "starfield" and args.cdb is not None:
+            raise WorkerError("view_cdb", "--cdb is starfield-only")
         if args.cell:
             cell_id = args.cell[2:] if args.cell[:2].lower() == "0x" else args.cell
             if not (1 <= len(cell_id) <= 8 and all(c in "0123456789abcdefABCDEF" for c in cell_id)):
@@ -1673,7 +1708,8 @@ def command_view(args):
     manifest_value = {
         "schema": SCHEMA_VIEW_MANIFEST,
         "game": args.game,
-        "view": {"session_id": args.session_id, "camera": camera, "root": str(root)},
+        "view": {"session_id": args.session_id, "camera": camera,
+                 "root": str(root) if root is not None else "", "asset_source": args.asset_source},
         "xedit": {"pid": int(args.xedit_pid), "files": files, "identity": identity.get("object")},
         "records": [{"file": row["record"]["file"], "formId": row["record"]["formId"],
                      "signature": row["signature"], "base": row["base"], "nif": row["nif"],
@@ -1702,6 +1738,9 @@ def command_view(args):
         freezer.ensure(assets_root, needed)
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
+    if cell_view is not None and args.asset_source:
+        root = layout["work_root"] / (args.session_id + "-assets")
+        root.mkdir(parents=True, exist_ok=True)
     if cell_view is not None:
         asset_mirror = layout["work_root"] / (args.session_id + "-root")
         aliases = cell_asset_mirror(root, asset_mirror)
@@ -2015,7 +2054,7 @@ def build_parser():
 
     view = commands.add_parser("view", help="read xEdit records, export their package and render one frame")
     _add_session_arguments(view)
-    view.add_argument("--game", required=True, choices=VIEW_GAMES)
+    view.add_argument("--game", default=None, choices=VIEW_GAMES)
     view.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
     view.add_argument("--record", action="append", metavar="FILE:FORMID",
                       help="REFR to include; repeat for several instances")
@@ -2030,7 +2069,7 @@ def build_parser():
     view.add_argument("--frame", choices=("auto", "interior"), default="interior",
                       help="auto = exterior three-quarter camera; interior = eye-height room camera "
                            "(default, used by --cell)")
-    view.add_argument("--root", required=True, type=Path, help="frozen asset root the exporter reads")
+    view.add_argument("--root", type=Path, help="frozen asset root the exporter reads")
     view.add_argument("--cdb", type=Path, help="explicit CDB (starfield only)")
     view.add_argument("--exporter", required=True, type=Path, help="bgs-scene-export executable")
     view.add_argument("--root-block", type=int,

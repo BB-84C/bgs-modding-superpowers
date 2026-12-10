@@ -549,7 +549,7 @@ func _assemble() -> bool:
 	var world_env = WorldEnvironment.new(); var env = Environment.new()
 	env.background_mode=Environment.BG_COLOR; env.background_color=Color(0,0,0.04)
 	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1)
-	env.ambient_light_energy=0.06 if native_dialect else 0.25
+	env.ambient_light_energy=0.10 if native_dialect else 0.25
 	if native_dialect:
 		env.tonemap_mode=Environment.TONE_MAPPER_FILMIC; env.tonemap_exposure=0.85
 	world_env.environment=env; _world.add_child(world_env)
