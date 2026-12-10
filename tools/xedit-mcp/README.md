@@ -37,6 +37,14 @@ End users never run `xedit-mcp` directly. The MCP receives stdio requests from t
 - MO2 with the `bgs-modding-superpowers` control plane installed (see the plugin's `setting-up-bgs-modding-environment` skill).
 - xEdit binary installed under the user's MO2 and launched through the native `-automation-serve` path (handled by `setting-up-bgs-modding-environment`). The retired `xEditHookBridge.dll` is not required.
 
+## Select a target on the existing MCP
+
+`xedit_start` / `xedit_restart` accept `launchMode`, `gameMode`, `launcherPath`, `dataPath`, `pluginsFile`, `moRoot`, and `moProfile`. There is one server and one active editor session. An explicit target does not inherit another target's executable, profile, Data, or plugin list. The default `mo2` route uses the selected instance's `ModOrganizer.ini` for omitted Data or profile. With `BGS_XEDIT_REQUIRE_EXPLICIT_TARGET=1`, the host refuses an implicit start instead of falling back to ambient instance defaults. Historical nonempty `BGS_XEDIT_ACCESS_MODE` is rejected rather than treated as a writable fallback.
+
+`launchMode: "stock-read-only"` is an explicit alternate transport in the same MCP and launcher. The host configures one trusted `BGS_XEDIT_STOCK_EXECUTABLE`, `BGS_XEDIT_ALLOWED_STOCK_ROOTS` (JSON array of existing physical game roots, not Data dirs) and an existing private persistent `BGS_XEDIT_STOCK_STATE_DIR`. Use a private `TEMP`/`TMP`/`TMPDIR`. `BGS_XEDIT_READY_TIMEOUT_SECONDS` is 1–900 seconds, default 900 on this route. The caller provides the executable, game mode, absolute canonical Data, and a plugin list with distinct active physical files. No target-specific manifest or package is needed to change the roster. No consent, save-unlock flags, MO2 profile switch, registry Data discovery, or arbitrary native switches are accepted on this route. The product starts xEdit in View mode. Explicit per-call overrides never inherit a different target's paths.
+
+The launcher pins each process image, creation time, session and Windows pipe peer; readiness requires native mode/Data, both native consent flags off, requested files in the loaded set, and fresh explicit clean/zero-pending state. Read calls use an explicit generic read allowlist, not unrestricted atomic execution. Confirm context with `xedit_session` once ready; use `xedit_dirty` before `xedit_stop` or `xedit_restart`. Owned Stock close checks dirty state again on an authenticated pipe before requesting a normal window close. An unverified exit retains exclusive occupancy; host reload cannot clear it. Never delete this marker without confirming the original launch is absent and no server still owns the marker. For launch receipts, the PowerShell parent exit and bounded result file are authoritative; a running editor may inherit output handles and prevent pipe EOF.
+
 ## Architecture (7-stage pipeline)
 
 Every tool call traverses:

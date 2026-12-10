@@ -52,6 +52,64 @@ function Get-RequiredOutputValue {
     return $Matches[1].Trim()
 }
 
+function Assert-NativeOrganizerLaunchEvidence {
+    param([string]$Output, [string]$ExpectedTargetPath, [string]$ExpectedProfile, [string]$ExpectedModeArgument)
+
+    # Read only fields actually emitted by xedit-client. Actual profile is a
+    # response property, not a CLI tag and not an echo of the requested profile.
+    $requestFilePath = Get-RequiredOutputValue -Output $Output -FieldName 'mo2-launch-request-file'
+    $responseFilePath = Get-RequiredOutputValue -Output $Output -FieldName 'mo2-launch-response-file'
+    $launchId = Get-RequiredOutputValue -Output $Output -FieldName 'mo2-launch-id'
+    $pidText = Get-RequiredOutputValue -Output $Output -FieldName 'xedit-pid'
+    $sessionPath = Get-RequiredOutputValue -Output $Output -FieldName 'session-path'
+    $pluginsPath = Get-RequiredOutputValue -Output $Output -FieldName 'session-plugins-file'
+    Assert-True -Condition ((Get-RequiredOutputValue -Output $Output -FieldName 'mo2-launch-runner') -ceq 'NativeOrganizer') -Message 'xEdit launch should report the native organizer runner'
+    Assert-True -Condition ((Get-RequiredOutputValue -Output $Output -FieldName 'mo2-launch-backend') -ceq 'organizer') -Message 'xEdit launch should report the actual organizer backend'
+    Assert-True -Condition ($Output -notmatch '(?m)^mo2-launch-state-file:') -Message 'Native organizer launch must not advertise a wrapper-state artifact'
+    foreach ($path in @($requestFilePath, $responseFilePath)) {
+        Assert-True -Condition (Test-Path -LiteralPath $path -PathType Leaf) -Message 'Native launch should retain its request and response artifacts'
+    }
+    foreach ($name in @('mo2-launch-wrapper.ps1', 'mo2-launch-state.json')) {
+        Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $sessionPath $name))) -Message 'Wrapper and wrapper-state files are not applicable to native organizer launch'
+    }
+
+    $request = Get-Content -LiteralPath $requestFilePath -Raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    $response = Get-Content -LiteralPath $responseFilePath -Raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    $payload = $request.request.payload
+    $transport = $payload.transport
+    $expectedCwd = Split-Path -Path $ExpectedTargetPath -Parent
+    Assert-True -Condition ([IO.Path]::GetExtension($ExpectedTargetPath) -ceq '.exe' -and $transport.target_path -ceq $ExpectedTargetPath -and $payload.target.path -ceq $ExpectedTargetPath) -Message 'MO2 transport must target the expected native xEdit, not a PowerShell wrapper'
+    Assert-True -Condition ($transport.cwd -ceq $expectedCwd -and $payload.target.cwd -ceq $expectedCwd) -Message 'Native launch must preserve the target working directory'
+    Assert-True -Condition ($transport.env -is [Collections.IDictionary] -and $transport.env.Count -eq 0 -and $payload.target.env -is [Collections.IDictionary] -and $payload.target.env.Count -eq 0) -Message 'Native organizer transport must declare empty environment overrides'
+    Assert-True -Condition ($transport.required_backend -ceq 'organizer' -and $transport.expected_profile -ceq $ExpectedProfile -and $payload.profile -ceq $ExpectedProfile) -Message 'Native request must require organizer and the requested dedicated profile'
+    Assert-True -Condition ($payload.runner -ceq 'NativeOrganizer' -and -not $payload.ContainsKey('state') -and -not $request.artifacts.ContainsKey('state_file') -and -not $request.artifacts.ContainsKey('wrapper_file')) -Message 'Native request must not contain legacy wrapper-state metadata'
+    # Preserve the original harness mode and session-plugin binding as separate
+    # arguments; do not accept additional tokens, joining or alternate -P paths.
+    $expectedArgs = @($ExpectedModeArgument, '-automation-serve', ('-P:' + $pluginsPath))
+    foreach ($arguments in @($transport.args, $payload.target.args)) {
+        Assert-True -Condition ($arguments -is [Array] -and $arguments.Count -eq $expectedArgs.Count) -Message 'Native launch arguments must retain the exact original array shape'
+        for ($index = 0; $index -lt $expectedArgs.Count; $index++) {
+            Assert-True -Condition ($arguments[$index] -is [string] -and $arguments[$index] -ceq $expectedArgs[$index]) -Message 'Native launch arguments must preserve mode, automation flag and session plugins binding'
+        }
+    }
+    $parsedPid = 0
+    Assert-True -Condition ([int]::TryParse($pidText, [ref]$parsedPid) -and $parsedPid -gt 0) -Message 'CLI must report a positive native xEdit PID'
+    Assert-True -Condition ($response.ok -is [bool] -and $response.ok) -Message 'Native response must preserve boolean ok=true'
+    Assert-True -Condition ($response.result.launch_id -is [string] -and $response.result.launch_id -ceq $launchId) -Message 'Native response launch id must match the actual CLI tag'
+    Assert-True -Condition ($response.result.artifacts.backend -is [string] -and $response.result.artifacts.backend -ceq 'organizer') -Message 'Native response must preserve actual organizer backend evidence'
+    Assert-True -Condition ($response.result.artifacts.profile -is [string] -and $response.result.artifacts.profile -ceq $ExpectedProfile) -Message 'Native response must confirm the actual profile at result.artifacts.profile'
+    $responsePid = $response.result.pid
+    Assert-True -Condition (($responsePid -is [int] -or $responsePid -is [long]) -and $responsePid -gt 0 -and $responsePid -le [int]::MaxValue -and $responsePid -eq $parsedPid) -Message 'Native response must contain the same integer PID as the CLI, not a string or boolean'
+    return [pscustomobject]@{
+        LaunchId = $launchId
+        ProcessId = $parsedPid
+        Backend = $response.result.artifacts.backend
+        ActualProfile = $response.result.artifacts.profile
+        # This is harness evidence, not an invented xedit-client output tag.
+        WrapperState = 'not_applicable_native_organizer'
+    }
+}
+
 function Invoke-Cli {
     param([string[]]$Arguments)
 
@@ -134,23 +192,10 @@ try {
     Set-Content -Path (Join-Path $tempRoot 'xedit-client-launch-output.txt') -Value $cliLaunch.Output
 
     Assert-Equal -Actual $cliLaunch.ExitCode -Expected 0 -Message "xedit-client process launch should succeed under the real MO2 sandbox"
-    Assert-True -Condition ($cliLaunch.Output -match [regex]::Escape('mo2-launch-backend: organizer')) -Message 'xEdit launch should report organizer backend under MO2 control plane'
-
-    $requestFilePath = Get-RequiredOutputValue -Output $cliLaunch.Output -FieldName 'mo2-launch-request-file'
-    $responseFilePath = Get-RequiredOutputValue -Output $cliLaunch.Output -FieldName 'mo2-launch-response-file'
-    $launcherStatePath = Get-RequiredOutputValue -Output $cliLaunch.Output -FieldName 'mo2-launch-state-file'
     $xeditLaunchId = Get-RequiredOutputValue -Output $cliLaunch.Output -FieldName 'mo2-launch-id'
     $xeditPid = [int](Get-RequiredOutputValue -Output $cliLaunch.Output -FieldName 'xedit-pid')
-
-    Assert-True -Condition (Test-Path $requestFilePath -PathType Leaf) -Message 'xEdit launch should persist the control-plane launch request artifact'
-    Assert-True -Condition (Test-Path $responseFilePath -PathType Leaf) -Message 'xEdit launch should persist the control-plane launch response artifact'
-    Assert-True -Condition (Test-Path $launcherStatePath -PathType Leaf) -Message 'xEdit launch should persist the launcher state artifact'
-    Assert-True -Condition ($xeditPid -gt 0) -Message 'xEdit launch should return a positive real xEdit pid'
-
-    $launchResponse = Get-Content -Path $responseFilePath -Raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-    Assert-True -Condition ([bool]$launchResponse.ok) -Message 'xEdit launch response artifact should preserve ok=true'
-    Assert-True -Condition ([string]$launchResponse.result.launch_id -eq $xeditLaunchId) -Message 'xEdit launch response artifact should preserve the same launch id surfaced by the CLI'
-    Assert-True -Condition ([string]$launchResponse.result.artifacts.backend -eq 'organizer') -Message 'xEdit launch response artifact should preserve organizer backend evidence'
+    $nativeEvidence = Assert-NativeOrganizerLaunchEvidence -Output $cliLaunch.Output -ExpectedTargetPath $realXeditLauncherPath -ExpectedProfile $profileName -ExpectedModeArgument '-FO4'
+    $nativeEvidence | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $tempRoot 'native-organizer-evidence.json')
 
     $requestPath = Join-Path $tempRoot 'system-describe.request.json'
     $responsePath = Join-Path $tempRoot 'system-describe.response.json'

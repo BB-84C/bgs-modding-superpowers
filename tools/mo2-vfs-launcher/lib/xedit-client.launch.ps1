@@ -97,39 +97,89 @@ function New-XeditClientMo2TransportArguments {
 function Write-XeditClientMo2LaunchWrapperScript {
     param([string]$LauncherScriptPath, [string[]]$LauncherArguments, [pscustomobject]$Session)
 
+    # This is an existing client-owned session, never a new diagnostic root.
+    if (-not [System.IO.Path]::IsPathFullyQualified($Session.SessionPath) -or -not (Test-Path -LiteralPath $Session.SessionPath -PathType Container)) { throw 'MO2 launch wrapper requires an existing session directory' }
+    if ([System.IO.Path]::GetFullPath($Session.SessionPath) -eq [System.IO.Path]::GetPathRoot($Session.SessionPath)) { throw 'MO2 launch wrapper cannot use a drive root as its session directory' }
     $wrapperPath = Get-XeditClientMo2LaunchWrapperFilePath -Session $Session
-    $wrapperLines = @('$ErrorActionPreference = "Stop"', '$launcherArgs = @(')
+    $wrapperLines = @(
+        '$ErrorActionPreference = "Stop"',
+        ('$wrapperSessionPath = ' + (ConvertTo-XeditClientPowerShellSingleQuotedLiteral -Value $Session.SessionPath)),
+        ('$wrapperSessionId = ' + (ConvertTo-XeditClientPowerShellSingleQuotedLiteral -Value $Session.SessionId)),
+        @'
+function Write-XeditClientMo2WrapperDiagnostic {
+    param([string]$Phase, [System.Management.Automation.ErrorRecord]$Failure, [Nullable[int]]$ExitCode)
+    # Best effort only. Never create directories, capture streams or dump argv/env.
+    try {
+        if (-not [System.String]::Equals([System.IO.Path]::GetFullPath($PSScriptRoot), [System.IO.Path]::GetFullPath($wrapperSessionPath), [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if (-not (Test-Path -LiteralPath $wrapperSessionPath -PathType Container)) { return }
+        $event = [ordered]@{
+            phase = $Phase
+            session_id = $wrapperSessionId
+            pid = $PID
+            powershell_version = $PSVersionTable.PSVersion.ToString()
+            timestamp_utc = [DateTime]::UtcNow.ToString('o')
+        }
+        if ($null -ne $ExitCode) { $event.exit_code = [int]$ExitCode }
+        if ($null -ne $Failure) {
+            $event.exception_type = $Failure.Exception.GetType().FullName
+            # PowerShell can put an arbitrary throw message in FQID. Retain only
+            # engine/command identifier shapes; messages can contain credentials.
+            $fqid = [string]$Failure.FullyQualifiedErrorId
+            $command = $Failure.InvocationInfo.MyCommand
+            $safeId = ($command -is [System.Management.Automation.CmdletInfo] -and
+                $command.ImplementingType.FullName.StartsWith('Microsoft.PowerShell.') -and
+                $fqid -cmatch '^[A-Za-z][A-Za-z0-9.]*,Microsoft\.PowerShell\.[A-Za-z0-9.]+$' -and
+                $fqid.EndsWith(',' + $command.ImplementingType.FullName, [System.StringComparison]::Ordinal)) -or
+                ($Failure.Exception.GetType().Namespace -eq 'System.Management.Automation' -and $fqid -ceq $Failure.Exception.GetType().Name)
+            $event.fully_qualified_error_id = if ($safeId) { $fqid } else { $null }
+            $event.fully_qualified_error_id_omitted = -not $safeId
+            $event.script_path = $Failure.InvocationInfo.ScriptName
+            $event.script_line = $Failure.InvocationInfo.ScriptLineNumber
+        }
+        $event | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $wrapperSessionPath 'mo2-launch-diagnostics.jsonl') -Encoding utf8
+    }
+    catch { } # Diagnostic I/O must not replace the launch outcome.
+}
+Write-XeditClientMo2WrapperDiagnostic -Phase 'wrapper-enter'
+try {
+$launcherArgs = @(
+'@
+    )
     foreach ($launcherArgument in $LauncherArguments) { $wrapperLines += ('    ' + (ConvertTo-XeditClientPowerShellSingleQuotedLiteral -Value ([string]$launcherArgument))) }
-    $wrapperLines += @(')', ('& ' + (ConvertTo-XeditClientPowerShellSingleQuotedLiteral -Value $LauncherScriptPath) + ' @launcherArgs'), 'exit $LASTEXITCODE')
-    Set-Content -Path $wrapperPath -Value ($wrapperLines -join [Environment]::NewLine)
+    $wrapperLines += @(')', ('& ' + (ConvertTo-XeditClientPowerShellSingleQuotedLiteral -Value $LauncherScriptPath) + ' @launcherArgs'), @'
+$launcherExitCode = $LASTEXITCODE
+Write-XeditClientMo2WrapperDiagnostic -Phase 'wrapper-return' -ExitCode $launcherExitCode
+exit $launcherExitCode
+}
+catch {
+    Write-XeditClientMo2WrapperDiagnostic -Phase 'wrapper-error' -Failure $_
+    exit 1
+}
+'@)
+    Set-Content -LiteralPath $wrapperPath -Value ($wrapperLines -join [Environment]::NewLine)
     return $wrapperPath
 }
 
 function New-XeditClientMo2LaunchRequest {
     param([string]$Profile, [string]$SandboxRoot, [string]$TargetPath, [string[]]$TargetArguments, [string]$TargetWorkingDirectory, [pscustomobject]$Session)
 
+    # Organizer owns the child environment; never silently drop caller overrides
+    # or fall back to a PowerShell child inside the VFS to apply them.
+    if ($null -ne $Session.EnvironmentVariables -and $Session.EnvironmentVariables.Count -gt 0) { throw 'Native organizer launch does not support session environment overrides' }
     $resolvedSandboxRoot = if ([string]::IsNullOrWhiteSpace($SandboxRoot)) { Get-XeditClientDefaultMo2SandboxRoot } else { $SandboxRoot }
-    $stateFile = Get-XeditClientMo2LaunchStateFilePath -Session $Session
     $resolvedTargetArguments = @(ConvertTo-XeditClientFlatStringArray -Values @($TargetArguments))
     $sessionPluginsArgument = '-P:' + $Session.SessionPluginsFilePath
     if ($resolvedTargetArguments -notcontains '-automation-serve') { $resolvedTargetArguments += '-automation-serve' }
     if ($resolvedTargetArguments -notcontains $sessionPluginsArgument) { $resolvedTargetArguments += $sessionPluginsArgument }
     $resolvedTargetArguments = @($resolvedTargetArguments | Where-Object { $_ -notmatch '^-moprofile:' })
 
-    $launcherPath = Get-XeditClientPwshPath
-    $launcherScriptPath = Get-XeditClientMo2VfsLauncherScriptPath
-    $transportRunnerArguments = @(New-XeditClientMo2TransportArguments -LauncherScriptPath $launcherScriptPath -TargetPath $TargetPath -TargetArguments $resolvedTargetArguments -Session $Session)
-    $transportWrapperPath = Write-XeditClientMo2LaunchWrapperScript -LauncherScriptPath $launcherScriptPath -LauncherArguments $transportRunnerArguments[5..($transportRunnerArguments.Count - 1)] -Session $Session
-    $transportArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $transportWrapperPath)
-
     $payload = [ordered]@{
         profile = $Profile
-        runner = 'OpenCodeVfsLauncher'
-        target = [ordered]@{ path = $TargetPath; args = @($resolvedTargetArguments); cwd = $TargetWorkingDirectory; env = [ordered]@{} + $Session.EnvironmentVariables }
+        runner = 'NativeOrganizer'
+        target = [ordered]@{ path = $TargetPath; args = @($resolvedTargetArguments); cwd = $TargetWorkingDirectory; env = [ordered]@{} }
         sandbox = [ordered]@{ root = $resolvedSandboxRoot }
-        state = [ordered]@{ file = $stateFile }
         session = [ordered]@{ id = $Session.SessionId; path = $Session.SessionPath }
-        transport = [ordered]@{ target_path = $launcherPath; args = $transportArguments; cwd = (Split-Path -Path $launcherScriptPath -Parent); env = [ordered]@{} }
+        transport = [ordered]@{ target_path = $TargetPath; args = @($resolvedTargetArguments); cwd = $TargetWorkingDirectory; env = [ordered]@{}; required_backend = 'organizer'; expected_profile = $Profile }
     }
 
     $request = if (Get-Command New-Mo2ControlPlaneRequest -ErrorAction SilentlyContinue) {
@@ -142,9 +192,9 @@ function New-XeditClientMo2LaunchRequest {
     return [ordered]@{
         profile = $Profile
         sandbox_root = $resolvedSandboxRoot
-        runner = 'OpenCodeVfsLauncher'
+        runner = 'NativeOrganizer'
         target = $payload.target
-        artifacts = [ordered]@{ state_file = $stateFile; request_file = (Get-XeditClientMo2LaunchRequestFilePath -Session $Session); response_file = (Get-XeditClientMo2LaunchResponseFilePath -Session $Session); wrapper_file = $transportWrapperPath }
+        artifacts = [ordered]@{ request_file = (Get-XeditClientMo2LaunchRequestFilePath -Session $Session); response_file = (Get-XeditClientMo2LaunchResponseFilePath -Session $Session) }
         request = $request
     }
 }
@@ -182,11 +232,24 @@ function Invoke-XeditClientMo2LaunchStart {
     if (-not (Get-Command Invoke-Mo2ControlPlaneClientRequest -ErrorAction SilentlyContinue)) { throw 'MO2 control-plane client functions are unavailable' }
     $runtimeRoot = Get-XeditClientMo2LiveRuntimeRoot -SandboxRoot ([string]$LaunchRequest.sandbox_root)
     $response = Invoke-Mo2ControlPlaneClientRequest -Request $LaunchRequest.request -LiveRoot $runtimeRoot
+    # Preserve the actual reply before rejection or native receipt validation.
+    try {
+        Write-XeditClientMo2LaunchResponseArtifact -LaunchRequest $LaunchRequest -LaunchResponse $response
+    }
+    catch {
+        # Observability must not replace the broker rejection or receipt validation.
+        # Fixed metadata only: no response, exception message, arguments or env.
+        try { [Console]::Error.WriteLine('{"component":"xedit-client","event":"mo2-launch-response-artifact-write-failed"}') } catch { }
+    }
+    if ($response.ok -isnot [bool]) { throw 'MO2 control-plane launch.start returned an invalid success flag' }
     if (-not $response.ok) { throw "MO2 control-plane launch.start failed: $($response.error.message)" }
-    $stateFile = [string]$LaunchRequest.artifacts.state_file
-    Wait-XeditClientMo2ArtifactFile -Path $stateFile
-    $state = Get-Content -Path $stateFile -Raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-    return [pscustomobject]@{ RuntimeRoot = $runtimeRoot; Response = $response; State = $state }
+    if ($response.result.artifacts.backend -isnot [string] -or $response.result.artifacts.backend -cne 'organizer') { throw 'MO2 control-plane launch.start did not use the required organizer backend' }
+    $expectedProfile = [string]$LaunchRequest.request.payload.transport.expected_profile
+    if ([string]::IsNullOrWhiteSpace($expectedProfile) -or $response.result.artifacts.profile -isnot [string] -or $response.result.artifacts.profile -cne $expectedProfile) { throw 'MO2 control-plane launch.start did not confirm the expected actual profile' }
+    $nativePid = $response.result.pid
+    $integerPid = $nativePid -is [int] -or $nativePid -is [long] -or $nativePid -is [uint32] -or $nativePid -is [uint64] -or $nativePid -is [int16] -or $nativePid -is [uint16] -or $nativePid -is [byte] -or $nativePid -is [sbyte]
+    if (-not $integerPid -or $nativePid -le 0 -or $nativePid -gt [int]::MaxValue) { throw 'MO2 control-plane launch.start returned an invalid native PID' }
+    return [pscustomobject]@{ RuntimeRoot = $runtimeRoot; Response = $response; ProcessId = [int]$nativePid }
 }
 
 function Get-XeditClientDescendantProcesses {
@@ -416,15 +479,17 @@ function Invoke-XeditClientProcessLaunch {
         $mo2LaunchResult = $null
         if ($null -ne $moProfile) {
             $mo2LaunchRequest = New-XeditClientMo2LaunchRequest -Profile $moProfile -SandboxRoot $resolvedSandboxRoot -TargetPath $normalizedLauncherCommand.DetectionPath -TargetArguments $nativeTargetArgumentList -TargetWorkingDirectory $normalizedLauncherCommand.WorkingDirectory -Session $session
-            Write-XeditClientMo2LaunchRequestArtifact -LaunchRequest $mo2LaunchRequest
+            try {
+                Write-XeditClientMo2LaunchRequestArtifact -LaunchRequest $mo2LaunchRequest
+            }
+            catch {
+                try { [Console]::Error.WriteLine('{"component":"xedit-client","event":"mo2-launch-request-artifact-write-failed"}') } catch { }
+            }
         }
 
         if ($null -ne $mo2LaunchRequest) {
             $mo2LaunchResult = Invoke-XeditClientMo2LaunchStart -LaunchRequest $mo2LaunchRequest
-            Write-XeditClientMo2LaunchResponseArtifact -LaunchRequest $mo2LaunchRequest -LaunchResponse $mo2LaunchResult.Response
-            if ([string]$mo2LaunchResult.State.status -eq 'failed') { throw "MO2 VFS launcher failed: $($mo2LaunchResult.State.error)" }
-            if ($null -ne $mo2LaunchResult.State.pid) { $processId = [int]$mo2LaunchResult.State.pid }
-            elseif ($null -ne $mo2LaunchResult.Response.result.pid) { $processId = [int]$mo2LaunchResult.Response.result.pid }
+            $processId = $mo2LaunchResult.ProcessId
         }
         else {
             $knownProcessIds = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId)
@@ -455,7 +520,6 @@ function Invoke-XeditClientProcessLaunch {
             Write-Host "mo2-launch-runtime-root: $($mo2LaunchResult.RuntimeRoot)"
             Write-Host "mo2-launch-request-file: $($mo2LaunchRequest.artifacts.request_file)"
             Write-Host "mo2-launch-response-file: $($mo2LaunchRequest.artifacts.response_file)"
-            Write-Host "mo2-launch-state-file: $($mo2LaunchRequest.artifacts.state_file)"
             Write-Host "mo2-launch-id: $($mo2LaunchResult.Response.result.launch_id)"
             Write-Host "mo2-launch-backend: $($mo2LaunchResult.Response.result.artifacts.backend)"
         }
