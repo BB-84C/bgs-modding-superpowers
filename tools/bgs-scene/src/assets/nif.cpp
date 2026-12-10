@@ -20,7 +20,7 @@ struct Object {
 // skin partition's vertex buffer so the two decoders cannot drift apart.
 struct VertexLayout {
     uint32_t stride{},position_size{},uv_offset{},normal_offset{},tangent_offset{};
-    bool f32_position{},shading_frames{};
+    bool f32_position{},shading_frames{},has_uv{true};
 };
 struct Parser {
     const FileData& file;Reader header;NifDialect dialect;NifProfile profile;
@@ -130,7 +130,7 @@ struct Parser {
         for(uint32_t i=0;i<count;++i) {
             Reader v(std::span<const uint8_t>(raw+size_t(i)*layout.stride,layout.stride),"vertex");Vertex value;
             if(layout.f32_position){value.position={v.f32(),v.f32(),v.f32()};}else{value.position={v.f16(),v.f16(),v.f16()};}
-            v.seek(layout.uv_offset);value.uv={v.f16(),v.f16()};
+            if(layout.has_uv){v.seek(layout.uv_offset);value.uv={v.f16(),v.f16()};}
             for(auto x:{value.position.x,value.position.y,value.position.z,value.uv.x,value.uv.y})if(!std::isfinite(x))fail("malformed_input","vertex/UV",source_offset+size_t(i)*layout.stride,"Nonfinite position or UV");
             s.vertices.push_back(value);
             if(!layout.shading_frames)continue;
@@ -200,16 +200,26 @@ struct Parser {
             fail("unsupported_feature","BTO object descriptor",descriptor_offset,"Expected qualified BS130 half XYZ/UV plus packed normal/tangent lanes");
         constexpr uint64_t allowed_low=0xfULL|0xf00ULL|0xf0000ULL|0xf00000ULL|0xf000000ULL;
         constexpr uint64_t allowed_flags=1|2|8|16|32|1024;
-        if((flags&3)!=3)
+        // A position is the one attribute every draw needs. FO4 road skirts are authored
+        // without a UV channel (vertex position + packed shading frame only, the landscape
+        // material texturing them by world position), so a missing UV channel is admitted
+        // and recorded rather than refused; the caller derives a planar UV from the model.
+        const bool has_uv=(flags&2)!=0;
+        if(!(flags&1))
             fail("unsupported_feature","vertex descriptor",descriptor_offset,"Descriptor declares no vertex position");
         if((flags&~allowed_flags)||(desc&((uint64_t(1)<<44)-1)&~allowed_low))
             feature(out.unsupported,"vertex_layout_admitted_partial:"+std::to_string(flags));
         const bool full=(flags&1024)!=0;const bool f32_position=full||profile.force_f32;uint32_t position_size=f32_position?16:8;
         auto attr_offset=[desc](unsigned attr){return uint32_t((desc>>(4*attr+2))&0x3c);};
         uint32_t uv_offset=attr_offset(1),end=position_size+4;
-        if(uv_offset!=position_size)
+        if(has_uv&&uv_offset!=position_size)
             feature(out.unsupported,"vertex_layout_admitted_partial:uv_offset");
-        auto attrs=Json::object();attrs["uv"]=uv_offset;
+        if(!has_uv) {
+            if(attr_offset(1))fail("unsupported_feature","absent attribute offset",descriptor_offset,"UV offset declared for an absent UV channel");
+            feature(out.unsupported,"vertex_layout_admitted_partial:no_uv");
+            end=position_size; // no UV slot between the position triplet and the frame lanes
+        }
+        auto attrs=Json::object();if(has_uv)attrs["uv"]=uv_offset;
         uint32_t normal_offset=0,tangent_offset=0;
         for(auto [flag,attr,key]:{std::tuple{8u,3u,"normal"},std::tuple{16u,4u,"tangent"},std::tuple{32u,5u,"color"}}) {
             if(flags&flag){auto off=attr_offset(attr);if(off!=end)feature(out.unsupported,std::string("vertex_layout_admitted_partial:")+key);attrs[key]=off;
@@ -256,7 +266,9 @@ struct Parser {
         const auto vertex_offset=b.offset+r.offset();auto raw=r.bytes(vertex_bytes);s.vertices.reserve(vertices);
         VertexLayout layout;layout.stride=stride;layout.position_size=position_size;layout.uv_offset=uv_offset;
         layout.normal_offset=normal_offset;layout.tangent_offset=tangent_offset;layout.f32_position=f32_position;
-        layout.shading_frames=shading_frames;
+        layout.shading_frames=shading_frames;layout.has_uv=has_uv;
+        s.uv_absent=!has_uv;
+        if(!has_uv)j["uv_channel"]="absent; caller derives a planar UV from the model position";
         decode_vertices(raw.data(),vertices,layout,b.type,s,vertex_offset);
         const auto index_offset=b.offset+r.offset();s.indices.reserve(size_t(tris)*3);
         for(size_t i=0;i<size_t(tris)*3;++i){auto v=r.u16();if(v>=vertices)fail("malformed_input","triangle index",b.offset+r.offset()-2,"Triangle index exceeds vertex count");s.indices.push_back(v);}
@@ -632,6 +644,46 @@ struct Parser {
             }
         }
     }
+    // BS130 LOD shapes carry the ordinary BSTriShape vertex/index stream plus one
+    // shape-specific tail. BSMeshLODTriShape appends one triangle count per LOD band;
+    // BSSubIndexTriShape appends a prime counter, a flat segment table and no nested
+    // subsegments in the qualified form. Both are admitted through the ordinary shape
+    // reader because the tail never changes which bytes are geometry: the projection
+    // draws the complete stored triangle stream and does not select a band by distance,
+    // so the extra words stay metadata. That degradation is named in the evidence.
+    void lod_trishape(Reader& r,const Block& b,Object& o,uint32_t index) {
+        shape(r,b,o,index,av(r,b,o,index));
+        auto& s=out.shapes.back();
+        const auto triangles=s.indices.size()/3;
+        Json record=Json::Object{{"block_type",b.type},{"triangles",triangles},{"draw_policy","full_detail_no_band_selection"}};
+        const auto at=b.offset+r.offset();
+        if(b.type=="BSMeshLODTriShape") {
+            Json counts=Json::array();uint64_t sum=0;
+            for(int band=0;band<3;++band){const auto n=r.u32();sum+=n;counts.push_back(n);}
+            if(sum!=triangles)fail("malformed_input","lod triangle counts",at,"The three LOD triangle counts must sum to the stored triangle count");
+            record["lod_triangle_counts"]=std::move(counts);
+        } else {
+            const auto primes=r.u32();const auto segments=r.u32();const auto total=r.u32();
+            count(r,segments,16,"LOD sub-index segments",64);
+            if(total!=segments)fail("malformed_input","LOD sub-index segment count",at,"Declared total segments must equal the segment count");
+            size_t covered=0;Json rows=Json::array();
+            for(uint32_t k=0;k<segments;++k) {
+                const auto row_at=b.offset+r.offset();
+                const auto start=r.u32();const auto primitives=r.u32();const auto parent=r.i32();const auto subs=r.u32();
+                const auto span=checked_multiply(primitives,3,"LOD sub-index segment span");
+                if(start!=covered||span>s.indices.size()-covered)
+                    fail("malformed_input","LOD sub-index segment span",row_at,"Segments must cover the stored index stream once, in order");
+                if(subs)fail("unsupported_feature","LOD sub-index subsegments",row_at,"Nested sub-index segments are not covered");
+                covered+=span;
+                rows.push_back(Json::Object{{"start_index",start},{"primitive_count",primitives},{"parent_array_index",parent},{"subsegment_count",subs}});
+            }
+            if(covered!=s.indices.size())fail("malformed_input","LOD sub-index coverage",at,"Segments do not cover the stored index stream");
+            record["prime_counter"]=primes;record["segments"]=std::move(rows);
+            if(primes!=2*triangles)record["prime_counter_status"]="recorded_unchecked";
+        }
+        s.metadata["lod_trishape"]=std::move(record);
+        feature(out.unconsumed,"lod_trishape_admitted_full_detail");
+    }
     void read_blocks() {
         for(uint32_t index=0;index<blocks.size();++index) {
             const auto& b=blocks[index];auto& o=objects[index];Reader r(std::span(file.bytes).subspan(b.offset,b.size),b.type);
@@ -648,6 +700,7 @@ struct Parser {
                     }
                     j["block_index"]=index;j["children"]=std::move(children);node_table.push_back(std::move(j));
                 } else if(b.type=="BSTriShape")shape(r,b,o,index,av(r,b,o,index));
+                else if(b.type=="BSMeshLODTriShape"||b.type=="BSSubIndexTriShape")lod_trishape(r,b,o,index);
                 else if(b.type=="NiTriShape"||b.type=="NiTriStrips"||b.type=="BSLODTriShape")classic_shape(r,b,o,index,av(r,b,o,index));
                 else if(b.type=="NiTriShapeData"||b.type=="NiTriStripsData") {
                     // Read by resolve_classic_shapes; the block itself carries no state.

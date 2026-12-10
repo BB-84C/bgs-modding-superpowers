@@ -1317,7 +1317,12 @@ def read_cell_roster_script(pipe, file_name, cell_form):
         _tag, refr, base, model, position, rotation, scale = parts
         try:
             translation = [float(value) for value in position.split()]
-            angles = [float(value) for value in rotation.split()]
+            # The roster script reads the AUTHORED display values, and xEdit shows REFR
+            # DATA rotation in degrees for every native dialect, while the package
+            # contract (package_placement_matrix, the exporter REFR list) takes radians.
+            # Converting here keeps one unit boundary: degrees on the xEdit wire,
+            # radians everywhere downstream.
+            angles = [math.radians(float(value)) for value in rotation.split()]
             xscale = 1.0 if scale in ("", "-") else float(scale)
         except ValueError:
             raise WorkerError("cell_roster", "unreadable roster row: " + line[:160]) from None

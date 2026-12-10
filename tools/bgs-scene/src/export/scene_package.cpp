@@ -484,8 +484,19 @@ void Package::prepare() {
             // adapter's surface material is the same NIF that carries geometry.
             if(loaded.explicit_cdb)
                 require(mat==cdb_id,"Surface material does not originate in explicit CDB","invalid_lit_binding");
-            else
-                require(mat==nif&&mesh==nif,"Surface material/geometry does not originate in its own NIF","invalid_lit_binding");
+            else if(mat!=nif) {
+                // Fallout 4 is the native adapter whose material is a separate local BGSM
+                // resolved beside the NIF. That file is one of this asset's own required
+                // sources, so accepting it keeps the package's "no foreign material"
+                // invariant while the geometry source still has to be the NIF itself.
+                bool local_material=false;
+                for(const auto& f:asset.base.required_files)
+                    if(source(f)==mat) {local_material=true;break;}
+                require(local_material&&mesh==nif,
+                    "Surface material/geometry does not originate in its own NIF","invalid_lit_binding");
+            } else {
+                require(mesh==nif,"Surface material/geometry does not originate in its own NIF","invalid_lit_binding");
+            }
             const auto vc=s.vertices.size(),ic=s.indices.size();
             require(vc>0&&vc<=INT32_MAX&&ic>0&&ic<=INT32_MAX&&ic%3==0&&i.frames.size()==vc,"Invalid source geometry counts");
             require(r.uv1_count==vc&&r.uv2_count==streams.uv2.size()&&r.color_count==streams.rgba8.size(),"Wire retention counts disagree");
