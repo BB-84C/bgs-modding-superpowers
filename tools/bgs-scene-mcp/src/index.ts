@@ -21,14 +21,27 @@ import {
   type WorkerConfig,
 } from "./worker.js";
 import {
+  frozenCacheRoot,
   isPidAlive,
   materializeAssetRoot,
+  pruneFrozenCache,
   readRoster,
   readXeditSession,
   resolveViewGame,
   xeditRegistryRoot,
   type ViewGame,
 } from "./zero-config.js";
+import { readdirSync as readRegistryDir } from "node:fs";
+import {
+  buildRecordBatch,
+  framePosition,
+  isRecordSelector,
+  moveCamera,
+  orbitCamera,
+  positionFromFields,
+  type RosterRecord,
+  type Vec3,
+} from "./interactive.js";
 
 const settings = (() => {
   const env = process.env;
@@ -97,6 +110,13 @@ class SceneSession implements SessionLike {
   readonly deviceName: string;
   pid: number | null;
   captureSize: [number, number] | null;
+  /** Zero-config session facts: the xEdit session it renders, and its preset/last camera. */
+  xeditSession?: string;
+  game?: string;
+  xeditPid?: number;
+  presetInterior?: Camera;
+  lastCamera?: Camera;
+  cellFile?: string;
   private closed = false;
 
   constructor(init: SceneSessionInit) {
@@ -229,6 +249,10 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
+        session: { type: "string", description: "Live xEdit session id (xs_...): zero-configuration start. Daemon pid, game, assets and cache all come from that session." },
+        cell: { type: "string", description: "CELL form id for a zero-config start (render every REFR of that cell)." },
+        record: { type: "array", items: { type: "string" }, description: "FILE:FORMID records for a zero-config start." },
+        preset: { type: "string", description: "Camera preset for a zero-config start: \"interior\" (the cell hall camera)." },
         package: { type: "string", description: "Absolute path to the package scene.json (bgs-scene-cpu-package/v1)." },
         camera: { type: "object", description: "Optional initial camera {eye:[x,y,z],look_at:[x,y,z],up:[x,y,z],span}." },
         width: { type: "number", description: "Capture width; defaults to 1280 (720p)." },
@@ -249,7 +273,10 @@ const TOOL_DEFINITIONS = [
       properties: {
         camera: { type: "object", description: "{eye:[x,y,z],look_at:[x,y,z],up:[x,y,z],span}." },
         eye: { type: "array", items: { type: "number" }, description: "Camera position." },
-        look_at: { type: "array", items: { type: "number" }, description: "Camera target." },
+        look_at: { type: "string", description: "REFR selector (\"FILE:FORMID\" or a bare form id): frame the camera on that object, keeping the current view direction and distance." },
+        preset: { type: "string", description: "Camera preset: \"interior\" reapplies the hall camera computed for this session." },
+        orbit: { type: "object", description: "Relative orbit around the current look-at point: {yaw?:deg, pitch?:deg, distance?:units}." },
+        move: { type: "object", description: "Relative rig translation in the camera frame: {right?:units, up?:units, forward?:units}." },
         up: { type: "array", items: { type: "number" }, description: "Camera up vector (default 0,0,1)." },
         span: { type: "number", description: "Vertical view span." },
       },
@@ -267,6 +294,7 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
+        records: { type: "array", items: { type: "string" }, description: "FILE:FORMID records to re-read from the xEdit session and push into the resident worker (zero-config apply)." },
         batch: { type: "object", description: "Inline record update batch object." },
         batchPath: { type: "string", description: "Absolute path to a record update batch JSON file instead of `batch`." },
       },
@@ -350,6 +378,19 @@ async function main(): Promise<void> {
   const sessions = new SessionTable<SceneSession>();
   const inputs = join(settings.workRoot, "inputs");
   mkdirSync(inputs, { recursive: true });
+  // A closed xEdit session must not keep its materialized assets on disk.
+  const pruneClosedSessions = () => {
+    try {
+      const live = new Set<string>();
+      for (const entry of readRegistryDir(xeditRegistryRoot())) {
+        if (entry.endsWith(".json")) live.add(entry.slice(0, -5));
+      }
+      pruneFrozenCache(settings.workRoot, live);
+    } catch {
+      // Best effort: a missing registry or a locked directory is retried next call.
+    }
+  };
+  pruneClosedSessions();
 
   const tools = withSessionSelector(TOOL_DEFINITIONS);
 
@@ -382,6 +423,98 @@ async function main(): Promise<void> {
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
 
     if (name === "scene_start") {
+      const xeditSelector = typeof args.session === "string" && args.session.trim().startsWith("xs_") ? args.session.trim() : "";
+      if (xeditSelector) {
+        // Zero-configuration start: everything (pid, game, assets, cache) comes from
+        // the xEdit session; the worker is left resident and becomes a sc_ session.
+        const xsession = readXeditSession(xeditSelector);
+        if (!xsession) {
+          return jsonResult({ ok: false, tool: name, code: "unknown_session", summary: `No live xEdit session ${xeditSelector} is registered.` }, true);
+        }
+        if (!isPidAlive(xsession.daemonPid)) {
+          return jsonResult({ ok: false, tool: name, code: "session_dead", summary: `xEdit session ${xeditSelector} daemon pid ${xsession.daemonPid} is gone.` }, true);
+        }
+        const game = (typeof args.game === "string" ? args.game : resolveViewGame(xsession)) as ViewGame | undefined;
+        if (!game) return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: `gameMode "${xsession.gameMode}" has no scene product profile.` }, true);
+        const xeditPid = xsession.daemonPid;
+        const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
+        const records = Array.isArray(args.record) ? args.record.filter((entry): entry is string => typeof entry === "string" && entry.includes(":")) : [];
+        if (!wantsCell && records.length === 0) {
+          return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass record or cell with the xEdit session" }, true);
+        }
+        let preset: Camera | undefined;
+        try {
+          preset = normalizeCamera(args.camera ?? (args.eye || args.span ? { eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span } : undefined));
+        } catch (error) {
+          return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
+        }
+        const id = newSessionId();
+        const workRoot = join(settings.workRoot, id);
+        mkdirSync(workRoot, { recursive: true });
+        let root: string;
+        let rosterNifs = 0;
+        let assetsCached = false;
+        try {
+          const roster = await readRoster({
+            python: settings.python, script: settings.script, game,
+            xeditPid, record: records.length > 0 ? records : undefined,
+            cell: wantsCell ? String(args.cell).trim() : undefined,
+          });
+          const materialized = await materializeAssetRoot({
+            python: settings.python, assetsEngineSrc: settings.assetsEngineSrc,
+            workRoot, cacheRoot: settings.workRoot, sessionKey: id, game, session: xsession,
+            nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
+          });
+          root = materialized.root;
+          rosterNifs = roster.nifs.length;
+          assetsCached = materialized.cached;
+        } catch (error) {
+          return jsonResult({ ok: false, tool: name, code: "assets", summary: `Could not prepare the scene assets: ${(error as Error).message}` }, true);
+        }
+        const config: WorkerConfig = {
+          python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
+          workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
+          adapterIndex: settings.adapterIndex, deviceName: settings.deviceName, width: settings.width,
+          height: settings.height, msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
+          exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
+        };
+        const outcome = await runWorker(config, "view", {
+          game, xeditPid, records, cell: wantsCell ? String(args.cell).trim() : undefined,
+          root, exporter: settings.exporter, out: join(workRoot, "out"),
+          camera: preset, keepSession: true,
+        });
+        if (!outcome.ok) return failure(name, outcome);
+        const data = outcome.data ?? {};
+        const receiptCamera = (data as { camera?: unknown }).camera;
+        let startCamera: Camera | undefined;
+        try { startCamera = normalizeCamera(receiptCamera); } catch { startCamera = preset; }
+        if (typeof args.preset === "string" && args.preset !== "interior") {
+          return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: `unknown preset "${args.preset}" (supported: interior)` }, true);
+        }
+        const session = sessions.add(new SceneSession({
+          id, workRoot, scenePath: join(workRoot, `${id}-pkg`, "scene.json"),
+          pid: typeof (data as { pid?: unknown }).pid === "number" ? (data as { pid: number }).pid : null,
+          sessionDir: workRoot,
+          captureSize: null,
+          deviceName: settings.deviceName,
+        }));
+        session.xeditSession = xeditSelector;
+        session.game = game;
+        session.xeditPid = xeditPid;
+        const startedCell = (data as { cell?: { file?: unknown } }).cell?.file;
+        if (typeof startedCell === "string" && startedCell) session.cellFile = startedCell;
+        session.presetInterior = startCamera;
+        session.lastCamera = startCamera;
+        const png = (data as { png?: { path?: string } }).png?.path;
+        const body = {
+          ok: true, tool: name, sessionId: id,
+          data: { ...data, session: session.snapshot(), zeroConfig: { session: xeditSelector, game, pid: xeditPid, assets: { root, cached: assetsCached, files: rosterNifs } } },
+        };
+        if (typeof png === "string") {
+          try { return imageEnvelope(png, body); } catch { /* fall through */ }
+        }
+        return jsonResult(body);
+      }
       const packagePath = requireAbsoluteFile(args.package ?? args.scene, "package");
       const id = newSessionId();
       const workRoot = join(settings.workRoot, id);
@@ -515,13 +648,16 @@ async function main(): Promise<void> {
             });
             const materialized = await materializeAssetRoot({
               python: settings.python, assetsEngineSrc: settings.assetsEngineSrc,
-              workRoot, sessionKey: id, game: resolvedGame as ViewGame, session: sessionRecord,
+              workRoot, cacheRoot: settings.workRoot, sessionKey: id, game: resolvedGame as ViewGame, session: sessionRecord,
               nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
             });
             resolvedRoot = materialized.root;
             derived = {
               ...derived,
-              assets: { root: materialized.root, files: roster.nifs.length, missing: materialized.missing.length, stats: materialized.stats },
+              assets: {
+                root: materialized.root, cached: materialized.cached, files: roster.nifs.length,
+                missing: materialized.missing.length, stats: materialized.stats,
+              },
               roster: { kind: roster.cell ? "cell" : "records", nifs: roster.nifs.length },
             };
           } catch (error) {
@@ -566,9 +702,11 @@ async function main(): Promise<void> {
         keepPackage: args.keepPackage === true,
       });
       if (!outcome.ok) {
+        pruneClosedSessions();
         const failed = failure(name, outcome);
         return derived ? jsonResult({ ok: false, tool: name, code: (outcome as { code?: string }).code, summary: (outcome as { message?: string }).message, resolved: derived }, true) : failed;
       }
+      pruneClosedSessions();
       const data: Record<string, unknown> = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
       const png = (data.png as { path?: string } | undefined)?.path;
       if (typeof png === "string") {
@@ -601,22 +739,84 @@ async function main(): Promise<void> {
 
     switch (name) {
       case "scene_camera": {
+        const literalLookAt = Array.isArray(args.look_at) ? args.look_at : undefined;
+        const selector = isRecordSelector(args.look_at) ? (args.look_at as string).trim() : "";
         let camera: Camera | undefined;
         try {
-          camera = normalizeCamera(args.camera ?? {
-            eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span,
-          });
+          camera = normalizeCamera(args.camera ?? (args.eye || literalLookAt || args.span
+            ? { eye: args.eye, look_at: literalLookAt, up: args.up ?? [0, 0, 1], span: args.span }
+            : undefined));
         } catch (error) {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
         }
-        if (!camera) return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass camera or eye/look_at/up/span" }, true);
+        if (!camera && typeof args.preset === "string") {
+          if (args.preset !== "interior") {
+            return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: `unknown preset "${args.preset}" (supported: interior)` }, true);
+          }
+          camera = session.presetInterior;
+          if (!camera) {
+            return jsonResult({ ok: false, tool: name, code: "preset_unavailable", summary: "this session has no interior preset; start it with cell: or pass a camera" }, true);
+          }
+        }
+        if (!camera && selector) {
+          if (!session.xeditSession || !session.game || session.xeditPid === undefined) {
+            return jsonResult({ ok: false, tool: name, code: "not_zero_config", summary: "look_at by record needs a session started from an xEdit session" }, true);
+          }
+          const [file, formId] = selector.includes(":")
+            ? selector.split(/:(.+)/) as [string, string]
+            : [session.cellFile ?? "", selector];
+          if (!file) {
+            return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass FILE:FORMID for look_at on a session that has no cell file" }, true);
+          }
+          let position: Vec3;
+          try {
+            const roster = await readRoster({
+              python: settings.python, script: settings.script, game: session.game as ViewGame,
+              xeditPid: session.xeditPid, record: [`${file}:${formId.trim()}`],
+            });
+            const row = (roster.records ?? [])[0] as unknown as RosterRecord | undefined;
+            if (!row?.fields) throw new Error("roster returned no placement for that record");
+            position = positionFromFields(row.fields);
+          } catch (error) {
+            return jsonResult({ ok: false, tool: name, code: "framing", summary: `Could not frame ${selector}: ${(error as Error).message}` }, true);
+          }
+          camera = framePosition(position, session.lastCamera);
+        }
+        if (!camera && (args.orbit || args.move)) {
+          const current = session.lastCamera;
+          if (!current) {
+            return jsonResult({ ok: false, tool: name, code: "camera_unset", summary: "orbit/move need a current camera; set one first or use preset: interior" }, true);
+          }
+          camera = args.orbit
+            ? orbitCamera(current, args.orbit as { yaw?: number; pitch?: number; distance?: number })
+            : moveCamera(current, args.move as { right?: number; up?: number; forward?: number });
+        }
+        if (!camera) {
+          return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass camera, eye/look_at/up/span, preset, look_at: <record> or orbit/move" }, true);
+        }
         const outcome = await runWorker(config, "camera", { camera });
         if (!outcome.ok) return failure(name, outcome);
+        try { session.lastCamera = normalizeCamera((outcome.data as { camera?: unknown }).camera) ?? camera; } catch { session.lastCamera = camera; }
         return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data });
       }
       case "scene_capture": {
         const outcome = await runWorker(config, "capture");
-        if (!outcome.ok) return failure(name, outcome);
+        if (!outcome.ok) {
+          // The worker quits when a frame shows no valid shaded geometry (its own
+          // shader diagnostic). For an interactive session that is a framing problem,
+          // not a dead worker: say so and drop the session so the caller can restart.
+          const detail = JSON.stringify(outcome.detail ?? {});
+          if (outcome.exitCode === 79 || detail.includes("shader_diagnostic") || detail.includes("Invalid visible normal")) {
+            session.markClosed();
+            sessions.delete(session.id);
+            return jsonResult({
+              ok: false, tool: name, code: "invalid_frame", sessionClosed: true,
+              summary: "the frame has no visible shaded geometry; the worker closed itself. The camera or a record edit took everything out of view — restart the session (or reframe) and retry.",
+              exitCode: outcome.exitCode ?? null, detail: outcome.detail ?? null,
+            }, true);
+          }
+          return failure(name, outcome);
+        }
         const data = outcome.data ?? {};
         const png = data.png;
         if (typeof png !== "string") return jsonResult({ ok: false, tool: name, code: "worker_contract", summary: "capture result has no png path" }, true);
@@ -624,6 +824,32 @@ async function main(): Promise<void> {
         return imageEnvelope(png, { ok: true, tool: name, sessionId: session.id, data });
       }
       case "scene_apply_records": {
+        const applySelectors = Array.isArray(args.records)
+          ? args.records.filter((entry): entry is string => typeof entry === "string" && entry.includes(":"))
+          : [];
+        if (applySelectors.length > 0) {
+          if (!session.xeditSession || !session.game || session.xeditPid === undefined) {
+            return jsonResult({ ok: false, tool: name, code: "not_zero_config", summary: "records: needs a session started from an xEdit session" }, true);
+          }
+          let batch;
+          try {
+            const roster = await readRoster({
+              python: settings.python, script: settings.script, game: session.game as ViewGame,
+              xeditPid: session.xeditPid, record: applySelectors,
+            });
+            const status = await runWorker(config, "status");
+            if (!status.ok) return failure(name, status);
+            const revision = Number((status.data as { state_revision?: unknown })?.state_revision ?? 0);
+            batch = buildRecordBatch((roster.records ?? []) as unknown as RosterRecord[], Number.isFinite(revision) ? revision : 0);
+          } catch (error) {
+            return jsonResult({ ok: false, tool: name, code: "batch", summary: `Could not build the record batch: ${(error as Error).message}` }, true);
+          }
+          const file = join(session.workRoot, `batch-records-${Date.now()}.json`);
+          writeFileSync(file, JSON.stringify(batch, null, 2), { flag: "wx" });
+          const outcome = await runWorker(config, "apply-records", { batch: file });
+          if (!outcome.ok) return failure(name, outcome);
+          return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data, batchPath: file, batch });
+        }
         const batchPath = args.batchPath
           ? requireAbsoluteFile(args.batchPath, "batchPath")
           : (() => {

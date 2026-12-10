@@ -20,7 +20,7 @@ struct Object {
 // skin partition's vertex buffer so the two decoders cannot drift apart.
 struct VertexLayout {
     uint32_t stride{},position_size{},uv_offset{},normal_offset{},tangent_offset{};
-    bool f32_position{},shading_frames{};
+    bool f32_position{},shading_frames{},has_uv{true};
 };
 struct Parser {
     const FileData& file;Reader header;NifDialect dialect;NifProfile profile;
@@ -130,7 +130,7 @@ struct Parser {
         for(uint32_t i=0;i<count;++i) {
             Reader v(std::span<const uint8_t>(raw+size_t(i)*layout.stride,layout.stride),"vertex");Vertex value;
             if(layout.f32_position){value.position={v.f32(),v.f32(),v.f32()};}else{value.position={v.f16(),v.f16(),v.f16()};}
-            v.seek(layout.uv_offset);value.uv={v.f16(),v.f16()};
+            if(layout.has_uv){v.seek(layout.uv_offset);value.uv={v.f16(),v.f16()};}
             for(auto x:{value.position.x,value.position.y,value.position.z,value.uv.x,value.uv.y})if(!std::isfinite(x))fail("malformed_input","vertex/UV",source_offset+size_t(i)*layout.stride,"Nonfinite position or UV");
             s.vertices.push_back(value);
             if(!layout.shading_frames)continue;
@@ -200,16 +200,26 @@ struct Parser {
             fail("unsupported_feature","BTO object descriptor",descriptor_offset,"Expected qualified BS130 half XYZ/UV plus packed normal/tangent lanes");
         constexpr uint64_t allowed_low=0xfULL|0xf00ULL|0xf0000ULL|0xf00000ULL|0xf000000ULL;
         constexpr uint64_t allowed_flags=1|2|8|16|32|1024;
-        if((flags&3)!=3)
+        // A position is the one attribute every draw needs. FO4 road skirts are authored
+        // without a UV channel (vertex position + packed shading frame only, the landscape
+        // material texturing them by world position), so a missing UV channel is admitted
+        // and recorded rather than refused; the caller derives a planar UV from the model.
+        const bool has_uv=(flags&2)!=0;
+        if(!(flags&1))
             fail("unsupported_feature","vertex descriptor",descriptor_offset,"Descriptor declares no vertex position");
         if((flags&~allowed_flags)||(desc&((uint64_t(1)<<44)-1)&~allowed_low))
             feature(out.unsupported,"vertex_layout_admitted_partial:"+std::to_string(flags));
         const bool full=(flags&1024)!=0;const bool f32_position=full||profile.force_f32;uint32_t position_size=f32_position?16:8;
         auto attr_offset=[desc](unsigned attr){return uint32_t((desc>>(4*attr+2))&0x3c);};
         uint32_t uv_offset=attr_offset(1),end=position_size+4;
-        if(uv_offset!=position_size)
+        if(has_uv&&uv_offset!=position_size)
             feature(out.unsupported,"vertex_layout_admitted_partial:uv_offset");
-        auto attrs=Json::object();attrs["uv"]=uv_offset;
+        if(!has_uv) {
+            if(attr_offset(1))fail("unsupported_feature","absent attribute offset",descriptor_offset,"UV offset declared for an absent UV channel");
+            feature(out.unsupported,"vertex_layout_admitted_partial:no_uv");
+            end=position_size; // no UV slot between the position triplet and the frame lanes
+        }
+        auto attrs=Json::object();if(has_uv)attrs["uv"]=uv_offset;
         uint32_t normal_offset=0,tangent_offset=0;
         for(auto [flag,attr,key]:{std::tuple{8u,3u,"normal"},std::tuple{16u,4u,"tangent"},std::tuple{32u,5u,"color"}}) {
             if(flags&flag){auto off=attr_offset(attr);if(off!=end)feature(out.unsupported,std::string("vertex_layout_admitted_partial:")+key);attrs[key]=off;
@@ -256,7 +266,9 @@ struct Parser {
         const auto vertex_offset=b.offset+r.offset();auto raw=r.bytes(vertex_bytes);s.vertices.reserve(vertices);
         VertexLayout layout;layout.stride=stride;layout.position_size=position_size;layout.uv_offset=uv_offset;
         layout.normal_offset=normal_offset;layout.tangent_offset=tangent_offset;layout.f32_position=f32_position;
-        layout.shading_frames=shading_frames;
+        layout.shading_frames=shading_frames;layout.has_uv=has_uv;
+        s.uv_absent=!has_uv;
+        if(!has_uv)j["uv_channel"]="absent; caller derives a planar UV from the model position";
         decode_vertices(raw.data(),vertices,layout,b.type,s,vertex_offset);
         const auto index_offset=b.offset+r.offset();s.indices.reserve(size_t(tris)*3);
         for(size_t i=0;i<size_t(tris)*3;++i){auto v=r.u16();if(v>=vertices)fail("malformed_input","triangle index",b.offset+r.offset()-2,"Triangle index exceeds vertex count");s.indices.push_back(v);}

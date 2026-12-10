@@ -168,6 +168,24 @@ export function stockOccupancy(dir) {
         },
     };
 }
+/**
+ * Attach to an owned daemon that is already running and was launched by an earlier
+ * MCP process (identified by its client receipt). The same readiness attestations
+ * run against the live daemon, so an adopted session is exactly as trustworthy as a
+ * freshly launched one; only the launch step is skipped.
+ */
+export async function attachStockOwned(binding, adopted) {
+    const owner = {
+        token: adopted.ownerToken,
+        sessionId: adopted.clientSessionId,
+        pid: adopted.pid,
+        ticks: adopted.createdUtcTicks ?? "",
+        image: binding.executable,
+        receipt: adopted.receiptPath,
+        launchId: adopted.launchId ?? "",
+    };
+    return stockOwnedCore(binding, owner);
+}
 export async function openStockOwned(binding) {
     const token = randomUUID();
     const launched = await run(binding.client, ["process", "launch-owned",
@@ -190,6 +208,10 @@ export async function openStockOwned(binding) {
         const suffix = reason ? ` (${status}: ${reason})` : ` (${status})`;
         throw new OwnedFailure("Strict native launcher did not confirm owned readiness" + suffix, answer.get("residual") === "none" ? "none" : owner && answer.get("residual") === "owned-running" ? "owned-running" : "unknown", owner);
     }
+    return stockOwnedCore(binding, owner);
+}
+async function stockOwnedCore(binding, owner) {
+    const token = owner.token;
     const ownerArgs = ["--owner-token", token, "--session-id", owner.sessionId];
     async function lifecycle(verb) {
         const closing = verb === "close-owned";
