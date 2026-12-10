@@ -1,70 +1,73 @@
-unit BgsCellRoster;
+unit AgentCellRoster;
 
-{ One line per REFR under the targeted CELL:
+{ One line per REFR under the targeted CELL, walking only that CELL's own child groups:
     ROSTER|<refrFormID>|<baseFormID>|<base MODL>|<posX> <posY> <posZ>|<rotX> <rotY> <rotZ>|<XSCL or ->
-  AddMessage is the only output channel; the daemon returns those as result.messages. }
+  AddMessage is the only output channel; the daemon returns those as result.messages.
+  Keep this to symbols the automation script-policy ledger admits: Signature comparisons instead of
+  element-type constants, two-argument IntToHex, and no external declarations. }
 
-procedure Walk(e: IInterface); forward;
+interface
 
-procedure Emit(e: IInterface);
+implementation
+
 var
-  base, x: IInterface;
-  line, model, scale, pos, rot: string;
+  emitted: Integer;
+
+procedure Emit(r: IInterface);
+var
+  base: IInterface;
+  baseId, model, pos, rot, scale, line: string;
 begin
-  base := LinksTo(ElementBySignature(e, 'NAME'));
-  if Assigned(base) then
-    base := WinningOverride(base);
+  baseId := IntToHex(GetElementNativeValues(r, 'NAME'), 8);
   model := '';
-  if Assigned(base) then
-    model := GetElementEditValues(base, 'MODL');
-  pos := GetElementEditValues(e, 'DATA\Position\X') + ' ' +
-         GetElementEditValues(e, 'DATA\Position\Y') + ' ' +
-         GetElementEditValues(e, 'DATA\Position\Z');
-  rot := GetElementEditValues(e, 'DATA\Rotation\X') + ' ' +
-         GetElementEditValues(e, 'DATA\Rotation\Y') + ' ' +
-         GetElementEditValues(e, 'DATA\Rotation\Z');
-  x := ElementBySignature(e, 'XSCL');
-  if Assigned(x) then
-    scale := GetElementEditValues(e, 'XSCL')
-  else
-    scale := '-';
-  line := 'ROSTER|' + IntToHex(GetLoadOrderFormID(e), 8) + '|' +
-          IntToHex(GetLoadOrderFormID(base), 8) + '|' + model + '|' +
+  if baseId <> '' then begin
+    base := RecordByFormID(FileByName('Skyrim.esm'), StrToInt64('$' + baseId), True);
+    if Assigned(base) then
+      model := GetElementEditValues(base, 'Model\MODL');
+    if model = '' then
+      model := GetElementEditValues(base, 'MODL');
+  end;
+  pos := GetElementEditValues(r, 'DATA\Position\X') + ' ' +
+         GetElementEditValues(r, 'DATA\Position\Y') + ' ' +
+         GetElementEditValues(r, 'DATA\Position\Z');
+  rot := GetElementEditValues(r, 'DATA\Rotation\X') + ' ' +
+         GetElementEditValues(r, 'DATA\Rotation\Y') + ' ' +
+         GetElementEditValues(r, 'DATA\Rotation\Z');
+  scale := GetElementEditValues(r, 'XSCL');
+  line := 'ROSTER|' + IntToHex(GetLoadOrderFormID(r), 8) + '|' + baseId + '|' + model + '|' +
           pos + '|' + rot + '|' + scale;
   AddMessage(line);
+  Inc(emitted);
 end;
 
-procedure WalkChildren(e: IInterface);
+procedure Walk(e: IInterface; depth: Integer);
 var
   i: Integer;
+  c, g: IInterface;
 begin
-  for i := 0 to ElementCount(e) - 1 do
-    Walk(ElementByIndex(e, i));
-end;
-
-procedure Walk(e: IInterface);
-var
-  g: IInterface;
-begin
-  if ElementType(e) = etMainRecord then begin
-    if Signature(e) = 'REFR' then
-      Emit(e)
-    else begin
-      g := ChildGroup(e);
-      if Assigned(g) then
-        WalkChildren(g);
-    end;
+  if Signature(e) = 'REFR' then begin
+    Emit(e);
     Exit;
   end;
-  WalkChildren(e);
+  if depth > 4 then Exit;
+  if Signature(e) = 'GRUP' then begin
+    for i := 0 to ElementCount(e) - 1 do
+      Walk(ElementByIndex(e, i), depth + 1);
+    Exit;
+  end;
+  g := ChildGroup(e);
+  if Assigned(g) then
+    for i := 0 to ElementCount(g) - 1 do
+      Walk(ElementByIndex(g, i), depth + 1);
 end;
 
-function Process(e: IInterface): Integer;
+function Process(aeRecord: IInterface): Integer;
 begin
   Result := 0;
-  AddMessage('ROSTER-BEGIN|' + Signature(e) + '|' + IntToHex(GetLoadOrderFormID(e), 8));
-  Walk(e);
-  AddMessage('ROSTER-END');
+  emitted := 0;
+  AddMessage('ROSTER-BEGIN|' + Signature(aeRecord) + '|' + IntToHex(GetLoadOrderFormID(aeRecord), 8));
+  Walk(aeRecord, 0);
+  AddMessage('ROSTER-END|' + IntToStr(emitted));
 end;
 
 end.

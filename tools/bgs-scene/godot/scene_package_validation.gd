@@ -8,7 +8,7 @@ const ROLES = ["color", "normal", "roughness", "metalness", "occlusion"]
 ## (FO4 BGSM, TES5 embedded NIF lighting) derive materials inline and have no frame stream, so the
 ## consumer supplies flat geometric normals; every other v1 rule is unchanged.
 const GAMES = ["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"]
-const DEFAULTS = {"models":64,"instances":64,"draws":4096,"object_surfaces":4096,
+const DEFAULTS = {"models":4096,"instances":4096,"draws":65536,"object_surfaces":4096,
 	"source_file_bytes":536870912,"unique_input_bytes":536870912,"object_input_bytes":536870912,
 	"geometry_bytes":536870912,"object_geometry_bytes":536870912,"textures":4096,
 	"decoded_texture_bytes":536870912,"decode_scratch_bytes":1048576,"manifest_bytes":16777216,
@@ -368,7 +368,7 @@ func _validate(bytes: PackedByteArray) -> bool:
 		return fail("$/provider","provider","Only declared frozen-root receipt is supported")
 	if not _budgets() or not _measure("manifest_bytes",bytes.size()):
 		return false
-	for row in [["sources","source_id",_manifest_bytes],["assets","asset_id",64],["models","model_id",64],["surfaces","surface_id",262144],["instances","instance_id",64],["draws","draw_id",4096],["textures","texture_id",4096],["files","file_id",_manifest_bytes]]:
+	for row in [["sources","source_id",_manifest_bytes],["assets","asset_id",4096],["models","model_id",4096],["surfaces","surface_id",262144],["instances","instance_id",4096],["draws","draw_id",65536],["textures","texture_id",4096],["files","file_id",_manifest_bytes]]:
 		if not _table(row[0],row[1],row[2]):
 			return false
 	if scene.models.is_empty() or scene.instances.is_empty() or scene.assets.is_empty():

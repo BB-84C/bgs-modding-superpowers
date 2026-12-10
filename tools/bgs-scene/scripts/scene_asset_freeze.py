@@ -90,6 +90,25 @@ class ArchiveIndex:
         return created
 
 
+    def prefill(self):
+        """List every archive once so later lookups are dictionary hits.
+
+        A whole cell asks for several hundred logical paths; one filtered `list` per path and
+        archive would cost minutes, while one full listing per archive costs seconds.
+        """
+        for archive in self.archives:
+            if archive in self.searched:
+                continue
+            completed = _run([self.bgs_archive, "list", archive, "--json", "--allow-game-data"])
+            if completed.returncode != 0:
+                continue
+            for row in _parse_envelope(completed.stdout):
+                path = str(row.get("path") or "").replace("\\", "/").lower()
+                if path:
+                    self.found.setdefault(path, archive)
+            self.searched.add(archive)
+
+
 def _parse_envelope(stdout):
     text = (stdout or "").strip()
     if not text:
