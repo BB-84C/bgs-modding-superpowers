@@ -155,10 +155,15 @@ function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Paramet
       : command === "close" ? config.exitTimeoutSeconds + 20
         : command === "world-capture" ? config.jobTimeoutSeconds + 60
           : config.timeoutSeconds + 30;
+  // The worker rejects a TEMP/TMP that contains (or sits inside) its session work
+  // root, so give every CLI child a sibling scratch directory instead of the
+  // inherited TEMP (which may be the session work root's parent).
+  const spawnTemp = join(dirname(config.workRoot), "tmp", `${config.sessionId}-${Date.now()}`);
+  mkdirSync(spawnTemp, { recursive: true });
   return new Promise((resolve) => {
     const child = spawn(config.python, argv, {
       cwd: config.productRoot,
-      env: process.env,
+      env: { ...process.env, TEMP: spawnTemp, TMP: spawnTemp, TMPDIR: spawnTemp },
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
