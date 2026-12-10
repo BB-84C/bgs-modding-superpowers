@@ -175,8 +175,6 @@ func _load() -> void:
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
-		"pages": _images.size(), "page_source": _page_source,
-		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips}
 
 	var package_cfg: Dictionary = _config.get("package", {})
 	if not package_cfg.is_empty():
