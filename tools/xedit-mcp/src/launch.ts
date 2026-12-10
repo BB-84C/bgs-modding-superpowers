@@ -236,7 +236,10 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
     const image = /^xedit-executable-path: (.+)\r?$/m.exec(launchOut)?.[1]?.trim();
     const ticks = /^xedit-created-utc-ticks: (\d{18})\r?$/m.exec(launchOut)?.[1];
     if (!launchedPid || !image || !ticks) throw launchError ?? new Error("xedit-client launch did not supply its process identity");
-    const original = identity = { pwsh, clientScript: opts.clientScript, pid: launchedPid, launcherPath: image, createdUtcTicks: ticks, timeoutMs: 10_000 };
+    // The client spends up to 20 s inside a normal close (Starfield xEdit needs
+    // well over the old 5 s window to release an 11 GB load), so the script call
+    // budget must exceed that or a healthy stop reports "exit not confirmed".
+    const original = identity = { pwsh, clientScript: opts.clientScript, pid: launchedPid, launcherPath: image, createdUtcTicks: ticks, timeoutMs: 30_000 };
     if (launchError) throw new RetainedLaunchError(launchError, "failed launch retained without closing", original);
 
     // process launch has already consumed its own PowerShell readiness budget.
