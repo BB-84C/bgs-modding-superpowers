@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
 import { getTool, _clearToolsForTests } from "../../src/tool-registry.js";
+import { _setEvidenceRunnerForTests, splitArguments } from "../../src/mo2-launch-evidence.js";
 import { PlanCache } from "../../src/plan-apply.js";
 import { SnapshotManager } from "../../src/snapshot.js";
 import { AuditLogger } from "../../src/audit.js";
@@ -133,7 +134,7 @@ describe("mo2_run_tool", () => {
     ).rejects.toThrow(/executable_not_found: LOOT \(configured: xEdit\)/);
   });
 
-  it("warns at plan time when the tool item is a .bat wrapper and names the real exe", async () => {
+  it("plans a batch-wrapper tool item as its real executable instead of the .bat", async () => {
     const { ctx, bat, loader } = await _wrapperFixture();
     const tool = getTool("mo2_run_tool")!;
     const plan = (await tool.handler({ mode: "plan", title: "SSEEdit" }, ctx)) as {
@@ -142,35 +143,121 @@ describe("mo2_run_tool", () => {
     };
 
     expect(plan.ok).toBe(true);
-    expect(plan.result.diff).toContain("runTES5EditCN.bat");
-    expect(plan.result.warnings.length).toBeGreaterThanOrEqual(2);
-    expect(plan.result.warnings[0]).toMatch(/batch wrapper/);
+    // The wrap plan must name the substituted target, not the .bat.
+    expect(plan.result.diff).toContain(loader.replace(/\//g, "\\"));
+    expect(plan.result.diff).toContain("SSEEdit.exe");
+    expect(plan.result.diff).toContain("batch wrapper");
+    expect(plan.result.warnings[0]).toMatch(/batch wrapper: launching/);
     expect(plan.result.warnings[0]).toContain(bat.replace(/\//g, "\\"));
-    // The suggestion is read out of the wrapper itself, not guessed.
-    expect(plan.result.warnings[1]).toContain("hdtTES5EditUTF8_loader.exe");
-    expect(plan.result.warnings[1]).toContain("SSEEdit.exe");
     expect(plan.result.warnings.join("\n")).toContain(loader.replace(/\//g, "\\"));
+    // The old wording promised nothing would start; that is fixed now.
+    expect(plan.result.warnings.join("\n")).not.toMatch(/no real program is spawned/);
   });
 
-  it("carries the plan warnings into the apply result", async () => {
+  it("starts the wrapper's real executable through the broker and reports what appeared", async () => {
     const { ctx, loader } = await _wrapperFixture();
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    ctx.pipeClient = {
+      call: async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === "organizer.start_application") {
+          return { ok: true, result: { handle: 77, executable: params.executable } };
+        }
+        throw new Error(`unmocked: ${method}`);
+      },
+      close: () => {},
+      discoverAndConnect: async () => {},
+      isConnected: () => true,
+    } as unknown as ToolContext["pipeClient"];
+    _setEvidenceRunnerForTests(async () =>
+      JSON.stringify({
+        ProcessId: 9001,
+        ParentProcessId: 4242,
+        Name: "SSEEdit.exe",
+        ExecutablePath: loader.replace("hdtTES5EditUTF8_loader.exe", "SSEEdit.exe"),
+        Started: new Date().toISOString(),
+      }),
+    );
+
     const tool = getTool("mo2_run_tool")!;
     const plan = (await tool.handler({ mode: "plan", title: "SSEEdit" }, ctx)) as {
       result: { planId: string; lease_token: string };
     };
-    const child = new EventEmitter() as EventEmitter & { pid: number; unref: () => void };
-    child.pid = 4242;
-    child.unref = vi.fn();
-    vi.mocked(spawn).mockReset();
-    vi.mocked(spawn).mockReturnValue(child as never);
-
     const applied = (await tool.handler(
       { mode: "apply", plan_id: plan.result.planId, lease_token: plan.result.lease_token },
       ctx,
-    )) as { ok: boolean; result: { warnings: string[] } };
+    )) as {
+      ok: boolean;
+      result: {
+        handle: number;
+        launch_target: { binary: string; arguments: string[]; substituted_from_wrapper: boolean };
+        launched: Array<{ pid: number; name: string }>;
+        launch_verified: boolean;
+      };
+    };
 
     expect(applied.ok).toBe(true);
-    expect(applied.result.warnings.join("\n")).toContain(loader.replace(/\//g, "\\"));
+    expect(applied.result.handle).toBe(77);
+    // The broker was asked for the real program + its arguments, not the .bat title.
+    expect(calls[0].method).toBe("organizer.start_application");
+    expect(calls[0].params.executable).toContain("hdtTES5EditUTF8_loader.exe");
+    expect(calls[0].params.args).toEqual(["SSEEdit.exe"]);
+    expect(applied.result.launch_target.substituted_from_wrapper).toBe(true);
+    expect(applied.result.launched.map((p) => p.name)).toEqual(["SSEEdit.exe"]);
+    expect(applied.result.launch_verified).toBe(true);
+  });
+
+  it("falls back to the tool item when the broker refuses the substituted path", async () => {
+    const { ctx } = await _wrapperFixture();
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    ctx.pipeClient = {
+      call: async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === "organizer.start_application") {
+          if (String(params.executable).includes("hdtTES5EditUTF8_loader.exe")) {
+            // mobase reports a refused launch as INVALID_HANDLE_VALUE.
+            return { ok: true, result: { handle: 18446744073709551615 } };
+          }
+          return { ok: true, result: { handle: 88 } };
+        }
+        throw new Error(`unmocked: ${method}`);
+      },
+      close: () => {},
+      discoverAndConnect: async () => {},
+      isConnected: () => true,
+    } as unknown as ToolContext["pipeClient"];
+    _setEvidenceRunnerForTests(async () => "");
+
+    const tool = getTool("mo2_run_tool")!;
+    const plan = (await tool.handler({ mode: "plan", title: "SSEEdit" }, ctx)) as {
+      result: { planId: string; lease_token: string };
+    };
+    const applied = (await tool.handler(
+      { mode: "apply", plan_id: plan.result.planId, lease_token: plan.result.lease_token },
+      ctx,
+    )) as { ok: boolean; result: { handle: number; launch_target: { binary: string; substituted_from_wrapper: boolean } } };
+
+    expect(applied.ok).toBe(true);
+    expect(applied.result.handle).toBe(88);
+    const launches = calls.filter((call) => call.method === "organizer.start_application");
+    expect(launches).toHaveLength(2);
+    expect(launches[0].params.executable).toContain("hdtTES5EditUTF8_loader.exe");
+    expect(launches[1].params.executable).toBe("SSEEdit");
+    // the audit event goes through the same pipe; it is not a launch attempt
+    expect(calls.some((call) => call.method === "system.log_apply")).toBe(true);
+    expect(applied.result.launch_target.substituted_from_wrapper).toBe(false);
+  });
+
+  it("splits a wrapper command line into argv", () => {
+    expect(splitArguments("hdtTES5EditUTF8_loader.exe SSEEdit.exe")).toEqual([
+      "hdtTES5EditUTF8_loader.exe",
+      "SSEEdit.exe",
+    ]);
+    expect(splitArguments('-a "C:\\dir with space\\x.txt" -b')).toEqual([
+      "-a",
+      "C:\\dir with space\\x.txt",
+      "-b",
+    ]);
   });
 
   it("does not warn for a plain .exe tool item that exists", async () => {
