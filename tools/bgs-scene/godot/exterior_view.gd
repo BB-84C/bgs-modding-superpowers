@@ -21,6 +21,7 @@ uniform float ambient = 0.45;
 uniform vec2 uv_scale = vec2(1.0, 1.0);
 uniform vec2 uv_offset = vec2(0.0, 0.0);
 uniform bool alpha_cut = false;
+uniform vec3 tint = vec3(1.0);
 varying vec3 world_pos;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -36,7 +37,7 @@ void fragment() {
 	// geometric face normal so a stale frame cannot black a surface out.
 	vec3 n = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
 	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
-	ALBEDO = albedo * light;
+	ALBEDO = albedo * tint * light;
 }
 """
 
@@ -388,6 +389,10 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 	var texture := _diffuse_texture(material_row)
 	if texture != null:
 		material.set_shader_parameter("diffuse_tex", texture)
+	else:
+		# A surface with no colour page (synthesized constant material) draws in the
+		# authored mid grey instead of sampling an unbound texture as black.
+		material.set_shader_parameter("tint", Color(0.45, 0.45, 0.45))
 	material.set_shader_parameter("alpha_cut", bool(material_row.raster.get("alpha_test", false)))
 	mesh.surface_set_material(0, material)
 	return mesh

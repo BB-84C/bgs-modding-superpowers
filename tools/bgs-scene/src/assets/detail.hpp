@@ -62,6 +62,10 @@ struct Shape {
     // carries both normal and tangent. Empty means the stream was not present,
     // never "present but dropped": the export path refuses an incomplete roster.
     std::vector<ShadingFrame> frames;
+    // Effect meshes (fog cards, light shafts, glow rings) carry a
+    // BSEffectShaderProperty whose additive blend is not projected yet; the export
+    // path leaves those surfaces out instead of drawing them as opaque planes.
+    bool effect_shader{};
 };
 struct Nif {
     std::vector<Shape> shapes;

@@ -87,6 +87,8 @@ constexpr std::string_view accepted_notes[]{
     "skinned_geometry_admitted_bind_pose:block ",
     // A shape's per-particle stream is not drawn; its static triangles are.
     "particle_geometry_not_drawn:block ",
+    "effect_shader_not_drawn:block ",
+    "material_constant_grey:block ",
     // A cube or volume texture is projected from its first face.
     "texture_cube_first_face:",
     // A header whose extended caps are not interpretable is read the same way, with the

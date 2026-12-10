@@ -187,6 +187,7 @@ struct Parser {
         o.skin_ref=skin;
         if(skin!=no_ref)feature(out.unsupported,"NIF skin dependency on block "+std::to_string(index));
         if(alpha!=no_ref&&!object_lod)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
+        if(shader!=no_ref&&shader<blocks.size()&&blocks[shader].type=="BSEffectShaderProperty")s.effect_shader=true;
         if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))feature(out.unsupported,"shader_property_missing_admitted_as_default"); // default opaque material
         auto descriptor_offset=b.offset+r.offset();auto desc=r.u64();auto flags=desc>>44;uint32_t stride=uint32_t(desc&15)*4;
         if(terrain_land) {
@@ -371,6 +372,8 @@ struct Parser {
         // uses.
         r.skip(8);r.u8();
         auto shader=ref(r,b.offset,"shader"),alpha=ref(r,b.offset,"alpha");
+        if(shader!=no_ref&&shader<blocks.size()&&blocks[shader].type=="BSEffectShaderProperty")
+            s.effect_shader=true;
         if(shader==no_ref||shader>=blocks.size()||blocks[shader].type!="BSLightingShaderProperty") {
             feature(out.unsupported,"shader_property_missing_admitted_as_default");
             shader=no_ref;

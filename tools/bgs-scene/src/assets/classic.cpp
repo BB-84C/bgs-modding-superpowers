@@ -19,23 +19,28 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     // so it keeps a neutral authored-grey surface: the material source stays this
     // NIF (the export contract requires every surface to originate in its own NIF)
     // and the degradation is recorded per block.
-    constexpr std::string_view fallback_diffuse="textures/gray.dds";
     for(const auto& instance:nif.instances) {
         const auto& shape=nif.shapes.at(instance.shape);
+        if(shape.effect_shader) {
+            // Fog cards, light shafts and glow rings: their additive blend is not
+            // projected yet, and drawing them as opaque planes paints the street white.
+            feature(result.unsupported_features,"effect_shader_not_drawn:block "+std::to_string(shape.block));
+            continue;
+        }
         LocalMaterial synthesized;
         const bool inline_shader=shape.shader!=assets::no_ref&&shape.shader<nif.inline_materials.size()&&
             nif.inline_materials[shape.shader];
         if(!inline_shader) {
             synthesized.source=result.nif;
-            synthesized.diffuse_logical=std::string(fallback_diffuse);
             synthesized.root_template="synthesized-default";
             synthesized.metadata=Json::Object{{"synthesized_default",true},
                 {"reason","shape carries no embedded BSLightingShaderProperty diffuse"},
-                {"diffuse",std::string(fallback_diffuse)}};
+                {"constant_color","0.45 0.45 0.45"}};
             feature(result.unsupported_features,"material_synthesized_default:block "+std::to_string(shape.block));
+            feature(result.unsupported_features,"material_constant_grey:block "+std::to_string(shape.block));
         }
         const auto& material=inline_shader?*nif.inline_materials[shape.shader]:synthesized;
-        if(!textures.contains(material.diffuse_logical)) {
+        if(!material.diffuse_logical.empty()&&!textures.contains(material.diffuse_logical)) {
             try {
                 auto file=provider.read(material.diffuse_logical);
                 if(!file)throw Error("missing_asset","Resource provider returned no diffuse: "+material.diffuse_logical);
@@ -56,11 +61,12 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
         // Same-parse BSVertexData frames; empty when the descriptor carried no
         // normal/tangent pair, which the export path then refuses.
         surface.frames=shape.frames;
-        surface.material=material;surface.diffuse=textures.at(material.diffuse_logical);
+        surface.material=material;
+        if(!material.diffuse_logical.empty())surface.diffuse=textures.at(material.diffuse_logical);
         auto probes=Json::array();
         for(const auto& v:surface.vertices) {
             expand_bounds(result.world_bounds,transform_point(surface.world,v.position));
-            probes.push_back(sample_probe(*surface.diffuse,v.uv,surface.material));
+            if(surface.diffuse)probes.push_back(sample_probe(*surface.diffuse,v.uv,surface.material));
         }
         surface.metadata["diffuse_cpu_probes"]=std::move(probes);result.surfaces.push_back(std::move(surface));
     }
