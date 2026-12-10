@@ -52,7 +52,10 @@ constexpr std::string_view accepted_notes[]{
     "NIF vertex colors on block ",
     "classic skin/vertex alpha/colors/palette shader on block ",
     "NIF AlphaProperty dependency on block ",
-    "NIF block type NiAlphaProperty at "};
+    "NIF block type NiAlphaProperty at ",
+    "NIF block type BSInvMarker at ",
+    "NIF block type BSFurnitureMarkerNode at ",
+    "NIF block type BSFurnitureMarker at "};
 Json notes_json(const std::vector<std::string>& notes) {
     auto array=Json::array();
     for(const auto& note:notes)array.push_back(note);

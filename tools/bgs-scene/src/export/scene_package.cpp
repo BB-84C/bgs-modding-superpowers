@@ -143,7 +143,8 @@ fs::path checked_path(const fs::path& path,bool directory) {
         if(current==absolute.root_name()||(absolute.root_name().native().starts_with(L"\\\\")&&current==absolute.root_path()))continue;
         if(current!=absolute.root_path())(void)normalize_logical_path(path_to_utf8(component));
         const auto attrs=GetFileAttributesW(extended(current).c_str());
-        require(attrs!=INVALID_FILE_ATTRIBUTES,"Physical path does not exist","io_error");
+        if(attrs==INVALID_FILE_ATTRIBUTES)
+        throw Error("io_error",std::string("Physical path does not exist: ")+path_to_utf8(current));
         require(!(attrs&FILE_ATTRIBUTE_REPARSE_POINT),"Reparse input/output component","unsafe_path");
     }
     auto attrs=GetFileAttributesW(extended(absolute).c_str());
