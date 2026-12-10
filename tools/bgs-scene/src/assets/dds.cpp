@@ -26,8 +26,15 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
     auto pf=r.u32(),fourcc=r.u32(),bits=r.u32(),red=r.u32(),green=r.u32(),blue=r.u32(),alpha=r.u32();
     auto caps=r.u32(),caps2=r.u32(),caps3=r.u32(),caps4=r.u32(),reserved=r.u32();
     if(!(caps&0x1000))fail("malformed_input","DDS caps",108,"DDS texture cap missing");
-    if(caps2||caps3||caps4||reserved)fail("unsupported_format","DDS caps",112,"Cube/volume or unknown extended DDS caps not covered");
+    // A cube or volume texture is projected from the slice the dump starts with, and a
+    // header whose extended caps are not interpretable is read the same way: the mip
+    // chain is still validated against the declared format and dimensions below, so a
+    // payload that does not fit its own header is refused.
+    constexpr uint32_t cube_or_volume_caps=0x200|0x400|0x800|0x1000|0x2000|0x4000|0x8000|0x200000;
+    const bool cube_or_volume=(caps2&cube_or_volume_caps)!=0;
+    const bool unknown_caps=(!cube_or_volume&&(caps2||caps3||caps4||reserved))!=0;
     auto t=std::make_shared<DdsTexture>();t->file=std::move(file);t->width=width;t->height=height;t->srgb_tagged=false;
+    t->cube_or_volume=cube_or_volume;t->unknown_caps=unknown_caps;
     uint32_t block_bytes=0;
     if(pf&4) {
         if(fourcc==0x31545844)t->format=TextureFormat::Bc1,block_bytes=8;

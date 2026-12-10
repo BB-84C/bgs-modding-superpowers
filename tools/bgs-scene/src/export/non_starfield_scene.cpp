@@ -77,6 +77,16 @@ constexpr std::string_view accepted_notes[]{
     // authored bind pose; bones and weights are not evaluated.
     "NIF skin dependency on block ",
     "skinned_geometry_admitted_bind_pose:block ",
+    // A shape's per-particle stream is not drawn; its static triangles are.
+    "particle_geometry_not_drawn:block ",
+    // A cube or volume texture is projected from its first face.
+    "texture_cube_first_face:",
+    // A header whose extended caps are not interpretable is read the same way, with the
+    // mip chain still validated against the declared format and dimensions.
+    "texture_unknown_caps_first_slice:",
+    // A texture set that does not declare the authored nine lighting slots is read for
+    // the slots it does declare.
+    "classic texture-set slot count admitted:",
     // Animation and named-data blocks carry motion, glow curves or labels, not a
     // different static pose: the draw keeps the authored transform of every shape it
     // reaches, and the door/flame/lid it would have animated stays where the NIF

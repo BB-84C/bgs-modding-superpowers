@@ -39,7 +39,14 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
             try {
                 auto file=provider.read(material.diffuse_logical);
                 if(!file)throw Error("missing_asset","Resource provider returned no diffuse: "+material.diffuse_logical);
-                auto dds=read_dds(file);result.required_files.push_back(file->source);textures.emplace(material.diffuse_logical,std::move(dds));
+                auto dds=read_dds(file);result.required_files.push_back(file->source);
+                // A cube or volume map is projected from its first face, which is the
+                // slice the dump starts with; the rest of the faces are not read.
+                if(dds->cube_or_volume)
+                    feature(result.unsupported_features,"texture_cube_first_face:"+material.diffuse_logical);
+                else if(dds->unknown_caps)
+                    feature(result.unsupported_features,"texture_unknown_caps_first_slice:"+material.diffuse_logical);
+                textures.emplace(material.diffuse_logical,std::move(dds));
             }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"input",logical},{"detail",e.context()}});}
         }
         Surface surface;surface.block_index=shape.block;surface.name=shape.name;surface.world=instance.world;

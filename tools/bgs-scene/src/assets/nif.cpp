@@ -280,7 +280,10 @@ struct Parser {
                 if(particle_vertices>std::numeric_limits<size_t>::max()-particle_triangles)
                     fail("resource_limit","particle arrays",at,"Particle payload length overflows");
                 r.require(particle_vertices+particle_triangles); // Bound to this block, never the following shader.
-                fail("unsupported_feature","particleDataSize",at,"Particle geometry is not covered by static local base color");
+                // A second, per-particle stream: the draw keeps this shape's static
+                // triangles and does not draw the particle copies.
+                r.skip(particle_vertices+particle_triangles);
+                feature(out.unsupported,"particle_geometry_not_drawn:block "+std::to_string(index));
             }
         }
         s.metadata=std::move(j);out.shapes.push_back(std::move(s));
@@ -499,8 +502,14 @@ struct Parser {
             s.metadata["tangents"]= !tangents.empty();
         }
     }
-    void shader(Reader& r,const Block& b,Object& o,uint32_t index) {
-        // BS130 carries shader type BEFORE NiObjectNET Name. A nonempty Name
+    static bool inert_particle_block(std::string_view type) {
+        // The particle subsystem is one machine: emitters, modifiers, their controllers
+        // and the bool/data blocks those controllers drive. A still draw evaluates none
+        // of it, so the blocks are evidence rather than a refusal.
+        return type.starts_with("NiPSys")||type.starts_with("BSPSys")||type=="NiBoolData"||
+            type=="NiBoolInterpolator"||type=="NiBoolTimelineInterpolator";
+    }
+    void shader(Reader& r,const Block& b,Object& o,uint32_t index) {        // BS130 carries shader type BEFORE NiObjectNET Name. A nonempty Name
         // does not cause the BS>139 external-material early return here.
         auto type=r.u32();auto j=net(r,b.offset,o,index);auto fields=Json::array();
         auto number=[&](std::string key){auto at=b.offset+r.offset();auto bits=r.u32();float v=std::bit_cast<float>(bits);if(!std::isfinite(v))fail("malformed_input",key,at,"Nonfinite shader float");fields.push_back(Json::Object{{"name",key},{"source_offset",at},{"raw_bits",bits},{"value",v}});return v;};
@@ -575,7 +584,9 @@ struct Parser {
     }
     void classic_texture_set(Reader& r,const Block& b,uint32_t index,Json& entry,std::array<std::string,9>* authored=nullptr) {
         auto at=b.offset+r.offset();auto n=r.u32();count(r,n,4,"classic texture-set slots",32);
-        if(n!=9)fail("unsupported_feature","classic texture-set slot count",at,"Only the source-qualified nine-slot lighting texture set is covered");
+        // The nine-slot lighting set is the authored shape; a shorter set is read for
+        // the slots it declares rather than refusing the object.
+        if(n!=9)feature(out.unsupported,"classic texture-set slot count admitted:"+std::to_string(n));
         TextureSet set;set.slots=Json::array();set.fields=Json::array();
         set.fields.push_back(Json::Object{{"name","numTextures"},{"source_offset",at},{"width",4},{"value",n}});
         for(uint32_t k=0;k<n;++k) {
@@ -639,10 +650,12 @@ struct Parser {
                 else if(b.type=="BSLightingShaderProperty") {
                     if(profile.embedded_material)classic_shader(r,b,o,index);else shader(r,b,o,index);
                 }
-                else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData") {
+                else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData"||
+                    b.type=="NiParticleSystem"||inert_particle_block(b.type)) {
                     // Inert for a static bind-pose projection: a partition's geometry is
-                    // read by resolve_skinned_shapes, the rest is skin weights and
-                    // animation metadata that a still draw never uses.
+                    // read by resolve_skinned_shapes, the rest is skin weights, animation
+                    // metadata and the whole particle subsystem, which a still draw never
+                    // evaluates. Each block is named in the unconsumed evidence.
                     feature(out.unconsumed,"opaque "+b.type+" block "+std::to_string(index));
                     r.skip(r.remaining());
                 }
