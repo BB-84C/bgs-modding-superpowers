@@ -1149,6 +1149,111 @@ def read_view_record(pipe, files, file_name, form_id, game):
     }
 
 
+def command_roster(args):
+    """Read-only: report the logical NIFs one record or one whole cell needs, without exporting.
+
+    A caller that must prepare an asset root (resolve NIFs plus their textures) needs the
+    logical paths before the export runs; this keeps that read in the same module that
+    already owns the record/roster wire so the two never drift apart.
+    """
+    require(args.game in VIEW_GAMES, "view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
+    if not args.record and not args.cell:
+        raise WorkerError("view_input", "give --record FILE:FORMID or --cell FORMID")
+    if args.record and args.cell:
+        raise WorkerError("view_input", "--record and --cell are alternatives; give only one")
+    payload = {"ok": True, "game": args.game, "xedit": {"pid": int(args.xedit_pid)}}
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        _xedit_call(pipe, "system.ping", {}, "xEdit session")
+        files = _xedit_call(pipe, "files.list", {}, "file list").get("files") or []
+        require(isinstance(files, list) and files, "xedit_files", "daemon reports no loaded files")
+        payload["xedit"]["files"] = len(files)
+        if args.cell:
+            cell_id = args.cell[2:] if args.cell[:2].lower() == "0x" else args.cell
+            if not (1 <= len(cell_id) <= 8 and all(c in "0123456789abcdefABCDEF" for c in cell_id)):
+                raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
+            cell_id = cell_id.upper().zfill(8)
+            cell_file = _file_for_form_id(files, cell_id)
+            rows = read_cell_roster(pipe, cell_file, cell_id)
+            require(bool(rows), "cell_roster",
+                    "the roster script found no REFR under %s:%s" % (cell_file, cell_id))
+            models, instances, markers = build_cell_scene(rows)
+            payload["kind"] = "cell"
+            payload["cell"] = {"file": cell_file, "formId": cell_id, "rows": len(rows),
+                               "markers": markers, "instances": len(instances)}
+            payload["nifs"] = sorted(models)
+        else:
+            records = []
+            nifs = []
+            seen = []
+            for item in args.record or []:
+                if ":" not in item:
+                    raise WorkerError("view_record", "--record must be FILE:FORMID, got %r" % (item,))
+                file_name, form_id = item.rsplit(":", 1)
+                key = (file_name.strip().lower(), form_id.strip().upper())
+                if key in seen:
+                    continue
+                seen.append(key)
+                row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game)
+                records.append({"file": row["record"]["file"], "formId": row["record"]["formId"],
+                                "signature": row["signature"], "nif": row["nif"]})
+                if row["nif"] not in nifs:
+                    nifs.append(row["nif"])
+            payload["kind"] = "records"
+            payload["records"] = records
+            payload["nifs"] = nifs
+    return payload
+
+
+def preflight_cell_models(exporter, root, game, models, work_root, manifest, threads=6,
+                          freezer=None, freeze_attempts=12, dependency_oracle=None):
+    """Probe every distinct NIF on its own and return the ones the exporter cannot load.
+
+    Re-exporting the whole cell once per rejected model is far too slow for a real interior; a
+    single-model export is a cheap load of that NIF plus its textures. Probe dirs are removed.
+    """
+    import concurrent.futures
+
+    probe_root = Path(work_root) / "cell-preflight"
+    probe_root.mkdir(parents=True, exist_ok=True)
+    rejected = {}
+
+    def probe(item, binary=None):
+        logical, model_id = item
+        out = probe_root / model_id
+        shutil.rmtree(out, ignore_errors=True)
+        argv = ["export-scene-package", "--game", game, "--root", str(root), "--json",
+                "--model", "probe", logical, "0",
+                "--place-matrix", "probe", "probe", "1", "0", "0", "0",
+                "0", "1", "0", "0", "0", "0", "1", "0", "0", "0", "0", "1",
+                "--out", str(out), "--work-root", str(work_root), "--dataset-id", "cell-preflight",
+                "--revision", "1", "--source-manifest", str(manifest)]
+        for _attempt in range(freeze_attempts):
+            payload = _exporter_payload(binary or exporter, argv)
+            shutil.rmtree(out, ignore_errors=True)
+            if payload.get("ok") is True:
+                return logical, None
+            error = payload.get("error") or {}
+            missing = missing_logical_paths(error) if freezer is not None else []
+            missing = [item for item in missing if not (Path(root) / item).is_file()]
+            if not missing:
+                return logical, {"code": _find_key(error, "code") or "unsupported_feature",
+                                 "detail": _find_key(error, "message") or ""}
+            freezer.ensure(root, missing)
+        return logical, {"code": "freeze_exhausted", "detail": "dependencies kept appearing"}
+
+    # A newer exporter can skip an unreadable model without naming its missing dependency, so an
+    # older binary that still reports the dependency runs first and fills the frozen root.
+    if dependency_oracle is not None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+            list(pool.map(lambda item: probe(item, dependency_oracle), list(models.items())))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+        for logical, failure in pool.map(probe, list(models.items())):
+            if failure is not None:
+                rejected[logical] = failure
+    shutil.rmtree(probe_root, ignore_errors=True)
+    return rejected
+
+
 def _exporter_payload(exporter, argv):
     completed = subprocess.run([str(exporter)] + argv, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=900)
@@ -1964,6 +2069,13 @@ def build_parser():
     _add_session_arguments(close)
     close.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
 
+    roster = commands.add_parser("roster",
+                                  help="read-only: list the logical NIFs one record or one cell needs")
+    roster.add_argument("--game", required=True, choices=VIEW_GAMES)
+    roster.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
+    roster.add_argument("--record", action="append", metavar="FILE:FORMID")
+    roster.add_argument("--cell", help="CELL form id; the command reads that cell's own REFR roster")
+
     view = commands.add_parser("view", help="read xEdit records, export their package and render one frame")
     _add_session_arguments(view)
     view.add_argument("--game", required=True, choices=VIEW_GAMES)
@@ -2027,6 +2139,7 @@ HANDLERS = {
     "close": command_close,
     "demo": command_demo,
     "view": command_view,
+    "roster": command_roster,
 }
 
 

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { mkdirSync } from "node:fs";
 import { createAuditLogger } from "./audit.js";
 import { defaultRegistry } from "./rules/registry.js";
+import { forgetXeditSession, recordXeditSession } from "./session-registry.js";
 import { xeditSessionTool } from "./tools/session.js";
 import { xeditListCapabilitiesTool } from "./tools/list-capabilities.js";
 import { makeFindRecordHandler } from "./tools/find-record.js";
@@ -276,7 +277,12 @@ export class XeditSessionRuntime {
             catch { /* best effort */ }
         }
     }
+    /** Drop the published liveness record for this session. */
+    forgetPublishedSession() {
+        forgetXeditSession(this.id);
+    }
     clearRuntimeState(next = { status: "not_started" }) {
+        forgetXeditSession(this.id);
         this.launchGeneration += 1;
         this.state = next;
         this.toolset = null;
@@ -424,6 +430,24 @@ export class XeditSessionRuntime {
                     audit: this.audit,
                 });
                 this.state = { status: "ready", pid: daemon.pid, since: Date.now() };
+                // Sibling MCPs (bgs-scene) resolve this session id to the daemon pid,
+                // the game and the Data directory from this record.
+                try {
+                    recordXeditSession({
+                        sessionId: this.id,
+                        daemonPid: daemon.pid,
+                        gameMode: opts.gameMode ?? "",
+                        dataPath: opts.dataPath,
+                        pluginsFile: opts.pluginsFile,
+                        launchMode: opts.launchMode ?? "mo2",
+                        moRoot: opts.moRoot,
+                        moProfile: opts.moProfile,
+                        readySince: this.state.since,
+                    });
+                }
+                catch {
+                    // Registry publication is advisory; a failed write must not fail the launch.
+                }
             }
             catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
@@ -431,6 +455,7 @@ export class XeditSessionRuntime {
                     return;
                 }
                 this.state = { status: "failed", error: msg, at: Date.now() };
+                forgetXeditSession(this.id);
                 if (err instanceof RetainedLaunchError)
                     this.ordinaryCloseUnconfirmed = err;
                 this.daemonRef = null;

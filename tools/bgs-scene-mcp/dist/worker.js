@@ -68,15 +68,23 @@ export function buildWorkerArgv(config, command, extras = {}) {
             argv.push(...sessionArgs(config), "--exit-timeout", String(config.exitTimeoutSeconds));
             return argv;
         case "view": {
-            const required = { game: extras.game, xeditPid: extras.xeditPid, records: extras.records, root: extras.root, exporter: extras.exporter };
+            const required = { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
             for (const [field, value] of Object.entries(required)) {
                 if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
                     throw new Error(`view requires ${field}`);
                 }
             }
+            const hasRecords = Array.isArray(extras.records) && extras.records.length > 0;
+            const hasCell = typeof extras.cell === "string" && extras.cell.trim() !== "";
+            if (!hasRecords && !hasCell)
+                throw new Error("view requires records or cell");
+            if (hasRecords && hasCell)
+                throw new Error("view accepts records or cell, not both");
             argv.push(...sessionArgs(config), "--game", extras.game, "--xedit-pid", String(extras.xeditPid));
-            for (const record of extras.records)
+            for (const record of (extras.records ?? []))
                 argv.push("--record", record);
+            if (hasCell)
+                argv.push("--cell", String(extras.cell));
             argv.push("--root", extras.root);
             if (extras.cdb)
                 argv.push("--cdb", extras.cdb);
