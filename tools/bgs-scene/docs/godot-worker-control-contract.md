@@ -72,7 +72,9 @@ close ── session.close ──> worker/closed.json（exit_code_intent）─�
    `result={}`；sequence 仍推进、revision 不变；会话继续可用。CLI 打印该 error 到 stderr，
    退出码 `3`。
 2. **CLI 校验失败（未发出）**：参数/路径/pin/JSON 形状不合法、`output` 已存在、session
-   目录冲突等，CLI 在发请求前拒绝，stderr 为 `code: message`，退出码 `2`。
+   目录冲突等，CLI 在发请求前拒绝，stderr 为 `code: message`，退出码 `2`。注意调用方自己的
+   `TEMP/TMP/TMPDIR` 属于受保护树：把它指到 work root 的祖先（或任何被包含关系）会让
+   `SessionClient` 以 `protected_path` 拒绝，与 worker 无关，改用默认 TEMP 或并列目录。
 3. **进程/等待失败**：ready 超时、worker 启动即退出、响应等待超时、关闭后进程不退出。
    CLI 报 `timeout`/`process` 类错误并附 `pid`、`exit_code`、日志路径，退出码 `4`（等待）
    或 `5`（进程失败）。worker 自己写 `BGS_*` 行到 `--log-file`，CLI 把 tail 打到 stderr。
