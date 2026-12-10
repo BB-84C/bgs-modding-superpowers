@@ -54,8 +54,8 @@ export function recordXeditSession(record: Omit<XeditSessionRecord, "schema" | "
   renameSync(pending, target);
 }
 
-export function forgetXeditSession(sessionId: string): void {
-  const target = recordPath(sessionId);
+export function forgetXeditSession(sessionId: string, env: NodeJS.ProcessEnv = process.env): void {
+  const target = recordPath(sessionId, env);
   try {
     rmSync(target, { force: true });
   } catch {
