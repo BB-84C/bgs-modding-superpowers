@@ -38,16 +38,21 @@ void require_opaque(const Surface& surface,std::string_view game) {
                 {"two_sided",m.two_sided},{"z_test",m.z_test},{"z_write",m.z_write}});
 }
 // The projected material of this domain is the opaque NIF-embedded diffuse arm.
-// Two BS100 reader notes describe shader inputs that arm deliberately does not
-// consume, and the package states them instead of decoding them: vertex colors
-// leave the rgba8 stream empty with vertex_color_affects_material false, and the
-// skin/vertex-alpha/colors/palette shader flags do not change this draw state
-// (the reader already refuses nonopaque/refraction/depth/animation shaders).
-// Anything outside these exact notes stays fatal, so a new shape property can
-// never be exported by omission.
+// Four BS100 reader notes describe alpha/shader inputs that arm deliberately does
+// not consume, and the package states them instead of decoding them: vertex colors
+// leave the rgba8 stream empty with vertex_color_affects_material false, the
+// skin/vertex-alpha/colors/palette shader flags do not change this draw state (the
+// reader already refuses nonopaque/refraction/depth/animation shaders), and an
+// NiAlphaProperty is projected as alpha-test rather than as blended transparency -
+// the shape is drawn with its authored cutout mask, so the surface stays in the
+// opaque draw arm and the note is recorded in export_accepted_approximations for
+// the caller to audit. Anything outside these exact notes stays fatal, so a new
+// shape property can never be exported by omission.
 constexpr std::string_view accepted_notes[]{
     "NIF vertex colors on block ",
-    "classic skin/vertex alpha/colors/palette shader on block "};
+    "classic skin/vertex alpha/colors/palette shader on block ",
+    "NIF AlphaProperty dependency on block ",
+    "NIF block type NiAlphaProperty at "};
 Json notes_json(const std::vector<std::string>& notes) {
     auto array=Json::array();
     for(const auto& note:notes)array.push_back(note);

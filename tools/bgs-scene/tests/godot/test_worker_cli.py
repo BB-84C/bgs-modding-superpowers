@@ -83,7 +83,7 @@ class SceneAndStartupTests(unittest.TestCase):
     def test_load_scene_pins_actual_bytes(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "scene.json"
-            raw = b'{"dataset_id":"fixture","revision":1,"other":true}'
+            raw = b'{"dataset_id":"fixture","revision":1,"game":"starfield","other":true}'
             path.write_bytes(raw)
             loaded = worker.load_scene(path)
             self.assertEqual(loaded["scene"], {"dataset_id": "fixture", "revision": 1,
@@ -93,7 +93,7 @@ class SceneAndStartupTests(unittest.TestCase):
     def test_load_scene_rejects_missing_revision(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "scene.json"
-            path.write_bytes(b'{"dataset_id":"fixture"}')
+            path.write_bytes(b'{"dataset_id":"fixture","game":"starfield"}')
             with self.assertRaises(worker.WorkerError):
                 worker.load_scene(path)
 

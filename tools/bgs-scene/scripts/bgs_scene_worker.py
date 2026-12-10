@@ -43,6 +43,7 @@ READY_SCHEMA = "bgs-scene-godot-ready/v1"
 CLOSED_SCHEMA = "bgs-scene-godot-closed/v1"
 
 #: The seven REFR leaves xEdit returns for one placement, in wire order.
+SCENE_GAMES = ("starfield", "fallout4", "skyrim-se-classic", "skyrim-ng")
 REFR_FIELDS = (
     "DATA\\Position\\X",
     "DATA\\Position\\Y",
@@ -54,7 +55,10 @@ REFR_FIELDS = (
 )
 MAX_RECORD_UPDATES = 256
 
-#: The nine production files the graphical session worker needs (godot-session.md §1).
+#: The production files the graphical session worker needs, including the
+#: transitive preload closure of scene_worker.gd (godot-session.md §1). A file
+#: preloaded by the worker but missing here fails the launch with a GDScript
+#: parse error, so keep this list in step with that preload chain.
 CLOSURE = (
     "project.godot",
     "scene_worker.gd",
@@ -399,6 +403,11 @@ def load_scene(scene_path):
     require(isinstance(value.get("dataset_id"), str) and value["dataset_id"], "scene", "scene package needs dataset_id")
     revision = value.get("revision")
     require(godot_session.integer(revision, 1), "scene", "scene package needs an integral positive revision")
+    # The rotation reading is a per-game property of the record wire, so the
+    # package's own adapter id decides which math applies.
+    game = value.get("game")
+    require(isinstance(game, str) and game in SCENE_GAMES, "scene",
+            "scene package needs a supported game adapter id")
     return {
         "pin": {"path": str(path), "bytes": len(raw), "sha256": sha256(raw)},
         "scene": {"dataset_id": value["dataset_id"], "revision": int(revision), "entry_sha256": sha256(raw)},
@@ -528,7 +537,8 @@ def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, ti
             ready = read_json(ready_path)
             require(ready.get("schema") == READY_SCHEMA, "ready_schema", "worker ready schema mismatch")
             require(ready.get("session_id") == layout["session_dir"].name, "ready_identity", "ready record belongs to another session")
-            require(ready.get("scene") == scene, "ready_scene", "ready scene identity differs from the requested package")
+            identity = {key: scene[key] for key in ("dataset_id", "revision", "entry_sha256")}
+            require(ready.get("scene") == identity, "ready_scene", "ready scene identity differs from the requested package")
             require(ready.get("startup_pin") == startup_pin, "ready_startup", "ready record pins another startup file")
             device = ready.get("device")
             require(isinstance(device, dict), "ready_device", "ready record has no device facts")
@@ -765,6 +775,7 @@ def command_start(args):
         "session_dir": str(layout["session_dir"]),
         "stage": str(layout["stage"]),
         "scene": loaded["scene"],
+        "scene_game": loaded["game"],
         "capture_size": control["capture_size"],
         "instances": instances,
         "device": ready["device"],

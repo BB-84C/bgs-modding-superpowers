@@ -2,11 +2,13 @@
 #include <windows.h>
 #include <charconv>
 #include <cmath>
+#include <fstream>
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
 
 using namespace bgs::scene;
 namespace {
@@ -29,7 +31,71 @@ struct Request {
     std::vector<LitModelSpec> models;std::vector<LitInstanceSpec> instances;
     fs::path root,cdb,out,work,source_manifest;std::vector<fs::path> protected_roots;
     std::optional<uint32_t> member_block,member_slot;
+    std::optional<fs::path> refr_list;
 };
+// Row-major placement for one REFR: the C++ mirror of
+// scripts/starfield_ref_math.py's placement_matrix(native_dialect=True), which is
+// the reading every non-starfield record path already uses. Writing it here keeps
+// one formula: rotation = Rz*Ry*Rx written as-is, scale applied, translation in
+// slots 3/7/11, and the final affine must keep a positive determinant.
+Mat4 native_placement(Vec3 translation,Vec3 rotation_radians,float scale) {
+    const auto cx=float(std::cos(double(rotation_radians.x))),sx=float(std::sin(double(rotation_radians.x)));
+    const auto cy=float(std::cos(double(rotation_radians.y))),sy=float(std::sin(double(rotation_radians.y)));
+    const auto cz=float(std::cos(double(rotation_radians.z))),sz=float(std::sin(double(rotation_radians.z)));
+    const float rx[3][3]{{1,0,0},{0,cx,-sx},{0,sx,cx}},ry[3][3]{{cy,0,sy},{0,1,0},{-sy,0,cy}},rz[3][3]{{cz,-sz,0},{sz,cz,0},{0,0,1}};
+    auto multiply=[](const float (&a)[3][3],const float (&b)[3][3],float (&out)[3][3]) {
+        for(int i=0;i<3;++i)for(int j=0;j<3;++j){float sum=0;for(int k=0;k<3;++k)sum+=a[i][k]*b[k][j];out[i][j]=sum;}
+    };
+    float rzy[3][3],rotation[3][3];
+    multiply(rz,ry,rzy);multiply(rzy,rx,rotation);
+    Mat4 m;
+    for(int i=0;i<3;++i){for(int j=0;j<3;++j)m.m[i*4+j]=scale*rotation[i][j];m.m[i*4+3]=i==0?translation.x:i==1?translation.y:translation.z;}
+    const double determinant=double(m.m[0])*(double(m.m[5])*m.m[10]-double(m.m[6])*m.m[9])
+        -double(m.m[1])*(double(m.m[4])*m.m[10]-double(m.m[6])*m.m[8])
+        +double(m.m[2])*(double(m.m[4])*m.m[9]-double(m.m[5])*m.m[8]);
+    if(!std::isfinite(determinant)||determinant<=0)
+        throw Error("invalid_arguments","REFR placement requires a finite positive determinant");
+    return m;
+}
+// One REFR per line, whitespace separated, `#` comments and blank lines skipped:
+//   <instance_id> <logical_nif> <x> <y> <z> <rx> <ry> <rz> <scale>
+// The caller keeps the record identity (form id, base object) in its own list; v1
+// instances carry only the placement, which is what the package can describe.
+void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::vector<LitInstanceSpec>& instances) {
+    std::ifstream input(path,std::ios::binary);
+    if(!input)throw Error("io_error","Cannot open the REFR list",Json::Object{{"path",path_to_utf8(path)}});
+    std::map<std::string,std::string> model_ids;std::set<std::string> instance_ids;
+    std::string line;size_t line_number=0,rows=0;
+    while(std::getline(input,line)) {
+        ++line_number;
+        const auto hash=line.find('#');
+        if(hash!=std::string::npos)line.resize(hash);
+        std::istringstream stream(line);std::vector<std::string> columns;std::string cell;
+        while(stream>>cell)columns.push_back(cell);
+        if(columns.empty())continue;
+        if(columns.size()!=9)
+            throw Error("invalid_arguments","A REFR row needs exactly nine columns",
+                Json::Object{{"line",line_number},{"columns",int64_t(columns.size())}});
+        if(!instance_ids.insert(columns[0]).second)
+            throw Error("invalid_arguments","Duplicate REFR instance id",Json::Object{{"line",line_number},{"instance_id",columns[0]}});
+        auto found=model_ids.find(columns[1]);
+        if(found==model_ids.end()) {
+            if(models.size()>=64)throw Error("resource_limit","A CELL list is limited to 64 distinct NIF models");
+            const auto id="m"+std::to_string(models.size());
+            LitModelSpec model;model.id=id;model.logical_nif=columns[1];model.root_block=0;
+            models.push_back(std::move(model));found=model_ids.emplace(columns[1],id).first;
+        }
+        Vec3 position{number(columns[2]),number(columns[3]),number(columns[4])},
+            rotation{number(columns[5]),number(columns[6]),number(columns[7])};
+        const auto scale=number(columns[8]);
+        if(!(scale>0))throw Error("invalid_arguments","A REFR row needs a positive scale",
+            Json::Object{{"line",line_number},{"scale",scale}});
+        LitInstanceSpec instance;instance.id=columns[0];instance.model_id=found->second;
+        instance.transform=native_placement(position,rotation,scale);
+        instances.push_back(std::move(instance));++rows;
+    }
+    if(!rows)throw Error("invalid_arguments","The REFR list has no rows",Json::Object{{"path",path_to_utf8(path)}});
+}
 Request parse(const std::vector<std::string>& args) {
     Request r;std::set<std::string> seen;
     std::map<std::string,std::pair<uint64_t*,std::string>> bytes{
@@ -62,6 +128,7 @@ Request parse(const std::vector<std::string>& args) {
             LitInstanceSpec p;p.id=take();p.model_id=take();for(auto& n:p.transform.m)n=number(take());r.instances.push_back(std::move(p));continue;
         }
         if(flag=="--protected-root"){r.protected_roots.push_back(fs::absolute(path_from_utf8(take())));continue;}
+        if(flag=="--refr-list"){if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});r.refr_list=fs::absolute(path_from_utf8(take()));continue;}
         if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});
         if(flag=="--json")continue;
         if(auto b=bytes.find(flag);b!=bytes.end()){*b->second.first=integer(take(),flag);r.context.caller_limit_names.push_back(b->second.second);continue;}
@@ -89,7 +156,13 @@ Request parse(const std::vector<std::string>& args) {
         throw Error("unsupported_arguments","--cdb is not accepted by non-starfield adapters",
             Json::Object{{"game",r.context.game}});
     }
-    // A member selection picks one geometry block out of the CDB-driven external
+    // A CELL roster switches model/instance construction to one REFR row per line,
+    // so a whole interior arrives as data instead of a repeated argv fan-out.
+    if(r.refr_list) {
+        if(!r.models.empty()||!r.instances.empty())
+            throw Error("invalid_arguments","--refr-list cannot be combined with --model/--place-matrix");
+        read_refr_list(*r.refr_list,r.models,r.instances);
+    }    // A member selection picks one geometry block out of the CDB-driven external
     // mesh; the NIF-embedded adapters always load their whole NIF.
     if(r.context.game!="starfield"&&r.member_block.has_value())
         throw Error("unsupported_arguments","--member-block is a starfield geometry selection",
