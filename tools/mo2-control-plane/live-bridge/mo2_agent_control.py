@@ -3579,8 +3579,9 @@ def plugin_module_file(module_path: str | Path | None = None) -> Path:
     executes the plugin source in a bare namespace instead, so ``__file__`` raised
     NameError inside init and the runtime bootstrap was never published (the
     control plane then looks stale: old status.json, no pipe). Fall back to the
-    module object, then to the documented layout <MO2 root>/plugins/<file>; the
-    process working directory is the MO2 root at plugin init time.
+    module object, the compiled source filename, the Qt application directory
+    (the MO2 root), and finally the working directory, which is also the MO2
+    root at plugin init time.
     """
     if module_path is not None:
         return Path(module_path)
@@ -3591,6 +3592,25 @@ def plugin_module_file(module_path: str | Path | None = None) -> Path:
     candidate = getattr(module, "__file__", None) if module is not None else None
     if candidate:
         return Path(candidate)
+    try:
+        import inspect
+
+        candidate = inspect.getsourcefile(inspect.currentframe())
+    except (ImportError, OSError, TypeError):
+        candidate = None
+    if candidate:
+        return Path(candidate)
+    # Qt is the only host API guaranteed to be loaded at plugin init; its
+    # application directory is the MO2 installation root for every MO2 build.
+    for qt_module in ("PyQt5.QtCore", "PyQt6.QtCore"):
+        try:
+            import importlib
+
+            application_dir = importlib.import_module(qt_module).QCoreApplication.applicationDirPath()
+        except (ImportError, AttributeError):
+            continue
+        if application_dir:
+            return Path(application_dir) / "plugins" / "mo2_agent_control.py"
     return Path.cwd() / "plugins" / "mo2_agent_control.py"
 
 
