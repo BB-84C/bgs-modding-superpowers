@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync, statSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, realpathSync, writeFileSync } from "node:fs";
 import { win32 } from "node:path";
 import type { LaunchOptions } from "./launch.js";
 
@@ -7,6 +7,35 @@ export type TargetOverrides = Partial<Pick<LaunchOptions, "launchMode" | "moRoot
 const abs = (p: unknown): p is string => typeof p === "string" && /^[A-Z]:[\\/][^\x00-\x1f]+$/i.test(p);
 const loc = (p: string) => win32.normalize(p).replace(/\\$/, "");
 const same = (a: unknown, b: string) => abs(a) && loc(a).toLowerCase() === loc(b).toLowerCase();
+
+/** Official masters and DLC per game, in load order. Used to build a roster when the
+ * caller does not pass `pluginsFile`; a stock route needs a roster, but making the
+ * caller hand-write one was the single most common launch failure. */
+const OFFICIAL_PLUGINS: Record<string, string[]> = {
+  skyrimse: ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"],
+  skyrim: ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"],
+  fallout4: ["Fallout4.esm", "DLCRobot.esm", "DLCworkshop01.esm", "DLCCoast.esm", "DLCworkshop02.esm", "DLCworkshop03.esm", "DLCNukaWorld.esm"],
+  starfield: ["Starfield.esm"],
+};
+
+/**
+ * Write (once) and return a plugins.txt listing the official masters/DLC that actually
+ * exist in `dataPath`. The file is kept beside the Stock state directory so repeated
+ * launches reuse the same roster.
+ */
+function officialRosterFile(gameMode: string, dataPath: string, scratch: string | undefined): string | { error: string } {
+  const candidates = OFFICIAL_PLUGINS[gameMode.trim().toLowerCase()];
+  if (!candidates) return { error: `Cannot synthesize a roster for gameMode "${gameMode}"; pass pluginsFile explicitly.` };
+  const present = candidates.filter(name => existsSync(win32.join(dataPath, name)));
+  if (present.length === 0) return { error: `No official plugin of "${gameMode}" exists under ${dataPath}; pass pluginsFile explicitly.` };
+  if (!scratch || !abs(scratch)) return { error: "No pluginsFile was passed and no BGS_XEDIT_STOCK_STATE_DIR is configured to generate one; pass pluginsFile explicitly." };
+  const dir = win32.join(scratch, "generated-rosters");
+  mkdirSync(dir, { recursive: true });
+  const key = createHash("sha256").update(`${gameMode}\n${dataPath}`.toLowerCase()).digest("hex").slice(0, 12);
+  const file = win32.join(dir, `${gameMode.toLowerCase()}-${key}.txt`);
+  writeFileSync(file, present.map(name => `*${name}`).join("\r\n") + "\r\n", "utf8");
+  return file;
+}
 
 export function resolveSelection(o: TargetOverrides, env: NodeJS.ProcessEnv, defaultClient: string): LaunchOptions | { error: string } {
   const launchMode = o.launchMode ?? "mo2";
@@ -18,8 +47,15 @@ export function resolveSelection(o: TargetOverrides, env: NodeJS.ProcessEnv, def
   const gameMode = o.gameMode ?? (!explicit ? env.BGS_XEDIT_GAME_MODE : undefined);
   const moRoot = o.moRoot ?? (!explicit ? env.BGS_MO2_ROOT : undefined);
   let dataPath = o.dataPath ?? (!explicit ? env.BGS_XEDIT_DATA_PATH : undefined);
-  const pluginsFile = o.pluginsFile ?? (!explicit ? env.BGS_XEDIT_PLUGINS_FILE : undefined);
-  const launcherPath = o.launcherPath ?? (!explicit ? env.BGS_XEDIT_LAUNCHER_PATH : undefined) ?? (moRoot ? win32.join(moRoot,"tools/xEdit/xEdit.exe") : undefined);
+  const stock = launchMode !== "mo2";
+  // Stock routes default to the host's trusted xEdit runtime; the caller only names a
+  // different executable when it deliberately wants one.
+  const launcherPath = o.launcherPath
+    ?? (stock ? env.BGS_XEDIT_STOCK_EXECUTABLE : undefined)
+    ?? (!explicit ? env.BGS_XEDIT_LAUNCHER_PATH : undefined)
+    ?? (moRoot ? win32.join(moRoot,"tools/xEdit/xEdit.exe") : undefined);
+  let pluginsFile = o.pluginsFile ?? (!explicit ? env.BGS_XEDIT_PLUGINS_FILE : undefined);
+  let generatedRoster: string | undefined;
   let profile = o.moProfile ?? (!explicit ? env.BGS_MO2_PROFILE : undefined);
   if (launchMode === "mo2" && abs(moRoot) && (!dataPath || !profile)) {
     try {
@@ -30,12 +66,23 @@ export function resolveSelection(o: TargetOverrides, env: NodeJS.ProcessEnv, def
       profile ??= field("selected_profile");
     } catch { /* With no readable INI, caller must specify Data. */ }
   }
-  if (!abs(clientScript) || !abs(launcherPath) || !gameMode || !abs(dataPath)) return { error:"Supply explicit gameMode, launcherPath and dataPath for the selected target; no target settings are inherited on an explicit launch." };
+  // Name the field that is actually missing; a launch is retried for a reason.
+  if (!abs(clientScript)) return { error:"No xEdit client script: pass the target's client script or configure BGS_XEDIT_CLIENT_SCRIPT." };
+  if (!gameMode) return { error:"No gameMode: pass gameMode (SkyrimSE, Fallout4, Starfield)." };
+  if (!abs(dataPath)) return { error:`No dataPath: pass dataPath, the game's Data directory (${gameMode}).` };
+  if (!abs(launcherPath)) return { error:"No xEdit executable: pass launcherPath or configure BGS_XEDIT_STOCK_EXECUTABLE for this host." };
+  if (stock && pluginsFile === undefined) {
+    const roster = officialRosterFile(gameMode, loc(dataPath), env.BGS_XEDIT_STOCK_STATE_DIR);
+    if (typeof roster !== "string") return roster;
+    pluginsFile = roster;
+    generatedRoster = roster;
+  }
   if (pluginsFile !== undefined && !abs(pluginsFile)) return { error:"pluginsFile must be an absolute local path." };
   if (launchMode === "stock-read-only" && (!explicit || !pluginsFile || o.moRoot !== undefined || o.moProfile !== undefined || o.iKnowWhatImDoing || o.starfieldRedPill === true)) return { error:"Stock read-only requires an explicit Data, exe and roster; no MO2 root/profile, consent or save-unlock flags." };
   // In-memory editing needs its own explicit consent; it never inherits MO2 paths or save-unlock flags.
   if (launchMode === "stock-owned-edit" && (!explicit || !pluginsFile || o.moRoot !== undefined || o.moProfile !== undefined || !o.iKnowWhatImDoing || o.starfieldRedPill === true)) return { error:"Stock owned-edit requires an explicit Data, exe, roster and iKnowWhatImDoing:true; no MO2 root/profile or save-unlock flags." };
   if (launchMode === "mo2" && !abs(moRoot)) return { error:"Supply moRoot for the MO2 target." };
+  void generatedRoster;
   return { launchMode, clientScript:loc(clientScript), launcherPath:loc(launcherPath), gameMode, moRoot, dataPath:loc(dataPath), pluginsFile:pluginsFile && loc(pluginsFile), moProfile:profile ?? "Default", iKnowWhatImDoing:o.iKnowWhatImDoing === true, starfieldRedPill:o.starfieldRedPill };
 }
 
