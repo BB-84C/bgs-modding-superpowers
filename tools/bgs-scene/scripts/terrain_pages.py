@@ -122,7 +122,9 @@ def normalise_dds(path):
     repeating the smallest stored level. Returns the patched path, or the original when it
     already declares the full chain.
     """
+    import os
     import struct
+    path = os.fspath(path)
     raw = open(path, 'rb').read()
     if not raw.startswith(DDS_MAGIC) or len(raw) < DDS_HEADER:
         return path
