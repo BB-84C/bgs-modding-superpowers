@@ -59,6 +59,8 @@ var _fail_code: int = 0
 var _loaded: bool = false
 var _fail_detail: Dictionary = {}
 var _page_source: String = ""
+var _page_mips: int = 0
+var _page_mipmaps: int = 0
 
 
 func _initialize() -> void:
@@ -154,7 +156,8 @@ func _load() -> void:
 	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
-		"pages": _images.size(), "page_source": _page_source}
+		"pages": _images.size(), "page_source": _page_source,
+		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips}
 
 	var package_cfg: Dictionary = _config.get("package", {})
 	if not package_cfg.is_empty():
@@ -273,7 +276,13 @@ func _resolved_pages(doc: Dictionary, size: int) -> Dictionary:
 			var image := Image.new()
 			if image.load_dds_from_buffer(bytes) != OK or image.get_width() <= 0:
 				continue
-			image.generate_mipmaps()
+			# A served page already carries the authored chain (the worker raises the header to
+			# the full chain); generating again would only rebuild it from level 0 and lose the
+			# authored mips that keep distant ground from shimmering.
+			if image.get_mipmap_count() == 0:
+				image.generate_mipmaps()
+			_page_mips += image.get_mipmap_count()
+			_page_mipmaps += 1
 			_images[page] = ImageTexture.create_from_image(image)
 		pages[str(key)] = page
 	if pages.is_empty():

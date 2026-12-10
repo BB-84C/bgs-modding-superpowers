@@ -166,12 +166,15 @@ path, bytes, sha256, logical[, bgsm]}}}`; the job pins it by bytes and sha256 un
 `terrain_pages` and maps each LTEX id to one loaded page (`_resolved_pages` in
 `exterior_view.gd`, falling back to `_placeholder_pages` when the pin is absent).
 
-Two page-level degradations are recorded rather than hidden:
+One page-level rule and one degradation:
 
-1. **Base mip only.** Bethesda BSAs declare `dwMipMapCount` levels while Godot's DDS loader
-   validates `count + 1`; every intermediate header repair either fails the size check or loads
-   an empty image. Pages are therefore flattened to their top mip (`dwMipMapCount = 1`, payload
-   trimmed to the base block size), which Godot loads as a plain texture. Distant terrain can
-   shimmer without a mip chain.
+1. **The header declares the full chain.** Bethesda writes the authored level count (usually one
+   level short of the full chain: the 1x1 mip is omitted), while Godot validates the payload for
+   the *full* chain and reports `get_mipmap_count() == count - 1`. Measured on Godot 4.7.2 for a
+   1024x1024 DXT5 page: header 10 fails the size check, header 11 loads with a complete chain.
+   `terrain-pages` therefore sets `dwMipMapCount` to the full chain length and pads a short
+   payload by repeating the smallest stored level, so the authored mips reach the GPU and distant
+   ground does not shimmer. The job only calls `generate_mipmaps()` when a page arrives without
+   mips, and the receipt reports `page_mipmaps` / `page_mips` so the chain is evidenced.
 2. **Unresolved slots stay pinned.** A layer whose slot names neither a DDS nor a readable BGSM
    keeps its `status` and is left to the single-page fallback; the receipt's page count shows it.
