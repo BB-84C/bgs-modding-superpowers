@@ -266,6 +266,27 @@ function Get-XeditClientDescendantProcesses {
     return $descendants
 }
 
+function Get-XeditClientLaunchedIdentity {
+    # Identity of a process this client just launched: its resolved image and its
+    # creation time in UTC ticks (18 digits through 2286). Both come from the same
+    # observation row so a reused PID cannot pass as the launch.
+    param([object]$ProcessRow, [string]$FallbackImage)
+    $image = $null
+    if ($ProcessRow -and -not [string]::IsNullOrWhiteSpace([string]$ProcessRow.ExecutablePath)) {
+        $image = [string]$ProcessRow.ExecutablePath
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($FallbackImage)) {
+        $image = $FallbackImage
+    }
+    if ([string]::IsNullOrWhiteSpace($image)) { return $null }
+    $ticks = ''
+    if ($ProcessRow -and $ProcessRow.CreationDate) {
+        try { $ticks = ([datetime]$ProcessRow.CreationDate).ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) } catch { $ticks = '' }
+    }
+    if ($ticks -notmatch '^\d{18}$') { return $null }
+    return [pscustomobject]@{ Image = $image; CreatedUtcTicks = $ticks }
+}
+
 function Get-XeditClientValidatedLiveProcess {
     param([string]$ProcessId)
     $parsedPid = ConvertTo-XeditClientProcessId -ProcessId $ProcessId
@@ -523,6 +544,17 @@ function Invoke-XeditClientProcessLaunch {
             Write-Host "mo2-launch-id: $($mo2LaunchResult.Response.result.launch_id)"
             Write-Host "mo2-launch-backend: $($mo2LaunchResult.Response.result.artifacts.backend)"
         }
+        # The MCP binds a session to the original process identity (image + creation
+        # ticks) and stops it by that identity, so a launch that only reported a PID
+        # was unusable and failed later with "launch did not supply its process
+        # identity". Report the observed identity or fail closed here.
+        $identityRow = Get-XeditClientProcessById -ProcessId $processId
+        $identity = Get-XeditClientLaunchedIdentity -ProcessRow $identityRow -FallbackImage $normalizedLauncherCommand.DetectionPath
+        if ($null -eq $identity) {
+            throw "Launched process identity is unavailable for PID $processId"
+        }
+        Write-Host "xedit-executable-path: $($identity.Image)"
+        Write-Host "xedit-created-utc-ticks: $($identity.CreatedUtcTicks)"
         Write-Host "xedit-pid: $processId"
         return 0
     }
