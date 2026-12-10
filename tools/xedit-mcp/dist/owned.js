@@ -8,11 +8,40 @@ const STOCK_READ = new Set(["system.ping", "system.describe", "system.capabiliti
 export class OwnedFailure extends Error {
     residual;
     owner;
-    constructor(message, residual, owner) {
+    kind;
+    constructor(message, residual, owner, kind = "other") {
         super(message);
         this.residual = residual;
         this.owner = owner;
+        this.kind = kind;
     }
+}
+/** Parse the launcher's structured refusal lines (`status:`, `code:`, `bytes:`, `limit:`). */
+export function parseOwnedClientFailure(stdout) {
+    const parsed = fields(stdout);
+    const bytes = Number(parsed.get("bytes"));
+    const limit = Number(parsed.get("limit"));
+    return {
+        status: parsed.get("status"),
+        code: parsed.get("code"),
+        message: parsed.get("message"),
+        bytes: Number.isFinite(bytes) && bytes > 0 ? bytes : undefined,
+        limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+    };
+}
+/** Boot probes (describe/capabilities/load order) always get the generous cap. */
+export const PROBE_REPLY_MAX_BYTES = 64 * 1024 * 1024;
+/** Configured cap for one owned reply; mirrors BGS_XEDIT_OWNED_REPLY_MAX_BYTES (default 64 MiB). */
+export function ownedReplyMaxBytes(env = process.env) {
+    const parsed = Number(env.BGS_XEDIT_OWNED_REPLY_MAX_BYTES);
+    return Number.isFinite(parsed) && parsed >= 4096 && parsed <= 1024 * 1024 * 1024 ? parsed : 64 * 1024 * 1024;
+}
+/** Per-command read budget for owned reads. The native side needs time to build
+ * heavy answers (conflict_status on a large child group takes ~34 s), so the old
+ * hard-coded 8 s refused replies that were merely slow rather than oversized. */
+export function ownedReadTimeoutSeconds(env = process.env) {
+    const parsed = Number(env.BGS_XEDIT_OWNED_READ_TIMEOUT_SECONDS);
+    return Number.isFinite(parsed) && parsed >= 1 && parsed <= 60 ? Math.floor(parsed) : 60;
 }
 export async function runOwnedCommand(executable, args, timeout, env) {
     const dir = await mkdtemp(join(tmpdir(), "xedit-owned-result-"));
@@ -165,60 +194,89 @@ export async function openStockOwned(binding) {
     }
     let queue = Promise.resolve();
     let identityFailure;
+    const enqueue = (work) => {
+        const invoke = queue.then(work);
+        queue = invoke.then(() => { }, () => { });
+        return invoke;
+    };
+    const invokeRead = async (call, capBytes) => {
+        if (!STOCK_READ.has(call.command))
+            return { ok: false, command: call.command, error: { code: "readonly_policy_denied", message: "Owned Stock allows only explicit read commands" } };
+        if (identityFailure)
+            throw identityFailure;
+        try {
+            const dir = await mkdtemp(join(tmpdir(), "xedit-mcp-owned-"));
+            const request = join(dir, "request.json");
+            const reply = join(dir, "response.json");
+            const requestId = randomUUID();
+            try {
+                await writeFile(request, JSON.stringify({ command: call.command, args: call.args ?? {}, requestId }), { flag: "wx" });
+                const readTimeoutSeconds = ownedReadTimeoutSeconds();
+                const result = await run(binding.client, ["automation", "read-owned", ...ownerArgs,
+                    "--request-file", request, "--response-file", reply, "--timeout-seconds", String(readTimeoutSeconds)], readTimeoutSeconds * 1000 + 10_000, { ...process.env, BGS_XEDIT_OWNED_REPLY_MAX_BYTES: String(capBytes) });
+                const failure = parseOwnedClientFailure(result.stdout);
+                if (failure.code === "reply_too_large") {
+                    // One oversized answer fails only this command; the session stays usable.
+                    return {
+                        ok: false,
+                        command: call.command,
+                        error: {
+                            code: "reply_too_large",
+                            message: failure.message ?? "Owned reply exceeds the configured cap; narrow the request or raise BGS_XEDIT_OWNED_REPLY_MAX_BYTES",
+                            details: { bytes: failure.bytes ?? null, limit: failure.limit ?? capBytes },
+                        },
+                    };
+                }
+                if (!result.success || failure.status !== "ok" || !sameOwner(owner, ownerFrom(fields(result.stdout), token, binding.executable))) {
+                    // Diagnostics stay behind an env switch: the generic message must keep
+                    // refusing without leaking argv or paths in normal operation.
+                    const detail = process.env.BGS_XEDIT_OWNED_DEBUG === "1"
+                        ? ` [exit=${result.success ? 0 : 1} status=${failure.status ?? "?"} code=${failure.code ?? "?"} owner=${ownerFrom(fields(result.stdout), token, binding.executable) ? "differs" : "missing"} out=${result.stdout.trim().split(/\r?\n/).slice(-3).join(" | ").slice(0, 300)}]`
+                        : "";
+                    const identity = failure.code === "identity_mismatch"
+                        || !sameOwner(owner, ownerFrom(fields(result.stdout), token, binding.executable));
+                    throw new OwnedFailure("Owned read was refused or did not attest the original daemon" + detail, "unknown", owner, identity ? "identity" : "other");
+                }
+                const replySize = (await stat(reply)).size;
+                if (replySize > capBytes) {
+                    return {
+                        ok: false,
+                        command: call.command,
+                        error: { code: "reply_too_large", message: "Owned response file exceeds the configured cap", details: { bytes: replySize, limit: capBytes } },
+                    };
+                }
+                const raw = (await readFile(reply, "utf8")).replace(/^\uFEFF/, "");
+                const response = record(JSON.parse(raw));
+                const error = record(response?.error);
+                if (response?.requestId !== requestId || response.command !== call.command || typeof response.ok !== "boolean"
+                    || (response.ok === true ? !Object.hasOwn(response, "result")
+                        : typeof error?.code !== "string" || typeof error?.message !== "string")) {
+                    throw new OwnedFailure("Native reply does not match the bound request", "unknown", owner);
+                }
+                return response;
+            }
+            finally {
+                await Promise.all([unlink(request).catch(() => { }), unlink(reply).catch(() => { })]);
+                await rmdir(dir).catch(() => { });
+            }
+        }
+        catch (error) {
+            if (error instanceof OwnedFailure) {
+                if (error.kind === "identity")
+                    identityFailure = error;
+                throw error;
+            }
+            throw new OwnedFailure("Bound native automation identity unavailable", "unknown", owner);
+        }
+    };
     const adapter = {
-        call(call) {
-            if (!STOCK_READ.has(call.command))
-                return Promise.resolve({ ok: false, command: call.command, error: { code: "readonly_policy_denied", message: "Owned Stock allows only explicit read commands" } });
-            const invoke = queue.then(async () => {
-                if (identityFailure)
-                    throw identityFailure;
-                try {
-                    const dir = await mkdtemp(join(tmpdir(), "xedit-mcp-owned-"));
-                    const request = join(dir, "request.json");
-                    const reply = join(dir, "response.json");
-                    const requestId = randomUUID();
-                    try {
-                        await writeFile(request, JSON.stringify({ command: call.command, args: call.args ?? {}, requestId }), { flag: "wx" });
-                        const result = await run(binding.client, ["automation", "read-owned", ...ownerArgs,
-                            "--request-file", request, "--response-file", reply, "--timeout-seconds", "8"], 12_000);
-                        const f = fields(result.stdout);
-                        if (!result.success || f.get("status") !== "ok" || !sameOwner(owner, ownerFrom(f, token, binding.executable))) {
-                            // Diagnostics stay behind an env switch: the generic message must keep
-                            // refusing without leaking argv or paths in normal operation.
-                            const detail = process.env.BGS_XEDIT_OWNED_DEBUG === "1"
-                                ? ` [exit=${result.success ? 0 : 1} status=${f.get("status") ?? "?"} owner=${ownerFrom(f, token, binding.executable) ? "differs" : "missing"} out=${result.stdout.trim().split(/\r?\n/).slice(-3).join(" | ").slice(0, 300)}]`
-                                : "";
-                            throw new OwnedFailure("Owned read was refused or did not attest the original daemon" + detail, "unknown", owner);
-                        }
-                        if ((await stat(reply)).size > 16 * 1024 * 1024)
-                            throw new Error("Owned response too large");
-                        const raw = (await readFile(reply, "utf8")).replace(/^\uFEFF/, "");
-                        const response = record(JSON.parse(raw));
-                        const error = record(response?.error);
-                        if (response?.requestId !== requestId || response.command !== call.command || typeof response.ok !== "boolean"
-                            || (response.ok === true ? !Object.hasOwn(response, "result")
-                                : typeof error?.code !== "string" || typeof error?.message !== "string")) {
-                            throw new OwnedFailure("Native reply does not match the bound request", "unknown", owner);
-                        }
-                        return response;
-                    }
-                    finally {
-                        await Promise.all([unlink(request).catch(() => { }), unlink(reply).catch(() => { })]);
-                        await rmdir(dir).catch(() => { });
-                    }
-                }
-                catch (error) {
-                    identityFailure = error instanceof OwnedFailure && error.owner
-                        ? error : new OwnedFailure("Bound native automation identity unavailable", "unknown", owner);
-                    throw identityFailure;
-                }
-            });
-            queue = invoke.then(() => { }, () => { });
-            return invoke;
-        },
+        // User reads honour the configured cap.
+        call: (call) => enqueue(() => invokeRead(call, ownedReplyMaxBytes())),
     };
     const get = async (command) => {
-        const response = await adapter.call({ command, args: {} });
+        // The adapter's own boot probes (describe/capabilities/load order) must not
+        // fail because an operator lowered the user read cap for a test.
+        const response = await enqueue(() => invokeRead({ command, args: {} }, PROBE_REPLY_MAX_BYTES));
         if (!response.ok)
             throw new OwnedFailure(`Bound native command refused: ${command}`, "owned-running", owner);
         return response.result;

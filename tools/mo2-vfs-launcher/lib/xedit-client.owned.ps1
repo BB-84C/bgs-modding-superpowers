@@ -62,10 +62,22 @@ function Open-XeditClientOwnedProcess([int]$ProcessId, [string]$Image, [string]$
     catch { $process.Dispose(); throw }
 }
 
+function Get-XeditClientOwnedReplyMaxBytes {
+    # Bounded reply cap for one owned pipe exchange. 64 MiB by default (the old
+    # hard 4 MiB refused legitimate large conflict_status replies); hosts may
+    # lower it for tests or raise it for bigger native answers.
+    $default = 64MB
+    $raw = $env:BGS_XEDIT_OWNED_REPLY_MAX_BYTES
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $default }
+    $parsed = 0
+    if (-not [int]::TryParse($raw, [ref]$parsed) -or $parsed -lt 4096 -or $parsed -gt (1024MB)) { return $default }
+    return $parsed
+}
+
 function Invoke-XeditClientOwnedPipe {
-    param([Diagnostics.Process]$Owner, [string]$PipeName, [string]$Json, [int]$TimeoutMs, [switch]$Line, [switch]$AsText)
+    param([Diagnostics.Process]$Owner, [string]$PipeName, [string]$Json, [int]$TimeoutMs, [switch]$Line, [switch]$AsText, [long]$ReplyLimit = 0)
     Initialize-XeditClientOwnedNative
-    if ($TimeoutMs -le 0 -or $Owner.HasExited) { throw 'No remaining verified pipe budget' }
+    if ($TimeoutMs -le 0 -or $Owner.HasExited) { throw 'identity_mismatch: No remaining verified pipe budget' }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $client = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut,
         [IO.Pipes.PipeOptions]::Asynchronous, [Security.Principal.TokenImpersonationLevel]::Identification)
@@ -73,7 +85,7 @@ function Invoke-XeditClientOwnedPipe {
         $client.Connect($TimeoutMs)
         [uint32]$serverPid = 0
         if (-not [XeditOwnedNative]::GetNamedPipeServerProcessId($client.SafePipeHandle, [ref]$serverPid) -or
-            $serverPid -ne $Owner.Id -or $Owner.HasExited) { throw 'Named pipe is not owned by the pinned process' }
+            $serverPid -ne $Owner.Id -or $Owner.HasExited) { throw 'identity_mismatch: Named pipe is not owned by the pinned process' }
         if (-not $Line) { $client.ReadMode = [IO.Pipes.PipeTransmissionMode]::Message }
         else { $Json += "`n" }
         $remaining = $TimeoutMs - $watch.ElapsedMilliseconds
@@ -87,7 +99,11 @@ function Invoke-XeditClientOwnedPipe {
             $buffer = [byte[]]::new(4096)
             while ($true) {
                 $count = $client.ReadAsync($buffer, 0, $buffer.Length, $deadline.Token).GetAwaiter().GetResult()
-                if ($count -le 0 -or $output.Length + $count -gt 4MB) { throw 'Incomplete or oversized verified pipe reply' }
+                if ($count -le 0) { throw 'Incomplete verified pipe reply' }
+                $replyLimit = if ($ReplyLimit -gt 0) { $ReplyLimit } else { Get-XeditClientOwnedReplyMaxBytes }
+                if ($output.Length + $count -gt $replyLimit) {
+                    throw ('reply_too_large:bytes=' + ($output.Length + $count) + ':limit=' + $replyLimit)
+                }
                 if ($Line) {
                     $newline = [Array]::IndexOf($buffer, [byte]10, 0, [int]$count)
                     if ($newline -ge 0) { $output.Write($buffer, 0, $newline); break }
@@ -95,7 +111,7 @@ function Invoke-XeditClientOwnedPipe {
                 $output.Write($buffer, 0, $count)
                 if (-not $Line -and $client.IsMessageComplete) { break }
             }
-            if ($Owner.HasExited) { throw 'Verified pipe owner exited before reply' }
+            if ($Owner.HasExited) { throw 'identity_mismatch: Verified pipe owner exited before reply' }
             $replyText = $utf8.GetString($output.ToArray())
             if ($AsText) { return $replyText }
             return $replyText | ConvertFrom-Json -AsHashtable -ErrorAction Stop
@@ -107,7 +123,8 @@ function Invoke-XeditClientOwnedPipe {
 
 function Invoke-XeditClientOwnedDaemonCall([Diagnostics.Process]$Process, [string]$Command, [int]$TimeoutMs) {
     $request = @{ command = $Command; args = @{} } | ConvertTo-Json -Compress
-    $reply = Invoke-XeditClientOwnedPipe -Owner $Process -PipeName "xedit-$($Process.Id)" -Json $request -TimeoutMs $TimeoutMs
+    # Readiness probes are not user reads: a lowered read cap must not stop a launch.
+    $reply = Invoke-XeditClientOwnedPipe -Owner $Process -PipeName "xedit-$($Process.Id)" -Json $request -TimeoutMs $TimeoutMs -ReplyLimit (64MB)
     if ($reply.command -cne $Command -or $reply.ok -isnot [bool] -or -not $reply.ok -or $reply.result -isnot [Collections.IDictionary]) {
         throw 'Verified xEdit pipe did not confirm this read-only probe'
     }
@@ -320,7 +337,7 @@ function Invoke-XeditClientAutomationReadOwned([string[]]$Arguments) {
         $receipt = Read-XeditClientOwnerReceipt $sessionId $options['--owner-token'] $receiptPath
         if (-not $receipt.ready) { throw 'Owned read requires verified daemon readiness' }
         $owner = Open-XeditClientOwnedProcess $receipt.pid $receipt.executablePath $receipt.createdUtcTicks
-        if ($null -eq $owner) { throw 'Original owned daemon is absent' }
+        if ($null -eq $owner) { throw 'identity_mismatch: Original owned daemon is absent' }
         $watch = [Diagnostics.Stopwatch]::StartNew()
         # Keep the original process pinned. The actual request is sent on the
         # connection whose Windows pipe peer was verified, not via a PID CLI.
@@ -344,7 +361,28 @@ function Invoke-XeditClientAutomationReadOwned([string[]]$Arguments) {
         Write-XeditClientOwnerFields $receipt $receiptPath
         return 0
     }
-    catch { Write-Host 'status: refused'; Write-Host $_.Exception.Message; return 1 }
+    catch {
+        $message = [string]$_.Exception.Message
+        Write-Host 'status: refused'
+        if ($message -like 'reply_too_large:bytes=*') {
+            $parts = $message.Split(':')
+            $bytes = ($parts[1] -replace '^bytes=', '')
+            $limit = ($parts[2] -replace '^limit=', '')
+            Write-Host 'code: reply_too_large'
+            Write-Host "bytes: $bytes"
+            Write-Host "limit: $limit"
+            Write-Host $message
+        }
+        elseif ($message -like 'identity_mismatch:*') {
+            Write-Host 'code: identity_mismatch'
+            Write-Host $message
+        }
+        else {
+            Write-Host 'code: owned_read_failed'
+            Write-Host $message
+        }
+        return 1
+    }
     finally {
         if ($null -ne $owner) { $owner.Process.Dispose() }
     }

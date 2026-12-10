@@ -83,3 +83,21 @@ renamed.
   owned-read client's 4 MB cap, so that single call fails with `Incomplete or oversized verified pipe reply`
   and the owned adapter latches `identityFailure` for the rest of the session. Cheap records (for example
   PLYR 0x00000014) read fine. Not multi-session specific; tracked with the owned-read work.
+
+## Owned reply limits (2026-12-10)
+
+- `Invoke-XeditClientOwnedPipe` used to refuse any reply above a hard 4 MiB with
+  `Incomplete or oversized verified pipe reply`, and the MCP adapter then latched `identityFailure`
+  for the whole session. Both are fixed:
+  - reply cap is `BGS_XEDIT_OWNED_REPLY_MAX_BYTES` (default **64 MiB**); an oversized reply is a
+    structured `reply_too_large` error carrying `bytes` and `limit`, raised only for that command;
+  - per-command read budget is `BGS_XEDIT_OWNED_READ_TIMEOUT_SECONDS` (default **60 s**, the client's
+    own ceiling), so a slow-but-legitimate answer is no longer mistaken for a broken pipe;
+  - `identityFailure` now latches **only** on a real identity mismatch (`code: identity_mismatch` from
+    pid/image/pipe-peer checks); timeouts, oversized replies and malformed replies leave the session usable;
+  - the adapter's own boot probes (describe/capabilities/load order) always use the 64 MiB cap, so an
+    operator lowering the cap for a test cannot stop a launch.
+- `records.conflict_status` on a very heavy record (WRLD `Skyrim.esm` 0x0000003C, child group ~303k) is
+  still a **daemon-side** problem: the native side needs longer than the 60 s client budget to build that
+  answer, so the session is effectively busy until it finishes. Pagination/truncation of that command is
+  xedit-dev's side; the client no longer locks the session out because of it.
