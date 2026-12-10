@@ -1276,6 +1276,16 @@ def _is_marker_nif(logical_nif):
             or logical_nif.startswith("meshes/markers/"))
 
 
+def _is_effect_nif(logical_nif):
+    """Ambient-FX meshes: mist/motes/smoke/spiderweb quads and anything named `fx*`.
+
+    The exporter already refuses to project an effect-shader surface, and the frame has no
+    blending to draw one with, so these rows are non-content for every roster path.
+    """
+    basename = logical_nif.rsplit("/", 1)[-1]
+    return logical_nif.startswith("meshes/effects/") or basename.startswith("fx")
+
+
 GAME_BY_MASTER = {"Starfield.esm": "starfield", "Fallout4.esm": "fallout4"}
 
 
@@ -1451,16 +1461,26 @@ def read_cell_roster_script(pipe, file_name, cell_form):
 
 
 def build_cell_scene(rows):
-    """Collapse roster rows into the exporter's model/instance groups, skipping markers."""
+    """Collapse roster rows into the exporter's model/instance groups, skipping non-content.
+
+    One filter for every roster source: a marker NIF, an ambient-FX mesh and a reference with no
+    model are all things the frame must not draw. Interiors always worked this way through the
+    marker rule; the exterior grid is the same roster, so the effect rule lives here too instead
+    of being reimplemented per caller (a Riverwood grid otherwise floats FX quads in the sky).
+    """
     models = {}
     instances = []
     markers = 0
+    effects = 0
     for row in rows:
         if not row["model"]:
             continue
         logical = _logical_nif(row["model"])
         if _is_marker_nif(logical):
             markers += 1
+            continue
+        if _is_effect_nif(logical):
+            effects += 1
             continue
         if logical not in models:
             models[logical] = "m%03d_%s" % (len(models), _model_id(logical))
@@ -1471,7 +1491,7 @@ def build_cell_scene(rows):
                           "scale": row["scale"],
                           "matrix": package_placement_matrix(row["translation"], radians,
                                                              row["scale"])})
-    return models, instances, markers
+    return models, instances, markers, effects
 
 
 def _raster_degradations(scene):
@@ -2078,10 +2098,11 @@ def command_roster(args):
             rows, roster_source = read_cell_rows(pipe, cell_file, cell_id)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers = build_cell_scene(rows)
+            models, instances, markers, effects = build_cell_scene(rows)
             payload["kind"] = "cell"
             payload["cell"] = {"file": cell_file, "formId": cell_id, "rows": len(rows),
-                               "markers": markers, "instances": len(instances),
+                               "markers": markers, "effects": effects,
+                               "instances": len(instances),
                                "rosterSource": roster_source}
             payload["nifs"] = sorted(models)
         else:
@@ -2581,8 +2602,8 @@ def command_view(args):
             rows, roster_source = read_cell_rows(pipe, cell_file, cell_id)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers = build_cell_scene(rows)
-            require(bool(models), "cell_roster", "every REFR under the cell is a marker")
+            models, instances, markers, effects = build_cell_scene(rows)
+            require(bool(models), "cell_roster", "every REFR under the cell is a marker or an effect")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
             cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
@@ -3614,4 +3635,5 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 
