@@ -999,7 +999,18 @@ async function main(): Promise<void> {
       case "scene_status": {
         const outcome = await runWorker(config, "status");
         if (!outcome.ok) return failure(name, outcome);
-        return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data });
+        // Adoption facts belong on every status answer: with exactly one session the
+        // caller gets the worker detail above, and that is precisely the moment it
+        // must learn whether this session was re-attached after an MCP restart.
+        return jsonResult({
+          ok: true, tool: name, sessionId: session.id,
+          data: {
+            ...(outcome.data ?? {}),
+            adopted: session.adopted,
+            adoptedAtStartup: adoptedSessions,
+            reclaimedAtStartup: reclaimedSessions,
+          },
+        });
       }
       case "scene_close": {
         const outcome = await runWorker(config, "close");
