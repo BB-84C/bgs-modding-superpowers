@@ -6,13 +6,13 @@
  * mobase IModList for cross-check.
  */
 import { z } from "zod";
-import { join } from "node:path";
+import { resolveReadProfile } from "../path-helpers.js";
 import { registerTool } from "../tool-registry.js";
 import { readProfile } from "../profile-reader.js";
 import { requireBoundContext } from "../binding.js";
 
 const inputSchema = z.object({
-  profile: z.string().default("Default"),
+  profile: z.string().optional(),
   enrich: z.boolean().default(false),
 });
 
@@ -59,8 +59,7 @@ registerTool({
   inputSchema,
   handler: async (args, ctx) => {
     const bound = requireBoundContext(ctx);
-    const profile = (args.profile as string) ?? "Default";
-    const profileDir = join(bound.config.mo2Root, "profiles", profile);
+    const { profileDir, profile } = await resolveReadProfile(ctx, args.profile);
     const p = await readProfile(profileDir);
     let mods: ModRow[] = p.mods.map((m) => ({
       name: m.name,

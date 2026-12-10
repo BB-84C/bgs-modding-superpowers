@@ -72,7 +72,7 @@ describe("mo2_status profile resolution", () => {
     else process.env.BGS_MO2_PROFILE = previousEnvProfile;
   });
 
-  it("uses args.profile before env, ini, and config fallbacks", async () => {
+  it("uses args.profile before ini and config fallbacks", async () => {
     process.env.BGS_MO2_PROFILE = "EnvProfile";
     const { ctx } = await setupRoot({
       profiles: ["ArgProfile", "EnvProfile", "IniProfile", "ConfigProfile"],
@@ -87,7 +87,7 @@ describe("mo2_status profile resolution", () => {
     expect(response.result?.counts?.mods_total).toBe(2);
   });
 
-  it("uses BGS_MO2_PROFILE when args.profile is absent", async () => {
+  it("does not reuse startup BGS_MO2_PROFILE for a disk profile read", async () => {
     process.env.BGS_MO2_PROFILE = "EnvProfile";
     const { ctx } = await setupRoot({
       profiles: ["EnvProfile", "IniProfile", "ConfigProfile"],
@@ -98,7 +98,7 @@ describe("mo2_status profile resolution", () => {
     const response = await status({}, ctx);
 
     expect(response.ok).toBe(true);
-    expect(response.result?.profile).toBe("EnvProfile");
+    expect(response.result?.profile).toBe("IniProfile");
   });
 
   it("uses ModOrganizer.ini selected_profile when env is absent", async () => {

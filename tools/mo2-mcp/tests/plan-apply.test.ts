@@ -12,6 +12,7 @@ import {
 import { SnapshotManager } from "../src/snapshot.js";
 import { AuditLogger } from "../src/audit.js";
 import type { ToolContext } from "../src/types.js";
+import { BindingManager } from "../src/binding.js";
 import {
   acquireLeasesForTargets,
   releaseLeaseLocks,
@@ -86,6 +87,27 @@ describe("PlanCache", () => {
 });
 
 describe("runPlanMode + runApplyMode", () => {
+  it("refuses an intact lease after unbind/rebind to the same target", async () => {
+    const oldConfig = (stubCtx as unknown as { config: ReturnType<typeof BindingManager.prototype.requireBound>["config"] }).config;
+    const first = new BindingManager({ initialContext: { mo2Root: oldConfig.mo2Root, config: oldConfig } });
+    stubCtx.binding = first;
+    const target = join(oldConfig.mo2Root, "binding-plan.txt");
+    await writeFile(target, "stable");
+    const snaps = { snapshot: vi.fn(async () => ({ snapshotId: "unexpected" })) } as unknown as SnapshotManager;
+    const handler: PlanApplyHandler = {
+      toolName: "test_old_binding_plan",
+      buildPlan: async () => ({ diff: "fixture", affectedFiles: [target], targets: [{ path: target, kind: "text-file" }] }),
+      applyMutation: vi.fn(async () => ({})),
+    };
+    const result = await runPlanMode(handler, {}, stubCtx, stubCtx.plans, snaps);
+    if (!result.ok) throw new Error("test plan not created");
+    await first.unbind();
+    stubCtx.binding = new BindingManager({ initialContext: { mo2Root: oldConfig.mo2Root, config: oldConfig } });
+    const applied = await runApplyMode(handler, result.result, stubCtx, stubCtx.plans, snaps);
+    expect(applied).toMatchObject({ ok: false, error: { code: "plan_binding_changed" } });
+    expect(handler.applyMutation).not.toHaveBeenCalled();
+    expect(snaps.snapshot).not.toHaveBeenCalled();
+  });
   it("takes snapshot during apply after lease verification, not during plan", async () => {
     const root = await createTrackedTempDir("pa-");
     const target = join(root, "data.txt");
