@@ -17,6 +17,10 @@ export function registryRoot(env = process.env) {
     const configured = env.BGS_XEDIT_SESSION_REGISTRY?.trim();
     return configured && configured.length > 0 ? configured : join(tmpdir(), "xedit-mcp-sessions");
 }
+/** This process's own start time, in epoch ms (`process.uptime()` is whole seconds). */
+export function processStartedAtMs() {
+    return Date.now() - Math.round(process.uptime() * 1000);
+}
 function recordPath(sessionId, env) {
     return join(registryRoot(env), `${sessionId}.json`);
 }
@@ -28,6 +32,7 @@ export function recordXeditSession(record) {
         ...record,
         recordedAt: Date.now(),
         hostPid: process.pid,
+        hostStartedAt: processStartedAtMs(),
     };
     const target = recordPath(record.sessionId);
     const pending = `${target}.pending`;
