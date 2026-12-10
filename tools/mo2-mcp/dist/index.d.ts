@@ -15,6 +15,7 @@ import "./tools/mo2-profile-ini-get.js";
 import "./tools/mo2-assets-summary.js";
 import "./tools/mo2-assets-conflicts.js";
 import "./tools/mo2-assets-resolve.js";
+import "./tools/mo2-assets-materialize.js";
 import "./tools/mo2-search-files.js";
 import "./tools/mo2-list-executables.js";
 import "./tools/mo2-audit-query.js";

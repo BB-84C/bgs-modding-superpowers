@@ -218,18 +218,61 @@ def archive_inventory(
 RESOLVE_SCHEMA = "mo2-assets-resolve/v1"
 
 
+_MODEL_OR_TEXTURE_SUFFIXES = (".nif", ".dds", ".kf", ".hkx", ".tga", ".png", ".bgsm", ".bgem", ".mat")
+
+
+def _path_from_row(line: str) -> str | None:
+    """Pick the asset path out of a row that may carry extra columns.
+
+    Reference rosters look like
+    `refr-000ABCDE meshes/clutter/dining set/basictankard01.nif 223.0 872.0 ...`
+    so the logical path can itself contain spaces ("dining set") and is followed by
+    placement numbers. Find the first token that starts like an asset path and join
+    through the first token that ends with an asset suffix; a line without either
+    (a plain single path) is taken verbatim.
+    """
+    tokens = line.split()
+    if not tokens:
+        return None
+    prefixes = ("meshes/", "meshes\\", "textures/", "textures\\", "sound/", "sound\\", "interface/", "interface\\")
+    start: int | None = None
+    for index, token in enumerate(tokens):
+        lowered = token.lower()
+        if lowered.startswith(prefixes):
+            start = index
+            break
+    if start is None:
+        if any(token.lower().endswith(_MODEL_OR_TEXTURE_SUFFIXES) for token in tokens):
+            start = 1 if len(tokens) > 1 and not tokens[0].lower().endswith(_MODEL_OR_TEXTURE_SUFFIXES) and _looks_like_identifier(tokens[0]) else 0
+        else:
+            return tokens[0] if len(tokens) == 1 else None
+    for index in range(start, len(tokens)):
+        if tokens[index].lower().endswith(_MODEL_OR_TEXTURE_SUFFIXES):
+            return " ".join(tokens[start : index + 1])
+    return " ".join(tokens[start:])
+
+
+def _looks_like_identifier(token: str) -> bool:
+    return token.lower().startswith(("refr-", "ref-", "ac-", "reft-")) or token.replace("0", "").lower().startswith("refr")
+
+
 def _collect_paths(paths: list[str] | None, paths_file: Path | None) -> list[str]:
-    collected: list[str] = []
+    collected: dict[str, None] = {}
     for raw in paths or []:
-        collected.extend(part for part in (piece.strip() for piece in raw.split(",")) if part)
+        for part in (piece.strip() for piece in raw.split(",")):
+            if part:
+                collected.setdefault(part, None)
     if paths_file is not None:
         for line in paths_file.read_text(encoding="utf-8-sig").splitlines():
             stripped = line.strip()
-            if stripped and not stripped.startswith("#"):
-                collected.append(stripped)
+            if not stripped or stripped.startswith("#"):
+                continue
+            picked = _path_from_row(stripped)
+            if picked:
+                collected.setdefault(picked, None)
     if not collected:
         raise typer.BadParameter("nothing to resolve: pass --path and/or --paths-file")
-    return collected
+    return list(collected)
 
 
 @app.command("resolve-assets")
@@ -255,16 +298,51 @@ def resolve_assets(
         bool,
         typer.Option("--collect-losers", help="enumerate every losing provider (indexes more archives)"),
     ] = False,
+    include_nif_textures: Annotated[
+        bool,
+        typer.Option(
+            "--include-nif-textures",
+            help="also resolve the DDS textures the resolved NIFs reference (one pass, same directory)",
+        ),
+    ] = False,
+    cache_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--cache-dir",
+            help="persist the mod/archive index here and reuse it while nothing changed (hot start < 3 s)",
+        ),
+    ] = None,
+    rebuild_cache: Annotated[
+        bool,
+        typer.Option("--rebuild-cache", help="ignore any cached index and rebuild it"),
+    ] = False,
     output_format: FormatOpt = OutputFormat.JSON,
 ) -> None:
     """Resolve logical Data paths to their winning mod/archive, offline."""
     logical_paths = _collect_paths(path_option, paths_file)
     try:
-        resolver = AssetResolver.from_instance(root=root, profile=profile, game=game)
+        resolver = AssetResolver.from_instance(
+            root=root,
+            profile=profile,
+            game=game,
+            cache_dir=cache_dir,
+            use_cache=not rebuild_cache,
+        )
     except (AssetResolutionError, FileNotFoundError, ValueError) as error:
         raise typer.BadParameter(str(error)) from error
 
     resolutions = resolver.resolve(logical_paths, collect_losers=collect_losers)
+    texture_report: dict[str, Any] | None = None
+    if include_nif_textures:
+        texture_paths, per_nif = resolver.nif_texture_paths(resolutions)
+        if texture_paths:
+            texture_resolutions = resolver.resolve(texture_paths, collect_losers=collect_losers)
+            resolutions = [*resolutions, *texture_resolutions]
+            texture_report = {
+                "nifs": len(per_nif),
+                "textures": len(texture_paths),
+                "per_nif": per_nif,
+            }
     if frozen_root is not None:
         resolver.frozen_root = frozen_root
         resolver.compare_frozen_root(resolutions)
@@ -285,9 +363,24 @@ def resolve_assets(
             "plugins": len(resolver.profile.enabled_plugins),
         },
         "sources": [resolution.to_wire() for resolution in resolutions],
-        "stats": resolver.stats(resolutions),
+        "stats": {
+            **resolver.stats(resolutions),
+            "cache": {
+                "hit": resolver.cache_stats.hit,
+                "mods_reused": resolver.cache_stats.mods_reused,
+                "mods_rescanned": resolver.cache_stats.mods_rescanned,
+                "archives_reused": resolver.cache_stats.archives_reused,
+                "archives_relisted": resolver.cache_stats.archives_relisted,
+                "load_seconds": round(resolver.cache_stats.load_seconds, 2),
+                "save_seconds": round(resolver.cache_stats.save_seconds, 2),
+            },
+        },
         "missing": [resolution.logical for resolution in resolutions if not resolution.resolved],
     }
+    if materialize is not None:
+        payload["materialized_root"] = str(materialize)
+    if texture_report is not None:
+        payload["nif_textures"] = texture_report
 
     if output_format is OutputFormat.JSON:
         typer.echo(json.dumps(payload, indent=2))
@@ -304,6 +397,62 @@ def resolve_assets(
                 typer.echo(f"         materialized {resolution.materialized}")
             if resolution.error:
                 typer.echo(f"         error {resolution.error}")
+        typer.echo(json.dumps(payload["stats"], sort_keys=True))
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+@app.command("nif-textures")
+def nif_textures(
+    path_option: Annotated[
+        list[str] | None,
+        typer.Option("--path", help="NIF logical path or file path (repeatable)"),
+    ] = None,
+    paths_file: Annotated[Path | None, typer.Option("--paths-file", help="file with NIF paths (roster rows accepted)")] = None,
+    root: Annotated[
+        Path | None,
+        typer.Option("--root", help="directory the logical paths are relative to (e.g. a materialized root)"),
+    ] = None,
+    json_out: Annotated[Path | None, typer.Option("--json-out", help="also write the JSON report here")] = None,
+    output_format: FormatOpt = OutputFormat.JSON,
+) -> None:
+    """List the DDS textures referenced by NIF files (no resolver needed)."""
+    from ..nif_textures import extract_textures_from_files
+
+    requested = _collect_paths(path_option, paths_file)
+    files: list[Path] = []
+    missing: list[str] = []
+    for entry in requested:
+        candidate = Path(entry)
+        if not candidate.is_absolute() and root is not None:
+            candidate = Path(root) / entry.replace("\\", "/")
+        if candidate.is_file():
+            files.append(candidate)
+        else:
+            missing.append(entry)
+    per_file = extract_textures_from_files(files)
+    textures: dict[str, None] = {}
+    for referenced in per_file.values():
+        for texture in referenced:
+            textures.setdefault(texture, None)
+    payload = {
+        "schema": "mo2-nif-textures/v1",
+        "nifs": [
+            {"nif": str(path), "textures": referenced} for path, referenced in per_file.items()
+        ],
+        "textures": list(textures),
+        "missing": missing,
+        "stats": {"nifs": len(files), "textures": len(textures), "missing": len(missing)},
+    }
+    if output_format is OutputFormat.JSON:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        for path, referenced in per_file.items():
+            typer.echo(f"{path}: {len(referenced)} texture(s)")
+            for texture in referenced:
+                typer.echo(f"  {texture}")
         typer.echo(json.dumps(payload["stats"], sort_keys=True))
 
     if json_out is not None:

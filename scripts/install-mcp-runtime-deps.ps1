@@ -22,7 +22,7 @@
   Repository checkout root. Default: the repository this script lives in.
 
 .PARAMETER Servers
-  Subset of tools/ directories. Default: xedit-mcp, bgs-kb-mcp, mo2-mcp.
+  Subset of tools/ directories. Default: xedit-mcp, bgs-kb-mcp, mo2-mcp, bgs-scene-mcp.
 
 .PARAMETER Force
   Reinstall even when node_modules already satisfies the declared dependencies.
@@ -32,7 +32,7 @@
 #>
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
-    [string[]]$Servers = @('xedit-mcp', 'bgs-kb-mcp', 'mo2-mcp'),
+    [string[]]$Servers = @('xedit-mcp', 'bgs-kb-mcp', 'mo2-mcp', 'bgs-scene-mcp'),
     [switch]$Force
 )
 
