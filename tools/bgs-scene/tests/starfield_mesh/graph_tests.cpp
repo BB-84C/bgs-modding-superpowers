@@ -169,7 +169,9 @@ void profiles_and_counterfactuals() {
           "complete NiNode range is checked");
     b.bs = 175; f = file(b.build());
     check(read_starfield_raw_graph(f).bs_version == 175, "175 prefix admitted");
-    rejects("unsupported_format", [&] { (void)read_starfield_geometry_binding(f, 1, 0); });
+    // Slice 3 admitted BS175 in the selected binding, so the version gate must no longer fire.
+    try { (void)read_starfield_geometry_binding(f, 1, 0); }
+    catch (const Error& error) { check(error.code() != "unsupported_format", "175 must not be refused by the version gate"); }
 
     b = fixture(); b.strings[0] = std::string("root\0suffix", 11); f = file(b.build());
     check(read_starfield_raw_graph(f).strings[0].raw ==
