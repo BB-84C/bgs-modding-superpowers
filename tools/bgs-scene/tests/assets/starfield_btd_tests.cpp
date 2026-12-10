@@ -1,5 +1,6 @@
 #include "bgs_scene/starfield_btd.hpp"
 #include <bit>
+#include <cmath>
 #include <iostream>
 #include <zlib.h>
 
@@ -66,5 +67,55 @@ int main(){try{
     auto short_frame=fixture(65535);refuses(short_frame,0,0,"malformed_input","lod0_zlib_stream");
     auto long_frame=fixture(65537);refuses(long_frame,0,0,"malformed_input","lod0_zlib_stream");
     auto trailing=fixture(65536,true);refuses(trailing,0,0,"malformed_input","lod0_zlib_stream");
-    std::cout<<"Starfield BTDB raw words and strict bounds passed\n";return 0;
+    // ---- native world frame (2026-12-09 fit against WRLD 0x0017910E placed references)
+    const auto step=starfield_btd_sample_step();
+    need(std::abs(step-0.78125)<1e-12,"sample step is 100/128 of a cell");
+    need(starfield_btd_sample_world_x(-2,0)==-200.0&&starfield_btd_sample_world_y(-2,0)==-200.0,
+        "the 5x5 file starts at native -200 on both axes");
+    need(starfield_btd_sample_world_x(2,128)==300.0&&starfield_btd_sample_world_y(2,128)==300.0,
+        "the 5x5 file ends at native 300 on both axes");
+    need(starfield_btd_sample_world_x(-2,128)==starfield_btd_sample_world_x(-1,0)&&
+         starfield_btd_sample_world_y(-1,128)==starfield_btd_sample_world_y(0,0),
+        "the sample lattice is continuous across a cell seam");
+    // stock rock 00115B1B: native X,Y from its REFR DATA, physically inside CELL (1,0)
+    constexpr double rock_x=101.4960708618164,rock_y=72.63805389404297;
+    const auto file_cell_x=static_cast<int32_t>(std::floor(rock_x/starfield_btd_cell_units));
+    const auto file_cell_y=static_cast<int32_t>(std::floor(rock_y/starfield_btd_cell_units));
+    need(file_cell_x==1&&file_cell_y==0,"the stock rock falls inside CELL (1,0)");
+    const auto back_x=starfield_btd_sample_world_x(file_cell_x,0)+
+        step*((rock_x-starfield_btd_cell_units*file_cell_x)/step);
+    const auto back_y=starfield_btd_sample_world_y(file_cell_y,0)+
+        step*((rock_y-starfield_btd_cell_units*file_cell_y)/step);
+    need(std::abs(back_x-rock_x)<1e-9&&std::abs(back_y-rock_y)<1e-9,
+        "the frame reproduces the stock rock's native XY from its cell and local sample");
+    // finished-BTD height decode, pinned by the r1846 typed read (exact x/4369 fractions)
+    need(std::abs(starfield_btd_height_world_z(-500,1000,23489)-164400.0/4369.0)<1e-9,
+        "height code 23489 decodes to the recorded finished-BTD height");
+    need(std::abs(starfield_btd_height_world_z(-500,1000,22935)-109000.0/4369.0)<1e-9,
+        "height code 22935 decodes to the recorded finished-BTD height");
+    need(starfield_btd_height_world_z(-500,1000,0)==-500.0&&
+         starfield_btd_height_world_z(-500,1000,65535)==1000.0,
+        "the code span covers exactly the file's own header interval");
+    auto refusal=[](auto&& fn)->std::string{try{fn();}catch(const Error& e){return e.code();}return "accepted";};
+    need(refusal([]{(void)starfield_btd_sample_world_x(3,0);})=="cell_out_of_range","cell 3 refused");
+    need(refusal([]{(void)starfield_btd_sample_world_y(-3,0);})=="cell_out_of_range","cell -3 refused");
+    need(refusal([]{(void)starfield_btd_sample_world_x(0,129);})=="sample_out_of_range","local sample 129 refused");
+    need(refusal([]{(void)starfield_btd_sample_world_y(0,-1);})=="sample_out_of_range","local sample -1 refused");
+    need(refusal([]{return starfield_btd_height_world_z(1000,-500,0);})=="invalid_header_range",
+        "an inverted header interval is refused");
+    // the payload the CLI prints carries the same frame
+    Json world=v["world"];
+    need(world["schema"]==Json("bgs-scene-starfield-btd-world/v1"),"height cell carries a world block");
+    need(world["cell_xy"]==Json(Json::Array{-2,2}),"world block repeats the signed cell");
+    need(world["cell_world_origin_xy"]==Json(Json::Array{-200.0,200.0}),"cell (-2,2) starts at world (-200,200)");
+    need(world["cell_world_last_xy"]==Json(Json::Array{-100.0,300.0}),"cell (-2,2) ends at world (-100,300)");
+    need(world["sample_step"]==Json(0.78125),"world block exposes the sample step");
+    need(world["world_z_at_code_0"]==Json(-500.0)&&world["world_z_at_code_max"]==Json(1000.0),
+        "world block decodes with the file header interval");
+    need(world["frame"]==starfield_btd_world_frame(),"world block and library frame agree");
+    need(Json(s["world"])==world,"both planes report the same world frame");
+    std::cout<<"Starfield BTDB raw words, strict bounds and native world frame passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+
+
+
