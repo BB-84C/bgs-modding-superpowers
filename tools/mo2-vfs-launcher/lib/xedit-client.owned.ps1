@@ -280,7 +280,7 @@ function Invoke-XeditClientProcessLaunchOwned([string[]]$Arguments) {
     } catch {
         if ($null -ne $process -and $process.HasExited) { $residual='none' }
         if ($null -ne $receipt -and [IO.File]::Exists($receiptPath)) { Write-XeditClientOwnerFields $receipt $receiptPath }
-        Write-Host 'status: refused';Write-Host "residual: $residual";Write-Host $_.Exception.Message;return 1
+        Write-Host 'status: refused';Write-Host "residual: $residual";Write-Host "reason: $($_.Exception.Message)";Write-Host $_.Exception.Message;return 1
     } finally { if ($null -ne $process) { $process.Dispose() } }
 }
 
