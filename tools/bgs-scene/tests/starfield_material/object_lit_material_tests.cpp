@@ -234,7 +234,18 @@ void curvature_and_strict_policy() {
     LitTiny explicit_color;explicit_color.replacement_value(9,true,{0.1f,0.2f,0.3f,1});require(object_project(explicit_color).evidence.dump().find("value_bits")!=std::string::npos,"slot9 authored bits retained");
     LitTiny slot9path;slot9path.path(9,"tests/curvature.dds");rejects([&]{object_project(slot9path);});
     LitTiny slot9both;slot9both.path(9,"tests/curvature.dds");slot9both.replacement_value(9,true,{0.1f,0.2f,0.3f,1});rejects([&]{object_project(slot9both);});
-    for(uint16_t slot:{2,6,7,8,10,20}) {LitTiny active;active.replacement_value(slot,true,{1,1,1,1});rejects([&]{object_project(active);});}
+    for(uint16_t slot:{2,6,7,8,10,20}) {
+        // Slice 5: an extra-channel replacement is recorded and ignored, not a refusal; the
+        // object color binding must still come from the sampled color slot.
+        LitTiny active;active.replacement_value(slot,true,{1,1,1,1});
+        auto out=object_project(active);
+        const auto evidence=out.evidence.dump();
+        require(evidence.find("ignored_unconsumed_channels")!=std::string::npos&&
+                evidence.find("unconsumed extra channel")!=std::string::npos,
+                "ignored extra channel replacement was not recorded");
+        require(!out.bindings[0].logical_path.empty()||out.bindings[0].kind!=LitBindingKind::texture,
+                "ignored extra channel replacement changed the color binding");
+    }
     LitTiny layer(true);layer.bool_value(105,false);rejects([&]{object_project(layer);});
     LitTiny emission;emission.add(100,emission.layered_emissive,word(1,1));rejects([&]{object_project(emission);});
     LitTiny emission2;emission2.add(100,emission2.emissive,word(1,1));rejects([&]{object_project(emission2);});
@@ -273,8 +284,12 @@ void batch_and_legacy() {
     LitTiny unused;unused.replacement_value(0,true,{0.5f,0.5f,0.5f,1});auto uf=unused.build();auto legacy=project_starfield_lit_material(uf,query,context());
     const float encoded=128.0f/255.0f;const float iec=std::pow((encoded+0.055f)/1.055f,2.4f);
     require(legacy.bindings[0].constant[0]==iec,"legacy unused texture constant must retain IEC computation");
+    // Slice 5: slot9 extra channels are recorded and ignored in the legacy (non-object) path too.
     LitTiny curvature;curvature.replacement_value(9,true,{0.1f,0.2f,0.3f,1});auto cur=curvature.build();
-    try {project_starfield_lit_material(cur,query,context());throw std::runtime_error("legacy slot9 policy relaxed");}catch(const Error& e){require(e.code()=="unsupported_starfield_lit_material","legacy slot9 error changed");}
+    const auto cur_out=project_starfield_lit_material(cur,query,context());
+    require(cur_out.evidence.dump().find("ignored_unconsumed_channels")!=std::string::npos&&
+            cur_out.evidence.dump().find("\"texture_set_slot\":9")!=std::string::npos,
+            "legacy slot9 ignore was not recorded");
 }
 void empty_controller_object_profile_and_strict_boundaries() {
     ObjectControllerTiny t;t.controller_event(100,0,true);auto file=t.build();

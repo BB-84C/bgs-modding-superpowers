@@ -268,6 +268,10 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
         } else c.reject("unclassified TextureSet component in lit subset",p.value);
     }
     Json curvature;
+    // Extra TextureSet channels outside the five sampled ones are not sampled by this reference
+    // projection. They are recorded and ignored instead of rejecting the whole material: the
+    // projection makes no claim about them, and nothing is invented in their place.
+    Json::Array ignored_channels;
     for(size_t slot=0;slot<paths.size();++slot) {
         if(std::find(slots.begin(),slots.end(),slot)!=slots.end())continue;
         if(c.object_color_mode&&slot==9) {
@@ -296,7 +300,10 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
                 {"authority","reference-not-game"},{"game_shader_claim",false}};
             continue;
         }
-        c.guard(paths[slot].empty()&&!enabled[slot],"no texture or enabled replacement outside color/normal/roughness/metalness/AO subset");
+        ignored_channels.push_back(Json::Object{{"texture_set_slot",slot},
+            {"effective_path",paths[slot]},{"replacement_enabled",enabled[slot]},
+            {"sampled",false},{"authority","reference-not-game"},
+            {"disposition","unconsumed extra channel; recorded, never sampled or defaulted"}});
     }
     if(c.object_color_mode)c.guard(!paths[0].empty()||enabled[0],"object color requires actual DDS path or enabled authored replacement; no reference default/failure fallback");
     else c.guard(!paths[0].empty(),"lit color requires an actual DDS path, never a replacement/default file");
@@ -341,7 +348,8 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
         {"normal_strength",Json::Object{{"effective",out.normal_strength},{"raw",value_json(c.db,strength_raw)},
             {"reference_default",1},{"authority",strength_raw?"observed-local-or-inherited":"reference constructor; NOT observed"},
             {"diagnostic_override",Json()},{"source","material.cpp:117; matcomps.cpp:1836-1848 at 380631a4"}}},
-        {"texture_set_component_order",std::move(order)},{"engine_lighting_claim",false},{"complete_pbr_claim",false},
+        {"texture_set_component_order",std::move(order)},{"ignored_unconsumed_channels",std::move(ignored_channels)},
+        {"engine_lighting_claim",false},{"complete_pbr_claim",false},
         {"game_shader_claim",false},{"diagnostic_overrides_applied",false}};
     if(c.object_color_mode)out.evidence["unconsumed_curvature"]=std::move(curvature);
 }
@@ -403,8 +411,15 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
         else if(named(p.name,{"BSComponentDB::CTName","BSMaterial::LayerID","BSMaterial::BlenderID","BSMaterial::LODMaterialID","BSMaterial::LevelOfDetailSettings","BSMaterial::LayeredEmissivityComponent","BSMaterial::EmissiveSettingsComponent","BSMaterial::TranslucencySettingsComponent","BSMaterial::DetailBlenderSettingsComponent","BSMaterial::ParamBool"}))c.ignored_component(c.target,p,"not an RGB writer or source-ignored slot in this static opaque baseMap expression; not a full shader claim");
         else c.reject("unclassified active root component",p.value);
     }
-    c.guard(shader==11||shader==21||shader==27||shader==30||shader==31||shader==54,"ShaderModel is in checked static standard/BaseMaterial/TwoSided subset");
-    c.guard(route==0&&!is_decal&&!projected_parallax&&!has_opacity&&!dither,"non-effect Deferred opaque/no decal/no parallax/no active opacity");
+    // One guard per condition: a refusal names the exact trigger instead of an aggregate label.
+    c.guard(shader==11||shader==21||shader==27||shader==30||shader==31||shader==54,
+        std::string("ShaderModel is not in the checked static standard/BaseMaterial/TwoSided subset: ")+
+        std::string(shader<std::size(shader_names)?shader_names[shader]:"<out of range>"));
+    c.guard(route==0,"shader route is Deferred");
+    c.guard(!is_decal,"material has DecalSettingsComponent decal enabled");
+    c.guard(!projected_parallax,"material has projected parallax");
+    c.guard(!has_opacity,"material has active opacity");
+    c.guard(!dither,"material has dither enabled");
     unsigned mask=0;for(size_t i=0;i<layers.size();++i)if(layers[i])mask|=1U<<i;
     if(lit) {c.guard(mask==1,"lit layer mask must equal 1; later RGB-disabled layers can still write PBR channels");c.guard(!emissive&&!layered_emissive,"no active emissive or layered emissivity");}
     unsigned count=std::countr_one(mask&0x3fU);c.guard(count>0,"layerMask has nonempty continuous prefix from bit0");
