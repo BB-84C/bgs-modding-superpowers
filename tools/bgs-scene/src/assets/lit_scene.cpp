@@ -41,7 +41,12 @@ public:
             // before caching/decoding, not as a fictitious preallocation limit.
             account(*file);
         }catch(const Error& error) {
-            throw Error(error.code(),error.what(),Json::Object{{"required_dependency",path},{"cause",error.context()}});
+            // A missing or unreadable dependency has to name itself: a CELL export
+            // reports a skipped model as one ledger line, and the caller refreezes
+            // its asset root from that exact logical path.
+            const bool names_path=error.code()=="missing_asset"||error.code()=="io_error";
+            throw Error(error.code(),names_path?std::string(error.what())+": "+path:error.what(),
+                Json::Object{{"required_dependency",path},{"cause",error.context()}});
         }
         files_.emplace(path,file);return file;
     }
@@ -169,6 +174,11 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
         for(size_t j=0;j<asset.base.surfaces.size();++j)
             result.draw_sources.push_back({model_index,static_cast<uint32_t>(i),static_cast<uint32_t>(j)});
     }
+    // An export roster whose every model was skipped has no draw to describe, and
+    // the view adapter would report that as an empty request instead of the recorded
+    // skip reasons. The export layer turns the ledger into the error; preview loads
+    // cannot reach here empty because every model error is rethrown above.
+    if(result.models.empty()||result.instances.empty())return result;
     // B's typed adapter validates source/instance/draw relationships and composed
     // worlds and borrows arrays. Views are temporary, never stored across moves.
     // source_surface.world already contains the serialized root exactly once.

@@ -246,6 +246,14 @@ int wmain(int argc,wchar_t** argv) {
         // A cell roster keeps going when one model cannot be projected; the receipt
         // names every skipped model so the gap is auditable.
         {"skipped",Json::Array([&]{Json::Array out;for(const auto& s:scene.scene.skipped)out.push_back(s);return out;}())},
+        // A projected model can still have degraded: each admitted note names the NIF
+        // and what the projection approximated, so a degradation is a recorded
+        // decision on the receipt rather than a silent loss.
+        {"accepted_approximations",Json::Array([&]{Json::Array out;
+            for(const auto& model:scene.scene.models)
+                for(const auto& note:model.asset->base.unconsumed_features)
+                    out.push_back(model.spec.logical_nif+":"+note);
+            return out;}())},
             {"scope","CPU-only package publication; Godot adoption/capture not established"}};
         if(!starfield)data["material_origin"]=Json::Object{{"mode","surface-nif-embedded-lighting"},
             {"expression","single-layer-v1"},{"cdb_source_id","absent: this adapter has no separate material source"},

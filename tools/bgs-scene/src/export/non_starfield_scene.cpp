@@ -29,16 +29,19 @@ std::string material_name(std::string_view nif_logical) {
         throw Error("malformed_input","Non-starfield material identity requires a meshes/ NIF path");
     return normalize_logical_path("materials/"+std::string(nif_logical.substr(prefix.size()))+".mat");
 }
-void require_opaque(const Surface& surface,std::string_view game) {
-    const auto& m=surface.material;
+void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
+    auto& m=surface.material;
     // Alpha, alpha-test and two-sided state project through the opaque arm with the
     // authored cutout mask (the same alpha-test approximation the NiAlphaProperty
-    // note records); only a surface that cannot be depth-composited stays fatal.
-    if(!m.z_test||!m.z_write)
-        throw Error("unsupported_feature","Non-starfield export is limited to the opaque single-layer subdomain",
-            Json::Object{{"game",game},{"surface",surface.name},{"block",surface.block_index},
-                {"alpha",m.alpha},{"alpha_blend",m.alpha_blend},{"alpha_test",m.alpha_test},
-                {"two_sided",m.two_sided},{"z_test",m.z_test},{"z_write",m.z_write}});
+    // note records). A source that switches depth testing off is authored as a decal
+    // layer; the draw is composited depth-tested instead, which is the documented
+    // single-layer degradation and is recorded per block rather than refused.
+    if(!m.z_test||!m.z_write) {
+        m.z_test=true;m.z_write=true;
+        base.unconsumed_features.push_back(std::string("depth_state_admitted_as_depth_tested:block ")+
+            std::to_string(surface.block_index));
+        (void)game;
+    }
 }
 // The projected material of this domain is the opaque NIF-embedded diffuse arm.
 // Four BS100 reader notes describe alpha/shader inputs that arm deliberately does
@@ -61,7 +64,47 @@ constexpr std::string_view accepted_notes[]{
     "NIF block type BSFurnitureMarker at ",
     "lighting_subtype_admitted_as_default:",
     "block_tail_admitted_as_default:",
-    "shading_frame_admitted_as_default:"};
+    "shading_frame_admitted_as_default:",
+    "vertex_layout_admitted_partial:",
+    "shader_property_missing_admitted_as_default",
+    // Animation and named-data blocks carry motion, glow curves or labels, not a
+    // different static pose: the draw keeps the authored transform of every shape it
+    // reaches, and the door/flame/lid it would have animated stays where the NIF
+    // places it. They are listable by name, so accepting them cannot hide a new
+    // geometry or material shape by omission.
+    "NIF controller on block ",
+    "NIF block type NiControllerManager at ",
+    "NIF block type NiMultiTargetTransformController at ",
+    "NIF block type NiControllerSequence at ",
+    "NIF block type NiTransformController at ",
+    "NIF block type NiTransformInterpolator at ",
+    "NIF block type NiTransformData at ",
+    "NIF block type NiFloatInterpolator at ",
+    "NIF block type NiFloatData at ",
+    "NIF block type NiPoint3Interpolator at ",
+    "NIF block type NiPosData at ",
+    "NIF block type NiTextKeyExtraData at ",
+    "NIF block type NiDefaultAVObjectPalette at ",
+    "NIF block type BSLightingShaderPropertyFloatController at ",
+    "NIF block type BSEffectShaderPropertyFloatController at ",
+    "NIF block type BSEffectShaderPropertyColorController at ",
+    // A node this reader does not walk. Its subtree is not drawn, which is a visible
+    // loss, but it is a loss of one decoration on an otherwise complete object.
+    "Non-AV scene child/root ",
+    "NIF block type BSValueNode at ",
+    "NIF block type BSOrderedNode at ",
+    "NIF block type NiBillboardNode at ",
+    // Extra-data and effect-shader blocks: labels and emissive/glow layers. The draw
+    // keeps the opaque single-layer material instead of the authored glow.
+    "NIF block type NiStringExtraData at ",
+    "NIF block type BSEffectShaderProperty at ",
+    // A glass or baked-depth shape drawn opaque: potions and hay keep their authored
+    // cutout mask and lose the blended pass, which is the documented single-layer
+    // degradation rather than an unread source.
+    "classic nonopaque/refraction shader on block ",
+    "classic nonstandard depth state on block ",
+    // A shape the graph does not reach is not part of the object this adapter draws.
+    "Unreachable BSTriShape "};
 Json notes_json(const std::vector<std::string>& notes) {
     auto array=Json::array();
     for(const auto& note:notes)array.push_back(note);
@@ -74,10 +117,16 @@ void classify(LoadedAsset& base) {
             [&](std::string_view prefix){return std::string_view(note).starts_with(prefix);});
         (matches?accepted:fatal).push_back(note);
     }
-    if(!fatal.empty())
-        throw Error("unsupported_feature","Non-starfield export source has a feature this projection does not cover",
+    if(!fatal.empty()) {
+        // The note text rides in the message as well as the context: a CELL roster
+        // reports a skipped model as one ledger line, and the caller needs the exact
+        // feature name there to decide what the projection must cover next.
+        std::string listed;
+        for(const auto& note:fatal) {if(!listed.empty())listed+="; ";listed+=note;}
+        throw Error("unsupported_feature","Non-starfield export source has a feature this projection does not cover: "+listed,
             Json::Object{{"unsupported_features",notes_json(fatal)},
                 {"accepted_approximations",notes_json(accepted)}});
+    }
     base.unsupported_features.clear();
     for(const auto& note:accepted)base.unconsumed_features.push_back(note);
     // The exact set this export absorbed is reported in the asset evidence, so
@@ -109,8 +158,8 @@ LitAsset load_bs100_object_impl(ResourceProvider& provider,std::string_view logi
     result.inputs.reserve(count);
     uint64_t geometry=0;
     for(size_t i=0;i<count;++i) {
-        const auto& surface=result.base.surfaces[i];
-        require_opaque(surface,game);
+        auto& surface=result.base.surfaces[i];
+        require_opaque(surface,game,result.base);
         // Frames are mandatory now that the reader decodes them: a surface whose
         // descriptor carried no normal/tangent pair has no authored frame, and
         // inventing one would silently replace the source shading basis.
