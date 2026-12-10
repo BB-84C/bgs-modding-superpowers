@@ -104,7 +104,6 @@ path, iew freezes that path into the asset root and re-exports until no new dep
 up. cell.degraded in the receipt is that ledger, and cell.frozen_dependencies lists what the
 freezer added.
 
-<<<<<<< HEAD
 
 ## Persistent session and warm path
 
@@ -150,4 +149,3 @@ object with one entry per phase plus cache_hit_* flags.
 - exporter 的 `native_placement(Vec3 translation, Vec3 rotation_radians, float scale)` 按弧度直接用，
   **不做任何单位转换**。漏转 = 所有朝向几乎不转；转两次 = 朝向 ×57.3。
 - `--place-matrix` 走的是十六个已经带好旋转的矩阵元素，不受这条约定影响。
->>>>>>> 876ff20
