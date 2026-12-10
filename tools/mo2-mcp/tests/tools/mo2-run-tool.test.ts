@@ -58,6 +58,54 @@ async function _fixture(): Promise<{ root: string; ctx: ToolContext }> {
   return { root, ctx };
 }
 
+/**
+ * Fixture whose tool item points at a .bat wrapper (the Classic SSEEdit shape:
+ * runTES5EditCN.bat containing `hdtTES5EditUTF8_loader.exe SSEEdit.exe`).
+ */
+async function _wrapperFixture(): Promise<{ root: string; ctx: ToolContext; bat: string; loader: string }> {
+  const root = await createTrackedTempDir("mo2-run-bat-");
+  const toolsDir = join(root, "Tools", "TES5Edit");
+  await mkdir(toolsDir, { recursive: true });
+  const bat = join(toolsDir, "runTES5EditCN.bat");
+  const loader = join(toolsDir, "hdtTES5EditUTF8_loader.exe");
+  await writeFile(bat, "hdtTES5EditUTF8_loader.exe SSEEdit.exe\n", "utf8");
+  await writeFile(loader, "", "utf8");
+  await mkdir(join(root, "profiles", "Default"), { recursive: true });
+  await writeFile(join(root, "profiles", "Default", "modlist.txt"), "", "utf8");
+  await writeFile(join(root, "profiles", "Default", "plugins.txt"), "", "utf8");
+  await writeFile(
+    join(root, "ModOrganizer.ini"),
+    [
+      "[General]",
+      "game=skyrimSE",
+      "[Settings]",
+      `base_directory=${root}`,
+      "[customExecutables]",
+      "size=2",
+      "1\\title=SSEEdit",
+      `1\\binary=${bat.replace(/\\/g, "/")}`,
+      "2\\title=Loader",
+      `2\\binary=${loader.replace(/\\/g, "/")}`,
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const ctx: ToolContext = {
+    config: {
+      mo2Root: root,
+      permissionCeiling: "full-control",
+      allowedProfiles: ["Default"],
+      deny: [],
+      snapshotRoot: join(root, ".mo2-mcp", "snapshots"),
+      auditRoot: join(root, ".mo2-mcp", "audit"),
+    },
+    sessionId: "test",
+    plans: new PlanCache(),
+    snapshots: new SnapshotManager(join(root, ".mo2-mcp", "snapshots"), "test"),
+    audit: new AuditLogger(join(root, ".mo2-mcp", "audit"), "test"),
+  };
+  return { root, ctx, bat, loader };
+}
 describe("mo2_run_tool", () => {
   beforeAll(async () => {
     _clearToolsForTests();
@@ -85,6 +133,64 @@ describe("mo2_run_tool", () => {
     ).rejects.toThrow(/executable_not_found: LOOT \(configured: xEdit\)/);
   });
 
+  it("warns at plan time when the tool item is a .bat wrapper and names the real exe", async () => {
+    const { ctx, bat, loader } = await _wrapperFixture();
+    const tool = getTool("mo2_run_tool")!;
+    const plan = (await tool.handler({ mode: "plan", title: "SSEEdit" }, ctx)) as {
+      ok: boolean;
+      result: { diff: string; warnings: string[] };
+    };
+
+    expect(plan.ok).toBe(true);
+    expect(plan.result.diff).toContain("runTES5EditCN.bat");
+    expect(plan.result.warnings.length).toBeGreaterThanOrEqual(2);
+    expect(plan.result.warnings[0]).toMatch(/batch wrapper/);
+    expect(plan.result.warnings[0]).toContain(bat.replace(/\//g, "\\"));
+    // The suggestion is read out of the wrapper itself, not guessed.
+    expect(plan.result.warnings[1]).toContain("hdtTES5EditUTF8_loader.exe");
+    expect(plan.result.warnings[1]).toContain("SSEEdit.exe");
+    expect(plan.result.warnings.join("\n")).toContain(loader.replace(/\//g, "\\"));
+  });
+
+  it("carries the plan warnings into the apply result", async () => {
+    const { ctx, loader } = await _wrapperFixture();
+    const tool = getTool("mo2_run_tool")!;
+    const plan = (await tool.handler({ mode: "plan", title: "SSEEdit" }, ctx)) as {
+      result: { planId: string; lease_token: string };
+    };
+    const child = new EventEmitter() as EventEmitter & { pid: number; unref: () => void };
+    child.pid = 4242;
+    child.unref = vi.fn();
+    vi.mocked(spawn).mockReset();
+    vi.mocked(spawn).mockReturnValue(child as never);
+
+    const applied = (await tool.handler(
+      { mode: "apply", plan_id: plan.result.planId, lease_token: plan.result.lease_token },
+      ctx,
+    )) as { ok: boolean; result: { warnings: string[] } };
+
+    expect(applied.ok).toBe(true);
+    expect(applied.result.warnings.join("\n")).toContain(loader.replace(/\//g, "\\"));
+  });
+
+  it("does not warn for a plain .exe tool item that exists", async () => {
+    const { ctx } = await _wrapperFixture();
+    const tool = getTool("mo2_run_tool")!;
+    const plan = (await tool.handler({ mode: "plan", title: "Loader" }, ctx)) as {
+      result: { warnings: string[] };
+    };
+    expect(plan.result.warnings).toEqual([]);
+  });
+
+  it("warns when the configured binary is missing from disk", async () => {
+    const { ctx } = await _fixture();
+    const tool = getTool("mo2_run_tool")!;
+    const plan = (await tool.handler({ mode: "plan", title: "xEdit" }, ctx)) as {
+      result: { warnings: string[] };
+    };
+    expect(plan.result.warnings).toHaveLength(1);
+    expect(plan.result.warnings[0]).toMatch(/does not exist on disk: C:\\Tools\\xEdit\\xEdit\.exe/);
+  });
   it("apply live starts and waits using snake_case broker methods", async () => {
     const { ctx } = await _fixture();
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];

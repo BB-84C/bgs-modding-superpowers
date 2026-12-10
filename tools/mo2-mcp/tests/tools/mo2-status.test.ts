@@ -78,6 +78,11 @@ describe("mo2_status", () => {
   });
 
   it("reports the startup-diagnostics surface without failing when the watchdog has no snapshot", async () => {
+    // Point the reader at an empty state dir: no snapshot and no probe.ps1, so the
+    // test never depends on this machine's live watchdog state.
+    const stateDir = await createTrackedTempDir("mo2-status-dialogs-");
+    const previousStateDir = process.env.BGS_MO2_DIALOGS_DIR;
+    process.env.BGS_MO2_DIALOGS_DIR = stateDir;
     const mo2Root = await _setupMo2Root();
     const ctx = _buildCtx(mo2Root);
     const tool = getTool("mo2_status")!;
@@ -100,6 +105,9 @@ describe("mo2_status", () => {
     expect(result.result.startupErrors.records).toEqual([]);
     expect(typeof result.result.startupErrors.hint).toBe("string");
     expect(typeof result.result.startupWatcher.running).toBe("boolean");
+    expect(result.result.startupErrors.probe_used).toBe(false);
+    if (previousStateDir === undefined) delete process.env.BGS_MO2_DIALOGS_DIR;
+    else process.env.BGS_MO2_DIALOGS_DIR = previousStateDir;
   });
 });
 

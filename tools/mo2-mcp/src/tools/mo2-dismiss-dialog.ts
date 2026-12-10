@@ -19,16 +19,22 @@
  * lib.ps1, the same implementation the watchdog and mo2-launch.ps1 use).
  */
 import { z } from "zod";
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { promisify } from "node:util";
 import { registerTool } from "../tool-registry.js";
 import { routeToPlanApply, type PlanApplyHandler } from "../plan-apply.js";
 import { requireBoundContext } from "../binding.js";
-import { dialogsStateDir, readStartupErrors } from "../mo2-dialog-state.js";
+import {
+  _setProbeRunnerForTests,
+  probeScriptPath,
+  readStartupErrors,
+  runMo2Probe,
+  type ProbeDialog,
+  type ProbeResult,
+} from "../mo2-dialog-state.js";
 
-const execFileP = promisify(execFile);
+// Kept as a re-export so the tool's tests (and any future caller) have one entry
+// point for the live seam; the implementation lives in mo2-dialog-state.ts now.
+export { _setProbeRunnerForTests, probeScriptPath };
+export type { ProbeDialog, ProbeResult };
 
 const inputSchema = z.discriminatedUnion("mode", [
   z.object({
@@ -43,71 +49,12 @@ const inputSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("apply"), plan_id: z.string().min(1), lease_token: z.string().min(1) }),
 ]);
 
-export interface ProbeDialog {
-  title: string;
-  body: string;
-  buttons: string[];
-  disposition: "dismiss" | "dismissed" | "dismiss_failed" | "blocking" | string;
-  reason?: string;
-  clickedButton?: string | null;
-  recommendedButton?: string;
-  hwnd?: string;
-  class?: string;
-  source?: string;
-}
-
-export interface ProbeResult {
-  at?: string;
-  mo2Running: boolean;
-  root?: string;
-  instance?: string | null;
-  pid?: number;
-  mainWindowVisible?: boolean;
-  mainWindowTitle?: string;
-  dialogs: ProbeDialog[];
-  startupErrors?: unknown[];
-  logPath?: string;
-  windowStartUtc?: string | null;
-}
-
-export function probeScriptPath(): string {
-  const explicit = process.env.BGS_MO2_DIALOG_PROBE?.trim();
-  if (explicit) return explicit;
-  return join(dialogsStateDir(), "probe.ps1");
-}
-
-type ProbeRunner = (args: string[]) => Promise<string>;
-
-let probeRunner: ProbeRunner = async (args) => {
-  const { stdout } = await execFileP("pwsh", args, { timeout: 30_000, windowsHide: true });
-  return stdout.toString();
-};
-
-/** Test seam: replace the pwsh invocation with a fake. */
-export function _setProbeRunnerForTests(runner: ProbeRunner | null): void {
-  probeRunner = runner ?? (async (args) => {
-    const { stdout } = await execFileP("pwsh", args, { timeout: 30_000, windowsHide: true });
-    return stdout.toString();
-  });
-}
-
-async function runProbe(root: string, opts: { dismiss?: boolean; hwnd?: string } = {}): Promise<ProbeResult> {
-  const script = probeScriptPath();
-  if (!existsSync(script)) {
-    throw new Error(`mo2_dialog_probe_missing: ${script} (set BGS_MO2_DIALOG_PROBE or install D:\\RE\\.dsh\\tools\\mo2-dialogs)`);
-  }
-  const args = ["-NoProfile", "-File", script, "-Root", root, "-Json"];
-  if (opts.dismiss) args.push("-Dismiss");
-  if (opts.hwnd) args.push("-OnlyHwnd", opts.hwnd);
-  const raw = await probeRunner(args);
-  const trimmed = raw.trim();
-  if (!trimmed) throw new Error("mo2_dialog_probe_empty: probe returned no JSON");
-  return JSON.parse(trimmed) as ProbeResult;
-}
-
 function bodyLines(text: string | undefined): string[] {
   if (!text) return [];
-  return text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0);
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
 }
 
 function firstLine(text: string | undefined): string {
@@ -149,7 +96,7 @@ const handler: PlanApplyHandler = {
   acquirePlanLock: false,
   async buildPlan(args, ctx) {
     const bound = requireBoundContext(ctx);
-    const probe = await runProbe(bound.config.mo2Root);
+    const probe = await runMo2Probe(bound.config.mo2Root);
     if (!probe.mo2Running) {
       throw new Error("mo2_not_running: no ModOrganizer.exe is running for this instance, so there is no dialog to dismiss");
     }
@@ -185,7 +132,7 @@ const handler: PlanApplyHandler = {
     const root = bound.config.mo2Root;
     // Re-read right before clicking: the dialog may already be gone (the
     // watchdog or a human answered it), in which case there is nothing to click.
-    const before = await runProbe(root);
+    const before = await runMo2Probe(root);
     const dialog = selectDialog(before, planned);
     if (!dialog) {
       const startup = await readStartupErrors(root).catch(() => null);
@@ -205,13 +152,13 @@ const handler: PlanApplyHandler = {
     const clicked = typeof planned.button === "string" && planned.button.trim()
       ? planned.button.trim()
       : (dialog.recommendedButton ?? dialog.buttons[0]);
-    const after = await runProbe(root, { dismiss: true, hwnd: dialog.hwnd });
+    const after = await runMo2Probe(root, { dismiss: true, hwnd: dialog.hwnd });
     const afterDialog = (after.dialogs ?? []).find((d) => d.hwnd === dialog.hwnd) ?? null;
     const dismissed = afterDialog?.disposition === "dismissed" || afterDialog === null;
     // Give MO2 a moment, then confirm the dialog is really gone and report where
     // startup got to, so the caller can decide whether to keep waiting.
     await new Promise((resolve) => setTimeout(resolve, 600));
-    const confirm = await runProbe(root);
+    const confirm = await runMo2Probe(root);
     const stillPresent = (confirm.dialogs ?? []).some((d) => d.hwnd === dialog.hwnd);
     const startup = await readStartupErrors(root).catch(() => null);
     return {

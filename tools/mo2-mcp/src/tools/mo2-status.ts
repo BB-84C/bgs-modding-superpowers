@@ -14,9 +14,8 @@ import type { ToolContext } from "../types.js";
 import { requireBoundContext, bindingSnapshot, diskProfileDir } from "../binding.js";
 import { resolveGameKey } from "../mo-ini.js";
 import {
-  readBlockingDialogs,
   readDialogEvents,
-  readStartupErrors,
+  readStartupDiagnostics,
   watcherLiveness,
 } from "../mo2-dialog-state.js";
 
@@ -89,31 +88,35 @@ registerTool({
     // (dialogs + the E/W lines of the current run), so these fields are read
     // from its snapshot instead of probing a second time. Every read is
     // best-effort: a missing/absent watchdog must never break mo2_status.
-    const [startupErrors, blockingDialogs, dialogEvents, watcher] = await Promise.all([
-      readStartupErrors(bound.config.mo2Root).catch((e: unknown) => ({
-        available: false as const,
-        source: "unavailable" as const,
-        mo2_running: false,
-        pid: null,
-        instance: null,
-        main_window_visible: false,
-        state: null,
-        window_start_utc: null,
-        log_path: null,
-        snapshot_age_seconds: null,
-        error_count: 0,
-        warning_count: 0,
-        records: [],
-        hint: `startup diagnostics unavailable: ${e instanceof Error ? e.message : String(e)}`,
-      })),
-      readBlockingDialogs(bound.config.mo2Root).catch(() => ({
-        available: false as const,
-        dialogs: [],
-        main_window_visible: false,
-        main_window_title: null,
-        state: null,
-        snapshot_age_seconds: null,
-        hint: "startup diagnostics unavailable",
+    const [diagnostics, dialogEvents, watcher] = await Promise.all([
+      readStartupDiagnostics(bound.config.mo2Root).catch((e: unknown) => ({
+        startupErrors: {
+          available: false as const,
+          source: "unavailable" as const,
+          probe_used: false,
+          mo2_running: false,
+          pid: null,
+          instance: null,
+          main_window_visible: false,
+          state: null,
+          window_start_utc: null,
+          log_path: null,
+          snapshot_age_seconds: null,
+          error_count: 0,
+          warning_count: 0,
+          records: [],
+          hint: `startup diagnostics unavailable: ${e instanceof Error ? e.message : String(e)}`,
+        },
+        blockingDialogs: {
+          available: false as const,
+          probe_used: false,
+          dialogs: [],
+          main_window_visible: false,
+          main_window_title: null,
+          state: null,
+          snapshot_age_seconds: null,
+          hint: "startup diagnostics unavailable",
+        },
       })),
       readDialogEvents(bound.config.mo2Root, 10).catch(() => []),
       watcherLiveness().catch(() => ({
@@ -124,6 +127,7 @@ registerTool({
         hint: "watcher liveness unavailable",
       })),
     ]);
+    const { startupErrors, blockingDialogs } = diagnostics;
     return {
       ok: true,
       result: {
