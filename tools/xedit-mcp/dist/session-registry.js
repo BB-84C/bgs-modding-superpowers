@@ -34,8 +34,8 @@ export function recordXeditSession(record) {
     writeFileSync(pending, `${JSON.stringify(value, null, 1)}\n`, "utf8");
     renameSync(pending, target);
 }
-export function forgetXeditSession(sessionId) {
-    const target = recordPath(sessionId);
+export function forgetXeditSession(sessionId, env = process.env) {
+    const target = recordPath(sessionId, env);
     try {
         rmSync(target, { force: true });
     }

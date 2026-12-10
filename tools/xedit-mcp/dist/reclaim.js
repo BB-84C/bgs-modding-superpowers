@@ -1,0 +1,129 @@
+/**
+ * Orphan reclamation for owned xEdit daemons.
+ *
+ * The owned daemon is a process the MCP started and pinned, not a child of the MCP
+ * process: when the MCP server itself is restarted (for example while the toolchain
+ * swaps an overlay) the daemon keeps running, keeps the game Data directory
+ * occupied, and no session refers to it any more. On startup this module finds such
+ * daemons through the two artifacts that prove our identity — the client session
+ * receipt (owner token + pinned pid) and the published session record — and closes
+ * exactly those, never a daemon we cannot prove we started.
+ */
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { forgetXeditSession, listXeditSessions, registryRoot } from "./session-registry.js";
+import { isPidAlive } from "./runtime.js";
+export function clientSessionRoot(env = process.env) {
+    const configured = env.BGS_XEDIT_CLIENT_SESSION_ROOT?.trim();
+    return configured && configured.length > 0 ? configured : join(tmpdir(), "xedit-client-sessions");
+}
+/** Every readable owned receipt under the client session root. */
+export function readOwnedReceipts(env = process.env) {
+    const root = clientSessionRoot(env);
+    if (!existsSync(root))
+        return [];
+    const receipts = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory())
+            continue;
+        const path = join(root, entry.name, "owner-lifecycle.json");
+        if (!existsSync(path))
+            continue;
+        try {
+            const value = JSON.parse(readFileSync(path, "utf8"));
+            if (typeof value.sessionId !== "string" || typeof value.ownerToken !== "string" || typeof value.pid !== "number")
+                continue;
+            receipts.push({ ...value, path });
+        }
+        catch {
+            // An unreadable receipt proves nothing; skip it rather than guess.
+        }
+    }
+    return receipts;
+}
+function closeOwned(receipt, env) {
+    const script = env.BGS_XEDIT_CLIENT_SCRIPT?.trim();
+    if (!script || !existsSync(script))
+        return Promise.resolve({ code: -1, stdout: "", stderr: "no BGS_XEDIT_CLIENT_SCRIPT configured" });
+    return new Promise((resolve) => {
+        const child = spawn("pwsh", ["-NoProfile", "-NonInteractive", "-File", script, "process", "close-owned",
+            "--owner-token", receipt.ownerToken, "--session-id", receipt.sessionId, "--timeout-seconds", "20"], { windowsHide: true });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => { child.kill(); resolve({ code: -2, stdout, stderr: `${stderr}close-owned timed out` }); }, 60_000);
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => { stdout += chunk; });
+        child.stderr.on("data", (chunk) => { stderr += chunk; });
+        child.on("error", (error) => { clearTimeout(timer); resolve({ code: -3, stdout, stderr: String(error) }); });
+        child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? -1, stdout, stderr }); });
+    });
+}
+function logReclaim(outcome, env) {
+    const lines = [
+        `${new Date().toISOString()} hostPid=${process.pid}`,
+        ...outcome.closed.map((row) => `closed ${row.sessionId} pid=${row.pid}`),
+        ...outcome.staleRecords.map((id) => `stale-record ${id}`),
+        ...outcome.leftAlone.map((row) => `left-alone ${row.sessionId} pid=${row.pid} ${row.reason}`),
+        ...outcome.failed.map((row) => `failed ${row.sessionId} ${row.reason}`),
+        "",
+    ];
+    try {
+        writeFileSync(join(registryRoot(env), "reclaim.log"), lines.join("\n"), { encoding: "utf8" });
+    }
+    catch {
+        // Diagnostics only.
+    }
+}
+/**
+ * Close owned daemons left behind by an earlier MCP process and drop their stale
+ * session records. Safe to call on every start: nothing is touched unless a receipt
+ * pins the pid and the pid is still alive.
+ */
+export async function reclaimOrphanedOwnedDaemons(env = process.env) {
+    const outcome = { closed: [], staleRecords: [], leftAlone: [], failed: [] };
+    const receipts = readOwnedReceipts(env);
+    const byPid = new Map();
+    for (const receipt of receipts)
+        byPid.set(receipt.pid, receipt);
+    for (const record of listXeditSessions(env)) {
+        if (record.hostPid === process.pid)
+            continue;
+        if (!isPidAlive(record.daemonPid)) {
+            forgetXeditSession(record.sessionId, env);
+            outcome.staleRecords.push(record.sessionId);
+            continue;
+        }
+        const owned = record.launchMode === "stock-read-only" || record.launchMode === "stock-owned-edit";
+        if (!owned) {
+            // An MO2-launched editor's lifetime belongs to MO2; reclaiming it is not ours.
+            outcome.leftAlone.push({ sessionId: record.sessionId, pid: record.daemonPid, reason: "not an owned-stock session" });
+            continue;
+        }
+        const receipt = byPid.get(record.daemonPid);
+        if (!receipt) {
+            // The record is alive but the token is gone: we cannot prove ownership of the
+            // pipe, so do not touch the process; just stop advertising a dead session id.
+            forgetXeditSession(record.sessionId, env);
+            outcome.leftAlone.push({ sessionId: record.sessionId, pid: record.daemonPid, reason: "no owned receipt for this pid" });
+            continue;
+        }
+        const result = await closeOwned(receipt, env);
+        if (result.code === 0 && !isPidAlive(record.daemonPid)) {
+            forgetXeditSession(record.sessionId, env);
+            outcome.closed.push({ sessionId: record.sessionId, pid: record.daemonPid });
+        }
+        else {
+            outcome.failed.push({
+                sessionId: record.sessionId,
+                pid: record.daemonPid,
+                reason: `close-owned exit ${result.code}: ${(result.stderr || result.stdout).trim().slice(-200)}`,
+            });
+        }
+    }
+    logReclaim(outcome, env);
+    return outcome;
+}
+//# sourceMappingURL=reclaim.js.map
