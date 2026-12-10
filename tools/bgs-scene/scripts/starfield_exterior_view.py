@@ -37,8 +37,24 @@ PACKAGE_SCHEMA = "bgs-scene-scene-package/v1"
 C = ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0))
 CI = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
 
+# Godot's Image formats: classic DDS fourCC on one side, DX10 DXGI ids on the other. Starfield
+# ships BC1 through a DX10 header, whose 20 extra bytes must be skipped or every image arrives
+# 20 bytes out of step and refuses to initialise.
 DDS_FOURCC = {b"DXT1": "DXT1", b"DXT3": "DXT3", b"DXT5": "DXT5",
-              b"ATI2": "RGTC_RG", b"BC5U": "RGTC_RG", b"DX10": "DX10"}
+              b"ATI2": "RGTC_RG", b"BC5U": "RGTC_RG"}
+DXGI_FORMATS = {71: "DXT1", 72: "DXT1", 74: "DXT3", 75: "DXT3", 77: "DXT5", 78: "DXT5",
+                80: "RGTC_R", 81: "RGTC_R", 83: "RGTC_RG", 84: "RGTC_RG",
+                98: "BPTC_RGBA", 99: "BPTC_RGBA", 28: "RGBA8", 29: "RGBA8"}
+
+
+def level_zero_bytes(width: int, height: int, image_format: str) -> int:
+    blocks_x = max(1, (width + 3) // 4)
+    blocks_y = max(1, (height + 3) // 4)
+    if image_format in ("DXT1", "RGTC_R"):
+        return blocks_x * blocks_y * 8
+    if image_format in ("DXT3", "DXT5", "RGTC_RG", "BPTC_RGBA"):
+        return blocks_x * blocks_y * 16
+    return width * height * 4
 
 
 def sha256(path: Path) -> str:
@@ -76,18 +92,27 @@ def godot_to_native_matrix(m: list[float]) -> list[float]:
     return out
 
 
-def dds_level_zero(path: Path) -> dict:
+def dds_level_zero(path: Path) -> dict | None:
     raw = path.read_bytes()
     if len(raw) < 128 or raw[:4] != b"DDS ":
         raise SystemExit("not a DDS: %s" % path)
     height, width = struct.unpack_from("<II", raw, 12)
     fourcc = raw[84:88]
-    fmt = DDS_FOURCC.get(fourcc)
-    if fmt is None:
-        raise SystemExit("unsupported DDS fourcc %r in %s" % (fourcc, path))
-    level_zero = max(1, (width + 3) // 4) * max(1, (height + 3) // 4) * 8
-    return {"width": width, "height": height, "format": fmt, "level_zero": level_zero,
-            "bytes": raw[128:128 + level_zero]}
+    offset = 128
+    if fourcc == b"DX10":
+        if len(raw) < 148:
+            return None
+        image_format = DXGI_FORMATS.get(struct.unpack_from("<I", raw, 128)[0])
+        offset = 148
+    else:
+        image_format = DDS_FOURCC.get(fourcc)
+    if image_format is None:
+        return None
+    size = level_zero_bytes(width, height, image_format)
+    if len(raw) < offset + size:
+        return None
+    return {"width": width, "height": height, "format": image_format,
+            "level_zero": size, "bytes": raw[offset:offset + size]}
 
 
 def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
@@ -182,6 +207,9 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
         if texture_name:
             if texture_name not in texture_by_name:
                 info = dds_level_zero(scene / "textures" / texture_name)
+                if info is None:
+                    texture_by_name[texture_name] = ""
+                    texture_name = None
                 img_file = add_file("t_%s.bin" % texture_name.replace(".dds", ""), info["bytes"])
                 texture_id = "tex_%s" % hashlib.sha256(texture_name.encode()).hexdigest()[:16]
                 textures.append({"texture_id": texture_id, "file_id": img_file,
