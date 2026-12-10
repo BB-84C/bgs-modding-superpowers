@@ -2125,10 +2125,17 @@ def command_exterior_view(args):
             "config schema must be bgs-scene-exterior-view/v1")
     require(str(job.get("device_name")) == args.device_name, "exterior_device",
             f"config device_name != --device-name {args.device_name!r}")
+    pins = []
     for key in ("land", "package", "terrain_page"):
-        pin = job.get(key)
-        if pin is None:
-            continue
+        if job.get(key) is not None:
+            pins.append((key, job[key]))
+    ring = job.get("lod_ring")
+    if isinstance(ring, dict):
+        for entry in ring.get("tiles", []):
+            pins.append((f"lod_ring tile {entry.get('tile', '?')}", entry))
+        for entry in ring.get("textures", []):
+            pins.append((f"lod_ring texture {entry.get('page', '?')}", entry))
+    for key, pin in pins:
         path = Path(str(pin["path"]))
         require(path.is_absolute() and path.is_file(), "exterior_pin", f"{key} pin is not an absolute file")
         data = read_bounded(path, 268435456)

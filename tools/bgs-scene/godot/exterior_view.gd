@@ -154,6 +154,9 @@ func _load() -> void:
 	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size()}
+	var ring := _load_lod_ring(cells)
+	if not ring.is_empty():
+		_terrain["ring"] = ring
 
 	var package_cfg: Dictionary = _config.get("package", {})
 	if not package_cfg.is_empty():
@@ -232,6 +235,116 @@ func _placeholder_pages(doc: Dictionary, size: int) -> Dictionary:
 			if texture_row.has("formId"):
 				pages[str(texture_row.formId)] = page
 	return pages
+
+
+## Far LOD4 ring: one `inspect-land` envelope per terrain tile, clipped to the outside of the
+## near block through LodRingLayer.ring_mesh. Absent `lod_ring` keeps near-only behaviour, so
+## jobs that predate the ring are unchanged.
+##
+## Tile placement facts (measured against the 0.31 LAND rows, median |d| 0 BU): a level-4 tile
+## covers 4x4 cells, its logical name carries cell coordinates that are multiples of 4, and the
+## tile's source_world matrix scales the 0..4096 local span up by 4. Height comes from local Z;
+## the Godot frame is y-up, so world Y = local Z * sz and world Z = -(tile Y + local Y * sy).
+func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
+	var ring_cfg: Dictionary = _config.get("lod_ring", {})
+	if ring_cfg.is_empty():
+		return {}
+	var loaded_textures := 0
+	for page in ring_cfg.get("textures", []):
+		var name := str(page.get("page", ""))
+		var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
+		if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
+			continue
+		var image := Image.new()
+		var ok := false
+		var format := str(page.get("format", "")).to_lower()
+		var is_dds := format == "dds" or (format == "" and name.to_lower().ends_with(".dds"))
+		if is_dds:
+			ok = image.load_dds_from_buffer(raw_page) == OK and image.get_width() > 0
+		else:
+			ok = image.load_png_from_buffer(raw_page) == OK and image.get_width() > 0
+		if not ok:
+			continue
+		image.generate_mipmaps()
+		_images[name] = ImageTexture.create_from_image(image)
+		loaded_textures += 1
+	var fallback_page := ""
+	if _images.has("exterior_neutral_ground"):
+		fallback_page = "exterior_neutral_ground"
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
+	var footprint: Array = ring_cfg.get("footprint", [])
+	var ring_rect: Array = []
+	if footprint.size() == 4:
+		ring_rect = [float(footprint[0]), float(footprint[1]),
+			-float(footprint[3]), -float(footprint[2])]
+	var tiles: Dictionary = {}
+	var skipped: Array = []
+	for entry in ring_cfg.get("tiles", []):
+		var tile_name := str(entry.get("tile", ""))
+		var origin := _tile_origin(str(entry.get("logical_path", "")))
+		if origin.is_empty():
+			skipped.append("%s:no_origin" % tile_name)
+			continue
+		var raw_tile := _read(str(entry.get("path", "")), int(entry.get("bytes", 0)), 33554432)
+		if raw_tile.is_empty() or _sha(raw_tile) != str(entry.get("sha256", "")):
+			skipped.append("%s:pin" % tile_name)
+			continue
+		var admitted := JsonAdmission.new().admit(raw_tile, 33554432)
+		if not admitted.ok:
+			skipped.append("%s:json" % tile_name)
+			continue
+		var data: Dictionary = admitted.value.get("data", {})
+		var positions: Array = data.get("positions", [])
+		var uvs: Array = data.get("uvs", [])
+		var indices: Array = data.get("indices", [])
+		if positions.is_empty() or indices.is_empty() or uvs.size() != positions.size():
+			skipped.append("%s:geometry" % tile_name)
+			continue
+		var matrix: Array = data.get("source_world_matrix_row_major", [])
+		var sx := 1.0
+		var sy := 1.0
+		var sz := 1.0
+		if matrix.size() == 16:
+			sx = float(matrix[0])
+			sy = float(matrix[5])
+			sz = float(matrix[10])
+		var world: Array = []
+		world.resize(positions.size())
+		for i in positions.size():
+			var p: Array = positions[i]
+			world[i] = [float(origin[0]) + float(p[0]) * sx, float(p[2]) * sz,
+				-(float(origin[1]) + float(p[1]) * sy)]
+		var keys: Array = data.get("texture_keys", [])
+		var diffuse := ""
+		if keys.size() > 0 and keys[0] != null:
+			diffuse = str(keys[0])
+		if diffuse.is_empty() or not _images.has(diffuse):
+			diffuse = fallback_page
+		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
+			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
+	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
+	var drawn := 0
+	var triangles_in := 0
+	for row in report:
+		drawn += int(row.get("triangles_drawn", 0))
+		triangles_in += int(row.get("triangles_in", 0))
+	return {"tiles": report.size(), "tiles_loaded": tiles.size(), "textures": loaded_textures,
+		"triangles_in": triangles_in, "triangles_drawn": drawn, "skipped": skipped}
+
+
+## "meshes/terrain/tamriel/tamriel.4.8.-12.btr" -> [32768.0, -49152.0], the tile origin in
+## native XY BU. The two trailing numbers are cell coordinates for level-4 tiles.
+func _tile_origin(logical: String) -> Array:
+	var parts := logical.get_file().get_basename().split(".")
+	if parts.size() < 3:
+		return []
+	var x := parts[parts.size() - 2]
+	var y := parts[parts.size() - 1]
+	if not x.is_valid_int() or not y.is_valid_int():
+		return []
+	return [float(int(x)) * 4096.0, float(int(y)) * 4096.0]
 
 
 func _load_objects(package_cfg: Dictionary) -> Dictionary:
