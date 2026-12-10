@@ -54,7 +54,7 @@
   "span": 1.8756071403784853
  },
  "expected": {
-  "scene_sha256": "7c47a50e4df30abe58e64dda141e062a3289c11ebc13cb631a94fbcfbccf650e",
+  "scene_sha256": "6ea5c808f8013d3fd698562f3cde0e0efdb231d1bdb2fe10bc29a48d20ae535e",
   "scene_bytes": 59644,
   "scene_counts": {
    "assets": 1,
