@@ -712,7 +712,9 @@ Json Package::document() {
                 {"rotationDegrees",Json::Array{light.rotationDegrees[0],light.rotationDegrees[1],light.rotationDegrees[2]}},
                 {"scale",light.scale},{"radius",light.radius},
                 {"color",Json::Array{light.color[0],light.color[1],light.color[2]}},
-                {"flags",light.flags}});
+                {"flags",light.flags},
+                {"flicker",Json::Object{{"period",light.flickerPeriod},
+                    {"intensity",light.flickerIntensity},{"movement",light.flickerMovement}}}});
         }
         const auto& cell=context.cell_lighting;
         document["lights"]=std::move(lights);

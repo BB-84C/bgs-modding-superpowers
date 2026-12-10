@@ -56,7 +56,9 @@ void read_light_list(const fs::path& path,ScenePackageContext& context) {
         auto at=[&](size_t i){return number(c[i]);};
         try {
             if(c[0]=="light") {
-                if(c.size()!=17)throw Error("invalid_arguments","A light row needs 17 columns");
+                // 17 columns is the original row; the three trailing flicker columns are
+                // optional so an older list keeps working.
+                if(c.size()!=17&&c.size()!=20)throw Error("invalid_arguments","A light row needs 17 or 20 columns");
                 ScenePackageLight light;
                 light.id=c[1];light.formId=c[2];light.base=c[3];light.kind=c[4];
                 for(int k=0;k<3;++k) {
@@ -65,6 +67,11 @@ void read_light_list(const fs::path& path,ScenePackageContext& context) {
                     light.color[k]=at(size_t(13+k));
                 }
                 light.scale=at(11);light.radius=at(12);light.flags=uint64_t(at(16));
+                if(c.size()==20) {
+                    light.flickerPeriod=at(17);
+                    light.flickerIntensity=at(18);
+                    light.flickerMovement=at(19);
+                }
                 lights.push_back(std::move(light));
             } else if(c[0]=="cell") {
                 if(c.size()<3)throw Error("invalid_arguments","A cell row needs a key and a value");

@@ -23,6 +23,8 @@ struct ScenePackageLight {
     double position[3]{}, rotationDegrees[3]{}, color[3]{1.0, 1.0, 1.0};
     double scale{1.0}, radius{};
     uint64_t flags{};
+    // Authored flicker, straight from the LIGH record; zeros mean "steady".
+    double flickerPeriod{}, flickerIntensity{}, flickerMovement{};
 };
 // The cell's authored lighting block, normalised the same way.
 struct ScenePackageCellLighting {
