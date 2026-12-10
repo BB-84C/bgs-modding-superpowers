@@ -23,7 +23,7 @@ struct VertexLayout {
     bool f32_position{},shading_frames{};
 };
 struct Parser {
-    const FileData& file;Reader header;const NifProfile& profile;
+    const FileData& file;Reader header;NifDialect dialect;NifProfile profile;
     std::vector<Block> blocks;std::vector<std::string> strings;
     std::vector<Object> objects;std::vector<uint32_t> roots;
     Nif out;Json table=Json::array(),string_table=Json::array(),node_table=Json::array(),shader_table=Json::array();
@@ -31,10 +31,15 @@ struct Parser {
     // whole block table is read because the skin block can follow its shape.
     std::map<uint32_t,std::array<uint32_t,3>> skin_instances;
     std::vector<uint32_t> pending_skinned_shapes;
-    struct TextureSet { Json slots,fields;std::string diffuse; };
+    // A classic NiTriShape holds a reference to its separate NiTriShapeData block,
+    // which can follow it, so the geometry is resolved after the block table.
+    std::map<size_t,uint32_t> classic_data_ref;
+    std::vector<uint32_t> pending_classic_shapes;
+    struct TextureSet { Json slots,fields;std::string diffuse,normal; };
     std::vector<std::optional<TextureSet>> texture_sets;
     std::vector<uint32_t> inline_texture_refs;
-    explicit Parser(const FileData& f,NifDialect dialect):file(f),header(f.bytes,"NIF header"),profile(nif_profile(dialect)){}
+    std::vector<bool> texture_set_admitted;
+    explicit Parser(const FileData& f,NifDialect dialect_id):file(f),header(f.bytes,"NIF header"),dialect(dialect_id),profile(nif_profile(dialect_id)){}
     uint32_t ref(Reader& r,size_t base,std::string_view field) {
         auto at=base+r.offset();auto v=r.u32();
         if(v!=no_ref&&v>=blocks.size())fail("malformed_input",field,at,"NIF reference exceeds block table");return v;
@@ -76,7 +81,21 @@ struct Parser {
         if(header.string(line.size())!=line)fail("unsupported_format","NIF header",0,"Only NIF 20.2.0.7 is covered");
         if(header.u32()!=0x14020007||header.u8()!=1||header.u32()!=12)fail("unsupported_format","NIF version",line.size(),"Requires little-endian NIF 20.2.0.7 user version 12");
         auto n=header.u32();count(header,n,6,"block count");
-        if(header.u32()!=profile.bs_version)fail("unsupported_format","NIF BS version",header.offset()-4,"NIF stream does not match the explicitly selected dialect");
+        // The BS version in the stream selects the decoder, not the caller's game id:
+        // the classic line ships both a BS100 (BSTriShape) and a BS83 (NiTriShape with a
+        // separate data block) dialect, and both are 20.2.0.7 user version 12.
+        {
+            const auto declared=header.u32();
+            if(declared==profile.bs_version) {
+                // same dialect as the caller asked for
+            } else if(profile.embedded_material&&declared==classic_le_profile.bs_version) {
+                profile=classic_le_profile;
+            } else if(profile.embedded_material&&declared==classic_profile.bs_version) {
+                profile=classic_profile;
+            } else {
+                fail("unsupported_format","NIF BS version",header.offset()-4,"NIF stream does not match the explicitly selected dialect");
+            }
+        }
         auto exports=Json::array();for(unsigned i=0;i<profile.export_strings;++i){auto length=header.u8();auto bytes=header.bytes(length);exports.push_back(hex(bytes));}
         auto type_count=header.u16();count(header,type_count,4,"block types",65535);std::vector<std::string> types;
         for(unsigned i=0;i<type_count;++i)types.push_back(header.sized_string());
@@ -100,7 +119,7 @@ struct Parser {
         if(header.remaining())fail("malformed_input","NIF EOF",header.offset(),"Trailing bytes after footer roots");
         if(roots.empty())fail("malformed_input","footer roots",footer,"No NIF footer roots");
         out.metadata=Json::Object{{"file_version","20.2.0.7"},{"user_version",12},{"bs_version",profile.bs_version},{"footer_source_offset",footer},{"export_raw_hex",std::move(exports)},{"groups",std::move(group_table)}};
-        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);
+        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);texture_set_admitted.resize(n,false);
     }
     // One vertex stream, decoded once for both a shape's inline data and a skin
     // partition's vertex buffer. Per-shape degradations are recorded by the caller's
@@ -262,7 +281,10 @@ struct Parser {
                 if(particle_vertices>std::numeric_limits<size_t>::max()-particle_triangles)
                     fail("resource_limit","particle arrays",at,"Particle payload length overflows");
                 r.require(particle_vertices+particle_triangles); // Bound to this block, never the following shader.
-                fail("unsupported_feature","particleDataSize",at,"Particle geometry is not covered by static local base color");
+                // A second, per-particle stream: the draw keeps this shape's static
+                // triangles and does not draw the particle copies.
+                r.skip(particle_vertices+particle_triangles);
+                feature(out.unsupported,"particle_geometry_not_drawn:block "+std::to_string(index));
             }
         }
         s.metadata=std::move(j);out.shapes.push_back(std::move(s));
@@ -333,8 +355,162 @@ struct Parser {
             feature(out.unsupported,"skinned_geometry_admitted_bind_pose:block "+std::to_string(s.block));
         }
     }
-    void shader(Reader& r,const Block& b,Object& o,uint32_t index) {
-        // BS130 carries shader type BEFORE NiObjectNET Name. A nonempty Name
+    // A classic shape (BSVER 83) keeps only its identity here: the geometry lives in
+    // the NiTriShapeData block it names, which may follow it in file order, so the
+    // decode is deferred until the whole block table is read.
+    void classic_shape(Reader& r,const Block& b,Object& o,uint32_t index,Json j) {
+        o.shape=true;o.shape_index=out.shapes.size();Shape s;s.block=index;s.name=o.name;s.local=o.local;
+        // This dialect carries no bounding sphere on the shape: the sphere lives in the
+        // geometry data block, so the references follow the AV object directly.
+        auto bounds=Json::array();const auto bounds_offset=b.offset+r.offset();
+        const auto data=ref(r,b.offset,"geometry data"),skin=ref(r,b.offset,"skin");
+        o.skin_ref=skin;
+        if(skin!=no_ref)feature(out.unsupported,"NIF skin dependency on block "+std::to_string(index));
+        // Two legacy property words and a flag byte sit between the skin reference and
+        // the shader reference in this dialect; they carry no draw state this reader
+        // uses.
+        r.skip(8);r.u8();
+        auto shader=ref(r,b.offset,"shader"),alpha=ref(r,b.offset,"alpha");
+        if(shader==no_ref||shader>=blocks.size()||blocks[shader].type!="BSLightingShaderProperty") {
+            feature(out.unsupported,"shader_property_missing_admitted_as_default");
+            shader=no_ref;
+        }
+        if(alpha!=no_ref)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
+        // A LOD shape appends its three level sizes, which a static draw does not use.
+        if(b.type=="BSLODTriShape")r.skip(12);
+        if(r.remaining())fail("malformed_input","classic shape extent",b.offset+r.offset(),"Unexpected NiTriShape tail");
+        s.shader=shader;s.alpha=alpha;
+        j["block_index"]=index;j["source_bounds"]=std::move(bounds);j["bounds_source_offset"]=bounds_offset;
+        j["geometry_data_ref"]=data;j["skin_ref"]=skin;j["shader_ref"]=shader;j["alpha_ref"]=alpha;
+        j["geometry_origin"]="separate geometry data block";
+        s.metadata=std::move(j);out.shapes.push_back(std::move(s));
+        const auto shape_index=out.shapes.size()-1;
+        classic_data_ref[shape_index]=data;
+        pending_classic_shapes.push_back(static_cast<uint32_t>(shape_index));
+    }
+    // NiGeometryData as nif.xml defines it for 20.2.0.7 / BSVER 83, then the
+    // NiTriShapeData triangle section. Every array length comes from the stream, so the
+    // block must be consumed exactly or the shape is refused rather than guessed.
+    void resolve_classic_shapes() {
+        for(const auto shape_index:pending_classic_shapes) {
+            auto& s=out.shapes[shape_index];
+            const auto data_ref=classic_data_ref.at(shape_index);
+            if(data_ref==no_ref||data_ref>=blocks.size()||
+                (blocks[data_ref].type!="NiTriShapeData"&&blocks[data_ref].type!="NiTriStripsData"))
+                fail("malformed_input","NiTriShape data",blocks[s.block].offset,"Classic shape names no geometry data block");
+            const bool stripped=blocks[data_ref].type=="NiTriStripsData";
+            const auto& db=blocks[data_ref];
+            Reader r(std::span(file.bytes).subspan(db.offset,db.size),db.type);
+            r.u32();                                       // group id, always zero
+            const auto vertices=r.u16();
+            r.u8();r.u8();                                 // keep flags, compress flags
+            const auto has_vertices=r.u8();
+            if(!has_vertices||!vertices)
+                fail("malformed_input","NiGeometryData",db.offset,"Classic geometry declares no vertices");
+            const auto vertex_offset=size_t(db.offset)+r.offset();
+            auto positions=r.bytes(size_t(vertices)*12);
+            const auto flags=r.u16();
+            r.u32();                                       // material CRC
+            const auto has_normals=r.u8();
+            std::vector<Vec3> normals;
+            if(has_normals) {
+                auto raw=r.bytes(size_t(vertices)*12);
+                normals.reserve(vertices);
+                for(uint16_t i=0;i<vertices;++i) {
+                    Reader v(raw.subspan(size_t(i)*12,12),"normal");
+                    const Vec3 n{v.f32(),v.f32(),v.f32()};
+                    if(!std::isfinite(n.x)||!std::isfinite(n.y)||!std::isfinite(n.z))
+                        fail("malformed_input","normals",vertex_offset,"Nonfinite classic normal");
+                    normals.push_back(n);
+                }
+            }
+            std::vector<Vec3> tangents,bitangents;
+            if(has_normals&&(flags&0x1000)) {
+                auto raw_t=r.bytes(size_t(vertices)*12);auto raw_b=r.bytes(size_t(vertices)*12);
+                tangents.reserve(vertices);bitangents.reserve(vertices);
+                for(uint16_t i=0;i<vertices;++i) {
+                    Reader tv(raw_t.subspan(size_t(i)*12,12),"tangent"),bv(raw_b.subspan(size_t(i)*12,12),"bitangent");
+                    tangents.push_back(Vec3{tv.f32(),tv.f32(),tv.f32()});
+                    bitangents.push_back(Vec3{bv.f32(),bv.f32(),bv.f32()});
+                }
+            }
+            r.skip(16);                                     // centre and radius
+            const auto has_colors=r.u8();
+            if(has_colors) {r.skip(size_t(vertices)*16);feature(out.unsupported,"NIF vertex colors on block "+std::to_string(s.block));}
+            const uint32_t uv_sets=flags&1u;
+            std::vector<Vec2> uvs(vertices);
+            if(uv_sets) {
+                auto raw=r.bytes(size_t(vertices)*8u*uv_sets);
+                for(uint16_t i=0;i<vertices;++i) {
+                    Reader v(raw.subspan(size_t(i)*8,8),"uv");
+                    uvs[i]={v.f32(),v.f32()};
+                }
+            } else {
+                feature(out.unsupported,"classic uv missing admitted as zero");
+            }
+            r.skip(2);                                      // consistency flags
+            const auto additional=r.u32();
+            if(additional!=no_ref)feature(out.unconsumed,"opaque additional geometry data at block "+std::to_string(additional));
+            const auto triangles=r.u16();
+            const auto triangle_points=r.u32();
+            const auto has_triangles=r.u8();
+            if(!triangles||!has_triangles||triangle_points!=size_t(triangles)*3)
+                fail("malformed_input","NiTriShapeData",db.offset,"Classic geometry triangle header is not self-consistent");
+            if(stripped)
+                fail("unsupported_feature","NiTriStripsData",db.offset,"Strip geometry is not covered yet");
+            const auto index_offset=size_t(db.offset)+r.offset();
+            auto indices=r.bytes(size_t(triangles)*6);
+            s.indices.reserve(size_t(triangles)*3);
+            for(size_t i=0;i<size_t(triangles)*3;++i) {
+                const auto v=uint32_t(indices[i*2])|(uint32_t(indices[i*2+1])<<8);
+                if(v>=vertices)fail("malformed_input","triangle index",index_offset+i*2,"Classic triangle index exceeds vertex count");
+                s.indices.push_back(v);
+            }
+            const auto match_groups=r.u16();
+            if(match_groups)fail("unsupported_feature","NiTriShapeData match groups",db.offset,"Match groups are not covered");
+            if(r.remaining())fail("malformed_input","NiGeometryData extent",size_t(db.offset)+r.offset(),"Trailing bytes in the geometry data block");
+            s.vertices.reserve(vertices);
+            for(uint16_t i=0;i<vertices;++i) {
+                Reader v(positions.subspan(size_t(i)*12,12),"vertex");
+                Vertex value;
+                value.position={v.f32(),v.f32(),v.f32()};
+                value.uv=uv_sets?uvs[i]:Vec2{};
+                if(!std::isfinite(value.position.x)||!std::isfinite(value.position.y)||!std::isfinite(value.position.z))
+                    fail("malformed_input","vertex",vertex_offset+size_t(i)*12,"Nonfinite classic position");
+                s.vertices.push_back(value);
+            }
+            s.frames.reserve(vertices);
+            if(tangents.empty()) {
+                feature(out.unsupported,"shading_frame_admitted_as_default:NiTriShapeData");
+                for(uint16_t i=0;i<vertices;++i) {
+                    ShadingFrame frame;
+                    if(!normals.empty())frame.normal=normals[i];
+                    s.frames.push_back(frame);
+                }
+            } else {
+                for(uint16_t i=0;i<vertices;++i) {
+                    ShadingFrame frame;frame.normal=normals[i];frame.tangent=tangents[i];
+                    const double nx=double(normals[i].y)*tangents[i].z-double(normals[i].z)*tangents[i].y;
+                    const double ny=double(normals[i].z)*tangents[i].x-double(normals[i].x)*tangents[i].z;
+                    const double nz=double(normals[i].x)*tangents[i].y-double(normals[i].y)*tangents[i].x;
+                    const double projection=nx*bitangents[i].x+ny*bitangents[i].y+nz*bitangents[i].z;
+                    frame.handedness=projection>=0?1.0f:-1.0f;
+                    s.frames.push_back(frame);
+                }
+            }
+            s.metadata["vertex_count"]=vertices;s.metadata["triangle_count"]=triangles;
+            s.metadata["bs_data_flags"]=flags;s.metadata["uv_sets"]=uv_sets;
+            s.metadata["tangents"]= !tangents.empty();
+        }
+    }
+    static bool inert_particle_block(std::string_view type) {
+        // The particle subsystem is one machine: emitters, modifiers, their controllers
+        // and the bool/data blocks those controllers drive. A still draw evaluates none
+        // of it, so the blocks are evidence rather than a refusal.
+        return type.starts_with("NiPSys")||type.starts_with("BSPSys")||type=="NiBoolData"||
+            type=="NiBoolInterpolator"||type=="NiBoolTimelineInterpolator";
+    }
+    void shader(Reader& r,const Block& b,Object& o,uint32_t index) {        // BS130 carries shader type BEFORE NiObjectNET Name. A nonempty Name
         // does not cause the BS>139 external-material early return here.
         auto type=r.u32();auto j=net(r,b.offset,o,index);auto fields=Json::array();
         auto number=[&](std::string key){auto at=b.offset+r.offset();auto bits=r.u32();float v=std::bit_cast<float>(bits);if(!std::isfinite(v))fail("malformed_input",key,at,"Nonfinite shader float");fields.push_back(Json::Object{{"name",key},{"source_offset",at},{"raw_bits",bits},{"value",v}});return v;};
@@ -349,13 +525,23 @@ struct Parser {
         if(type==1){number("environment_map_scale");auto ssr=r.u8(),wet=r.u8();if(ssr>1||wet>1)fail("malformed_input","shader SSR bool",b.offset+r.offset()-2,"Invalid shader Boolean");j["use_ssr"]=ssr;j["wetness_use_ssr"]=wet;}
         else if(type!=0){feature(out.unsupported,"NIF lighting subtype "+std::to_string(type));j["opaque_subtype_tail_hex"]=hex(r.bytes(r.remaining()));}
         if(f1&(2|8)||f2&32||alpha!=1)feature(out.unsupported,"NIF skin/vertex alpha/colors/nonopaque shader on block "+std::to_string(index));
-        if(o.name.empty())fail("unsupported_feature","shader Name",b.offset+4,"Local BGSM material Name is required; texture-set fallback is not covered");
-        out.material_names[index]=normalize_authored_material_path(o.name);
-        if(!out.material_names[index].ends_with(".bgsm"))fail("unsupported_format","shader material",b.offset+4,"Shader material must be BGSM");
-        feature(out.unconsumed,"NIF shader lighting state at block "+std::to_string(index)+"; local BGSM projection is authoritative");
+        const bool texture_set_material=o.name.empty();
+        if(texture_set_material) {
+            // FO4 LOD terrain tiles bind a texture set instead of a local BGSM. Degrade the
+            // material to slot0 diffuse + slot1 normal and keep the tile drawable.
+            out.inline_materials[index]=LocalMaterial{};
+            inline_texture_refs[index]=textures;
+            texture_set_admitted[index]=true;
+            j["material_mode"]="texture_set_material_admitted_as_default";
+            feature(out.unconsumed,"texture_set_material_admitted_as_default");
+        } else {
+            out.material_names[index]=normalize_authored_material_path(o.name);
+            if(!out.material_names[index].ends_with(".bgsm"))fail("unsupported_format","shader material",b.offset+4,"Shader material must be BGSM");
+            feature(out.unconsumed,"NIF shader lighting state at block "+std::to_string(index)+"; local BGSM projection is authoritative");
+        }
         j["block_index"]=index;j["shader_type_before_name"]=type;j["early_return"]=false;j["shader_flags1"]=f1;j["shader_flags2"]=f2;
         j["texture_set_ref"]=textures;j["root_material_name"]=root_material;j["texture_clamp"]=clamp;j["fields"]=std::move(fields);
-        j["material_logical"]=out.material_names[index];shader_table.push_back(std::move(j));
+        j["material_logical"]=out.material_names[index];j["texture_set_ref"]=textures;shader_table.push_back(std::move(j));
     }
     void classic_shader(Reader& r,const Block& b,Object& o,uint32_t index) {
         // BS100 default lighting wire facts: nifly Objects.cpp:12-24,
@@ -409,7 +595,9 @@ struct Parser {
     }
     void classic_texture_set(Reader& r,const Block& b,uint32_t index,Json& entry,std::array<std::string,9>* authored=nullptr) {
         auto at=b.offset+r.offset();auto n=r.u32();count(r,n,4,"classic texture-set slots",32);
-        if(n!=9)fail("unsupported_feature","classic texture-set slot count",at,"Only the source-qualified nine-slot lighting texture set is covered");
+        // The nine-slot lighting set is the authored shape; a shorter set is read for
+        // the slots it declares rather than refusing the object.
+        if(n!=9)feature(out.unsupported,"classic texture-set slot count admitted:"+std::to_string(n));
         TextureSet set;set.slots=Json::array();set.fields=Json::array();
         set.fields.push_back(Json::Object{{"name","numTextures"},{"source_offset",at},{"width",4},{"value",n}});
         for(uint32_t k=0;k<n;++k) {
@@ -433,11 +621,15 @@ struct Parser {
         for(size_t index=0;index<out.inline_materials.size();++index)if(out.inline_materials[index]) {
             auto ref=inline_texture_refs[index];
             if(ref==no_ref||blocks[ref].type!="BSShaderTextureSet"||!texture_sets[ref])
-                fail("malformed_input","classic textureSetRef",blocks[index].offset,"Embedded shader must reference a BSShaderTextureSet block");
+                fail("malformed_input","textureSetRef",blocks[index].offset,"Inline shader must reference a BSShaderTextureSet block");
             auto& material=*out.inline_materials[index];const auto& set=*texture_sets[ref];
-            if(set.diffuse.empty())fail("missing_asset","classic local diffuse slot0",blocks[ref].offset,"No diffuse in embedded texture set; no white fallback");
+            if(set.diffuse.empty())fail("missing_asset","local diffuse slot0",blocks[ref].offset,"No diffuse in texture set; no white fallback");
             material.diffuse_logical=texture_path(set.diffuse);
             material.metadata["texture_slots"]=set.slots;material.metadata["texture_set_fields"]=set.fields;
+            if(texture_set_admitted[index]) {
+                material.metadata["material_mode"]="texture_set_material_admitted_as_default";
+                if(!set.normal.empty())material.metadata["slot1_normal"]=set.normal;
+            }
         }
     }
     void read_blocks() {
@@ -445,7 +637,7 @@ struct Parser {
             const auto& b=blocks[index];auto& o=objects[index];Reader r(std::span(file.bytes).subspan(b.offset,b.size),b.type);
             Json entry=Json::Object{{"block_index",index},{"type",b.type},{"source_offset",b.offset},{"size",b.size},{"sha256",sha256(std::span(file.bytes).subspan(b.offset,b.size))}};
             try {
-                if(b.type=="NiNode"||b.type=="BSFadeNode"||b.type=="BSOrderedNode") {
+                if(b.type=="NiNode"||b.type=="BSFadeNode"||b.type=="BSOrderedNode"||b.type=="NiSwitchNode") {
                     o.node=true;auto j=av(r,b,o,index);auto n=r.u32();count(r,n,4,"node children");auto children=Json::array();
                     for(uint32_t k=0;k<n;++k){auto child=ref(r,b.offset,"node child");o.children.push_back(child);children.push_back(child);}
                     if(profile.node_effects) {
@@ -456,6 +648,12 @@ struct Parser {
                     }
                     j["block_index"]=index;j["children"]=std::move(children);node_table.push_back(std::move(j));
                 } else if(b.type=="BSTriShape")shape(r,b,o,index,av(r,b,o,index));
+                else if(b.type=="NiTriShape"||b.type=="NiTriStrips"||b.type=="BSLODTriShape")classic_shape(r,b,o,index,av(r,b,o,index));
+                else if(b.type=="NiTriShapeData"||b.type=="NiTriStripsData") {
+                    // Read by resolve_classic_shapes; the block itself carries no state.
+                    feature(out.unconsumed,"opaque "+b.type+" block "+std::to_string(index));
+                    r.skip(r.remaining());
+                }
                 else if(b.type=="NiSkinInstance") {
                     // Data, partition and skin-transform refs plus the bone list; only
                     // the partition binding is needed for a bind-pose projection.
@@ -467,10 +665,12 @@ struct Parser {
                 else if(b.type=="BSLightingShaderProperty") {
                     if(profile.embedded_material)classic_shader(r,b,o,index);else shader(r,b,o,index);
                 }
-                else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData") {
+                else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData"||
+                    b.type=="NiParticleSystem"||inert_particle_block(b.type)) {
                     // Inert for a static bind-pose projection: a partition's geometry is
-                    // read by resolve_skinned_shapes, the rest is skin weights and
-                    // animation metadata that a still draw never uses.
+                    // read by resolve_skinned_shapes, the rest is skin weights, animation
+                    // metadata and the whole particle subsystem, which a still draw never
+                    // evaluates. Each block is named in the unconsumed evidence.
                     feature(out.unconsumed,"opaque "+b.type+" block "+std::to_string(index));
                     r.skip(r.remaining());
                 }
@@ -478,8 +678,18 @@ struct Parser {
                 else if(b.type=="BSShaderTextureSet") {
                     if(profile.embedded_material)classic_texture_set(r,b,index,entry);
                     else {
-                        auto n=r.u32();count(r,n,4,"texture-set strings",32);auto paths=Json::array();for(uint32_t k=0;k<n;++k)paths.push_back(r.sized_string());
-                        entry["paths"]=std::move(paths);entry["status"]="unconsumed NIF lighting texture references";
+                        auto n=r.u32();count(r,n,4,"texture-set strings",32);auto paths=Json::array();
+                        TextureSet set;set.slots=Json::array();set.fields=Json::array();
+                        for(uint32_t k=0;k<n;++k) {
+                            auto value=r.sized_string();paths.push_back(value);
+                            const char* role=k==0?"Diffuse":k==1?"Normal":"unconsumed_shader_dependent_slot";
+                            set.slots.push_back(Json::Object{{"ordinal",k},{"declared_role",role},{"path",value},{"consumed",k<=1}});
+                            if(k==0)set.diffuse=value;
+                            else if(k==1)set.normal=value;
+                        }
+                        entry["paths"]=std::move(paths);
+                        entry["status"]="texture-set slots; slot0 diffuse and slot1 normal admitted for tile materials";
+                        entry["texture_slots"]=set.slots;texture_sets[index]=std::move(set);
                     }
                 } else {
                     const bool collision=b.type.starts_with("bhk");entry["status"]=collision?"opaque collision/physics; not a draw":"unsupported opaque block";
@@ -1128,7 +1338,8 @@ struct Parser {
 Nif read_nif(const FileData& file,NifDialect dialect) {
     Parser p(file,dialect);p.read_table();p.read_blocks();
     if(!p.pending_skinned_shapes.empty())p.resolve_skinned_shapes();
-    if(p.profile.embedded_material)p.resolve_inline_materials();
+    if(!p.pending_classic_shapes.empty())p.resolve_classic_shapes();
+    p.resolve_inline_materials();
     p.graph();return std::move(p.out);
 }
 } // namespace bgs::scene::assets
