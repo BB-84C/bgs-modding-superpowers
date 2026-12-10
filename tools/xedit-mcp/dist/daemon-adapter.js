@@ -15,8 +15,17 @@ export function createPowershellAdapter(opts) {
     if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
         throw new Error(`Invalid timeoutSeconds: ${opts.timeoutSeconds}. Must be a positive finite number.`);
     }
+    const resolveTimeout = (override) => {
+        if (override === undefined)
+            return timeoutSeconds;
+        if (!Number.isFinite(override) || override <= 0) {
+            throw new Error(`Invalid per-call timeoutSeconds: ${override}. Must be a positive finite number.`);
+        }
+        return override;
+    };
     return {
-        async call({ command, args, requestId }) {
+        async call({ command, args, requestId, timeoutSeconds: callTimeoutSeconds }) {
+            const callTimeout = resolveTimeout(callTimeoutSeconds);
             const scratch = opts.scratchDir ?? join(tmpdir(), "xedit-mcp-calls");
             await mkdir(scratch, { recursive: true });
             const fileId = randomUUID();
@@ -46,7 +55,7 @@ export function createPowershellAdapter(opts) {
                     "--response-file",
                     resPath,
                     "--timeout-seconds",
-                    String(timeoutSeconds),
+                    String(callTimeout),
                 ]);
                 const raw = await readFile(resPath, "utf8");
                 // xEdit writes the response file as UTF-8 *with BOM* on Windows; strip the
