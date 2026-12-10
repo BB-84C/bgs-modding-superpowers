@@ -579,6 +579,30 @@ def prefer_own_material(nif_logical: str, materials: list[str]) -> list[str]:
     return own + [m for m in materials if m not in own]
 
 
+def guess_color_page(material: str) -> tuple[str | None, str]:
+    """Colour page by name, for materials the database refuses.
+
+    Rock materials come back as `unsupported_directory_metadata`, yet the page exists under the
+    parallel textures path (`materials/landscape/rocks/sharp/RockSharpBoulder02.mat` ->
+    `textures/landscape/rocks/sharp/rocksharpboulder02_color.dds`), so the texture index can
+    settle it without touching the material database.
+    """
+    index = texture_index()
+    if not index:
+        return None, "texture_index_empty"
+    path = material.replace("\\", "/").lower()
+    if path.startswith("materials/"):
+        path = "textures/" + path[len("materials/"):]
+    directory, _, filename = path.rpartition("/")
+    stem = filename.rsplit(".", 1)[0]
+    exact = "%s/%s_color.dds" % (directory, stem)
+    if exact in index:
+        return exact, "texture_by_material_name"
+    if stem.endswith("n") and "%s/%s_color.dds" % (directory, stem[:-1]) in index:
+        return "%s/%s_color.dds" % (directory, stem[:-1]), "texture_by_material_name"
+    return None, "texture_name_miss"
+
+
 def resolve_material_color(nif_logical: str) -> tuple[str | None, str]:
     """Fallback for materials the lit projection refuses: NIF material scan -> CDB slot 0."""
     cdb = extract(CDB)
@@ -586,12 +610,17 @@ def resolve_material_color(nif_logical: str) -> tuple[str | None, str]:
     if cdb is None or nif is None:
         return None, "cdb_or_nif_missing"
     code = "material_scan_empty"
-    for material in prefer_own_material(nif_logical, nif_material_paths(nif))[:6]:
+    materials = prefer_own_material(nif_logical, nif_material_paths(nif))[:6]
+    for material in materials:
         color, code = material_color_page(cdb, material)
         if color:
             alpha = material_alpha(cdb, material)
             if alpha:
                 _ALPHA_CACHE[nif_logical.lower()] = alpha
+            return color, code
+        # The database refused this material; a rock or trim page usually still exists by name.
+        color, code = guess_color_page(material)
+        if color:
             return color, code
     return None, code
 
