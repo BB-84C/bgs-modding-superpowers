@@ -599,7 +599,7 @@ def main() -> int:
             raise SystemExit("--shard wants I/N, e.g. 0/6")
         if not 0 <= shard_index < shard_count:
             raise SystemExit("--shard index out of range")
-        LIT_CACHE = HERE / ("lit_object_cache.shard%d.json" % shard_index)
+        LIT_CACHE = WORK / ("lit_object_cache.shard%d.json" % shard_index)
         cached = _read_json(LIT_CACHE)
         if cached:
             _LIT.update(cached)
@@ -901,7 +901,7 @@ def merge_shards(count: int) -> int:
     global _MERGE_T0
     _MERGE_T0 = time.time()
     t0 = _MERGE_T0
-    scene = HERE / "scene"
+    scene = WORK / "scene"
     dirs = [scene / ("shard%d" % i) for i in range(count)]
     missing = [str(d) for d in dirs if not (d / "census_part.json").exists()]
     if missing:

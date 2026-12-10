@@ -52,6 +52,9 @@ var _wait: int = 0
 var _frames: Array = []
 var _terrain: Dictionary = {}
 var _terrain_source: String = "land_layers"
+var _object_shader: Shader
+var _surface_cache: Dictionary = {}
+var _material_cache: Dictionary = {}
 var _terrain_cells: Dictionary = {}
 var _objects: Dictionary = {}
 var _textures: Dictionary = {}
@@ -333,15 +336,21 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 	for draw in draw_rows:
 		var surface: Dictionary = surfaces[str(draw.surface_id)]
 		var material_row: Dictionary = surface.material
-		var mesh := _surface_mesh(surface, files, material_row)
+		# One mesh and one material per surface, shared by every instance: a 15k-draw exterior
+		# exhausts the renderer's RID pool when each draw allocates its own mesh and shader.
+		var mesh: ArrayMesh = _surface_cache.get(str(draw.surface_id))
 		if mesh == null:
-			missing += 1
-			continue
+			mesh = _surface_mesh(surface, files, material_row)
+			if mesh == null:
+				missing += 1
+				continue
+			_surface_cache[str(draw.surface_id)] = mesh
 		var instance := str(draw.instance_id)
 		var offset := float(offsets.get(instance, 0.0)) if bool(_config.get("ground_objects", true)) else 0.0
 		var positioned := _translate(draw.effective_world_source, 0.0, 0.0, offset)
 		var node := MeshInstance3D.new()
 		node.mesh = mesh
+		node.material_override = _object_material(material_row)
 		node.transform = _basis(positioned)
 		root.add_child(node)
 		drawn += 1
@@ -401,20 +410,36 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 	arrays[Mesh.ARRAY_INDEX] = indices
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	var material := ShaderMaterial.new()
-	var shader := Shader.new()
-	shader.code = OBJECT_SHADER
-	material.shader = shader
+	return mesh
+
+
+## One shader and one material per (texture, alpha-cut) pair, shared by every instance: a
+## 15k-draw exterior exhausts the renderer's RID pool when each draw owns its own mesh/shader.
+func _object_material(material_row: Dictionary) -> ShaderMaterial:
+	var alpha_cut := bool(material_row.raster.get("alpha_test", false))
 	var texture := _diffuse_texture(material_row)
+	var texture_key := "none"
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
+			texture_key = str(binding.texture_id)
+			break
+	var key := texture_key + ("|cut" if alpha_cut else "")
+	if _material_cache.has(key):
+		return _material_cache[key]
+	if _object_shader == null:
+		_object_shader = Shader.new()
+		_object_shader.code = OBJECT_SHADER
+	var material := ShaderMaterial.new()
+	material.shader = _object_shader
 	if texture != null:
 		material.set_shader_parameter("diffuse_tex", texture)
 	else:
 		# A surface with no colour page (synthesized constant material) draws in the
 		# authored mid grey instead of sampling an unbound texture as black.
 		material.set_shader_parameter("tint", Color(0.45, 0.45, 0.45))
-	material.set_shader_parameter("alpha_cut", bool(material_row.raster.get("alpha_test", false)))
-	mesh.surface_set_material(0, material)
-	return mesh
+	material.set_shader_parameter("alpha_cut", alpha_cut)
+	_material_cache[key] = material
+	return material
 
 
 func _tangent_stream(tangents: PackedVector3Array, normals: PackedVector3Array) -> PackedFloat32Array:
