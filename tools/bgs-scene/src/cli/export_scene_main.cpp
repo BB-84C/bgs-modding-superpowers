@@ -32,7 +32,67 @@ struct Request {
     fs::path root,cdb,out,work,source_manifest;std::vector<fs::path> protected_roots;
     std::optional<uint32_t> member_block,member_slot;
     std::optional<fs::path> refr_list;
+    std::optional<fs::path> light_list;
 };
+// Light sources and cell lighting are cell metadata, not geometry, so they arrive in their
+// own text file rather than in the REFR list. Rows mirror that list's shape:
+//   light <id> <refr> <ligh> <kind> <x> <y> <z> <rx> <ry> <rz> <scale> <radius> <r> <g> <b> <flags>
+//   cell  file|formId|editorId|interior <v>|ambient <r> <g> <b>|directional <r> <g> <b> <rx> <ry> <rz> <fade>
+//         |fog <r> <g> <b> <near> <far> <power>
+// Angles are degrees, colours are 0..1 and radius is in native game units, so the emitted
+// `lights`/`cell_lighting` tables are game-neutral.
+void read_light_list(const fs::path& path,ScenePackageContext& context) {
+    std::ifstream input(path,std::ios::binary);
+    if(!input)throw Error("io_error","Cannot open the light list",Json::Object{{"path",path_to_utf8(path)}});
+    std::vector<ScenePackageLight> lights;ScenePackageCellLighting cell;
+    std::string line;size_t line_number=0;
+    while(std::getline(input,line)) {
+        ++line_number;
+        const auto hash=line.find('#');if(hash!=std::string::npos)line.resize(hash);
+        std::istringstream stream(line);std::vector<std::string> c;std::string token;
+        while(stream>>token)c.push_back(token);
+        if(c.empty())continue;
+        auto at=[&](size_t i){return number(c[i]);};
+        try {
+            if(c[0]=="light") {
+                if(c.size()!=17)throw Error("invalid_arguments","A light row needs 17 columns");
+                ScenePackageLight light;
+                light.id=c[1];light.formId=c[2];light.base=c[3];light.kind=c[4];
+                for(int k=0;k<3;++k) {
+                    light.position[k]=at(size_t(5+k));
+                    light.rotationDegrees[k]=at(size_t(8+k));
+                    light.color[k]=at(size_t(13+k));
+                }
+                light.scale=at(11);light.radius=at(12);light.flags=uint64_t(at(16));
+                lights.push_back(std::move(light));
+            } else if(c[0]=="cell") {
+                if(c.size()<3)throw Error("invalid_arguments","A cell row needs a key and a value");
+                if(c[1]=="file")cell.file=c[2];
+                else if(c[1]=="formId")cell.formId=c[2];
+                else if(c[1]=="editorId")cell.editorId=c[2];
+                else if(c[1]=="interior")cell.interior=c[2]=="1";
+                else if(c[1]=="ambient"&&c.size()==5) {
+                    for(int k=0;k<3;++k)cell.ambient[k]=at(size_t(2+k));
+                } else if(c[1]=="directional"&&c.size()==9) {
+                    for(int k=0;k<3;++k) {
+                        cell.directionalColor[k]=at(size_t(2+k));
+                        cell.directionalRotation[k]=at(size_t(5+k));
+                    }
+                    cell.directionalFade=at(8);
+                } else if(c[1]=="fog"&&c.size()==8) {
+                    for(int k=0;k<3;++k)cell.fogColor[k]=at(size_t(2+k));
+                    cell.fogNear=at(5);cell.fogFar=at(6);cell.fogPower=at(7);
+                } else throw Error("invalid_arguments","Unknown or malformed cell light row");
+            } else throw Error("invalid_arguments","Unknown light-list row");
+        } catch(const Error& e) {
+            throw Error(e.code(),e.what(),Json::Object{{"path",path_to_utf8(path)},
+                {"line",line_number},{"detail",e.context()}});
+        }
+    }
+    if(lights.empty())throw Error("invalid_arguments","The light list carries no light rows",
+        Json::Object{{"path",path_to_utf8(path)}});
+    context.has_cell_lights=true;context.lights=std::move(lights);context.cell_lighting=cell;
+}
 // Row-major placement for one REFR: the C++ mirror of
 // scripts/starfield_ref_math.py's placement_matrix(native_dialect=True), which is
 // the reading every non-starfield record path already uses. Writing it here keeps
@@ -152,6 +212,7 @@ Request parse(const std::vector<std::string>& args) {
         }
         if(flag=="--protected-root"){r.protected_roots.push_back(fs::absolute(path_from_utf8(take())));continue;}
         if(flag=="--refr-list"){if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});r.refr_list=fs::absolute(path_from_utf8(take()));continue;}
+        if(flag=="--light-list"){if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});r.light_list=fs::absolute(path_from_utf8(take()));continue;}
         if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});
         if(flag=="--json")continue;
         if(auto b=bytes.find(flag);b!=bytes.end()){*b->second.first=integer(take(),flag);r.context.caller_limit_names.push_back(b->second.second);continue;}
@@ -216,6 +277,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         if(args.empty()||args[0]!="export-scene-package")throw Error("invalid_arguments","Expected export-scene-package or help");
         auto r=parse(args);const auto exe=executable();
+        if(r.light_list)read_light_list(*r.light_list,r.context);
         const bool starfield=r.context.game=="starfield";
         std::vector<fs::path> protected_paths=r.protected_roots;
         protected_paths.insert(protected_paths.end(),{r.root,r.source_manifest,exe});

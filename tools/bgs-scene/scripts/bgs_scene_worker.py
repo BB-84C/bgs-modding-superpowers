@@ -1284,7 +1284,7 @@ def infer_game(pipe, files):
 CELL_REFERENCES_LIMIT = 2000
 
 
-def read_cell_references(pipe, file_name, cell_form):
+def read_cell_references(pipe, file_name, cell_form, collect=None):
     """Read one CELL's REFR/ACHR rows through the native `cell.references` command.
 
     Contract 0.3x exposes the same facts the Pascal roster script computes, as a read-only
@@ -1308,6 +1308,8 @@ def read_cell_references(pipe, file_name, cell_form):
             raise WorkerError("xedit_read", "cell.references failed: %s"
                               % json.dumps(reply.get("error"))[:200])
         result = reply.get("result") or {}
+        if collect is not None:
+            collect.append(result)
         references = result.get("references")
         require(isinstance(references, list), "cell_roster",
                 "cell.references returned no references array")
@@ -1343,16 +1345,17 @@ def read_cell_references(pipe, file_name, cell_form):
     return rows
 
 
-def read_cell_rows(pipe, file_name, cell_form):
+def read_cell_rows(pipe, file_name, cell_form, collect=None):
     """Prefer the native read-only command; keep the Pascal roster as the fallback.
 
     Returns `(rows, source)` so a receipt states which path answered: `cell.references` needs
     no script execution, the Pascal script does.
     """
-    native = read_cell_references(pipe, file_name, cell_form)
-    if native is not None:
-        return native, "cell.references"
-    return read_cell_roster_script(pipe, file_name, cell_form), "script"
+    native = read_cell_references(pipe, file_name, cell_form, collect)
+    if native is None:
+        raise WorkerError("cell_roster",
+                          "this xEdit daemon has no cell.references command; contract 0.31+ is required")
+    return native, "cell.references"
 
 
 def read_cell_roster_script(pipe, file_name, cell_form):
@@ -1470,7 +1473,7 @@ def _tree_digest(root, limit=20000):
     return digest.hexdigest()
 
 
-CAMERA_LOGIC_VERSION = "6"
+CAMERA_LOGIC_VERSION = "7"
 
 
 def cached_camera(cache_root, key, frame):
@@ -1822,6 +1825,64 @@ def instance_bounds(instances):
     return {"min": [value - pad for value in lo], "max": [value + pad for value in hi]}
 
 
+def exporter_accepts_light_list(exporter):
+    try:
+        return b"--light-list" in Path(exporter).read_bytes()
+    except OSError:
+        return False
+
+
+def cell_children(pipe, file_name, form_id, path=""):
+    reply = _xedit_call(pipe, "elements.children",
+                        {"file": file_name, "formId": form_id, "path": path},
+                        "elements.children for the cell light list")
+    return reply.get("children") or []
+
+
+def resolve_light_list(args, pipe, cell_file, cell_id, pages, game, exporter):
+    """Return the exporter --light-list path for a cell, or None when it cannot be built.
+
+    Order: explicit --light-list, then BGS_SCENE_LIGHT_LIST, then the product light module
+    (cell_lights, fed by the roster reply already in memory). A package exported without one keeps
+    the fixed preview lighting, so an older exporter still renders.
+    """
+    if not exporter_accepts_light_list(exporter):
+        return None
+    explicit = getattr(args, "light_list", None)
+    if explicit:
+        return Path(explicit)
+    environment = os.environ.get("BGS_SCENE_LIGHT_LIST")
+    if environment:
+        return Path(environment)
+    if not pages:
+        return None
+    try:
+        import cell_lights
+    except ImportError:
+        return None
+    cell_result = {"cell": (pages[0] or {}).get("cell"),
+                   "references": [entry for page in pages
+                                  for entry in (page or {}).get("references") or []]}
+    output = Path(args.work_root) / (args.session_id + ".light-list.txt")
+    try:
+        document = cell_lights.collect(cell_result,
+                                       lambda file_name, form_id, path="": cell_children(
+                                           pipe, file_name, form_id, path),
+                                       cell_file, game=game, cache={})
+        body = cell_lights.render_text(document)
+        # The runtime keeps lights constant (flicker is not animated yet) and the 5ff0643 exporter
+        # arm accepts 17 columns, so drop the optional flicker triples before handing the file over.
+        trimmed = []
+        for line in body.splitlines():
+            if line.startswith("light "):
+                line = " ".join(line.split()[:17])
+            trimmed.append(line)
+        output.write_text("\n".join(trimmed) + "\n", encoding="ascii", newline="\n")
+    except Exception:
+        return None
+    return output if output.is_file() else None
+
+
 def exporter_accepts_place_matrix_file(exporter):
     """Whether this exporter build consumes `--place-matrix-file` (fo4-world 15a10d7+).
 
@@ -1891,8 +1952,8 @@ def overview_camera(bounds, floors, instances, fov_degrees=90.0):
     center_x = sum(xs) / len(xs)
     center_y = sum(ys) / len(ys)
     height = max(hi[2] - main_floor, 128.0)
-    eye_z = main_floor + min(max(height * 0.32, 160.0), 220.0)
-    eye = [center_x - extent_x * 0.20, center_y - extent_y * 0.20, eye_z]
+    eye_z = main_floor + min(max(height * 0.32, 160.0), 190.0)
+    eye = [center_x - extent_x * 0.10, center_y - extent_y * 0.10, eye_z]
     look_at = [center_x, center_y, main_floor + 48.0]
     diagonal = math.sqrt(extent_x * extent_x + extent_y * extent_y)
     distance = math.sqrt((eye[0] - look_at[0]) ** 2 + (eye[1] - look_at[1]) ** 2
@@ -2017,7 +2078,8 @@ def command_roster(args):
                 raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
             cell_id = cell_id.upper().zfill(8)
             cell_file = _file_for_form_id(files, cell_id)
-            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id)
+            roster_pages = []
+            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
             models, instances, markers = build_cell_scene(rows)
@@ -2108,7 +2170,8 @@ def command_view(args):
                 raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
             cell_id = cell_id.upper().zfill(8)
             cell_file = _file_for_form_id(files, cell_id)
-            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id)
+            roster_pages = []
+            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the roster script found no REFR under %s:%s" % (cell_file, cell_id))
             models, instances, markers = build_cell_scene(rows)
@@ -2174,6 +2237,10 @@ def command_view(args):
                                          instances, aliases)
         export_root = asset_mirror
         argv[argv.index("--root") + 1] = str(export_root)
+        light_list = resolve_light_list(args, pipe, cell_file, cell_id, roster_pages,
+                                        args.game or infer_game(pipe), exporter)
+        if light_list is not None:
+            argv.extend(["--light-list", str(light_list)])
         if exporter_accepts_place_matrix_file(exporter):
             # One input path for every game: a whole cell does not fit in a Windows command line,
             # and the matrix form keeps the radians conversion in this worker only.
@@ -2318,13 +2385,19 @@ def command_view(args):
             camera = interior_camera(bounds, instances, room_floor_z(instances))
         if camera is not None:
             remember_camera(cache_root, package_dir.name, frame, camera)
-    overview_near_value = None
+    overview_near_value = 72.0 if frame == "cell" else None
     timings["camera"] = round(time.time() - clock0, 2)
     interior_frame = cell_view is not None and args.frame == "interior"
     projection = args.projection or ("perspective" if interior_frame else "orthogonal")
     default_fov = 90.0 if frame == "cell" else 75.0
     fov = args.fov if args.fov is not None else (default_fov if projection == "perspective" else None)
     if cell_view is not None:
+        scene_document = read_json(scene)
+        scene_counts = scene_document.get("counts") or {}
+        if scene_document.get("cell_lighting"):
+            cell_view["cell_lighting"] = "package"
+        if "lights" in scene_counts:
+            cell_view["lights"] = int(scene_counts["lights"])
         cell_view["projection"] = projection
         cell_view["fov"] = fov
         if cell_bounds is not None:
@@ -2640,6 +2713,9 @@ def build_parser():
                            "(default, used by --cell)")
     view.add_argument("--root", type=Path, help="frozen asset root the exporter reads")
     view.add_argument("--cdb", type=Path, help="explicit CDB (starfield only)")
+    view.add_argument("--light-list", type=Path,
+                      help="authored light/XCLL text for the exporter (else BGS_SCENE_LIGHT_LIST, "
+                           "else generated from the session when that module exists)")
     view.add_argument("--exporter", required=True, type=Path, help="bgs-scene-export executable")
     view.add_argument("--root-block", type=int,
                       help="explicit NIF footer root; omitted = auto (starfield discovers it with --diagnostic)")

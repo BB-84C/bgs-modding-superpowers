@@ -672,12 +672,43 @@ Json Package::document() {
         {"instances",scene.instances.size()},{"draws",view.draws.size()},{"textures",texture_rows.size()},
         {"sources",source_ids.size()},{"files",file_count},{"vertices",vertices},{"indices",indices},
         {"geometry_bytes",geometry_bytes},{"texture_bytes",texture_bytes},{"payload_bytes",add(geometry_bytes,texture_bytes)}};
-    return Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"artifact_kind","native_export"},{"dataset_id",context.dataset_id},{"revision",context.revision},
+    if(context.has_cell_lights)counts["lights"]=context.lights.size();
+    Json document=Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"artifact_kind","native_export"},{"dataset_id",context.dataset_id},{"revision",context.revision},
         {"game",context.game},{"coordinate_contract","row-major-column-vector-root-once-source-v1"},
         {"producer",Json::Object{{"executable_sha256",context.producer_executable_sha256},{"source_manifest_sha256",context.producer_source_manifest_sha256}}},
         {"provider",Json::Object{{"scope","frozen-root"},{"root",path_to_utf8(context.frozen_root)}}},
         {"sources",sources},{"assets",assets},{"models",models},{"surfaces",surfaces},{"instances",instances},{"draws",draws},
         {"textures",textures},{"files",files},{"counts",counts},{"budgets",budget_json(meter)}};
+    if(context.has_cell_lights) {
+        // Light sources and the cell's authored lighting travel with the package so a
+        // consumer does not re-read the plugin. Both tables stay game-neutral: radius in
+        // native units, angles in degrees, colours 0..1.
+        auto lights=Json::array();
+        for(const auto& light:context.lights) {
+            lights.push_back(Json::Object{{"id",light.id},{"formId",light.formId},{"base",light.base},
+                {"kind",light.kind},
+                {"position",Json::Array{light.position[0],light.position[1],light.position[2]}},
+                {"rotationDegrees",Json::Array{light.rotationDegrees[0],light.rotationDegrees[1],light.rotationDegrees[2]}},
+                {"scale",light.scale},{"radius",light.radius},
+                {"color",Json::Array{light.color[0],light.color[1],light.color[2]}},
+                {"flags",light.flags}});
+        }
+        const auto& cell=context.cell_lighting;
+        document["lights"]=std::move(lights);
+        document["cell_lighting"]=Json::Object{
+            {"cell",Json::Object{{"file",cell.file},{"formId",cell.formId},{"editorId",cell.editorId},
+                {"interior",cell.interior}}},
+            {"ambient",Json::Array{cell.ambient[0],cell.ambient[1],cell.ambient[2]}},
+            {"directional",Json::Object{
+                {"color",Json::Array{cell.directionalColor[0],cell.directionalColor[1],cell.directionalColor[2]}},
+                {"rotationDegrees",Json::Array{cell.directionalRotation[0],cell.directionalRotation[1],cell.directionalRotation[2]}},
+                {"fade",cell.directionalFade}}},
+            {"fog",Json::Object{
+                {"color",Json::Array{cell.fogColor[0],cell.fogColor[1],cell.fogColor[2]}},
+                {"near",cell.fogNear},{"far",cell.fogFar},{"power",cell.fogPower}}},
+            {"units",Json::Object{{"length","native game units"},{"angle","degrees"},{"color","0..1 authored"}}}};
+    }
+    return document;
 }
 } // namespace package_detail
 

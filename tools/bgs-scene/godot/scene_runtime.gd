@@ -35,6 +35,10 @@ var _quality_history: Array = []
 var _uploads: Array = []
 var _normal_sources: Dictionary = {}
 var _fill_light: DirectionalLight3D = null
+var _lights_root: Node3D = null
+var _light_entries: Array = []
+var _light_limit: int = 8
+var _omni_lights: Array = []
 var _attempted = false
 var _assembled = false
 var _ready = false
@@ -137,6 +141,7 @@ func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
 		products[id]=product
 	_camera.position=P*_vec(c.eye)
 	_camera.size=float(c.span); _camera.look_at(P*_vec(c.look_at),P*_vec(c.up)); _camera.force_update_transform()
+	_place_cell_lights(_camera.position)
 	if _fill_light != null:
 		_fill_light.look_at(P*_vec(c.look_at),P*_vec(c.up)); _fill_light.force_update_transform()
 	for id in _nodes:
@@ -563,6 +568,46 @@ func _assemble() -> bool:
 		_fill_light = DirectionalLight3D.new(); _fill_light.name="CameraFill"; _fill_light.light_energy=0.06
 		if native_dialect: _fill_light.light_specular=0.05
 		_world.add_child(_fill_light)
+	# Authored cell lighting (XCLL) and the light set travel in optional package tables. A package
+	# without them keeps the lighting above byte-identical; one with them is lit by its own cell.
+	_light_entries = _scene.get("lights", []) if _scene.get("lights") is Array else []
+	_light_limit = int(_preview_settings().get("light_limit", 8))
+	_lights_root = Node3D.new(); _lights_root.name = "Lights"; _world.add_child(_lights_root)
+	for i in range(mini(_light_limit, _light_entries.size())):
+		var omni = OmniLight3D.new()
+		omni.name = "CellLight%d" % i
+		omni.omni_range = _light_preview_range(float(_light_entries[i].get("radius", 256.0)))
+		omni.light_color = Color(float(_light_entries[i]["color"][0]), float(_light_entries[i]["color"][1]),
+			float(_light_entries[i]["color"][2]))
+		omni.light_energy = 7.0
+		omni.light_specular = 0.0
+		omni.shadow_enabled = false
+		omni.omni_attenuation = 0.6
+		_lights_root.add_child(omni)
+		_omni_lights.append(omni)
+	var cell_light = _scene.get("cell_lighting")
+	if cell_light is Dictionary:
+		var ambient = cell_light.get("ambient")
+		if ambient is Array and ambient.size() == 3:
+			env.ambient_light_color = Color(float(ambient[0]), float(ambient[1]), float(ambient[2]))
+			env.ambient_light_energy = 0.45 if native_dialect else env.ambient_light_energy
+		# An interior is lit by its own lights: the preview key/fill only keep the shell readable.
+		light.light_energy = 0.08 if native_dialect else light.light_energy
+		if _fill_light != null:
+			_fill_light.light_energy = 0.0
+		var directional = cell_light.get("directional")
+		if directional is Dictionary and directional.get("color") is Array and directional.color.size() == 3:
+			var sun = Color(float(directional.color[0]), float(directional.color[1]), float(directional.color[2]))
+			var peak = maxf(sun.r, maxf(sun.g, sun.b))
+			if peak > 0.0:
+				light.light_color = Color(1.0, 0.94, 0.86).lerp(Color(sun.r / peak, sun.g / peak, sun.b / peak), 0.35)
+		var fog = cell_light.get("fog")
+		if fog is Dictionary and fog.get("color") is Array and fog.color.size() == 3:
+			var far = maxf(float(fog.get("far", 4000.0)), 1.0)
+			env.fog_enabled = true
+			env.fog_light_color = Color(float(fog.color[0]), float(fog.color[1]), float(fog.color[2]))
+			env.fog_density = clampf(0.22 / far, 0.00002, 0.02)
+			env.fog_sky_affect = 0.0
 	_camera=Camera3D.new(); _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
 	var preview = _preview_settings()
 	# An overview camera sits above the roof and clips it away; that needs a large near plane, which
@@ -597,6 +642,37 @@ func members() -> Dictionary:
 		"camera_observed":{"transform":_transform(_camera.global_transform),"projection_enum":_camera.projection,"size":_camera.size,"near":_camera.near,"far":_camera.far},
 		"nodes":nodes,"surface_resources":surfaces,"texture_resources":textures,"scene_pin":_scene_pin.duplicate(true),"dataset_id":_scene.dataset_id,"revision":_scene.revision}
 
+
+func _light_preview_range(radius: float) -> float:
+	# Authored LIGH radius is the engine's local light sphere (a candle is ~10 BU), which is far
+	# smaller than the pool a player perceives. The preview widens it to a readable illumination
+	# radius while keeping the authored order of magnitude, and the receipt states the scale.
+	return clampf(radius * 10.0, 320.0, 1100.0)
+
+func _place_cell_lights(eye: Vector3) -> void:
+	# Only the nearest lights are switched on: an interior can carry dozens of candles and every
+	# extra omni costs a forward pass. Distances are measured in the same converted frame.
+	if _omni_lights.is_empty():
+		return
+	var ranked: Array = []
+	for row in _light_entries:
+		var position = row.get("position")
+		if not position is Array or position.size() != 3:
+			continue
+		var world = P * _vec(position)
+		ranked.append([eye.distance_squared_to(world), world, row])
+	ranked.sort_custom(func(a, b): return a[0] < b[0])
+	for i in range(_omni_lights.size()):
+		var omni: OmniLight3D = _omni_lights[i]
+		if i >= ranked.size():
+			omni.visible = false
+			continue
+		var pick = ranked[i]
+		omni.visible = true
+		omni.position = pick[1]
+		omni.omni_range = _light_preview_range(float(pick[2].get("radius", 256.0)))
+		var colour = pick[2].get("color", [1.0, 1.0, 1.0])
+		omni.light_color = Color(float(colour[0]), float(colour[1]), float(colour[2]))
 
 func _vec(a: Array) -> Vector3: return Vector3(_v.fp(a[0]),_v.fp(a[1]),_v.fp(a[2]))
 func _vec4(a: Array) -> Vector4: return Vector4(a[0],a[1],a[2],a[3])
