@@ -216,6 +216,7 @@ export async function openStockOwned(binding) {
         "--executable-sha256", binding.executableSha256, "--native-mode", binding.nativeMode, "--data-path", binding.data, "--plugins-file", binding.plugins,
         "--plugins-sha256", binding.pluginsSha256, "--owner-token", token,
         ...(binding.mutationConsent ? ["--mutation-consent"] : []),
+        ...(binding.buildRefs ? ["--build-refs"] : []),
     ], (binding.readyTimeoutSeconds + 30) * 1000, { ...process.env, BGS_XEDIT_READY_TIMEOUT_SECONDS: String(binding.readyTimeoutSeconds) });
     const answer = fields(launched.stdout);
     const owner = ownerFrom(answer, token, binding.executable);
@@ -229,9 +230,39 @@ export async function openStockOwned(binding) {
         const status = answer.get("status") ?? "unknown";
         const reason = answer.get("reason");
         const suffix = reason ? ` (${status}: ${reason})` : ` (${status})`;
-        throw new OwnedFailure("Strict native launcher did not confirm owned readiness" + suffix, answer.get("residual") === "none" ? "none" : owner && answer.get("residual") === "owned-running" ? "owned-running" : "unknown", owner);
+        // A refused start can still leave the editor alive holding the Data directory.
+        // Close it here and name its pid, so a failed launch never becomes an orphan
+        // that no session table knows about.
+        const pidText = answer.get("xedit-pid");
+        const pid = pidText && /^[1-9][0-9]{0,9}$/.test(pidText) ? Number(pidText) : undefined;
+        const reaped = await reapFailedLaunch(binding, token, answer, pid);
+        throw new OwnedFailure("Strict native launcher did not confirm owned readiness" + suffix
+            + (pid === undefined ? "" : ` [xedit pid ${pid} ${reaped}]`), answer.get("residual") === "none" ? "none" : owner && answer.get("residual") === "owned-running" ? "owned-running" : "unknown", owner);
     }
     return stockOwnedCore(binding, owner);
+}
+/** Close the editor a failed launch left behind, in the same call, and describe it. */
+async function reapFailedLaunch(binding, token, answer, pid) {
+    if (pid === undefined)
+        return "was not reported by the launcher, so it could not be reaped";
+    if (answer.get("reaped") === "yes")
+        return "was closed by the launcher";
+    const sessionId = answer.get("session-id");
+    if (!sessionId || !/^xedit-client-[0-9a-f]{32}$/.test(sessionId)) {
+        return "is still running; the launcher reported no session id to close it with";
+    }
+    try {
+        const response = await run(binding.client, ["process", "close-owned", "--owner-token", token,
+            "--session-id", sessionId, "--timeout-seconds", "20",
+        ], 30_000);
+        const fieldsOut = fields(response.stdout);
+        if (response.success && fieldsOut.get("residual") === "none")
+            return "was closed";
+        return `is still running (close-owned reported status ${fieldsOut.get("status") ?? "unknown"}, residual ${fieldsOut.get("residual") ?? "unknown"})`;
+    }
+    catch (error) {
+        return `is still running (close-owned failed: ${String(error).slice(0, 120)})`;
+    }
 }
 async function stockOwnedCore(binding, owner) {
     const token = owner.token;

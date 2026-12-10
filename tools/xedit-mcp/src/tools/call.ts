@@ -209,6 +209,13 @@ export function makeCallHandler(opts: CallOptions) {
     if (env.ok && r.warnings.length) {
       env.warnings.push(...r.warnings);
     }
+    // References were never built for this daemon: name the opt-in launch flag rather
+    // than leaving the caller to guess why referenced_by refuses.
+    if (!env.ok && env.detail?.daemonCode === "references_not_built") {
+      env.hint = "This daemon was launched without xEdit's -buildrefs, so it has no reference table. "
+        + "Call xedit_restart({ buildRefs: true }) (or xedit_start({ buildRefs: true }) for a fresh session) "
+        + "to build it; the build adds startup time.";
+    }
     if (env.ok && command === "session.save") {
       opts.onSuccessfulSessionSave?.(env.data);
     }

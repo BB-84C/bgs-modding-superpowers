@@ -67,7 +67,7 @@ describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
       required?: string[];
     };
     expect(Object.keys(schema.properties).sort()).toEqual(
-      ["dataPath", "gameMode", "iKnowWhatImDoing", "launchMode", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
+      ["buildRefs", "dataPath", "gameMode", "iKnowWhatImDoing", "launchMode", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
     );
     expect(schema.required ?? []).toEqual([]);
     expect(schema.properties.launchMode).toMatchObject({ type: "string", enum: ["mo2", "stock-read-only", "stock-owned-edit"] });
@@ -75,17 +75,21 @@ describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
     // be a boolean so callers can pass `iKnowWhatImDoing: true` without coercion.
     expect((schema.properties.iKnowWhatImDoing as { type: string }).type).toBe("boolean");
     expect((schema.properties.starfieldRedPill as { type: string }).type).toBe("boolean");
+    // buildRefs opts into xEdit's -buildrefs; without it records.referenced_by refuses.
+    expect((schema.properties.buildRefs as { type: string }).type).toBe("boolean");
   });
 
   test("xedit_restart accepts launch overrides plus force flag", () => {
     const tool = TOOL_DEFINITIONS.find((t) => t.name === "xedit_restart")!;
     const schema = tool.inputSchema as { properties: Record<string, unknown> };
     expect(Object.keys(schema.properties).sort()).toEqual(
-      ["dataPath", "force", "gameMode", "iKnowWhatImDoing", "launchMode", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
+      ["buildRefs", "dataPath", "force", "gameMode", "iKnowWhatImDoing", "launchMode", "launcherPath", "moProfile", "moRoot", "pluginsFile", "starfieldRedPill"].sort(),
     );
     expect((schema.properties.force as { type: string }).type).toBe("boolean");
     expect((schema.properties.iKnowWhatImDoing as { type: string }).type).toBe("boolean");
     expect((schema.properties.starfieldRedPill as { type: string }).type).toBe("boolean");
+    // buildRefs opts into xEdit's -buildrefs; without it records.referenced_by refuses.
+    expect((schema.properties.buildRefs as { type: string }).type).toBe("boolean");
   });
 
   test("xedit_stop accepts a force boolean", () => {

@@ -565,6 +565,9 @@ func _assemble() -> bool:
 		_world.add_child(_fill_light)
 	_camera=Camera3D.new(); _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
 	var preview = _preview_settings()
+	# An overview camera sits above the roof and clips it away; that needs a large near plane, which
+	# is a viewer preference like the projection, never part of the admitted capture contract.
+	if preview.has("near"): _camera.near=max(float(preview["near"]),0.01)
 	_camera.projection = (Camera3D.PROJECTION_PERSPECTIVE if str(preview.get("projection","orthogonal"))=="perspective" else Camera3D.PROJECTION_ORTHOGONAL)
 	if _camera.projection==Camera3D.PROJECTION_PERSPECTIVE:
 		_camera.fov = float(preview.get("fov",75.0))

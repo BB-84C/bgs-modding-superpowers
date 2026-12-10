@@ -408,7 +408,7 @@ function Invoke-XeditClientProcessLaunch {
     $processId = $null
     $pin = $null
     try {
-        $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames @('--launcher-path', '--game-mode', '--plugins-file', '--mo-profile', '--load-mode', '--plugin', '--data-path', '--mo2-root', '--i-know-what-im-doing', '--no-starfield-redpill')
+        $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames @('--launcher-path', '--game-mode', '--plugins-file', '--mo-profile', '--load-mode', '--plugin', '--data-path', '--mo2-root', '--i-know-what-im-doing', '--no-starfield-redpill', '--build-refs')
         if ($null -eq (Get-XeditClientRequiredOptionValues -Options $options -Names @('--launcher-path', '--game-mode'))) { return 1 }
         $unsupportedLegacyOptions = @(Get-XeditClientUnsupportedLegacyLaunchOptions -Options $options)
         if ($unsupportedLegacyOptions.Count -gt 0) { Write-Host "Legacy options are no longer supported: $($unsupportedLegacyOptions -join ', ')"; return 1 }
@@ -465,6 +465,14 @@ function Invoke-XeditClientProcessLaunch {
         if ($options.ContainsKey('--i-know-what-im-doing') -and [string]$options['--i-know-what-im-doing'] -eq '1') {
             $normalizedLauncherCommand.ArgumentList = @($normalizedLauncherCommand.ArgumentList + @('-IKnowWhatImDoing'))
             $nativeTargetArgumentList = @(ConvertTo-XeditClientFlatStringArray -Values @($nativeTargetArgumentList + @('-IKnowWhatImDoing')))
+        }
+
+        # --build-refs (optional, sentinel "1") translates to xEdit's -buildrefs,
+        # which builds the reference table records.referenced_by needs. Off by
+        # default: on a large load order the build adds minutes to startup.
+        if ($options.ContainsKey('--build-refs') -and [string]$options['--build-refs'] -eq '1') {
+            $normalizedLauncherCommand.ArgumentList = @($normalizedLauncherCommand.ArgumentList + @('-buildrefs'))
+            $nativeTargetArgumentList = @(ConvertTo-XeditClientFlatStringArray -Values @($nativeTargetArgumentList + @('-buildrefs')))
         }
 
         # Starfield save unlock: upstream xEdit 4.1.5k commit 1fcec21b3 gates
