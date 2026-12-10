@@ -56,6 +56,32 @@ The game's own `Data` directory participates as the lowest-priority loose provid
 (`<game data>`), so `Skyrim.esm`, `interface/*.swf` and other vanilla files resolve
 too — a mod shipping the same path still wins.
 
+## Games
+
+| Game | Archive inventory source | Notes |
+|---|---|---|
+| Skyrim LE/SE/AE/VR | profile `Skyrim.ini` `[Archive]` | BSA v103/v104/v105 |
+| Fallout 4 | profile `Fallout4.ini` + `Fallout4Custom.ini` | BA2 v1 GNRL/DX10; BA2s store mixed-case member names |
+| Starfield | **`<game>\Starfield.ini`** `SResourceArchiveList` + `sResourceIndexFileList`, then the profile's `StarfieldCustom.ini` | BA2 v2 GNRL / v3 DX10 |
+
+Two details that are easy to get wrong:
+
+- **Archive list location**: Starfield keeps its archive inventory in the game root's
+  `Starfield.ini`; the MO2 profile's `StarfieldCustom.ini` only carries `[Archive]`
+  switches. Both are unioned, game root first (vanilla ranks lowest).
+- **Member-name case**: `bgs-archive extract --filter` matches the *stored* path
+  case-sensitively and FO4 BA2s store mixed case (`Meshes/Landscape/Grass/...`), so
+  extraction uses the archive's own spelling while resolution stays lowercase.
+
+`--include-nif-textures` follows each game's material convention:
+
+- Skyrim / generic NIFs: DDS paths embedded in the model.
+- Fallout 4: models reference `materials/**.bgsm|bgem`; those materials are resolved
+  and their texture slots (also stored as path strings) are resolved in the same call.
+- Starfield: `.mat` files are CDB-keyed, so the material -> texture step belongs to the
+  Starfield scene tooling; here `.mesh` / `.dds` / `.mat` files themselves resolve and
+  materialize.
+
 Path normalization (input and output): lowercase, forward slashes, no `Data/`
 prefix — `meshes/clutter/common/commontableround01.nif`. Backslashes, mixed case and
 a leading `Data/` are accepted on input.

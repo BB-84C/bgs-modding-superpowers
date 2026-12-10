@@ -23,6 +23,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -174,9 +175,26 @@ def game_for_instance(instance: MO2Instance, override: str | None = None) -> Gam
     )
 
 
-def read_profile_archive_lists(profile_dir: Path) -> IniArchiveLists:
-    """Union every profile-level game INI's [Archive] lists, in file order."""
-    ini_paths = [profile_dir / name for name in _INI_ARCHIVE_NAMES if (profile_dir / name).exists()]
+_GAME_ROOT_INIS = ("Starfield.ini", "Fallout4.ini", "Skyrim.ini", "Fallout.ini")
+
+
+def read_profile_archive_lists(profile_dir: Path, game_path: Path | None = None) -> IniArchiveLists:
+    """Union the [Archive] archive lists this profile would load, in load order.
+
+    Starfield is the reason this cannot be profile-only: its archive inventory lives
+    in `<game>/Starfield.ini` (`SResourceArchiveList` for meshes/materials, and
+    `sResourceIndexFileList` for the texture archives), while the MO2 profile's
+    `StarfieldCustom.ini` only carries `[Archive]` switches. Game-root INIs therefore
+    come first (vanilla archives, lowest rank), then the profile INIs (which list any
+    override/patch archives a mod asked the user to register).
+    """
+    ini_paths: list[Path] = []
+    if game_path is not None:
+        for name in _GAME_ROOT_INIS:
+            candidate = game_path / name
+            if candidate.exists():
+                ini_paths.append(candidate)
+    ini_paths.extend(profile_dir / name for name in _INI_ARCHIVE_NAMES if (profile_dir / name).exists())
     if not ini_paths:
         # Fall back to any *.ini in the profile that has an [Archive] section.
         ini_paths = sorted(profile_dir.glob("*.ini"))
@@ -193,6 +211,7 @@ class AssetResolver:
     reader: BgsArchiveReader
     _member_cache: dict[str, dict[str, int | None]] = field(default_factory=dict)
     frozen_root: Path | None = None
+    scratch_dir: Path | None = None
     cache_stats: CacheStats = field(default_factory=CacheStats)
 
     def compare_frozen_root(self, resolutions: list[AssetResolution]) -> None:
@@ -237,7 +256,7 @@ class AssetResolver:
             instance=instance,
             profile=profile_state,
             game=engine_game,
-            ini_lists=read_profile_archive_lists(resolved_profile_dir),
+            ini_lists=read_profile_archive_lists(resolved_profile_dir, instance.game_path),
         )
         archive_reader = reader or BgsArchiveReader()
         reuse = load_index(cache_dir, instance.root, resolved_profile_dir) if use_cache else None
@@ -272,6 +291,7 @@ class AssetResolver:
             cache_stats=rebuilt.stats,
         )
         resolver._member_cache = dict(rebuilt.members)
+        resolver.scratch_dir = cache_dir or (instance.root / ".mo2-mcp" / "asset-scratch")
         return resolver
 
     # -- queries --------------------------------------------------------
@@ -404,9 +424,12 @@ class AssetResolver:
                 return None
         if winner.archive_path is None or winner.entry is None:
             return None
-        import tempfile
-
-        with tempfile.TemporaryDirectory(prefix="mo2-asset-bytes-") as temp_dir:
+        # Never use the system temp tree: scratch lives inside the instance (or the
+        # caller-provided cache dir), the same place the rest of the tooling keeps its
+        # state, and is removed immediately.
+        scratch_root = self.scratch_dir or (self.instance.root / ".mo2-mcp" / "asset-scratch")
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="read-", dir=scratch_root) as temp_dir:
             try:
                 extracted = self.reader.extract_member(winner.archive_path, winner.entry, Path(temp_dir))
             except Exception:  # noqa: BLE001 - a failed read is reported as no bytes
@@ -416,23 +439,59 @@ class AssetResolver:
             except OSError:
                 return None
 
-    def nif_texture_paths(self, resolutions: list[AssetResolution]) -> tuple[list[str], dict[str, list[str]]]:
-        """Texture paths referenced by the NIF winners in this resolution batch."""
-        from .nif_textures import extract_texture_paths_from_bytes
+    def referenced_assets(
+        self,
+        resolutions: list[AssetResolution],
+        *,
+        model_suffixes: tuple[str, ...] = (".nif", ".mesh"),
+        material_suffixes: tuple[str, ...] = (".bgsm", ".bgem", ".mat"),
+    ) -> dict[str, object]:
+        """Assets referenced by the model/material files in this resolution batch.
 
-        per_nif: dict[str, list[str]] = {}
-        collected: dict[str, None] = {}
+        Fallout 4 models point at `materials/**.bgsm|bgem` instead of texture slots, so
+        a single pass over the models is not enough there; the caller resolves the
+        materials, then calls this again with those resolutions to collect the DDS the
+        materials reference (BGSM/BGEM store their texture slots as path strings, the
+        same extraction works for any version).
+        """
+        from .nif_textures import extract_asset_paths_from_bytes
+
+        per_file: dict[str, dict[str, list[str]]] = {}
+        textures: dict[str, None] = {}
+        materials: dict[str, None] = {}
         for resolution in resolutions:
-            if not resolution.logical.endswith(".nif") or resolution.winner is None:
+            if resolution.winner is None:
+                continue
+            logical = resolution.logical
+            if logical.endswith(model_suffixes):
+                kind = "models"
+            elif logical.endswith(material_suffixes):
+                kind = "materials"
+            else:
                 continue
             data = self.read_winner_bytes(resolution)
             if data is None:
                 continue
-            textures = extract_texture_paths_from_bytes(data)
-            per_nif[resolution.logical] = textures
-            for texture in textures:
-                collected.setdefault(texture, None)
-        return list(collected), per_nif
+            found = extract_asset_paths_from_bytes(data)
+            per_file[logical] = found
+            for texture in found["textures"]:
+                textures.setdefault(texture, None)
+            if kind == "models":
+                for material in found["materials"]:
+                    materials.setdefault(material, None)
+        return {
+            "per_file": per_file,
+            "textures": list(textures),
+            "materials": list(materials),
+        }
+
+    def nif_texture_paths(self, resolutions: list[AssetResolution]) -> tuple[list[str], dict[str, list[str]]]:
+        """DDS paths the NIF winners reference (kept for the simple single-level API)."""
+        referenced = self.referenced_assets(resolutions)
+        per_file = referenced["per_file"]
+        return list(referenced["textures"]), {  # type: ignore[arg-type]
+            logical: found["textures"] for logical, found in per_file.items()  # type: ignore[union-attr]
+        }
 
     def stats(self, resolutions: list[AssetResolution]) -> dict[str, int]:
         return {
