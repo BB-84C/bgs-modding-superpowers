@@ -1,5 +1,10 @@
 # Godot 开发态文件会话操作指南
 
+一个 agent 可直接调用的常驻入口（后台启动、换相机、取帧、关闭）见
+[Godot 常驻 worker 控制合同](godot-worker-control-contract.md)，实现为
+[`scripts/bgs_scene_worker.py`](../scripts/bgs_scene_worker.py)；它复用本页的 wire，
+不新增协议。
+
 从源码启动与观察进程见[受管开发入口](godot-managed-entry.md)。用户 launch JSON
 不是本页九字段 worker startup；原 SessionClient、控制与 close 合同保持不变。
 
