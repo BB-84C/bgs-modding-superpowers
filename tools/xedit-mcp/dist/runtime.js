@@ -167,6 +167,35 @@ export function statusFields(state, daemon, lastFlush) {
     }
     return out;
 }
+/** Cheap liveness probe for a pinned daemon pid. EPERM means the process exists. */
+export function isPidAlive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        return error.code === "EPERM";
+    }
+}
+const TARGET_KEYS = ["launchMode", "moRoot", "moProfile", "launcherPath", "gameMode", "dataPath", "pluginsFile"];
+/**
+ * Fields whose requested value differs from the session's current target.
+ * Starting again on a live session must not silently keep the old target.
+ */
+export function targetChangeConflict(current, overrides) {
+    if (!current)
+        return [];
+    const changed = [];
+    for (const key of TARGET_KEYS) {
+        const requested = overrides[key];
+        if (requested === undefined)
+            continue;
+        const existing = current[key];
+        if (String(existing ?? "").toLowerCase() !== String(requested ?? "").toLowerCase())
+            changed.push(key);
+    }
+    return changed;
+}
 export class XeditSessionRuntime {
     id;
     audit;
@@ -197,6 +226,27 @@ export class XeditSessionRuntime {
     }
     snapshot() {
         return { sessionId: this.id, ...this.statusFields(), target: this.target };
+    }
+    /** A failed launch that left no daemon behind: nothing left to inspect or stop. */
+    isDefunct() {
+        return this.state.status === "failed" && this.daemonRef === null;
+    }
+    failureError() {
+        return this.state.status === "failed" ? this.state.error : undefined;
+    }
+    /**
+     * Detect a daemon that died outside the MCP (crash, taskkill, MO2 close).
+     * A dead session is retired so it cannot stay "ready" forever or eat a slot.
+     */
+    refreshLiveness() {
+        const daemon = this.daemonRef;
+        if (!daemon || (this.state.status !== "ready" && this.state.status !== "starting"))
+            return "idle";
+        if (isPidAlive(daemon.pid))
+            return "alive";
+        const pid = daemon.pid;
+        this.clearRuntimeState({ status: "failed", error: `daemon pid ${pid} exited unexpectedly`, at: Date.now() });
+        return "dead";
     }
     async dispose() {
         if (this.daemonRef) {
@@ -391,6 +441,15 @@ export class XeditSessionRuntime {
                 return jsonResult({ ok: false, tool: name, code: "retained_owned_process", data: { ...statusFields(this.state, this.daemonRef, this.lastFlush), residual: this.stockResidual }, summary: "An owned read-only attempt remains unresolved; inspect the occupancy evidence. No new process was started." }, true);
             // ---- LIFECYCLE / HEALTH tools (always non-blocking) ----
             if (name === "xedit_status") {
+                if (this.refreshLiveness() === "dead") {
+                    return jsonResult({
+                        ok: false,
+                        tool: name,
+                        code: "session_dead",
+                        summary: `Session ${this.id}: the xEdit daemon exited unexpectedly; the session is retired.`,
+                        data: this.statusFields(),
+                    }, true);
+                }
                 return jsonResult({ ok: true, tool: name, data: this.statusFields() });
             }
             if (name === "xedit_start") {
@@ -406,6 +465,16 @@ export class XeditSessionRuntime {
                     starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
                     moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
                 };
+                const changed = this.state.status === "not_started" ? [] : targetChangeConflict(this.target, overrides);
+                if (changed.length) {
+                    return jsonResult({
+                        ok: false,
+                        tool: name,
+                        code: "target_change_requires_stop",
+                        summary: `Session ${this.id} is already ${this.state.status} for its current target; stop or restart it before changing ${changed.join(", ")}.`,
+                        data: { ...this.statusFields(), target: this.target, changed },
+                    }, true);
+                }
                 const kick = this.kickoffLaunch(overrides);
                 const body = {
                     ok: true,
