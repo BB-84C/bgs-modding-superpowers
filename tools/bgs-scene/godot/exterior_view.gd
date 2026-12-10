@@ -353,6 +353,7 @@ func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array
 		return {}
 	var tiles: Dictionary = {}
 	var skipped: Array = []
+	var band_level := int(band.get("level", 0))
 	for entry in band.get("tiles", []):
 		var tile_name := str(entry.get("tile", ""))
 		var origin := _tile_origin(str(entry.get("logical_path", "")))
@@ -394,8 +395,22 @@ func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array
 			diffuse = str(keys[0])
 		if diffuse.is_empty() or not _images.has(diffuse):
 			diffuse = fallback_page
+		if diffuse.is_empty():
+			skipped.append("%s:no_page" % tile_name)
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
+	# A band that produced nothing must say so: an empty page table used to load every tile with
+	# no material, draw nothing and still report success, which read as a silent failure.
+	if tiles.is_empty():
+		_fail_detail = {"level": band_level, "skipped": skipped,
+			"footprint": band.get("footprint", [])}
+		_fail("lod_ring_no_tiles", 65)
+		return {}
+	if loaded_textures == 0 and not (band.get("textures") as Array).is_empty():
+		_fail_detail = {"level": band_level, "pages": (band.get("textures") as Array).size(),
+			"skipped": skipped}
+		_fail("lod_ring_no_pages", 65)
+		return {}
 	# The skirt is implemented (LodRingLayer.add_near_skirt) but disabled: with side-facing inward
 	# faces it reads as a wall from inside the block, which is worse than the sliver it hides.
 	var skirt_triangles := 0
