@@ -406,6 +406,7 @@ function Invoke-XeditClientProcessLaunch {
     param([string[]]$Arguments)
 
     $processId = $null
+    $pin = $null
     try {
         $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames @('--launcher-path', '--game-mode', '--plugins-file', '--mo-profile', '--load-mode', '--plugin', '--data-path', '--mo2-root', '--i-know-what-im-doing', '--no-starfield-redpill')
         if ($null -eq (Get-XeditClientRequiredOptionValues -Options $options -Names @('--launcher-path', '--game-mode'))) { return 1 }
@@ -506,7 +507,13 @@ function Invoke-XeditClientProcessLaunch {
             $parsed = [int]$env:BGS_XEDIT_READY_TIMEOUT_SECONDS
             if ($parsed -gt 0) { $readyTimeoutSeconds = $parsed }
         }
-        $null = Wait-XeditClientAutomationReady -XeditExecutablePath $normalizedLauncherCommand.DetectionPath -XeditPid $processId -SessionPath $session.SessionPath -TimeoutSeconds $readyTimeoutSeconds
+        $expectedImage = Get-XeditClientOwnedFullPath $normalizedLauncherCommand.DetectionPath
+        $pin = Open-XeditClientOwnedProcess -ProcessId $processId -Image $expectedImage
+        if ($null -eq $pin) { throw 'Original xEdit process exited before owner verification' }
+        $null = Wait-XeditClientAutomationReady -XeditExecutablePath $expectedImage -XeditPid $processId -SessionPath $session.SessionPath -TimeoutSeconds $readyTimeoutSeconds
+        if ($pin.Process.HasExited) { throw 'Original xEdit process exited during launch' }
+        Write-Host "xedit-executable-path: $expectedImage"
+        Write-Host "xedit-created-utc-ticks: $($pin.CreatedTicks)"
 
         Write-Host 'process launch'
         Write-Host 'status: ok'
@@ -527,18 +534,18 @@ function Invoke-XeditClientProcessLaunch {
         return 0
     }
     catch {
-        if ($null -ne $processId) {
-            $validatedCleanupProcess = Get-XeditClientValidatedLiveProcess -ProcessId $processId
-            if ($null -ne $validatedCleanupProcess) {
-                Stop-Process -Id $validatedCleanupProcess.ProcessId -Force -ErrorAction SilentlyContinue
-                Write-Host "cleanup-xedit-pid: $($validatedCleanupProcess.ProcessId)"
-            }
+        # No PID-only cleanup after startup failure. Report the original held
+        # identity so the MCP can retain it without guessing or killing another
+        # process; the caller owns any retry or explicit force stop.
+        if ($null -ne $pin -and -not $pin.Process.HasExited) {
+            Write-Host "xedit-executable-path: $expectedImage"
+            Write-Host "xedit-created-utc-ticks: $($pin.CreatedTicks)"
+            Write-Host "xedit-pid: $processId"
         }
         Write-Host $_.Exception.Message
         return 1
-    }
+    } finally { if ($null -ne $pin) { $pin.Process.Dispose() } }
 }
-
 function Invoke-XeditClientProcessStatus {
     param([string[]]$Arguments)
     try { $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames @('--xedit-pid') } catch { Write-Host $_.Exception.Message; return 1 }
@@ -568,14 +575,31 @@ function Invoke-XeditClientProcessWait {
 
 function Invoke-XeditClientProcessStop {
     param([string[]]$Arguments)
-    try { $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames @('--xedit-pid') } catch { Write-Host $_.Exception.Message; return 1 }
-    if ($null -eq (Get-XeditClientRequiredOptionValues -Options $options -Names @('--xedit-pid'))) { return 1 }
-    $validated = Get-XeditClientValidatedLiveProcess -ProcessId $options['--xedit-pid']
-    if ($null -eq $validated) { return 1 }
-    Stop-Process -Id $validated.ProcessId -Force
-    $validated.LiveProcess.WaitForExit()
-    Write-Host 'process stop'
-    Write-Host 'status: stopped'
-    Write-Host "xedit-pid: $($validated.ProcessId)"
-    return 0
+    $pin = $null
+    try {
+        $names = @('--xedit-pid', '--expected-image', '--expected-created-utc-ticks')
+        $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames ($names + '--force')
+        if ($null -eq (Get-XeditClientRequiredOptionValues -Options $options -Names $names)) { return 1 }
+        $id = ConvertTo-XeditClientProcessId -ProcessId $options['--xedit-pid']
+        $ticks = [string]$options['--expected-created-utc-ticks']
+        if (-not $id -or $ticks -cnotmatch '^\d{18}$' -or ($options.ContainsKey('--force') -and $options['--force'] -cne '1')) { throw 'Invalid process stop identity or force flag' }
+        $image = Get-XeditClientOwnedFullPath $options['--expected-image']
+        $pin = Open-XeditClientOwnedProcess -ProcessId $id -Image $image -CreatedTicks $ticks
+        # Hold the exact process handle while signaling and waiting. Never look up a PID again to close it.
+        if ($null -ne $pin) {
+            if ($options.ContainsKey('--force')) {
+                $pin.Process.Kill()
+                if (-not $pin.Process.WaitForExit(5000)) { throw 'Original xEdit exit remains unconfirmed' }
+            } elseif ((Invoke-XeditClientOwnedCloseWindow $pin.Process 5000) -cne 'exited') {
+                throw 'Original xEdit exit remains unconfirmed after normal close'
+            }
+        }
+        Write-Host 'process stop'
+        Write-Host 'status: stopped'
+        Write-Host "xedit-pid: $id"
+        return 0
+    } catch { Write-Host $_.Exception.Message; return 1 }
+    finally { if ($null -ne $pin) { $pin.Process.Dispose() } }
 }
+
+
