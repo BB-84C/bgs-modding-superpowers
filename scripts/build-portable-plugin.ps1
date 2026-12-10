@@ -88,7 +88,12 @@
     tools/xedit-hook-bridge/dist/xEditHookBridge.dll
 #>
 
-[CmdletBinding(SupportsShouldProcess, ConfirmImpact='High')]
+# ConfirmImpact is Medium on purpose: with High, every non-interactive run (the
+# documented two-commit packaging command, a release pipeline, an agent) reached
+# ShouldProcess and crashed with a NullReferenceException because the host cannot
+# render a confirmation prompt. -WhatIf / -Confirm still work; overwriting an
+# existing tree is already gated by -Force plus the generated-marker check.
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact='Medium')]
 param(
   [ValidateNotNullOrEmpty()]
   [string]$OutputDir = "dist/portable-plugin",
