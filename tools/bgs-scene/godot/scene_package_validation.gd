@@ -347,8 +347,17 @@ func _validate(bytes: PackedByteArray) -> bool:
 	scene = admitted.value if admitted.value is Dictionary else {}
 	if not keys(scene,["schema","artifact_kind","dataset_id","revision","game","coordinate_contract","producer","provider","sources","assets","models","surfaces","instances","draws","textures","files","counts","budgets"],"$"):
 		return false
-	if scene.schema != "bgs-scene-cpu-package/v1" or scene.artifact_kind != "native_export" or scene.game != "starfield" or scene.coordinate_contract != "row-major-column-vector-root-once-source-v1":
+	# Every adapter writes the same v1 layout. The starfield domain is the only one
+	# with an explicit material CDB; the NIF-embedded adapters carry their material
+	# and geometry in the surface NIF, so cdb_source_id/material_source_id are null
+	# and mesh_source_id resolves to the asset's own nif_source_id.
+	if not scene.game in ["starfield","fallout4","skyrim-se-classic","skyrim-ng"]:
 		return fail("$","schema","Unsupported schema/game/coordinate contract or non-native example")
+	if scene.schema != "bgs-scene-cpu-package/v1" or scene.artifact_kind != "native_export" or scene.coordinate_contract != "row-major-column-vector-root-once-source-v1":
+		return fail("$","schema","Unsupported schema/game/coordinate contract or non-native example")
+	if scene.game != "starfield":
+		if not scene.sources is Array or scene.sources.any(func(s): return s.origin == "explicit-cdb"):
+			return fail("$","schema","A NIF-embedded adapter package must not cite an explicit CDB source")
 	if not id(scene.dataset_id,"$/dataset_id") or not uint(scene.revision,1,MAX_U,"$/revision") or not keys(scene.producer,["executable_sha256","source_manifest_sha256"],"$/producer") or not hash_string(scene.producer.executable_sha256,"$/producer/executable_sha256") or not hash_string(scene.producer.source_manifest_sha256,"$/producer/source_manifest_sha256"):
 		return false
 	if not keys(scene.provider,["scope","root"],"$/provider") or scene.provider.scope != "frozen-root" or not physical(scene.provider.root,"$/provider/root"):
@@ -472,16 +481,19 @@ func _textures_schema() -> bool:
 		if src.origin != "frozen-root" or not src.logical_path.begins_with("textures/") or not src.logical_path.ends_with(".dds") or not keys(t.qualifier,["kind","value"],p+"/qualifier"):
 			return fail(p,"qualifier","Texture source/qualifier invalid")
 		var role = t.qualifier.value
+		# Texture payloads carry the authored source slices, so image_format names
+		# the consumer GPU format that source_format maps to one-to-one.
+		var image_by_format = {"BC1":"DXT1","BC3":"DXT5","RGBA8":"RGBA8","BC4_UNORM":"RGTC_R","BC5_SNORM":"RGTC_RG"}
 		var expected: Array = []
 		if t.qualifier.kind == "lit-role" and role in ROLES:
-			if role == "color": expected = ["linear-rgba","RGBAF",4,["BC1","BC3","RGBA8"]]
-			elif role == "normal": expected = ["signed-tangent-xy","RGF",2,["BC5_SNORM"]]
-			else: expected = ["linear-r","RF",1,["BC4_UNORM"]]
+			if role == "color": expected = ["linear-rgba",4,["BC1","BC3","RGBA8"]]
+			elif role == "normal": expected = ["signed-tangent-xy",2,["BC5_SNORM"]]
+			else: expected = ["linear-r",1,["BC4_UNORM"]]
 		elif t.qualifier.kind == "scalar-mask" and role in ["blender","global_detail"]:
-			expected = ["linear-r","RF",1,["BC4_UNORM"]]
+			expected = ["linear-r",1,["BC4_UNORM"]]
 		else:
 			return fail(p,"qualifier","Unknown lit role or scalar-mask purpose")
-		if t.domain != expected[0] or t.image_format != expected[1] or not eq_u(t.channels,expected[2],p+"/channels") or not t.source_format in expected[3] or not boolean(t.srgb_tagged,p):
+		if t.domain != expected[0] or not eq_u(t.channels,expected[1],p+"/channels") or not t.source_format in expected[2] or not boolean(t.srgb_tagged,p) or t.image_format != image_by_format.get(t.source_format,""):
 			return fail(p,"texture_domain","Qualifier/format/domain mismatch")
 		if not uint(t.width,1,16384,p+"/width") or not uint(t.height,1,16384,p+"/height") or not uint(t.mip_count,1,15,p+"/mip_count") or not uint(t.header_bytes,0,MAX_U,p) or not uint(t.dxgi_format,0,4294967295,p) or not t.mips is Array or t.mips.size() != int(t.mip_count):
 			return fail(p,"texture_dimensions","Invalid texture dimensions/mip array")
@@ -503,10 +515,12 @@ func _textures_schema() -> bool:
 			if not keys(m,["level","width","height","source_offset_bytes","source_row_pitch_bytes","source_bytes","offset_bytes","texel_count","bytes","sha256"],q):
 				return false
 			var texels = multiply(w,h,q)
-			var length = multiply(multiply(texels,int(t.channels),q),4,q)
 			var block = 8 if t.source_format in ["BC1","BC4_UNORM"] else 16
 			var row_bytes = w*4 if t.source_format=="RGBA8" else maxi(1,(w+3)/4)*block
 			var source_bytes = row_bytes*h if t.source_format=="RGBA8" else row_bytes*maxi(1,(h+3)/4)
+			# The payload slice IS the authored source slice for this level, so the
+			# descriptor's `bytes` must equal its `source_bytes` exactly.
+			var length = source_bytes
 			for pair in [["level",level],["width",w],["height",h],["source_offset_bytes",source_offset],["source_row_pitch_bytes",row_bytes],["source_bytes",source_bytes],["offset_bytes",decoded],["texel_count",texels],["bytes",length]]:
 				if not eq_u(m[pair[0]],pair[1],q+"/"+pair[0]):
 					return false
@@ -637,14 +651,19 @@ func _graph() -> bool:
 		var p = "$/assets/"+a.asset_id
 		var asset_keys = ["asset_id","nif_source_id","cdb_source_id","root_block","surface_ids"]
 		if a.has("member_selection"): asset_keys.append("member_selection")
-		if not keys(a,asset_keys,p) or not _source_kind(a.nif_source_id,"frozen-root","meshes/",".nif",p) or not _source_kind(a.cdb_source_id,"explicit-cdb","","",p) or not uint(a.root_block,0,4294967294,p) or not a.surface_ids is Array or a.surface_ids.is_empty() or a.surface_ids.size()>4096:
+		# NIF-embedded adapters declare cdb_source_id null and use their own NIF as
+		# both geometry and material source; starfield keeps the explicit-CDB rule.
+		var embedded = scene.game != "starfield"
+		var material_ok = a.cdb_source_id == null if embedded else _source_kind(a.cdb_source_id,"explicit-cdb","","",p)
+		if not keys(a,asset_keys,p) or not _source_kind(a.nif_source_id,"frozen-root","meshes/",".nif",p) or not material_ok or not uint(a.root_block,0,4294967294,p) or not a.surface_ids is Array or a.surface_ids.is_empty() or a.surface_ids.size()>4096:
 			return fail(p,"asset","Invalid asset/retained membership")
 		for i in range(a.surface_ids.size()):
 			var sid = a.surface_ids[i]
 			if not sid is String or not tables.surfaces.has(sid) or surface_owner.has(sid):
 				return fail(p,"surface_membership","Missing/duplicate surface membership")
 			var s = tables.surfaces[sid]
-			if s.asset_id!=a.asset_id or not eq_u(s.source_surface_index,i,p) or s.material_source_id!=a.cdb_source_id or not _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",p):
+			var surface_material_ok = (s.material_source_id == null and s.mesh_source_id == a.nif_source_id) if embedded else (s.material_source_id == a.cdb_source_id and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",p))
+			if s.asset_id!=a.asset_id or not eq_u(s.source_surface_index,i,p) or not surface_material_ok:
 				return fail(p,"surface_membership","Surface source/asset/order mismatch")
 			surface_owner[sid] = a.asset_id
 		if a.has("member_selection"):
@@ -847,12 +866,17 @@ func _validate_binary() -> bool:
 		for i in range(int(s.index_count)):
 			var value = indices.decode_u32(i*4)
 			if value>2147483647 or value>=int(s.vertex_count): return fail(s.surface_id,"index_range","Invalid int32 triangle index")
+	# The payload is the authored source slice, so texel domain is implied by the
+	# declared source format (BC1/BC3/RGBA8 unorm in [0,1], BC5 SNORM in [-1,1]) and
+	# each level is hash-pinned to the DDS span it came from. Reconstructing texels
+	# on the CPU just to re-check a bound the format already guarantees would be a
+	# second decode path, so it is deliberately not done here.
 	for t in scene.textures:
 		var data: PackedByteArray = buffers[t.file_id]
+		var total = 0
 		for m in t.mips:
 			var slice = data.slice(int(m.offset_bytes),int(m.offset_bytes)+int(m.bytes))
 			if sha(slice)!=m.sha256: return fail(t.texture_id,"mip_hash","Mip slice hash mismatch")
-		for offset in range(0,data.size(),4):
-			var value = data.decode_float(offset)
-			if not is_finite(value) or value<(-1.0 if t.domain=="signed-tangent-xy" else 0.0) or value>1.0: return fail(t.texture_id,"texel_domain","Nonfinite/out-of-domain actual texel")
+			total = add(total,int(m.bytes),t.texture_id)
+		if total != data.size(): return fail(t.texture_id,"payload_bytes","Mip slices do not cover the payload")
 	return true

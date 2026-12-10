@@ -12,6 +12,10 @@ var _tables: Dictionary = {}
 var _scene_pin: Dictionary = {}
 var _budget_report: Dictionary = {}
 var _textures: Dictionary = {}
+# Compressed payload formats the package may carry. Payload bytes are the
+# authored source slices, so the upload hands them to Godot unchanged.
+const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG}
+const _bc_rd_formats = {"DXT1":"DATA_FORMAT_BC1_RGB_UNORM_BLOCK","DXT5":"DATA_FORMAT_BC3_UNORM_BLOCK","RGTC_R":"DATA_FORMAT_BC4_UNORM_BLOCK","RGTC_RG":"DATA_FORMAT_BC5_SNORM_BLOCK"}
 var _meshes: Dictionary = {}
 var _materials: Dictionary = {}
 var _nodes: Dictionary = {}
@@ -303,6 +307,13 @@ func quality_matches(snapshot: Dictionary) -> bool:
 func _upload() -> bool:
 	if not _rd.has_method("texture_get_data"): return _v.fail("$device","texture_readback_api","RenderingDevice.texture_get_data unavailable; no upload-data fallback")
 	for t in _scene.textures:
+		if _bc_image_formats.has(t.image_format):
+			# Compressed payloads take their own path and never reach the float
+			# branch below; keeping the dispatch here means the float arm stays
+			# untouched for whatever still carries f32 payloads.
+			if not _upload_texture_bc(t,_v.buffers[t.file_id]): return false
+			_v.buffers.erase(t.file_id)
+			continue
 		var image_format = {"RF":Image.FORMAT_RF,"RGF":Image.FORMAT_RGF,"RGBAF":Image.FORMAT_RGBAF}[t.image_format]
 		var rd_format = {"RF":RenderingDevice.DATA_FORMAT_R32_SFLOAT,"RGF":RenderingDevice.DATA_FORMAT_R32G32_SFLOAT,"RGBAF":RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT}[t.image_format]
 		if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_float_format",t.image_format)
@@ -320,6 +331,48 @@ func _upload() -> bool:
 		_textures[t.texture_id] = texture
 		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"bytes":data.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
 		_v.buffers.erase(t.file_id)
+	return true
+
+
+## Compressed-source texture upload: the payload is the authored mip chain, so the
+## bytes reach the GPU unmodified and no texel is reconstructed on the CPU. Godot
+## only accepts a full chain for `mipmaps=true`, so a truncated authored chain is
+## uploaded as level 0 alone and the receipt records which case happened.
+func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
+	var image_format = _bc_image_formats[t.image_format]
+	var rd_name = _bc_rd_formats[t.image_format]
+	if not ClassDB.class_has_integer_constant("RenderingDevice",rd_name): return _v.fail(t.texture_id,"unsupported_compressed_format",rd_name)
+	var rd_format = ClassDB.class_get_integer_constant("RenderingDevice",rd_name)
+	if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_compressed_format",t.image_format)
+	var w = int(t.width); var h = int(t.height)
+	var maximum = 1; var side = maxi(w,h)
+	while side > 1:
+		side = maxi(1,side >> 1); maximum += 1
+	var mips: Array = t.mips
+	var full_chain = int(t.mip_count) == maximum
+	var upload = data
+	var levels = mips.size()
+	var mip_source = "bc-source-chain"
+	if not full_chain:
+		upload = data.slice(0,int(mips[0].bytes))
+		levels = 1
+		mip_source = "level0-only-truncated-source"
+	var image = Image.create_from_data(w,h,levels>1,image_format,upload)
+	if image==null or image.is_empty() or image.get_format()!=image_format or image.get_width()!=w or image.get_height()!=h or image.get_data()!=upload:
+		return _v.fail(t.texture_id,"image_upload","Actual compressed Image bytes/format/dimensions differ")
+	var texture = ImageTexture.create_from_image(image)
+	if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
+	var rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
+	if not rid.is_valid() or not _rd.texture_is_valid(rid): return _v.fail(t.texture_id,"image_upload","No actual RD texture")
+	var actual = _rd.texture_get_format(rid)
+	if actual.format!=rd_format or actual.width!=w or actual.height!=h or int(actual.mipmaps)!=levels: return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback (expect format=%d mips=%s got format=%d width=%d height=%d mips=%s)" % [rd_format,str(levels>1),actual.format,actual.width,actual.height,str(actual.mipmaps)])
+	var uploaded_bytes = _rd.call("texture_get_data",rid,0)
+	if not uploaded_bytes is PackedByteArray: return _v.fail(t.texture_id,"texture_data_readback","RD readback of a compressed texture is unsupported")
+	if uploaded_bytes!=upload: return _v.fail(t.texture_id,"texture_data_readback","RD compressed bytes differ from the authored source slice")
+	_textures[t.texture_id] = texture
+	_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
+		"rd_format_enum":actual.format,"mips":levels,"bytes":upload.size(),"source_format":t.source_format,
+		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes)})
 	return true
 
 

@@ -261,11 +261,21 @@ not baked into payloads; vertex colors use RGBA/255 without gamma conversion.
 
 Texture rows retain source format, sRGB/header/DXGI declarations, dimensions,
 domain, image format, channel count, file ID and mip descriptors. Each mip keeps
-level/dimensions, original source offset/row-pitch/size, decoded offset/texel
-count/size/hash. Float payloads are tightly packed LE in y/x/channel order,
-without row padding or V flip. Original and decoded offsets are different
-coordinate spaces. Mip slice hashes and the whole-file hash must match actual
-consumed bytes; all component values are checked for finiteness and role range.
+level/dimensions, original source offset/row-pitch/size, payload offset/texel
+count/size/hash. **The payload is the authored source slice, not a decoded copy**:
+`textures/<id>.bc` is the DDS mip bytes verbatim, each level hash-pinned to the
+exact source span, and `bytes == source_bytes` per level. `image_format` therefore
+names the consumer GPU format that `source_format` maps to one-to-one — `BC1→DXT1`,
+`BC3→DXT5`, `RGBA8→RGBA8`, `BC4_UNORM→RGTC_R`, `BC5_SNORM→RGTC_RG` — and a package
+of one 1024² BC1 texture with ten levels is 699 KB instead of the 22.4 MB an RGBAF
+expansion costs. The consumer uploads the compressed bytes unchanged; a truncated
+authored chain is uploaded as level 0 alone (Godot only accepts a complete chain
+for `mipmaps=true`) and the receipt records `mip_source` as
+`level0-only-truncated-source` versus `bc-source-chain`. Two consequences are
+explicit: the CPU no longer reconstructs texels, so texel domain is implied by the
+declared format and each level's source hash rather than re-derived; and a
+`BC5_SNORM` normal payload reaches Godot as `RGTC_RG` (unsigned), so the normal role
+needs its shader-side `2*x-1` remap when such a binding first appears.
 
 Only a single original mip or a contiguous prefix of the original chain (levels
 from 0 upward, ending at or before 1x1) is supported in this v1 Image upload path,

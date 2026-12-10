@@ -73,9 +73,13 @@ def decode_f32(details, context):
     return struct.unpack("<f", raw)[0]
 
 
-def placement_matrix(translation, rotation_radians, scale):
-    """binary64 Rz*Ry*Rx, transpose only the 3x3, scale, then round to f32.
+def placement_matrix(translation, rotation_radians, scale, native_dialect=False):
+    """binary64 Rz*Ry*Rx, then either transpose the 3x3 or write it as-is.
 
+    Starfield serializes the rotation as the engine inverse, so its 3x3 is
+    transposed into row-major storage. The native dialects (Skyrim classic / NG,
+    Fallout 4) store the rotation directly: the same matrix that record places
+    with, and the one the package exporter writes.
     Translation is raw f32 with no unit conversion. Serialized NIF root remains
     the native loader's responsibility. This is not engine instruction parity.
     """
@@ -97,7 +101,10 @@ def placement_matrix(translation, rotation_radians, scale):
     rotation = multiply(multiply(rz, ry), rx)
     result = []
     for i in range(3):
-        result.extend(f32(scale * rotation[j][i]) for j in range(3))
+        if native_dialect:
+            result.extend(f32(scale * rotation[i][j]) for j in range(3))
+        else:
+            result.extend(f32(scale * rotation[j][i]) for j in range(3))
         result.append(f32(translation[i]))
     result.extend([0.0, 0.0, 0.0, 1.0])
     determinant = (result[0]*(result[5]*result[10]-result[6]*result[9])

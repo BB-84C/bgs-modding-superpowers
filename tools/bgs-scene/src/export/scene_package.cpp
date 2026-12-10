@@ -223,7 +223,7 @@ public:
 struct TextureRow {
     const DdsTexture* texture{};bool mask{};uint32_t kind{};std::string id,source;
     uint32_t channels{};std::string format,domain,image;
-    uint64_t decoded_bytes{};
+    uint64_t payload_bytes{};
 };
 struct PlannedFile {std::string id,path;uint64_t bytes;};
 class Package {
@@ -275,13 +275,25 @@ public:
         observe(meter,"textures",add(texture_rows.size(),1));
         TextureRow row;row.texture=t.get();row.mask=mask;row.kind=kind;row.source=src;row.id="t"+std::to_string(texture_rows.size());
         const bool color=!mask&&kind==0,normal=!mask&&kind==1;
-        row.channels=color?4:normal?2:1;row.domain=color?"linear-rgba":normal?"signed-tangent-xy":"linear-r";row.image=color?"RGBAF":normal?"RGF":"RF";
+        row.channels=color?4:normal?2:1;row.domain=color?"linear-rgba":normal?"signed-tangent-xy":"linear-r";
         switch(t->format){case TextureFormat::Bc1:row.format="BC1";break;case TextureFormat::Bc3:row.format="BC3";break;
             case TextureFormat::Rgba8:row.format="RGBA8";break;case TextureFormat::Bc4Unorm:row.format="BC4_UNORM";break;case TextureFormat::Bc5Snorm:row.format="BC5_SNORM";break;default:require(false,"Unknown DDS format","unsupported_format");}
         require(color?(t->format==TextureFormat::Bc1||t->format==TextureFormat::Bc3||t->format==TextureFormat::Rgba8):normal?t->format==TextureFormat::Bc5Snorm:t->format==TextureFormat::Bc4Unorm,
             "DDS qualifier/format mismatch","invalid_lit_binding");
         require((t->header_bytes==128&&t->dxgi_format==0&&!t->srgb_tagged)||(color&&t->format==TextureFormat::Bc1&&t->header_bytes==148&&t->dxgi_format==72&&t->srgb_tagged),"DDS header identity mismatch","invalid_lit_binding");
         require(t->width&&t->height&&t->width<=16384&&t->height<=16384&&!t->mips.empty(),"Invalid DDS dimensions/mips");
+        // The payload is the authored source slice, never a decoded copy: the
+        // consumer uploads it in its GPU format, so package bytes track the
+        // shipped texture instead of a four-byte-per-channel expansion.
+        // image_format names the exact consumer format for that source format.
+        switch(t->format) {
+            case TextureFormat::Bc1:row.image="DXT1";break;
+            case TextureFormat::Bc3:row.image="DXT5";break;
+            case TextureFormat::Rgba8:row.image="RGBA8";break;
+            case TextureFormat::Bc4Unorm:row.image="RGTC_R";break;
+            case TextureFormat::Bc5Snorm:row.image="RGTC_RG";break;
+            default:require(false,"Unknown DDS format","unsupported_format");
+        }
         uint32_t full=1;for(auto d=std::max(t->width,t->height);d>1;d/=2)++full;
         // A contiguous prefix of the original chain is admissible: game DDS files
         // legitimately declare a truncated tail (this asset stops at 2x2), and the
@@ -295,11 +307,14 @@ public:
             const auto pitch=block?mul((uint64_t(w)+3)/4,block):mul(w,4),n=mul(pitch,block?(uint64_t(h)+3)/4:h);
             require(m.width==w&&m.height==h&&m.offset==end&&m.row_pitch==pitch&&m.size_bytes==n,"DDS source mip layout mismatch");
             end=add(end,n);require(end<=s.size,"DDS source range exceeds bytes");
+            // The writer copies slices and never decodes, but this budget is the
+            // consumer's independently recomputable per-level unpack figure, so it
+            // keeps the same arithmetic on both sides.
             observe(meter,"decode_scratch_bytes",mul(mul(w,row.channels),4));
-            row.decoded_bytes=add(row.decoded_bytes,mul(mul(w,h),row.channels*4));w=std::max(1u,w/2);h=std::max(1u,h/2);
+            row.payload_bytes=add(row.payload_bytes,n);w=std::max(1u,w/2);h=std::max(1u,h/2);
         }
         require(end==s.size,"DDS mip chain does not end at source EOF");
-        texture_bytes=add(texture_bytes,row.decoded_bytes);observe(meter,"decoded_texture_bytes",texture_bytes);
+        texture_bytes=add(texture_bytes,row.payload_bytes);observe(meter,"decoded_texture_bytes",texture_bytes);
         texture_ids.emplace(key,texture_rows.size());texture_rows.push_back(row);return row.id;
     }
     Json binding(const LitBinding& b,const std::shared_ptr<const DdsTexture>& t,size_t role) {
@@ -532,14 +547,20 @@ void Package::describe_payloads() {
     require(total==geometry_bytes,"Planned geometry byte total differs","internal_error");
     for(const auto& row:texture_rows) {
         const auto& t=*row.texture;auto mips=Json::array();uint64_t offset=0;uint32_t level=0;
+        // Each mip descriptor stays the same five-value shape; `bytes` is now the
+        // authored compressed slice (equal to source_bytes) and `sha256` covers
+        // exactly those source bytes.
+        const auto& bytes=t.file->bytes;
         for(const auto& mip:t.mips) {
-            const auto texels=mul(mip.width,mip.height),size=mul(texels,row.channels*4);
+            const auto texels=mul(mip.width,mip.height),size=mip.size_bytes;
+            require(mip.offset+mip.size_bytes<=bytes.size(),"DDS source slice exceeds bytes");
             mips.push_back(Json::Object{{"level",level++},{"width",mip.width},{"height",mip.height},{"source_offset_bytes",mip.offset},
-                {"source_row_pitch_bytes",mip.row_pitch},{"source_bytes",mip.size_bytes},{"offset_bytes",offset},{"texel_count",texels},{"bytes",size},{"sha256",placeholder}});
+                {"source_row_pitch_bytes",mip.row_pitch},{"source_bytes",mip.size_bytes},{"offset_bytes",offset},{"texel_count",texels},
+                {"bytes",size},{"sha256",sha256(std::span(bytes).subspan(mip.offset,mip.size_bytes))}});
             offset=add(offset,size);
         }
-        require(offset==row.decoded_bytes,"Planned mip bytes differ from admission","internal_error");
-        const auto fid="tex-"+row.id;record(fid,"textures/"+row.id+".f32le",offset);
+        require(offset==row.payload_bytes,"Planned mip bytes differ from admission","internal_error");
+        const auto fid="tex-"+row.id;record(fid,"textures/"+row.id+".bc",offset);
         textures.push_back(Json::Object{{"texture_id",row.id},{"source_id",row.source},
             {"qualifier",Json::Object{{"kind",row.mask?"scalar-mask":"lit-role"},{"value",row.mask?(row.kind==0?"blender":"global_detail"):roles[row.kind]}}},
             {"source_format",row.format},{"srgb_tagged",t.srgb_tagged},{"header_bytes",t.header_bytes},{"dxgi_format",t.dxgi_format},
@@ -596,26 +617,20 @@ void Package::emit(OwnedOutput& output) {
     }
     size_t texture_cursor=0;
     for(const auto& row:texture_rows) {
-        const auto& t=*row.texture;const auto path="textures/"+row.id+".f32le";const auto fid="tex-"+row.id;
+        const auto& t=*row.texture;const auto path="textures/"+row.id+".bc";const auto fid="tex-"+row.id;
+        // Authored source slices, copied verbatim: no decode, so the payload is
+        // byte-identical to the shipped texture and the consumer uploads it in its
+        // GPU format.
         Writer writer(output.file_path(path));uint64_t offset=0;uint32_t level=0;
+        const auto& source_bytes=t.file->bytes;
         for(const auto& mip:t.mips) {
-            Hash mip_hash;std::vector<uint8_t> line;line.reserve(static_cast<size_t>(mul(mul(mip.width,row.channels),4)));
-            for(uint32_t y=0;y<mip.height;++y) {
-                line.clear();
-                for(uint32_t x=0;x<mip.width;++x) {
-                    std::array<float,4> values{};
-                    if(row.mask)values[0]=probe_scalar_mask_texel(t,ScalarMaskPurpose(row.kind),level,x,y);
-                    else values=probe_lit_texel(t,LitRole(row.kind),level,x,y);
-                    for(uint32_t c=0;c<row.channels;++c){float v=values[c];finite(v);
-                        require(v<=1&&v>=(!row.mask&&row.kind==1?-1.0f:0.0f),"Decoded texel outside qualifier domain");put_float(line,v);}
-                }
-                mip_hash.update(line);writer.append(line);
-            }
-            const auto digest=mip_hash.finish();hash_string(digest);
+            const std::span<const uint8_t> slice=std::span(source_bytes).subspan(mip.offset,mip.size_bytes);
+            writer.append(slice);
+            const auto digest=sha256(slice);hash_string(digest);
             textures.at(texture_cursor)["mips"].at(level++)["sha256"]=digest;
-            offset=add(offset,mul(mul(mip.width,mip.height),row.channels*4));
+            offset=add(offset,slice.size());
         }
-        require(offset==row.decoded_bytes,"Written texture budget disagrees with admission");
+        require(offset==row.payload_bytes,"Written texture budget disagrees with admission");
         const auto pin=writer.finish();require(pin.bytes==offset,"Texture output byte mismatch");record(fid,path,pin);
         ++texture_cursor;
     }

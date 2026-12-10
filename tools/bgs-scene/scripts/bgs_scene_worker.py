@@ -42,6 +42,7 @@ READY_SCHEMA = "bgs-scene-godot-ready/v1"
 CLOSED_SCHEMA = "bgs-scene-godot-closed/v1"
 
 #: The seven REFR leaves xEdit returns for one placement, in wire order.
+SCENE_GAMES = ("starfield", "fallout4", "skyrim-se-classic", "skyrim-ng")
 REFR_FIELDS = (
     "DATA\\Position\\X",
     "DATA\\Position\\Y",
@@ -53,7 +54,10 @@ REFR_FIELDS = (
 )
 MAX_RECORD_UPDATES = 256
 
-#: The nine production files the graphical session worker needs (godot-session.md §1).
+#: The production files the graphical session worker needs, including the
+#: transitive preload closure of scene_worker.gd (godot-session.md §1). A file
+#: preloaded by the worker but missing here fails the launch with a GDScript
+#: parse error, so keep this list in step with that preload chain.
 CLOSURE = (
     "project.godot",
     "scene_worker.gd",
@@ -63,6 +67,9 @@ CLOSURE = (
     "scene_capture_config.gd",
     "scene_package_validation.gd",
     "scene_json_admission.gd",
+    "scene_residency_capture.gd",
+    "scene_residency_package.gd",
+    "scene_cell_residency.gd",
     "bgs_preview.gdshader",
 )
 
@@ -246,7 +253,7 @@ def decode_bits(text):
     return value
 
 
-def record_placement(fields):
+def record_placement(fields, native_dialect=False):
     """Derive one absolute row-major placement from the seven xEdit REFR leaves."""
     require(isinstance(fields, list) and len(fields) == len(REFR_FIELDS), "record_fields", "exactly seven REFR leaves required")
     values = {}
@@ -258,13 +265,13 @@ def record_placement(fields):
     position = [values[REFR_FIELDS[index]] for index in range(3)]
     rotation = [values[REFR_FIELDS[index]] for index in range(3, 6)]
     try:
-        matrix = placement_matrix(position, rotation, values["XSCL"])
+        matrix = placement_matrix(position, rotation, values["XSCL"], native_dialect)
     except ValueError as error:
         raise WorkerError("record_placement", str(error)) from None
     return values, matrix
 
 
-def validate_record_batch(value, known_instances):
+def validate_record_batch(value, known_instances, native_dialect=False):
     """Validate one `bgs-scene-record-updates/v1` batch and derive its absolute placements."""
     require(isinstance(value, dict), "batch_shape", "record batch must be an object")
     require(set(value) == {"schema", "expected_state_revision", "updates"}, "batch_keys",
@@ -295,7 +302,7 @@ def validate_record_batch(value, known_instances):
         text = form_id[2:] if form_id[:2].lower() == "0x" else form_id
         require(1 <= len(text) <= 8 and all(c in "0123456789abcdefABCDEF" for c in text), "batch_record",
                 "formId must be 1..8 hex digits")
-        values, matrix = record_placement(update["fields"])
+        values, matrix = record_placement(update["fields"], native_dialect)
         placements[instance_id] = matrix
         normalized.append({"instance_id": instance_id,
                            "record": {"file": record["file"], "formId": text.upper().zfill(8)},
@@ -365,9 +372,15 @@ def load_scene(scene_path):
     require(isinstance(value.get("dataset_id"), str) and value["dataset_id"], "scene", "scene package needs dataset_id")
     revision = value.get("revision")
     require(godot_session.integer(revision, 1), "scene", "scene package needs an integral positive revision")
+    # The rotation reading is a per-game property of the record wire, so the
+    # package's own adapter id decides which math applies.
+    game = value.get("game")
+    require(isinstance(game, str) and game in SCENE_GAMES, "scene",
+            "scene package needs a supported game adapter id")
     return {
         "pin": {"path": str(path), "bytes": len(raw), "sha256": sha256(raw)},
         "scene": {"dataset_id": value["dataset_id"], "revision": int(revision), "entry_sha256": sha256(raw)},
+        "game": game,
     }
 
 
@@ -493,7 +506,8 @@ def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, ti
             ready = read_json(ready_path)
             require(ready.get("schema") == READY_SCHEMA, "ready_schema", "worker ready schema mismatch")
             require(ready.get("session_id") == layout["session_dir"].name, "ready_identity", "ready record belongs to another session")
-            require(ready.get("scene") == scene, "ready_scene", "ready scene identity differs from the requested package")
+            identity = {key: scene[key] for key in ("dataset_id", "revision", "entry_sha256")}
+            require(ready.get("scene") == identity, "ready_scene", "ready scene identity differs from the requested package")
             require(ready.get("startup_pin") == startup_pin, "ready_startup", "ready record pins another startup file")
             device = ready.get("device")
             require(isinstance(device, dict), "ready_device", "ready record has no device facts")
@@ -708,6 +722,7 @@ def command_start(args):
         "adapter_index": args.adapter_index,
         "expected_device_name": args.expected_device_name,
         "scene": loaded["scene"],
+        "scene_game": loaded["game"],
         "scene_pin": loaded["pin"],
         "startup_pin": startup_pin,
         "capture_config_pin": config_pin,
@@ -729,6 +744,7 @@ def command_start(args):
         "session_dir": str(layout["session_dir"]),
         "stage": str(layout["stage"]),
         "scene": loaded["scene"],
+        "scene_game": loaded["game"],
         "capture_size": control["capture_size"],
         "instances": instances,
         "device": ready["device"],
@@ -895,7 +911,8 @@ def command_capture(args):
 
 def apply_record_batch(layout, control, batch_value, *, reason, timeout, session=None, generation=None, batch_pin=None):
     """Validate one record-update batch and submit it as a single atomic state.apply."""
-    batch = validate_record_batch(batch_value, control.get("instances") or ())
+    native_dialect = control.get("scene_game") != "starfield"
+    batch = validate_record_batch(batch_value, control.get("instances") or (), native_dialect)
     require(batch["expected_state_revision"] == int(control["state_revision"]), "batch_revision",
             f"batch expects revision {batch['expected_state_revision']} but the worker is at "
             f"{control['state_revision']}; re-read and rebuild the batch")
@@ -955,7 +972,8 @@ def command_reconnect(args):
     require(isinstance(records, list) and records, "observation_records", "observation needs at least one record")
     probe = {"schema": reconnect.SCHEMA_BATCH, "expected_state_revision": int(control["state_revision"]),
              "updates": records}
-    validate_record_batch(probe, control.get("instances") or ())  # record shape/binding only; not applied yet
+    validate_record_batch(probe, control.get("instances") or (),
+                         control.get("scene_game") != "starfield")  # shape/binding only
     records_sha = reconnect.records_digest(records)
     decision = reconnect.decide(state, session, records_sha, observation["observed_at_ms"])
     summary = {"ok": decision["op"] != "reject", "op": decision["op"], "reason": decision["reason"],
