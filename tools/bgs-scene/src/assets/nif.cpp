@@ -250,7 +250,11 @@ struct Parser {
                 {"value",n==1?Json(values[0]):std::move(vals)},{"raw_bits",n==1?Json(std::bit_cast<uint32_t>(values[0])):std::move(bits)}});return values;
         };
         auto type=integer("shaderType");auto j=net(r,b.offset,o,index,&fields);
-        if(type!=0)fail("unsupported_feature","classic shader type",b.offset,"Only the default embedded BS100 lighting subtype is covered");
+        // Every BS100 lighting subtype shares this standard prefix; the subtype-specific tail
+        // (parallax, environment-map scale, face/skin tint, ...) follows it, so a whole-cell view
+        // projects the subtype as the default diffuse+normal material instead of rejecting the
+        // object. The downgrade is reported through the unsupported feature list.
+        if(type!=0)feature(out.unsupported,"classic lighting subtype "+std::to_string(type)+" on block "+std::to_string(index)+" projected as default diffuse/normal");
         LocalMaterial m;m.source=file.source;
         const auto f1=integer("shaderFlags1"),f2=integer("shaderFlags2");
         const auto uv_offset=floats("uvOffset",2),uv_scale=floats("uvScale",2);

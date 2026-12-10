@@ -47,6 +47,39 @@ python tools/bgs-scene/scripts/bgs_scene_worker.py view \
 - 只支持「给定已加载的 xEdit 会话」；daemon 的启动/加载等待不在 `view` 里（隔离 daemon 见
   `docs/04-xedit-isolated-daemon.md`）。
 - 一个 `--record` 是 REQU 的 FormID 定位；CELL 级批量列举（按 cell 自动收集 REFR）还没做。
-- `scene_package_validation.gd` 与 runtime 的纹理上传正在切到 BC 切片（scene-data 负责）；
-  BC 包落地前，`view` 用当前 exporter 导出的包会被旧 validator 以 `texture_domain` 拒绝——这是
-  过渡态，不是 `view` 的逻辑问题。
+- `--record` 是 REFR 的 FormID 定位；`--cell <FORMID>` 读整个 CELL（见下节）。
+
+## `--cell`：整室取景
+
+```text
+python tools/bgs-scene/scripts/bgs_scene_worker.py view --work-root W --session-id inn \
+  --game skyrim-se-classic --xedit-pid PID --cell 000133C6 --root FROZEN_ROOT \
+  --asset-archive "...\Data\Skyrim - Meshes0.bsa" --asset-archive "...\Data\Skyrim - Textures3.bsa" \
+  --bgs-archive ...\bgs-archive.exe \
+  --exporter ...\bgs-scene-export.exe --out OUT --adapter-index 1 --device-name "NVIDIA GeForce RTX 4090"
+```
+
+步骤：① 把仓内 `scripts/xedit/bgs_cell_roster.pas` 写进 daemon，对目标 CELL 自己的
+Persistent/Temporary 子组跑一遍，得到 `ROSTER|refr|base|MODL|pos|rot|scale`；② 丢掉 marker
+（名字含 `marker`、`markers/` 前缀）；③ 给了 `--asset-archive` 就按逻辑路径从 BSA/BA2 冻结
+NIF 与依赖纹理到一个会话根（`bgs-archive`），没给就用 `--root` 里的现成资产；④ 对每个不同
+NIF 做单模型预检，导不出的对象**降级剔除**并写进回执 `cell.degraded`（每对象一条 reason）；
+⑤ 用 `--refr-list` 交给 exporter（会话镜像给带空格的目录名加下划线别名，避免 `--refr-list`
+的空白分隔）；⑥ `--frame interior`（默认）按房间包围盒在胸口高度取景，`auto` 回退到外部
+三分之四机位。
+
+回执 `bgs-scene-view/v1` 的 `cell` 含 `rows/markers/models/instances/degraded`，另有
+`refr_list`、`asset_mirror`、`asset_archives` 供复核。
+
+### 契约配对
+
+exporter 与 Godot product 必须来自同一次构建：包里的 `budgets` 会与 product 的默认上限对齐，
+混用得到 `default_limit` / `budget_exceeded`（exit 65）。当前上限 4096 models / 4096 instances /
+65536 draws（scene-data 的整室预算，`b90be73`）；换 exporter 就同步重建 product。
+
+### 未覆盖
+
+预检剔除的大头在 exporter 侧：未解释的 NIF block tail、没有 BSLightingShaderProperty 的
+shape、非 BC1/DXT 纹理格式（mod 的 BC7）、顶点布局变体、非不透明多层材质。按仓内规则这些应
+逐项降级而不是整对象拒绝；本仓只加了 BS100 lighting 非 0 子型按默认 diffuse+normal 投影。
+`view --cell` 先把不可导对象列进 `cell.degraded`，保证场景先看得到。

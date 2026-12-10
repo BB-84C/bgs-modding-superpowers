@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import godot_session  # noqa: E402  (sibling module; no package install)
 import bgs_scene_reconnect as reconnect  # noqa: E402
 import world_capture_contract as world_contract  # noqa: E402
+from scene_asset_freeze import missing_logical_paths  # noqa: E402
 from starfield_ref_math import package_placement_matrix, placement_matrix  # noqa: E402
 import xedit_pipe  # noqa: E402
 
@@ -1148,7 +1149,52 @@ def read_view_record(pipe, files, file_name, form_id, game):
     }
 
 
-def _run_exporter(exporter, argv):
+def preflight_cell_models(exporter, root, game, models, work_root, manifest, threads=6,
+                          freezer=None, freeze_attempts=12):
+    """Probe every distinct NIF on its own and return the ones the exporter cannot load.
+
+    Re-exporting the whole cell once per rejected model is far too slow for a real interior; a
+    single-model export is a cheap load of that NIF plus its textures. Probe dirs are removed.
+    """
+    import concurrent.futures
+
+    probe_root = Path(work_root) / "cell-preflight"
+    probe_root.mkdir(parents=True, exist_ok=True)
+    rejected = {}
+
+    def probe(item):
+        logical, model_id = item
+        out = probe_root / model_id
+        shutil.rmtree(out, ignore_errors=True)
+        argv = ["export-scene-package", "--game", game, "--root", str(root), "--json",
+                "--model", "probe", logical, "0",
+                "--place-matrix", "probe", "probe", "1", "0", "0", "0",
+                "0", "1", "0", "0", "0", "0", "1", "0", "0", "0", "0", "1",
+                "--out", str(out), "--work-root", str(work_root), "--dataset-id", "cell-preflight",
+                "--revision", "1", "--source-manifest", str(manifest)]
+        for _attempt in range(freeze_attempts):
+            payload = _exporter_payload(exporter, argv)
+            shutil.rmtree(out, ignore_errors=True)
+            if payload.get("ok") is True:
+                return logical, None
+            error = payload.get("error") or {}
+            missing = missing_logical_paths(error) if freezer is not None else []
+            missing = [item for item in missing if not (Path(root) / item).is_file()]
+            if not missing:
+                return logical, {"code": _find_key(error, "code") or "unsupported_feature",
+                                 "detail": _find_key(error, "message") or ""}
+            freezer.ensure(root, missing)
+        return logical, {"code": "freeze_exhausted", "detail": "dependencies kept appearing"}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+        for logical, failure in pool.map(probe, list(models.items())):
+            if failure is not None:
+                rejected[logical] = failure
+    shutil.rmtree(probe_root, ignore_errors=True)
+    return rejected
+
+
+def _exporter_payload(exporter, argv):
     completed = subprocess.run([str(exporter)] + argv, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=900)
     stdout = (completed.stdout or "").strip()
@@ -1158,10 +1204,155 @@ def _run_exporter(exporter, argv):
             payload = json.loads(stdout.splitlines()[-1])
         except json.JSONDecodeError:
             payload = {}
-    if completed.returncode != 0 or payload.get("ok") is not True:
-        detail = payload.get("error") or (completed.stderr or stdout or "")[-800:]
-        raise WorkerError("export", "exporter failed (%d): %s" % (completed.returncode, json.dumps(detail)[:800]))
+    payload["_returncode"] = completed.returncode
+    payload["_stderr"] = (completed.stderr or "")[-800:]
+    return payload
+
+
+def _run_exporter(exporter, argv):
+    payload = _exporter_payload(exporter, argv)
+    if payload["_returncode"] != 0 or payload.get("ok") is not True:
+        detail = payload.get("error") or payload.get("_stderr") or ""
+        error = WorkerError("export", "exporter failed (%d): %s"
+                            % (payload["_returncode"], json.dumps(detail)[:800]))
+        error.payload = payload
+        raise error
     return payload.get("data") or {}
+
+
+def _find_key(node, key):
+    """First value of `key` anywhere in an exporter error envelope."""
+    if isinstance(node, dict):
+        if key in node and isinstance(node[key], str):
+            return node[key]
+        for value in node.values():
+            found = _find_key(value, key)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_key(item, key)
+            if found is not None:
+                return found
+    return None
+
+
+VIEW_CELL_SCRIPT = Path(__file__).resolve().parent / "xedit" / "bgs_cell_roster.pas"
+VIEW_CELL_SCRIPT_ID = "Agent/bgs-cell-roster"
+#: Markers and planes have no visible surface in game; drawing them only adds stray geometry.
+VIEW_MARKER_NIFS = ("markerx.nif", "markerxheading.nif", "markerxh.nif", "blackplane01.nif")
+
+
+def _is_marker_nif(logical_nif):
+    basename = logical_nif.rsplit("/", 1)[-1]
+    return (basename in VIEW_MARKER_NIFS or "marker" in basename
+            or logical_nif.startswith("meshes/markers/"))
+
+
+def read_cell_roster(pipe, file_name, cell_form):
+    """Run the roster script on one CELL and return its REFR rows."""
+    source = VIEW_CELL_SCRIPT.read_text(encoding="utf-8")
+    _xedit_call(pipe, "scripts.write",
+                {"id": VIEW_CELL_SCRIPT_ID, "source": source, "overwrite": True},
+                "write the cell roster script")
+    result = _xedit_call(pipe, "scripts.run",
+                         {"id": VIEW_CELL_SCRIPT_ID,
+                          "targets": [{"file": file_name, "formId": cell_form, "path": ""}],
+                          "timeoutMs": 180000, "maxStatements": 5000000},
+                         "run the cell roster script")
+    rows = []
+    for line in result.get("messages") or []:
+        if not isinstance(line, str) or not line.startswith("ROSTER|"):
+            continue
+        parts = line.split("|")
+        if len(parts) != 7:
+            continue
+        _tag, refr, base, model, position, rotation, scale = parts
+        try:
+            translation = [float(value) for value in position.split()]
+            angles = [float(value) for value in rotation.split()]
+            xscale = 1.0 if scale in ("", "-") else float(scale)
+        except ValueError:
+            raise WorkerError("cell_roster", "unreadable roster row: " + line[:160]) from None
+        if len(translation) != 3 or len(angles) != 3 or xscale <= 0:
+            raise WorkerError("cell_roster", "unreadable roster row: " + line[:160])
+        rows.append({"refr": refr, "base": base, "model": model,
+                     "translation": translation, "angles": angles, "scale": xscale})
+    return rows
+
+
+def build_cell_scene(rows):
+    """Collapse roster rows into the exporter's model/instance groups, skipping markers."""
+    models = {}
+    instances = []
+    markers = 0
+    for row in rows:
+        if not row["model"]:
+            continue
+        logical = _logical_nif(row["model"])
+        if _is_marker_nif(logical):
+            markers += 1
+            continue
+        if logical not in models:
+            models[logical] = "m%03d_%s" % (len(models), _model_id(logical))
+        instances.append({"refr": "refr-" + row["refr"].upper().zfill(8)[-6:],
+                          "logical": logical, "model": models[logical],
+                          "translation": row["translation"], "angles": row["angles"],
+                          "scale": row["scale"],
+                          "matrix": package_placement_matrix(row["translation"], row["angles"],
+                                                             row["scale"])})
+    return models, instances, markers
+
+
+def cell_asset_mirror(root, mirror):
+    """Hardlink a frozen root into a session mirror and alias paths whose names carry spaces.
+
+    The exporter's `--refr-list` is whitespace separated, so a NIF under a directory like
+    `meshes/clutter/dining set/` cannot be named there. The mirror keeps the original layout and
+    adds an underscore alias for exactly those files; NIF-internal texture names are unaffected.
+    """
+    root = Path(root)
+    mirror = Path(mirror)
+    if mirror.exists():
+        shutil.rmtree(mirror)
+    mirror.mkdir(parents=True)
+    aliases = {}
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        target = mirror / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(path, target)
+        logical = relative.as_posix()
+        if " " in logical:
+            cleaned = logical.replace(" ", "_")
+            alias = mirror / cleaned
+            alias.parent.mkdir(parents=True, exist_ok=True)
+            _link_or_copy(path, alias)
+            aliases[logical] = cleaned
+    return aliases
+
+
+def _link_or_copy(source, target):
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+
+
+def write_cell_refr_list(path, instances, aliases):
+    """One exporter REFR row per instance: id, logical NIF, position, rotation (radians), scale."""
+    lines = ["# generated by bgs_scene_worker view --cell"]
+    for instance in instances:
+        logical = instance["logical"].replace(" ", "_") if instance["logical"] in aliases else instance["logical"]
+        row = [instance["refr"], logical]
+        row += ["%.17g" % value for value in instance["translation"]]
+        row += ["%.17g" % value for value in instance["angles"]]
+        row += ["%.17g" % instance["scale"]]
+        lines.append(" ".join(row))
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
 
 
 def _diagnostic_bounds(diagnostic, game, root, nif, root_block):
@@ -1226,6 +1417,25 @@ def _world_bounds(matrix_rows):
     if not all(math.isfinite(value) for value in lo + hi):
         return None
     return {"min": lo, "max": hi}
+
+
+def interior_camera(bounds, fill=0.62):
+    """Eye-height camera inside a room's bounds, looking across the floor toward the far side.
+
+    A whole CELL is a box of walls, floor and roof; the exterior three-quarter camera then sits
+    outside and photographs the roof. This places the eye at the near corner just above chest
+    height and aims at the opposite side of the floor.
+    """
+    if bounds is None:
+        return None
+    lo, hi = bounds["min"], bounds["max"]
+    center = [(lo[i] + hi[i]) / 2.0 for i in range(3)]
+    span_x, span_y, span_z = (hi[i] - lo[i] for i in range(3))
+    floor = lo[2]
+    eye = [lo[0] + 0.16 * span_x, lo[1] + 0.16 * span_y, floor + 0.55 * span_z]
+    look_at = [center[0] + 0.12 * span_x, center[1] + 0.12 * span_y, floor + 0.42 * span_z]
+    span = max(span_x, span_y) * fill
+    return {"eye": eye, "look_at": look_at, "up": [0.0, 0.0, 1.0], "span": span}
 
 
 def frame_camera(bounds, target_fill=1.0):
@@ -1310,8 +1520,12 @@ def command_view(args):
     require(root.is_dir(), "view_root", "--root must be the frozen asset root directory")
     exporter = Path(godot_session.ordinary_path(str(args.exporter)))
     require(exporter.is_file(), "view_exporter", "--exporter must be an existing executable")
+    if not args.record and not args.cell:
+        raise WorkerError("view_input", "give --record FILE:FORMID or --cell FORMID")
+    if args.record and args.cell:
+        raise WorkerError("view_input", "--record and --cell are alternatives; give only one")
     records = []
-    for item in args.record:
+    for item in args.record or []:
         if ":" not in item:
             raise WorkerError("view_record", "--record must be FILE:FORMID, got %r" % (item,))
         file_name, form_id = item.rsplit(":", 1)
@@ -1325,18 +1539,39 @@ def command_view(args):
     require(not package_dir.exists(), "package_exists", "export directory already exists; use a new session id")
     manifest = layout["work_root"] / (args.session_id + ".manifest.json")
     require(not manifest.exists(), "manifest_exists", "view manifest already exists; use a new session id")
+    cell_view = None
+    models = {}
+    instances = []
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         _xedit_call(pipe, "system.ping", {}, "xEdit session")
         files = _xedit_call(pipe, "files.list", {}, "file list").get("files") or []
         require(isinstance(files, list) and files, "xedit_files", "daemon reports no loaded files")
-        seen = []
-        for file_name, form_id in records:
-            if (file_name, form_id) not in seen:
-                seen.append((file_name, form_id))
-        read = [read_view_record(pipe, files, file_name, form_id, args.game) for file_name, form_id in seen]
-        identity = _xedit_call(pipe, "records.get",
-                               {"file": read[0]["record"]["file"], "formId": read[0]["record"]["formId"]},
-                               "record identity")
+        if args.cell:
+            cell_id = args.cell[2:] if args.cell[:2].lower() == "0x" else args.cell
+            if not (1 <= len(cell_id) <= 8 and all(c in "0123456789abcdefABCDEF" for c in cell_id)):
+                raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
+            cell_id = cell_id.upper().zfill(8)
+            cell_file = _file_for_form_id(files, cell_id)
+            rows = read_cell_roster(pipe, cell_file, cell_id)
+            require(bool(rows), "cell_roster",
+                    "the roster script found no REFR under %s:%s" % (cell_file, cell_id))
+            models, instances, markers = build_cell_scene(rows)
+            require(bool(models), "cell_roster", "every REFR under the cell is a marker")
+            identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
+                                   "cell identity")
+            cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
+                         "markers": markers, "models": len(models), "instances": len(instances),
+                         "identity": identity.get("object")}
+            read = []
+        else:
+            seen = []
+            for file_name, form_id in records:
+                if (file_name, form_id) not in seen:
+                    seen.append((file_name, form_id))
+            read = [read_view_record(pipe, files, file_name, form_id, args.game) for file_name, form_id in seen]
+            identity = _xedit_call(pipe, "records.get",
+                                   {"file": read[0]["record"]["file"], "formId": read[0]["record"]["formId"]},
+                                   "record identity")
     camera = camera_from_arguments(args)
     manifest_value = {
         "schema": SCHEMA_VIEW_MANIFEST,
@@ -1346,6 +1581,7 @@ def command_view(args):
         "records": [{"file": row["record"]["file"], "formId": row["record"]["formId"],
                      "signature": row["signature"], "base": row["base"], "nif": row["nif"],
                      "fields": row["fields"]} for row in read],
+        "cell": cell_view,
     }
     manifest.write_text(json.dumps(manifest_value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     argv = ["export-scene-package", "--game", args.game, "--root", str(root)]
@@ -1355,6 +1591,28 @@ def command_view(args):
     model_ids = {}
     model_blocks = {}
     model_bounds = {}
+    refr_list = None
+    asset_mirror = None
+    export_root = root
+    freezer = None
+    if cell_view is not None and args.asset_archive:
+        import scene_asset_freeze
+        freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, args.asset_archive)
+        freezer.prefill()
+        assets_root = layout["work_root"] / (args.session_id + "-assets")
+        assets_root.mkdir(parents=True, exist_ok=True)
+        needed = [nif for nif in models]
+        freezer.ensure(assets_root, needed)
+        root = assets_root
+        cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
+    if cell_view is not None:
+        asset_mirror = layout["work_root"] / (args.session_id + "-root")
+        aliases = cell_asset_mirror(root, asset_mirror)
+        refr_list = write_cell_refr_list(layout["work_root"] / (args.session_id + ".refr-list"),
+                                         instances, aliases)
+        export_root = asset_mirror
+        argv[argv.index("--root") + 1] = str(export_root)
+        argv.extend(["--refr-list", str(refr_list)])
     for row in read:
         if row["nif"] not in model_ids:
             model_ids[row["nif"]] = _model_id(row["nif"])
@@ -1368,12 +1626,34 @@ def command_view(args):
         argv.extend("%.17g" % value for value in row["placement"])
     argv.extend(["--out", str(package_dir), "--work-root", str(layout["work_root"]),
                  "--dataset-id", args.session_id[:48], "--revision", "1",
-                 "--source-manifest", str(manifest), "--json"])
+                 "--source-manifest", str(manifest), "--json",
+                 "--max-scene-models", str(args.max_models),
+                 "--max-scene-instances", str(args.max_models),
+                 "--max-scene-draws", str(args.max_draws)])
+    degraded = []
+    if cell_view is not None:
+        rejected = preflight_cell_models(exporter, export_root, args.game, models,
+                                         layout["work_root"], manifest, freezer=freezer)
+        for logical, failure in rejected.items():
+            dropped = [item for item in instances if item["logical"] == logical]
+            instances = [item for item in instances if item["logical"] != logical]
+            models.pop(logical, None)
+            degraded.append({"logical_nif": logical, "reason": failure["code"],
+                             "detail": failure["detail"][:160], "instances": len(dropped)})
+        if degraded:
+            cell_view["degraded"] = degraded
+            cell_view["models"] = len(models)
+            cell_view["instances"] = len(instances)
+            if not instances:
+                raise WorkerError("cell_roster", "every REFR in the cell was degraded away")
+            write_cell_refr_list(refr_list, instances, aliases)
     _run_exporter(exporter, argv)
     scene = package_dir / "scene.json"
     require(scene.is_file(), "export", "exporter reported success without scene.json")
     if camera is None:
-        camera = frame_camera(package_world_bounds(scene))
+        bounds = package_world_bounds(scene)
+        inside = cell_view is not None and args.frame == "interior"
+        camera = interior_camera(bounds) if inside else frame_camera(bounds)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
@@ -1411,10 +1691,13 @@ def command_view(args):
         "records": [{"file": row["record"]["file"], "formId": row["record"]["formId"],
                      "signature": row["signature"], "nif": row["nif"],
                      "bits": {field["path"]: field["bits"] for field in row["fields"]}} for row in read],
+        "cell": cell_view,
         "package": {"path": str(scene), "sha256": pin(scene)["sha256"], "bytes": scene.stat().st_size,
                     "exporter": pin(exporter)["sha256"]},
         "manifest": pin(manifest),
         "root_blocks": {nif: block for nif, block in model_blocks.items()},
+        "refr_list": pin(refr_list) if refr_list is not None else None,
+        "asset_mirror": str(asset_mirror) if asset_mirror is not None else None,
         "camera": camera,
         "worker": {"start": started, "capture": shot, "close": closed},
     }
@@ -1423,6 +1706,12 @@ def command_view(args):
     if not args.keep_package:
         shutil.rmtree(package_dir, ignore_errors=True)
         manifest.unlink(missing_ok=True)
+        if asset_mirror is not None:
+            shutil.rmtree(asset_mirror, ignore_errors=True)
+        if args.asset_archive:
+            shutil.rmtree(layout["work_root"] / (args.session_id + "-assets"), ignore_errors=True)
+        if refr_list is not None:
+            Path(refr_list).unlink(missing_ok=True)
     return receipt
 
 
@@ -1599,8 +1888,19 @@ def build_parser():
     _add_session_arguments(view)
     view.add_argument("--game", required=True, choices=VIEW_GAMES)
     view.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
-    view.add_argument("--record", required=True, action="append", metavar="FILE:FORMID",
+    view.add_argument("--record", action="append", metavar="FILE:FORMID",
                       help="REFR to include; repeat for several instances")
+    view.add_argument("--cell", help="CELL form id; the command reads that cell's own REFR roster")
+    view.add_argument("--max-models", type=int, default=512,
+                      help="model/instance ceiling handed to the exporter (default 512)")
+    view.add_argument("--max-draws", type=int, default=8192,
+                      help="draw ceiling handed to the exporter (default 8192)")
+    view.add_argument("--asset-archive", action="append", type=Path,
+                      help="game archive to freeze the cell's assets from; repeat for several")
+    view.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
+    view.add_argument("--frame", choices=("auto", "interior"), default="interior",
+                      help="auto = exterior three-quarter camera; interior = eye-height room camera "
+                           "(default, used by --cell)")
     view.add_argument("--root", required=True, type=Path, help="frozen asset root the exporter reads")
     view.add_argument("--cdb", type=Path, help="explicit CDB (starfield only)")
     view.add_argument("--exporter", required=True, type=Path, help="bgs-scene-export executable")
