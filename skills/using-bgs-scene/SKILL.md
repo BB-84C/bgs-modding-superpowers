@@ -34,8 +34,11 @@ Everything is zero-configuration once you pass the xEdit **session id** (`xs_…
 ## Prerequisites
 
 1. **The `bgs-xedit` MCP must be up.** `xedit_status({})` must answer (it launches nothing).
-2. **The scene MCP must be up.** If `scene_view` is missing from your tool list, the `bgs-scene` MCP is not loaded for this workspace — say so instead of hand-rolling the worker CLI.
-3. **Tool names in your harness.** In DSH the tools are `mcp__bgs-xedit__xedit_start`, `mcp__bgs-scene__scene_view`, …; in OpenCode they are the bare names used below. Same tool, same arguments.
+2. **The scene MCP must be up.** In DSH the tools appear as `mcp__bgs-scene__scene_view`, `mcp__bgs-scene__scene_start`, …; in OpenCode they are the bare names used below. Same tool, same arguments.
+3. **If `scene_view` / `scene_start` are missing from your tool list**, do not hand-roll the worker CLI and do not assume the renderer is absent. The `bgs-scene` MCP server is not registered in this profile's plugin tree. Diagnose in this order:
+   - `dsh --profile <profile> --dump-config | Select-String 'bgs-scene'`: if the row is missing or the dump prints `patch: entry "bgs-scene-mcp" not found`, the overlay bundle is not inserting the server (an overlay may only override rows the base bundle already declares; a new server needs an `insert` entry).
+   - Check the profile's installed overlay package (`@local/bgs-dsh-native-all-<tag>`): its `cordis.patch.yml` must contain `{"insert": [{"id": "bgs-scene-mcp", …}]}`.
+   - Report both findings to the toolchain owner of the DSH release/overlay build, then continue with the `bgs-xedit` half of the workflow (records can still be read and edited) until the server is registered.
 
 ## Standard Workflow
 
@@ -60,7 +63,20 @@ xedit_start({
 Where the launch facts come from — pick whichever the host already has:
 
 - **MO2 route** (`"launchMode": "mo2"`, the default): plugins, Data and the xEdit executable come from the MO2 install (`moRoot` / `moProfile`, defaulting to `BGS_MO2_ROOT` / `BGS_MO2_PROFILE`). Use this when the host runs the modpack through MO2 — it renders exactly what the game would load.
-- **Stock routes** (`stock-read-only` / `stock-owned-edit`): an owner-attested read-only daemon plus a pinned state dir; they need the host's `BGS_XEDIT_STOCK_EXECUTABLE`, `BGS_XEDIT_ALLOWED_STOCK_ROOTS` and `BGS_XEDIT_STOCK_STATE_DIR`. If they are missing the MCP refuses with "Host must configure trusted Stock executable…" — report that instead of guessing a path. Stock routes cannot be combined with an MO2 profile.
+- **Stock routes** (`stock-read-only` / `stock-owned-edit`): an owner-attested read-only daemon plus a pinned state dir.
+
+What you must pass on a stock route is only:
+
+| Argument | Required | Default when omitted |
+|---|---|---|
+| `gameMode` | yes | — |
+| `dataPath` | yes | — |
+| `launcherPath` | no | the host's trusted `BGS_XEDIT_STOCK_EXECUTABLE` (a shared `xEdit.exe`) |
+| `pluginsFile` | no | generated for you: a `plugins.txt` listing the official masters + DLC that exist in `dataPath`, written under the Stock state directory |
+
+The host already sets the trusted executable, the permitted game roots and the state directory (`BGS_XEDIT_STOCK_EXECUTABLE` / `BGS_XEDIT_ALLOWED_STOCK_ROOTS` / `BGS_XEDIT_STOCK_STATE_DIR`) — **do not set those yourself**; if the MCP reports "Host must configure trusted Stock executable…", that is a host configuration problem: report the exact message, do not invent a path. A stock route cannot be combined with `moRoot` / `moProfile`.
+
+If a field is genuinely missing the error names that field (`No dataPath: …`, `No gameMode: …`), so read the message instead of re-sending the same call with random extras.
 
 `xedit_start` returns `sessionId: "xs_…"` and launches in the background. Poll `xedit_status({ "session": "xs_…" })` until `data.status === "ready"`.
 
@@ -89,7 +105,7 @@ xedit_find_record({ "session": "xs_…", "editorId": "CommonTableRound01", "sign
 xedit_find_records_by_pattern({ "session": "xs_…", "signatures": ["REFR"], "file": "Skyrim.esm", "limit": 50 })
 ```
 
-A REFR placed in a cell is not the same form id as its base object: `scene_view` wants the **REFR** (`FILE:FORMID` of the placed reference). `xedit_read_record` on a REFR shows the `NAME` base object and the `DATA` placement; use a cell when you do not care which individual reference you want.
+A REFR placed in a cell is not the same form id as its base object: `scene_view` wants the **REFR** (`FILE:FORMID` of the placed reference). `xedit_read_record` on a REFR returns the record plus a `placement` block (`position` in game units, `rotation` in radians, `scale`) — use it instead of hand-reading the seven DATA leaves; pass a `cell` when you do not care which individual reference you want.
 
 Resident session (when you will iterate):
 
@@ -146,7 +162,12 @@ xedit_call({ "session": "xs_…", "command": "records.copy_into",
 xedit_call({ "session": "xs_…", "command": "elements.set_value",
   "args": { "file": "AgentPatch.esp", "formId": "0010E323",
             "path": "DATA\\Position\\X", "valueType": "f32",
-            "value": "6.4065857" } })
+            "value": "76.4065857" } })
+```
+
+The receipt of that call reports the daemon's index `locator` (`[3]\[0]\[0]`) **and** the `requestedPath` you passed — map the indices back only if you need them; the name you used is echoed for exactly this reason.
+
+```
 ```
 
 Two contract details that cost people an hour if missed: `copyRecordBody` needs `deepCopy: true`, and `elements.set_value.value` must be a **string** even for `f32`.
@@ -173,7 +194,7 @@ scene_close({ "session": "sc_…" })
 xedit_stop({ "session": "xs_…" })
 ```
 
-`scene_close` exits the worker and drops the session. `xedit_stop` closes the daemon; for `stock-owned-edit` the in-memory edits are discarded (no save dialog, nothing written). If the same Data directory is shared with other agents, stop promptly — a live daemon blocks the next editor on that Data.
+`scene_close` exits the worker and drops the session. `xedit_stop` closes the daemon. It **refuses while the session has unsaved or pending-shutdown state** (`xedit_dirty` shows it) — `force: true` abandons that state and is never proof of durability. Under `stock-owned-edit` there is no pending save at all: the edits are in-memory and stop discards them (no save dialog, nothing written). If the same Data directory is shared with other agents, stop promptly — a live daemon blocks the next editor on that Data.
 
 ## Common Errors
 
@@ -186,16 +207,19 @@ xedit_stop({ "session": "xs_…" })
 | `ambiguous_session` | More than one xEdit session exists and `session` was omitted | Pass `session: "xs_…"` explicitly. |
 | `unknown_session` / `session_dead` on a scene call | The xEdit session was stopped, or its daemon died | `xedit_status({})`; start a new session; the scene session must be restarted too. |
 | First frame takes 20–140 s | Materialization + package export + Godot cold start. Normal | Do not lower timeouts; wait for the receipt. Hot captures afterwards are sub-second to a couple of seconds. If it is slow on every new session, the materialization cache is not being reused (same session + same asset list should hit). |
+| Cell view fails with a script-execution or consent refusal | The daemon is older than contract 0.30, so the cell roster had to fall back to a Pascal script and the session is read-only | Start the session with `stock-owned-edit` + `iKnowWhatImDoing: true` (view-only work is still in-memory), or use a newer daemon. |
 | `unsupported_raster*` / material notes in the receipt | The renderer degraded an unsupported material instead of failing | Keep the frame; report the annotation. Do not reject the whole scene over one material. |
 
 ## Support Matrix
 
 | Game | xEdit session | `scene_view` / `scene_start` (record or cell) | Resident session + `apply_records` | Notes |
 |---|---|---|---|---|
-| TES5 classic (SE 1.5.97) | ✅ | ✅ record and cell verified (cell `000133C6`, 425 instances) | ✅ verified | Reference target; use it to check a suspected tool bug first. |
-| TES5 NG (SE 1.7.x) | ✅ | ⚠️ not yet verified end to end — try `scene_view` with one record and report what you see | ⚠️ same | xEdit side (stock route, record reads) is verified; the scene path should behave like classic. |
+| TES5 classic (SE 1.5.97) | ✅ | ✅ record and cell verified (cell `000133C6`: **484 placed references**, of which **145 distinct models** enter the package as **390 instances** — markers and model-less refs are not drawn) | ✅ verified (camera moves + edit pushed live) | Reference target; use it to check a suspected tool bug first. |
+| TES5 NG (SE 1.7.x) | ✅ | ✅ cell verified (same cell: 484 references → 145 models / 390 instances) and interactive session + capture verified, 2026-12-10 | ⚠️ `apply_records` not yet exercised on NG | Same engine generation and record set; expects the classic behavior. |
 | FO4 | ✅ | ⚠️ package mode only (`scene_start { "package": "<scene.json>" }`) | ⚠️ package mode: camera/capture work; `apply_records` unverified | Zero-config cell/record export for FO4 is still being brought up. |
 | Starfield | ✅ | ⚠️ package mode only; NIF BS175 assets | ⚠️ package mode: camera/capture work | Outdoor LAND/worldspace rendering is not supported anywhere yet. |
+
+**Read-only sessions can render.** `stock-read-only` is enough for both records and cells: record placement comes from native `elements.get` reads, and on contract 0.30+ the cell roster comes from the native `cell.references` command. Only on an older (0.29) daemon does the cell roster fall back to a Pascal script, which needs an editing session (`stock-owned-edit`); the receipt's `rosterSource` says which path answered (`cell.references` or `script`). If a cell view fails with a script/consent error, that daemon is older than 0.30 — start an editing session instead of reading a master.
 
 "Package mode" means someone already exported a `bgs-scene-cpu-package/v1` `scene.json`; pass it as `package` (or `scene`) to `scene_start`. If you have no package and the game is FO4/Starfield, say that zero-config export is not available for that game yet rather than inventing a package.
 

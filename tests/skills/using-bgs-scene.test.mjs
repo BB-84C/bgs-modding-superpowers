@@ -106,6 +106,15 @@ test("documented error codes still exist in the server sources", () => {
   assert.match(skill, /mutation_not_allowed/, "the skill must still document the daemon's master-edit refusal");
 });
 
+test("support matrix and the read-only path stay documented", () => {
+  assert.match(skill, /cell\.references/, "the skill must name the native cell roster command");
+  assert.match(skill, /stock-read-only`? is enough for both records and cells/i, "the skill must state that read-only sessions can render");
+  assert.match(skill, /rosterSource/, "the skill must document how the receipt reports the roster path");
+  const ng = skill.split("| TES5 NG")[1].split("\n")[0];
+  assert.ok(ng.includes("✅"), "TES5 NG must be marked verified once it has been");
+  assert.ok(ng.includes("apply_records") || ng.includes("⚠️"), "NG must state what is not yet exercised");
+});
+
 test("support matrix names all four games, not just one", () => {
   for (const game of ["TES5 classic", "TES5 NG", "FO4", "Starfield"]) {
     assert.ok(skill.includes(game), `support matrix is missing ${game}`);
@@ -155,6 +164,15 @@ test("documented call arguments match the tool schemas", () => {
       assert.ok(mentioned, `skill does not mention ${tool}'s ${arg}`);
     }
   }
+});
+
+test("the shipped example values and receipt fields stay correct", () => {
+  assert.ok(!/(?<![0-9])6\.4065857/.test(skill), "the set_value example must not carry the truncated 6.4 value");
+  assert.match(skill, /76\.4065857/, "the set_value example must show the 76.4 value");
+  assert.match(skill, /requestedPath/, "the receipt path echo must be documented");
+  assert.match(skill, /placement/, "xedit_read_record must be documented as returning placement");
+  assert.match(skill, /dsh --profile .* --dump-config/, "the missing-scene-tool diagnosis must name the config dump");
+  assert.match(skill, /force: true/, "xedit_stop's force/dirty behavior must be stated");
 });
 
 test("related skills exist in the repo", () => {

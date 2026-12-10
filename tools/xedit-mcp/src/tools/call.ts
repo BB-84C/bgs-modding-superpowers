@@ -212,6 +212,16 @@ export function makeCallHandler(opts: CallOptions) {
     if (env.ok && command === "session.save") {
       opts.onSuccessfulSessionSave?.(env.data);
     }
+    // A named element path comes back as the daemon's index locator. Echo the name the
+    // caller used so a receipt can be read without reverse-mapping the indices.
+    if (env.ok && command.startsWith("elements.") && typeof (args as Record<string, unknown>).path === "string") {
+      const data = env.data && typeof env.data === "object" && !Array.isArray(env.data) ? env.data as Record<string, unknown> : {};
+      env.data = {
+        ...data,
+        requestedPath: (args as Record<string, unknown>).path,
+        pathNote: "locator is the daemon's index path; requestedPath is the name passed to this call",
+      };
+    }
     const audit = {
       audit: opts.audit,
       tool: "xedit_call",

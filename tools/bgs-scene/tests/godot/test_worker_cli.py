@@ -290,5 +290,81 @@ class StageClosureTests(unittest.TestCase):
                 worker.stage_project(Path(folder), Path(folder) / "stage", ("entry.gd",))
 
 
+class CellRosterTests(unittest.TestCase):
+    """`read_cell_rows` prefers the native read-only command and keeps 0.29 script fallback."""
+
+    class FakePipe:
+        def __init__(self, replies):
+            self.replies = list(replies)
+            self.calls = []
+
+        def call(self, command, args):
+            self.calls.append((command, args))
+            if not self.replies:
+                raise AssertionError("unexpected xEdit call: %s" % command)
+            return self.replies.pop(0)
+
+    def reference(self, form_id, model, position, rotation, scale):
+        return {
+            "file": "Skyrim.esm", "formId": form_id, "signature": "REFR",
+            "base": {"file": "Skyrim.esm", "formId": "0000003B", "signature": "STAT",
+                     "model": model, "modelLogical": "meshes/" + model.lower()},
+            "position": {"x": position[0], "y": position[1], "z": position[2]},
+            "rotation": {"x": rotation[0], "y": rotation[1], "z": rotation[2]},
+            "scale": scale,
+        }
+
+    def test_native_command_maps_rows_and_pages(self):
+        pipe = self.FakePipe([
+            {"ok": True, "result": {"references": [self.reference("0010FEDB", "MarkerX.nif", (1, 2, 3), (0, 0, 0.5), 1.0)],
+                                    "total": 2, "returned": 1, "hasMore": True}},
+            {"ok": True, "result": {"references": [self.reference("0010FED8", "BlackPlane01.nif", (-4, 5, 6), (0.1, 0.2, 0.3), 3.95)],
+                                    "total": 2, "returned": 1, "hasMore": False}},
+        ])
+        rows, source = worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6")
+        self.assertEqual(source, "cell.references")
+        self.assertEqual([row["refr"] for row in rows], ["0010FEDB", "0010FED8"])
+        self.assertEqual(rows[0]["translation"], [1.0, 2.0, 3.0])
+        self.assertEqual(rows[1]["angles"], [0.1, 0.2, 0.3])
+        self.assertEqual(rows[1]["scale"], 3.95)
+        self.assertEqual(rows[1]["model"], "BlackPlane01.nif")
+        self.assertEqual([call[0] for call in pipe.calls], ["cell.references", "cell.references"])
+        self.assertEqual(pipe.calls[1][1]["offset"], 1)
+        self.assertNotIn("scripts.write", [call[0] for call in pipe.calls])
+
+    def test_zero_scale_falls_back_to_one(self):
+        pipe = self.FakePipe([
+            {"ok": True, "result": {"references": [self.reference("0010FEDB", "MarkerX.nif", (0, 0, 0), (0, 0, 0), 0)],
+                                    "hasMore": False}},
+        ])
+        rows, _source = worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6")
+        self.assertEqual(rows[0]["scale"], 1.0)
+
+    def test_030_daemon_falls_back_to_the_roster_script(self):
+        pipe = self.FakePipe([
+            {"ok": False, "error": {"code": "unknown_command", "message": "cell.references"}},
+            {"ok": True, "result": {}},
+            {"ok": True, "result": {"messages": [
+                "ROSTER|0010FEDB|0000003B|MarkerX.nif|1 2 3|0 0 0.5|1",
+                "ROSTER|0010FED8|000F13C4|BlackPlane01.nif|-4 5 6|0.1 0.2 0.3|3.95",
+            ]}},
+        ])
+        rows, source = worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6")
+        self.assertEqual(source, "script")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["translation"], [1.0, 2.0, 3.0])
+        self.assertEqual(rows[1]["scale"], 3.95)
+        self.assertEqual([call[0] for call in pipe.calls], ["cell.references", "scripts.write", "scripts.run"])
+
+    def test_native_error_survives_when_the_fallback_also_fails(self):
+        pipe = self.FakePipe([
+            {"ok": False, "error": {"code": "invalid_request", "message": "cell.references formId does not resolve"}},
+            {"ok": False, "error": {"code": "unknown_command", "message": "scripts.write"}},
+        ])
+        with self.assertRaises(worker.WorkerError) as caught:
+            worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6")
+        self.assertIn("cell.references", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

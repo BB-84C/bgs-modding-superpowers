@@ -1182,13 +1182,14 @@ def command_roster(args):
                 raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
             cell_id = cell_id.upper().zfill(8)
             cell_file = _file_for_form_id(files, cell_id)
-            rows = read_cell_roster(pipe, cell_file, cell_id)
+            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id)
             require(bool(rows), "cell_roster",
                     "the roster script found no REFR under %s:%s" % (cell_file, cell_id))
             models, instances, markers = build_cell_scene(rows)
             payload["kind"] = "cell"
             payload["cell"] = {"file": cell_file, "formId": cell_id, "rows": len(rows),
-                               "markers": markers, "instances": len(instances)}
+                               "markers": markers, "instances": len(instances),
+                               "rosterSource": roster_source}
             payload["nifs"] = sorted(models)
         else:
             records = []
@@ -1344,9 +1345,67 @@ def infer_game(pipe, files):
         return "skyrim-se-classic"
     raise WorkerError("game_inference", "cannot name the game from the session's master files")
 
+#: `cell.references` caps `limit` at 2000 per reply; page until the cell is exhausted.
+CELL_REFERENCES_LIMIT = 2000
+
+
+def read_cell_references(pipe, file_name, cell_form):
+    """Read one CELL's REFR/ACHR rows through the native `cell.references` command.
+
+    Contract 0.3x exposes the same facts the Pascal roster script used to compute, as a
+    read-only command with paging, so a read-only xEdit session can render a cell without
+    asking the daemon for script execution.
+    """
+    rows = []
+    offset = 0
+    for _page in range(200):
+        result = _xedit_call(pipe, "cell.references",
+                             {"file": file_name, "formId": cell_form, "offset": offset,
+                              "limit": CELL_REFERENCES_LIMIT, "maxRefs": 100000},
+                             "cell.references")
+        references = result.get("references")
+        require(isinstance(references, list), "cell_roster",
+                "cell.references returned no references array")
+        for entry in references:
+            require(isinstance(entry, dict), "cell_roster", "cell.references returned a non-object row")
+            base = entry.get("base") if isinstance(entry.get("base"), dict) else {}
+            position = entry.get("position") if isinstance(entry.get("position"), dict) else {}
+            rotation = entry.get("rotation") if isinstance(entry.get("rotation"), dict) else {}
+            try:
+                translation = [float(position.get(axis, 0.0)) for axis in ("x", "y", "z")]
+                angles = [float(rotation.get(axis, 0.0)) for axis in ("x", "y", "z")]
+                scale = float(entry.get("scale") if entry.get("scale") is not None else 1.0)
+            except (TypeError, ValueError):
+                raise WorkerError("cell_roster", "unreadable cell.references row: %s" % json.dumps(entry)[:160]) from None
+            if scale <= 0:
+                scale = 1.0
+            rows.append({"refr": str(entry.get("formId") or ""),
+                         "base": str(base.get("formId") or ""),
+                         "model": str(base.get("model") or ""),
+                         "translation": translation, "angles": angles, "scale": scale})
+        offset += len(references)
+        if not references or not result.get("hasMore"):
+            break
+    return rows
+
+
+def read_cell_rows(pipe, file_name, cell_form):
+    """Prefer the native read-only command; keep the 0.29 Pascal roster as the fallback.
+
+    Returns `(rows, source)` so a receipt states which path answered: `cell.references`
+    needs no script execution, the fallback does.
+    """
+    try:
+        return read_cell_references(pipe, file_name, cell_form), "cell.references"
+    except WorkerError as native_error:
+        try:
+            return read_cell_roster(pipe, file_name, cell_form), "script"
+        except WorkerError:
+            raise native_error from None
+
 
 def read_cell_roster(pipe, file_name, cell_form):
-    """Run the roster script on one CELL and return its REFR rows."""
+    """Fallback for contract 0.29 daemons: run the Pascal roster script on one CELL."""
     source = VIEW_CELL_SCRIPT.read_text(encoding="utf-8")
     _xedit_call(pipe, "scripts.write",
                 {"id": VIEW_CELL_SCRIPT_ID, "source": source, "overwrite": True},
@@ -1914,15 +1973,16 @@ def command_view(args):
                 raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
             cell_id = cell_id.upper().zfill(8)
             cell_file = _file_for_form_id(files, cell_id)
-            rows = read_cell_roster(pipe, cell_file, cell_id)
+            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id)
             require(bool(rows), "cell_roster",
-                    "the roster script found no REFR under %s:%s" % (cell_file, cell_id))
+                    "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
             models, instances, markers = build_cell_scene(rows)
             require(bool(models), "cell_roster", "every REFR under the cell is a marker")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
             cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
                          "markers": markers, "models": len(models), "instances": len(instances),
+                         "rosterSource": roster_source,
                          "identity": identity.get("object")}
             read = []
             timed("roster")

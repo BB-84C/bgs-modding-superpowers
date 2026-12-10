@@ -11,7 +11,29 @@ import type { StockApproval } from "./targets.js";
 // files stays denied: this mode exists to look at an edited scene, not to publish changes.
 const STOCK_EDIT = new Set(["elements.set_value","elements.set_values","records.create","records.copy_into","records.delete","records.mark_deleted","files.create"]);
 const STOCK_DENY = /(?:^|\.)(?:save|write|flush|backup)(?:$|_)/;
-const STOCK_READ = new Set(["system.ping","system.describe","system.capabilities","session.get_dirty_state","files.list","files.get","files.get_header","files.get_masters","records.find_by_editor_id","records.find_by_form_id","records.get","records.list","records.base_record","records.winning_override","records.conflict_status","records.referenced_by","records.references","records.children","records.master_or_self","records.apply_filter","elements.get","elements.children"]);
+const STOCK_READ = new Set([
+  "system.ping", "system.describe", "system.capabilities", "session.get_dirty_state",
+  "files.list", "files.get", "files.get_header", "files.get_masters",
+  "records.find_by_editor_id", "records.find_by_form_id", "records.get", "records.list",
+  "records.base_record", "records.winning_override", "records.conflict_status",
+  "records.referenced_by", "records.references", "records.children", "records.master_or_self",
+  "records.apply_filter", "elements.get", "elements.children",
+  // Contract 0.30/0.31 read-only commands. They were missing here, so an owned-edit
+  // session refused them as if they were writes and the cell roster fell back to a
+  // Pascal script for no reason.
+  "cell.references", "terrain.land_layers",
+]);
+
+/**
+ * Which commands each Stock route admits. Read-only commands are shared; the editing
+ * route additionally admits in-memory element/record edits, and saving/writing is
+ * denied on both routes.
+ */
+export function ownedCommandAllowed(command: string, mutationConsent: boolean): boolean {
+  if (STOCK_DENY.test(command)) return false;
+  if (STOCK_READ.has(command)) return true;
+  return mutationConsent && STOCK_EDIT.has(command);
+}
 
 export type Residual = "none" | "owned-running" | "unknown";
 interface Owner {
@@ -260,7 +282,7 @@ async function stockOwnedCore(binding: StockApproval, owner: Owner) {
   };
   const invokeRead = async (call: { command: string; args?: unknown }, capBytes: number): Promise<NativeEnvelope> => {
     if (STOCK_DENY.test(call.command)) return {ok:false,command:call.command,error:{code:"readonly_policy_denied",message:"Owned Stock never saves or writes files"}};
-    if (!STOCK_READ.has(call.command) && !(binding.mutationConsent && STOCK_EDIT.has(call.command))) {
+    if (!ownedCommandAllowed(call.command, binding.mutationConsent)) {
       return {ok:false,command:call.command,error:{code:"readonly_policy_denied",message:binding.mutationConsent
         ? "Owned edit allows only in-memory element/record edits; saving is denied"
         : "Owned Stock allows only explicit read commands"}};

@@ -17,6 +17,44 @@ function stripFormIdPrefix(args) {
     const f = args.formId;
     return f.startsWith("0x") || f.startsWith("0X") ? { ...args, formId: f.slice(2) } : args;
 }
+/** The six placement leaves plus scale that define where a REFR sits in the world. */
+const PLACEMENT_LEAVES = [
+    "DATA\\Position\\X", "DATA\\Position\\Y", "DATA\\Position\\Z",
+    "DATA\\Rotation\\X", "DATA\\Rotation\\Y", "DATA\\Rotation\\Z",
+];
+/**
+ * Read a REFR/ACHR placement through native `elements.get` calls. `records.get` returns
+ * the record summary without the DATA block, so a caller asking `xedit_read_record` for a
+ * placed reference would otherwise have to issue seven more calls by hand.
+ */
+async function readPlacement(adapter, baseArgs) {
+    const values = [];
+    let scale = 1;
+    for (const path of PLACEMENT_LEAVES) {
+        const reply = await adapter.call({ command: "elements.get", args: { ...baseArgs, path, includeValueDetails: true } });
+        if (!reply.ok)
+            return undefined;
+        const details = reply.result?.valueDetails;
+        const shown = reply.result?.object?.value;
+        const numeric = Number(details?.roundTripText ?? shown);
+        if (!Number.isFinite(numeric))
+            return undefined;
+        values.push(numeric);
+    }
+    const scaleReply = await adapter.call({ command: "elements.get", args: { ...baseArgs, path: "XSCL", includeValueDetails: true } });
+    if (scaleReply.ok) {
+        const shown = scaleReply.result;
+        const numeric = Number(shown?.valueDetails?.roundTripText ?? shown?.object?.value);
+        if (Number.isFinite(numeric) && numeric > 0)
+            scale = numeric;
+    }
+    return {
+        position: { x: values[0], y: values[1], z: values[2] },
+        rotation: { x: values[3], y: values[4], z: values[5] },
+        scale,
+        unit: { position: "game units", rotation: "radians" },
+    };
+}
 export function makeReadRecordHandler(opts) {
     return async (args) => {
         const ctx = opts.getContext();
@@ -69,6 +107,14 @@ export function makeReadRecordHandler(opts) {
             await emitAudit({ audit: opts.audit, tool: "xedit_read_record", args, env, ctx });
             return env;
         }
+        // A placed reference is only useful together with where it sits.
+        const recordObject = rec.result?.object;
+        const signature = typeof recordObject?.signature === "string"
+            ? recordObject.signature
+            : (/\[([A-Z]{4}):/.exec(String(recordObject?.displayNameKey ?? ""))?.[1] ?? "");
+        const placement = signature === "REFR" || signature === "ACHR"
+            ? await readPlacement(opts.adapter, daemonArgs)
+            : undefined;
         const env = okEnv({
             tool: "xedit_read_record",
             summary: `read ${String(args.formId)} in ${String(args.file)}`,
@@ -78,6 +124,7 @@ export function makeReadRecordHandler(opts) {
                 winningOverride: win.ok ? win.result : null,
                 baseRecord: base.ok ? base.result : null,
                 conflict: conflict.ok ? conflict.result : null,
+                ...(placement ? { placement } : {}),
             },
             warnings: r.warnings,
         });
