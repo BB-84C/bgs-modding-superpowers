@@ -40,7 +40,7 @@ pwsh -File scripts/install-mcp-runtime-deps.ps1
 ```
 
 It runs `npm ci --omit=dev --ignore-scripts` in `tools/xedit-mcp`,
-`tools/bgs-kb-mcp` and `tools/mo2-mcp` (no build step: `dist/` is committed).
+`tools/bgs-kb-mcp`, `tools/mo2-mcp` and `tools/bgs-scene-mcp` (no build step:
 Verify that the tree can really serve MCP before pointing a client at it:
 
 ```powershell
