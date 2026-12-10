@@ -17,6 +17,7 @@ import os
 import queue
 import re as _re
 import subprocess
+import sys
 import tempfile as _tempfile
 import threading
 import time
@@ -2152,7 +2153,7 @@ def _handle_executables_list(organizer, payload):
 
     import sys as _sys
 
-    broker_dir = str(Path(__file__).parent)
+    broker_dir = str(plugin_module_file().parent)
     if broker_dir not in _sys.path:
         _sys.path.insert(0, broker_dir)
     try:
@@ -3571,10 +3572,52 @@ def start_transport(
     return bootstrap_named_pipe_server(resolved_runtime_root, handlers, pipe_name=get_runtime_pipe_name())
 
 
+def plugin_module_file(module_path: str | Path | None = None) -> Path:
+    """Resolve this plugin file without assuming the runtime defines ``__file__``.
+
+    MO2 2.5.x imports plugins through importlib, which sets ``__file__``. MO2 2.4.2
+    executes the plugin source in a bare namespace instead, so ``__file__`` raised
+    NameError inside init and the runtime bootstrap was never published (the
+    control plane then looks stale: old status.json, no pipe). Fall back to the
+    module object, the compiled source filename, the Qt application directory
+    (the MO2 root), and finally the working directory, which is also the MO2
+    root at plugin init time.
+    """
+    if module_path is not None:
+        return Path(module_path)
+    name = globals().get("__file__")
+    if name:
+        return Path(name)
+    module = sys.modules.get(__name__)
+    candidate = getattr(module, "__file__", None) if module is not None else None
+    if candidate:
+        return Path(candidate)
+    try:
+        import inspect
+
+        candidate = inspect.getsourcefile(inspect.currentframe())
+    except (ImportError, OSError, TypeError):
+        candidate = None
+    if candidate:
+        return Path(candidate)
+    # Qt is the only host API guaranteed to be loaded at plugin init; its
+    # application directory is the MO2 installation root for every MO2 build.
+    for qt_module in ("PyQt5.QtCore", "PyQt6.QtCore"):
+        try:
+            import importlib
+
+            application_dir = importlib.import_module(qt_module).QCoreApplication.applicationDirPath()
+        except (ImportError, AttributeError):
+            continue
+        if application_dir:
+            return Path(application_dir) / "plugins" / "mo2_agent_control.py"
+    return Path.cwd() / "plugins" / "mo2_agent_control.py"
+
+
 def get_runtime_root(module_path: str | Path | None = None) -> Path:
     """Return the deployed bootstrap runtime directory."""
 
-    module_file = Path(module_path) if module_path is not None else Path(__file__)
+    module_file = plugin_module_file(module_path)
     return (
         module_file.resolve().parent
         / PLUGIN_NAME

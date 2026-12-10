@@ -589,8 +589,8 @@ function Invoke-XeditClientProcessStop {
         if ($null -ne $pin) {
             if ($options.ContainsKey('--force')) {
                 $pin.Process.Kill()
-                if (-not $pin.Process.WaitForExit(5000)) { throw 'Original xEdit exit remains unconfirmed' }
-            } elseif ((Invoke-XeditClientOwnedCloseWindow $pin.Process 5000) -cne 'exited') {
+                if (-not $pin.Process.WaitForExit(10000)) { throw 'Original xEdit exit remains unconfirmed' }
+            } elseif ((Invoke-XeditClientOwnedCloseWindow $pin.Process 20000) -cne 'exited') {
                 throw 'Original xEdit exit remains unconfirmed after normal close'
             }
         }
