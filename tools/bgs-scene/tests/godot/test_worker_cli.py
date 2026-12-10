@@ -415,22 +415,111 @@ class WorldspaceViewTests(unittest.TestCase):
             worker.command_worldspace_view(missing)
         self.assertEqual(raised.exception.code, "worldspace_grid")
 
-    def test_ring_document_pins_are_verified_before_the_job_sees_them(self):
+    def test_ring_documents_become_one_band_per_level(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tiles = []
+            for name in ("tamriel.4.0.-16", "tamriel.4.4.-16"):
+                tile = Path(folder) / (name + ".json")
+                tile.write_text("{}", encoding="utf-8")
+                raw = tile.read_bytes()
+                tiles.append({"tile": name, "logical_path": "meshes/terrain/tamriel/" + name + ".btr",
+                              "path": str(tile), "bytes": len(raw),
+                              "sha256": hashlib.sha256(raw).hexdigest()})
+            inner = {"schema": "bgs-scene-lod-tiles/v1", "level": 4,
+                     "cell_rect": [0, 8, -16, -8], "world_rect": [0, 32768, -65536, -32768],
+                     "tiles": tiles, "textures": []}
+            outer = {"schema": "bgs-scene-lod-tiles/v1", "level": 16,
+                     "cell_rect": [0, 16, -16, 0], "world_rect": [0, 65536, -65536, 0],
+                     "tiles": tiles, "textures": []}
+            paths = []
+            for index, document in enumerate((inner, outer)):
+                path = Path(folder) / ("level%d.json" % index)
+                path.write_text(json.dumps(document), encoding="utf-8")
+                paths.append(path)
+            ring = worker.ring_bands_from_documents(paths, [4, -12], [6, -10])
+            # The innermost band borders the near block, so it is cut outside the block's bbox;
+            # the outer band is cut outside the inner level's tile rectangle.
+            self.assertEqual(ring["levels"][0]["footprint"],
+                             [4 * 4096.0, 7 * 4096.0, -12 * 4096.0, -9 * 4096.0])
+            self.assertEqual(ring["levels"][0]["level"], 4)
+            self.assertEqual(ring["levels"][1]["footprint"], [0, 32768, -65536, -32768])
+            self.assertEqual(ring["levels"][1]["level"], 16)
+            self.assertEqual(len(worker.exterior_ring_pins(ring)), 4)
+            inner["tiles"][0]["sha256"] = "0" * 64
+            paths[0].write_text(json.dumps(inner), encoding="utf-8")
+            with self.assertRaises(worker.WorkerError) as raised:
+                worker.ring_bands_from_documents(paths, [4, -12], [6, -10])
+            self.assertEqual(raised.exception.code, "worldspace_ring")
+
+    def test_ring_document_must_cover_the_band_it_is_cut_outside_of(self):
         with tempfile.TemporaryDirectory() as folder:
             tile = Path(folder) / "tamriel.4.0.-16.json"
             tile.write_text("{}", encoding="utf-8")
             raw = tile.read_bytes()
-            document = {"tiles": [{"tile": "tamriel.4.0.-16", "path": str(tile),
-                                   "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}]}
-            path = Path(folder) / "ring.json"
+            document = {"schema": "bgs-scene-lod-tiles/v1", "level": 4,
+                        "cell_rect": [0, 4, -16, -12], "world_rect": [0, 16384, -65536, -49152],
+                        "tiles": [{"tile": "tamriel.4.0.-16", "path": str(tile), "bytes": len(raw),
+                                   "sha256": hashlib.sha256(raw).hexdigest()}],
+                        "textures": []}
+            path = Path(folder) / "level4.json"
             path.write_text(json.dumps(document), encoding="utf-8")
-            ring = worker.read_lod_ring(path, [4, -12], [6, -10])
-            self.assertEqual(ring["footprint"], [4 * 4096.0, 7 * 4096.0, -12 * 4096.0, -9 * 4096.0])
-            document["tiles"][0]["sha256"] = "0" * 64
-            path.write_text(json.dumps(document), encoding="utf-8")
+            # Cells 4..6 x -12..-10 reach past a single 4x4 tile block: a hole, not a ring.
             with self.assertRaises(worker.WorkerError) as raised:
-                worker.read_lod_ring(path, [4, -12], [6, -10])
+                worker.ring_bands_from_documents([path], [4, -12], [6, -10])
             self.assertEqual(raised.exception.code, "worldspace_ring")
+
+    def test_worldspace_data_dir_comes_from_the_flag_or_a_data_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            explicit = type("Args", (), {"data_dir": Path(folder), "asset_source": None})
+            self.assertEqual(worker.worldspace_data_dir(explicit), Path(folder))
+            via_source = type("Args", (), {"data_dir": None, "asset_source": "data:" + folder})
+            self.assertEqual(worker.worldspace_data_dir(via_source), Path(folder))
+            neither = type("Args", (), {"data_dir": None, "asset_source": "mo2:D:\\MO2:Default"})
+            with self.assertRaises(worker.WorkerError) as raised:
+                worker.worldspace_data_dir(neither)
+            self.assertEqual(raised.exception.code, "worldspace_data")
+
+    def test_worldspace_build_calls_the_shared_chain_with_the_grid_and_game(self):
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = [str(item) for item in argv]
+            for index, item in enumerate(seen["argv"]):
+                if item == "--out":
+                    Path(seen["argv"][index + 1]).mkdir(parents=True, exist_ok=True)
+                    (Path(seen["argv"][index + 1]) / "build.json").write_text(
+                        json.dumps({"roster": {"instances": 3}}), encoding="utf-8")
+            return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        original = worker.subprocess.run
+        worker.subprocess.run = fake_run
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                args = type("Args", (), {
+                    "xedit_pid": 4242, "bgs_archive": Path("bgs-archive.exe"),
+                    "exporter": Path("bgs-scene-export.exe"), "grid": [4, -12, 6, -10],
+                    "fov": None, "ring": None, "ring_levels": "4,16", "job_timeout": 900})
+                summary = worker.run_worldspace_build(
+                    args, data_dir=Path(folder), terrain=Path("bgs-scene-terrain.exe"),
+                    game="skyrim-se-classic", file_name="Skyrim.esm",
+                    worldspace_id="0000003C", build_dir=Path(folder) / "build")
+                self.assertEqual(summary["roster"]["instances"], 3)
+                argv = seen["argv"]
+                self.assertTrue(any(item.endswith("exterior_job_build.py") for item in argv))
+                self.assertEqual(argv[argv.index("--game") + 1], "skyrim-se-classic")
+                self.assertEqual(argv[argv.index("--file") + 1], "Skyrim.esm")
+                self.assertEqual(argv[argv.index("--data-dir") + 1], folder)
+                self.assertEqual(argv[argv.index("--grid-min") + 1:argv.index("--grid-min") + 3],
+                                 ["4", "-12"])
+                self.assertEqual(argv[argv.index("--ring-levels") + 1], "4,16")
+                args.ring = [Path("ring.json")]
+                worker.run_worldspace_build(
+                    args, data_dir=Path(folder), terrain=Path("bgs-scene-terrain.exe"),
+                    game="fallout4", file_name="Fallout4.esm",
+                    worldspace_id="0000003C", build_dir=Path(folder) / "build2")
+                self.assertIn("--no-ring", seen["argv"])
+        finally:
+            worker.subprocess.run = original
 
 
 if __name__ == "__main__":

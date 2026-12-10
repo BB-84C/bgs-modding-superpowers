@@ -69,8 +69,9 @@ export function buildWorkerArgv(config, command, extras = {}) {
             return argv;
         case "view": {
             const hasWorldspace = typeof extras.worldspace === "string" && extras.worldspace.trim() !== "";
-            // A worldspace view materialises its own assets, so it needs neither a frozen root
-            // nor a record/cell: the grid is the input.
+            // A worldspace view runs the exterior chain, which freezes its own assets from the game's
+            // archives: it needs neither a frozen root nor a record/cell, only the grid and the Data
+            // directory the session already runs against.
             const required = hasWorldspace
                 ? { game: extras.game, xeditPid: extras.xeditPid, exporter: extras.exporter }
                 : { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
@@ -88,13 +89,12 @@ export function buildWorkerArgv(config, command, extras = {}) {
                 if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
                     throw new Error("view --worldspace requires grid [x0, y0, x1, y1]");
                 }
+                if (!extras.dataDir)
+                    throw new Error("view --worldspace requires the session's Data directory");
                 argv.push(...sessionArgs(config), "--game", extras.game, "--xedit-pid", String(extras.xeditPid), "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
-                argv.push("--exporter", String(extras.exporter));
+                argv.push("--exporter", String(extras.exporter), "--data-dir", extras.dataDir);
                 if (extras.ring)
                     argv.push("--ring", extras.ring);
-                if (!extras.assetSource)
-                    throw new Error("view --worldspace requires an asset source (mo2:<root>[:<profile>] or data:<Data>[|<plugins>])");
-                argv.push("--asset-source", extras.assetSource);
                 if (extras.camera)
                     argv.push(...cameraArgs(extras.camera));
                 argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);

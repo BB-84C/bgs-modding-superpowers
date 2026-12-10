@@ -358,14 +358,6 @@ function requireAbsoluteFile(value, field) {
     statSync(resolved); // throws ENOENT for callers
     return resolved;
 }
-/** The worker materialises a worldspace's assets itself: name the session's own view. */
-function assetSourceFor(session) {
-    if (session.moRoot)
-        return `mo2:${session.moRoot}${session.moProfile ? `:${session.moProfile}` : ""}`;
-    if (session.dataPath)
-        return `data:${session.dataPath}${session.pluginsFile ? `|${session.pluginsFile}` : ""}`;
-    return undefined;
-}
 function exteriorCamera(args) {
     const camera = args.camera;
     if (!camera || typeof camera !== "object" || Array.isArray(camera))
@@ -504,9 +496,10 @@ async function main() {
                 if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
                     return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "worldspace needs grid [x0, y0, x1, y1] (inclusive cell grid)" }, true);
                 }
-                const source = assetSourceFor(xsession);
-                if (!source) {
-                    return jsonResult({ ok: false, tool: name, code: "assets", summary: `Session ${xeditSelector} records neither an MO2 instance nor a Data directory to resolve assets from.` }, true);
+                // The exterior chain freezes assets straight out of the game's archives, so the one fact
+                // it needs from the session is the Data directory the daemon loaded.
+                if (!xsession.dataPath) {
+                    return jsonResult({ ok: false, tool: name, code: "assets", summary: `Session ${xeditSelector} records no Data directory to freeze exterior assets from.` }, true);
                 }
                 let outDir;
                 try {
@@ -527,7 +520,7 @@ async function main() {
                 };
                 const outcome = await runWorker(config, "view", {
                     game, xeditPid: xsession.daemonPid, worldspace: String(args.worldspace).trim(), grid,
-                    ring: typeof args.ring === "string" ? args.ring : undefined, assetSource: source,
+                    ring: typeof args.ring === "string" ? args.ring : undefined, dataDir: xsession.dataPath,
                     exporter: settings.exporter, out: outDir ?? join(workRoot, "out"),
                     camera: exteriorCamera(args), jobTimeout: settings.jobTimeoutSeconds,
                 });
@@ -879,7 +872,9 @@ async function main() {
                 worldspace: wantsWorldspace ? String(args.worldspace).trim() : undefined,
                 grid: wantsWorldspace ? worldspaceGrid : undefined,
                 ring: typeof args.ring === "string" ? args.ring : undefined,
-                assetSource: wantsWorldspace ? assetSourceFor(readXeditSession(xeditSessionId) ?? {}) : undefined,
+                dataDir: wantsWorldspace
+                    ? (readXeditSession(xeditSessionId) ?? {}).dataPath
+                    : undefined,
                 keepSession: args.keepSession === true,
                 keepPackage: args.keepPackage === true,
             });

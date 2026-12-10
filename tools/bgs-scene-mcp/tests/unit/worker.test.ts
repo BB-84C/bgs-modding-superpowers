@@ -243,22 +243,23 @@ describe("buildWorkerArgv view", () => {
     };
     const argv = buildWorkerArgv(workerConfig, "view", {
       game: "skyrim-se-classic", xeditPid: 4242, worldspace: "0000003C", grid: [4, -12, 6, -10],
-      assetSource: "data:C:\\Skyrim\\Data|C:\\state\\plugins.txt",
+      dataDir: "C:\\Skyrim\\Data",
       exporter: "C:\\product\\bin\\bgs-scene-export.exe", out: "C:\\work\\out",
       jobTimeout: 1800,
     });
     expect(argv).toContain("--worldspace");
     expect(argv[argv.indexOf("--worldspace") + 1]).toBe("0000003C");
     expect(argv.slice(argv.indexOf("--grid"), argv.indexOf("--grid") + 5)).toEqual(["--grid", "4", "-12", "6", "-10"]);
-    expect(argv[argv.indexOf("--asset-source") + 1]).toContain("data:");
+    // The chain freezes assets straight from the game Data the session loaded.
+    expect(argv[argv.indexOf("--data-dir") + 1]).toBe("C:\\Skyrim\\Data");
     expect(argv).toContain("--job-timeout");
-    // A worldspace view materialises its own assets: no --root, and no --record/--cell either.
+    // A worldspace view freezes its own assets: no --root, and no --record/--cell either.
     expect(argv).not.toContain("--root");
     expect(argv).not.toContain("--record");
     expect(argv).not.toContain("--cell");
   });
 
-  test("rejects a worldspace view without a grid or an asset source", () => {
+  test("rejects a worldspace view without a grid or a Data directory", () => {
     const workerConfig = {
       python: "python", script: "worker.py", godot: "godot.exe", productRoot: "C:\\product",
       workRoot: "C:\\work", sessionId: "sv_1", timeoutSeconds: 120, device: "hardware",
@@ -267,11 +268,11 @@ describe("buildWorkerArgv view", () => {
     };
     expect(() => buildWorkerArgv(workerConfig, "view", {
       game: "fallout4", xeditPid: 1, worldspace: "0000003C", grid: [6, 6, 8],
-      assetSource: "data:C:\\Fallout4\\Data", exporter: "C:\\x.exe", out: "C:\\work\\out",
+      dataDir: "C:\\Fallout4\\Data", exporter: "C:\\x.exe", out: "C:\\work\\out",
     })).toThrow(/grid/);
     expect(() => buildWorkerArgv(workerConfig, "view", {
       game: "fallout4", xeditPid: 1, worldspace: "0000003C", grid: [6, 6, 8, 8],
       exporter: "C:\\x.exe", out: "C:\\work\\out",
-    })).toThrow(/asset source/);
+    })).toThrow(/Data directory/);
   });
 });

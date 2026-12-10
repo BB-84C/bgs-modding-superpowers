@@ -22,8 +22,14 @@ Output under `--out`:
   pages/ pages.json  resolved ground DDS pages and their pin table
   lod/               LOD4 tile envelopes
   package/           the exported scene package
+  ring/levelN/       the `lod-tiles` converter's output for one LOD level
   job.json           ready for `bgs_scene_worker.py exterior-view`
   build.json         what was built, what was skipped and why
+
+Two games share the wiring. TES5 (`skyrim-se-classic`) and FO4 (`fallout4`) both keep their
+meshes and textures in per-game archives, both name a terrain LOD tile
+`<dir>/<worldspace>.<level>.<x>.<y>.btr`, and both sit on the same 4096-unit cell grid, so the
+only per-game knowledge is the archive list and the worldspace's file stem.
 """
 import argparse
 import hashlib
@@ -43,9 +49,20 @@ import bgs_scene_worker as W          # noqa: E402  (the worker owns every wire 
 import scene_asset_freeze as FREEZE   # noqa: E402
 import xedit_pipe                     # noqa: E402
 
-TES5_MESH_ARCHIVES = ("Skyrim - Meshes0.bsa", "Skyrim - Meshes1.bsa",
-                      "Skyrim - Misc.bsa", "Skyrim - Patch.bsa")
-TES5_TEXTURE_ARCHIVES = tuple("Skyrim - Textures%d.bsa" % n for n in range(9))
+GAMES = {
+    "skyrim-se-classic": {
+        "meshes": ["Skyrim - Meshes0.bsa", "Skyrim - Meshes1.bsa",
+                   "Skyrim - Misc.bsa", "Skyrim - Patch.bsa"],
+        "textures": tuple("Skyrim - Textures%d.bsa" % n for n in range(9)),
+        "worldspace": "tamriel",
+    },
+    "fallout4": {
+        "meshes": ["Fallout4 - Meshes.ba2", "Fallout4 - MeshesExtra.ba2",
+                   "Fallout4 - Misc.ba2", "Fallout4 - Materials.ba2"],
+        "textures": tuple("Fallout4 - Textures%d.ba2" % n for n in range(1, 10)),
+        "worldspace": "commonwealth",
+    },
+}
 MISSING_ASSET = re.compile(r"Required resource is missing:\s*([^\s\"']+)")
 
 
@@ -106,13 +123,70 @@ def roster_from_pipe(pipe, file_name, worldspace, grid_min, grid_max, max_refs=1
     return rows
 
 
-def lod4_tiles(grid_min, grid_max):
-    """A level-4 tile covers 4x4 cells: every multiple of 4 that touches the block."""
-    x0 = (min(grid_min[0], grid_max[0]) // 4) * 4
-    x1 = (max(grid_min[0], grid_max[0]) // 4) * 4
-    y0 = (min(grid_min[1], grid_max[1]) // 4) * 4
-    y1 = (max(grid_min[1], grid_max[1]) // 4) * 4
-    return [(x, y) for x in range(x0, x1 + 1, 4) for y in range(y0, y1 + 1, 4)]
+def ring_rect(grid_min, grid_max, level, margin):
+    """The tile-aligned cell rectangle of one LOD level, `margin` tiles around the block."""
+    x0 = (min(grid_min[0], grid_max[0]) // level - margin) * level
+    x1 = (max(grid_min[0], grid_max[0]) // level + margin) * level
+    y0 = (min(grid_min[1], grid_max[1]) // level - margin) * level
+    y1 = (max(grid_min[1], grid_max[1]) // level + margin) * level
+    return x0, x1, y0, y1
+
+
+def lod_logical(worldspace, level, x, y):
+    return "meshes/terrain/%s/%s.%d.%d.%d.btr" % (worldspace, worldspace, level, x, y)
+
+
+def lod_page_logical(worldspace, level, x, y):
+    return "textures/terrain/%s/%s.%d.%d.%d.dds" % (worldspace, worldspace, level, x, y)
+
+
+def build_lod_level(args, out, root, index, level, margin):
+    """One ring band: freeze its BTRs and pages, then let `lod-tiles` produce `lod-tiles.json`.
+
+    A tile's page sits beside its BTR under `<dir>/<worldspace>.<level>.<x>.<y>`; freezing by
+    that name keeps the converter's three inputs (BTR, page, frozen root) in one place.
+    """
+    x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
+    for gx in range(x0, x1 + 1, level):
+        for gy in range(y0, y1 + 1, level):
+            for logical in (lod_logical(args.worldspace_name, level, gx, gy),
+                            lod_page_logical(args.worldspace_name, level, gx, gy)):
+                try:
+                    index.ensure(root, [logical])
+                except Exception as error:
+                    print("ring asset unavailable %s: %s" % (logical, str(error)[:120]), flush=True)
+    target = out / "ring" / ("level%d" % level)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        shutil.rmtree(target)
+    argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"), "lod-tiles",
+            "--game", args.game, "--worldspace", args.worldspace_name, "--level", str(level),
+            "--x0", str(x0), "--y0", str(y0), "--x1", str(x1), "--y1", str(y1),
+            "--root", str(root), "--out", str(target), "--terrain", str(args.terrain),
+            "--json"]
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.returncode != 0:
+        raise SystemExit("lod-tiles level %d failed:\n%s\n%s"
+                         % (level, done.stdout[-2000:], done.stderr[-2000:]))
+    return json.loads((target / "lod-tiles.json").read_text(encoding="utf-8"))
+
+
+def rect_contains(outer, inner):
+    return (len(outer) == 4 and len(inner) == 4
+            and float(outer[0]) <= float(inner[0]) + 1.0 and float(outer[1]) >= float(inner[1]) - 1.0
+            and float(outer[2]) <= float(inner[2]) + 1.0 and float(outer[3]) >= float(inner[3]) - 1.0)
+
+
+def parse_levels(value):
+    levels = [int(item) for item in str(value).replace(",", " ").split()]
+    if not levels:
+        raise SystemExit("--ring-levels needs at least one level")
+    if sorted(set(levels)) != levels:
+        raise SystemExit("--ring-levels must list distinct levels in ascending order")
+    for level in levels:
+        if level not in (4, 8, 16, 32):
+            raise SystemExit("--ring-levels takes only 4, 8, 16 and 32")
+    return levels
 
 
 def terrain_pages(args, out, pages_dir, page_table):
@@ -122,7 +196,7 @@ def terrain_pages(args, out, pages_dir, page_table):
             "--bgs-archive", str(args.bgs_archive)]
     if args.xedit_pid:
         argv.extend(["--xedit-pid", str(args.xedit_pid)])
-    for archive in TES5_TEXTURE_ARCHIVES:
+    for archive in GAMES[args.game]["textures"]:
         argv.extend(["--asset-archive", str(args.data_dir / archive)])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
@@ -136,9 +210,10 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
     skipped = []
     for attempt in range(16):
         shutil.rmtree(package_dir, ignore_errors=True)
-        argv = [str(args.exporter), "export-scene-package", "--game", "skyrim-se-classic",
+        argv = [str(args.exporter), "export-scene-package", "--game", args.game,
                 "--root", str(mirror), "--out", str(package_dir), "--work-root", str(work),
-                "--dataset-id", "riverwood-exterior", "--revision", "1",
+                "--dataset-id", "%s-%s-exterior" % (args.game, args.worldspace_name),
+                "--revision", "1",
                 "--source-manifest", str(manifest), "--json",
                 "--refr-list", str(refr_list),
                 "--max-scene-models", "512", "--max-scene-instances", "4096",
@@ -189,20 +264,30 @@ def main(argv=None):
     parser.add_argument("--xedit-pid", type=int, default=0)
     parser.add_argument("--land-json", type=Path, default=None)
     parser.add_argument("--roster-json", type=Path, default=None)
+    parser.add_argument("--game", default="skyrim-se-classic", choices=sorted(GAMES))
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--bgs-archive", type=Path, required=True)
     parser.add_argument("--exporter", type=Path, required=True)
     parser.add_argument("--terrain", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--file", default="Skyrim.esm")
+    parser.add_argument("--file", default=None, help="plugin holding the WRLD (default: the game master)")
     parser.add_argument("--worldspace", default="0000003C")
+    parser.add_argument("--worldspace-name", default=None,
+                        help="the WRLD's file stem for terrain tiles (default: tamriel / commonwealth)")
     parser.add_argument("--grid-min", type=int, nargs=2, default=[3, -13])
     parser.add_argument("--grid-max", type=int, nargs=2, default=[5, -11])
-    parser.add_argument("--lod-level", type=int, default=4)
+    parser.add_argument("--ring-levels", default="4,16",
+                        help="LOD levels of the far ring, innermost first (default 4,16)")
+    parser.add_argument("--no-ring", action="store_true", help="build without the far LOD ring")
     parser.add_argument("--fov", type=float, default=68.0)
     parser.add_argument("--eye", type=float, nargs=3, default=None)
     parser.add_argument("--look-at", type=float, nargs=3, default=None)
     args = parser.parse_args(argv)
+    if args.file is None:
+        args.file = "Fallout4.esm" if args.game == "fallout4" else "Skyrim.esm"
+    if args.worldspace_name is None:
+        args.worldspace_name = GAMES[args.game]["worldspace"]
+    args.ring_levels = [] if args.no_ring else parse_levels(args.ring_levels)
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -265,7 +350,8 @@ def main(argv=None):
     # 3. Frozen asset root and the object package.
     root = out / "root"
     root.mkdir(exist_ok=True)
-    archives = [args.data_dir / name for name in TES5_MESH_ARCHIVES + TES5_TEXTURE_ARCHIVES]
+    archives = [args.data_dir / name
+                for name in list(GAMES[args.game]["meshes"]) + list(GAMES[args.game]["textures"])]
     missing_archives = [str(path) for path in archives if not path.is_file()]
     if missing_archives:
         raise SystemExit("missing archives: %s" % ", ".join(missing_archives))
@@ -278,8 +364,8 @@ def main(argv=None):
     refr_list = out / "refr-list.txt"
     W.write_cell_refr_list(refr_list, instances, aliases, "radians")
     manifest = out / "source-manifest.json"
-    manifest_value = {"schema": W.SCHEMA_VIEW_MANIFEST, "game": "skyrim-se-classic",
-                      "view": {"session_id": "riverwood-exterior",
+    manifest_value = {"schema": W.SCHEMA_VIEW_MANIFEST, "game": args.game,
+                      "view": {"session_id": "%s-exterior" % args.worldspace_name,
                                "camera": {"frame": "exterior"}, "root": str(root),
                                "asset_source": ""},
                       "xedit": {"pid": int(args.xedit_pid or 0), "files": [args.file],
@@ -300,50 +386,30 @@ def main(argv=None):
     if skipped:
         print("first skip: %s" % skipped[0][:200], flush=True)
 
-    # 4. LOD4 far ring: tile envelopes plus the pages they sample.
-    lod_dir = out / "lod"
-    if lod_dir.exists():
-        shutil.rmtree(lod_dir)
-    lod_dir.mkdir(parents=True)
-    tiles, ring_textures = [], {}
-    for gx, gy in lod4_tiles(args.grid_min, args.grid_max):
-        logical = "meshes/terrain/tamriel/tamriel.%d.%d.%d.btr" % (args.lod_level, gx, gy)
-        try:
-            FREEZE_INDEX.ensure(root, [logical])
-        except Exception as error:
-            print("lod tile %s unavailable: %s" % (logical, str(error)[:120]), flush=True)
-            continue
-        done = subprocess.run([str(args.terrain), "inspect-land", "--game", "skyrim-se-classic",
-                               "--root", str(root), "--input", logical],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if done.returncode != 0:
-            print("inspect-land %s failed: %s" % (logical, (done.stdout or done.stderr)[-300:]), flush=True)
-            continue
-        target = lod_dir / ("tile.%d.%d.json" % (gx, gy))
-        target.write_text(done.stdout, encoding="utf-8")
-        tiles.append(pin(target))
-        try:
-            document = json.loads(done.stdout)
-        except ValueError:
-            document = {}
-        for texture in document.get("textures") or []:
-            name = texture.get("path") if isinstance(texture, dict) else texture
-            if not name:
-                continue
-            frozen = root / str(name).replace("\\", "/")
-            if frozen.is_file():
-                ring_textures[str(name)] = frozen
-    ring_pages_dir = out / "lod-pages"
-    if ring_pages_dir.exists():
-        shutil.rmtree(ring_pages_dir)
-    ring_pages_dir.mkdir(parents=True)
-    ring_pins = []
-    for name, source in sorted(ring_textures.items()):
-        target = ring_pages_dir / Path(name).name
-        shutil.copy2(source, target)
-        ring_pins.append(pin(target))
-    summary["lod_ring"] = {"tiles": len(tiles), "textures": len(ring_pins)}
-    print("lod ring: tiles=%d textures=%d" % (len(tiles), len(ring_pins)), flush=True)
+    # 4. Far LOD ring: one band per level through the ring-tile converter. The innermost band
+    # borders the near block, so its footprint must be exactly the block's own bbox; every outer
+    # band is cut outside the previous level's tile rectangle (`world_rect`), which is why the
+    # bands are built in ascending level order.
+    near_footprint = [args.grid_min[0] * 4096.0, (args.grid_max[0] + 1) * 4096.0,
+                      args.grid_min[1] * 4096.0, (args.grid_max[1] + 1) * 4096.0]
+    bands, outer_rect, ring_summary = [], near_footprint, []
+    for band_index, level in enumerate(args.ring_levels):
+        manifest = build_lod_level(args, out, root, FREEZE_INDEX, level,
+                                   1 if band_index == 0 else 0)
+        rectangle = manifest.get("world_rect") or []
+        if not rect_contains(rectangle, outer_rect):
+            raise SystemExit("level %d covers %r, which does not contain the band footprint %r"
+                             % (level, rectangle, outer_rect))
+        bands.append({"level": level, "footprint": [float(value) for value in outer_rect],
+                      "tiles": manifest.get("tiles") or [],
+                      "textures": manifest.get("textures") or []})
+        ring_summary.append({"level": level, "tiles": len(manifest.get("tiles") or []),
+                             "textures": len(manifest.get("textures") or []),
+                             "skipped": len(manifest.get("skipped") or []),
+                             "cell_rect": manifest.get("cell_rect")})
+        outer_rect = [float(value) for value in rectangle]
+    summary["lod_ring"] = ring_summary
+    print("lod ring: %s" % json.dumps(ring_summary), flush=True)
 
     # 5. The job config.
     centre_x = ((args.grid_min[0] + args.grid_max[0] + 1) / 2.0) * 4096.0
@@ -361,14 +427,13 @@ def main(argv=None):
         "frames_per_pose": 6,
         "ground_objects": True,
         "terrain_page_size": 128,
-        "poses": [{"id": "riverwood", "camera": {
+        "poses": [{"id": args.worldspace_name, "camera": {
             "eye": [round(value, 3) for value in eye],
             "look_at": [round(value, 3) for value in look_at],
             "up": [0.0, 1.0, 0.0], "fov": args.fov}}],
     }
-    if tiles:
-        job["lod_ring"] = {"footprint": [4 * 4096.0, 4 * 4096.0],
-                           "tiles": tiles, "textures": ring_pins}
+    if bands:
+        job["lod_ring"] = {"levels": bands}
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
