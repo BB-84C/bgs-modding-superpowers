@@ -202,7 +202,10 @@ func _placeholder_pages(doc: Dictionary, size: int) -> Dictionary:
 	## TES5 layers name an LTEX record; the LTEX -> TXST -> DDS chain is not resolved by this
 	## job yet, so every page draws the one ground page the caller pins (or a neutral fill).
 	var texture: Texture2D = null
-	var page_path := str(_config.get("terrain_page_path", ""))
+	var page_pin: Dictionary = _config.get("terrain_page", {})
+	var page_path := str(page_pin.get("path", ""))
+	if page_path.is_empty():
+		page_path = str(_config.get("terrain_page_path", ""))
 	if not page_path.is_empty():
 		var bytes := FileAccess.get_file_as_bytes(page_path)
 		if bytes.size() > 8:

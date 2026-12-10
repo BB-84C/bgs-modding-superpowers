@@ -2125,7 +2125,7 @@ def command_exterior_view(args):
             "config schema must be bgs-scene-exterior-view/v1")
     require(str(job.get("device_name")) == args.device_name, "exterior_device",
             f"config device_name != --device-name {args.device_name!r}")
-    for key in ("land", "package"):
+    for key in ("land", "package", "terrain_page"):
         pin = job.get(key)
         if pin is None:
             continue
