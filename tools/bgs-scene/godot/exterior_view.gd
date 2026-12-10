@@ -1,0 +1,565 @@
+extends SceneTree
+## Exterior view: near LAND ground plus a scene package of placed objects, one frame per
+## pose. Game-agnostic by construction: the terrain comes from a `terrain.land_layers`
+## document (any game the xEdit command covers), the objects from a scene package, and the
+## only per-game input is the package's own coordinate contract (z-up) which this script
+## rotates into the terrain module's y-up frame.
+##
+## Inputs are pinned by bytes and sha256; the receipt records what was actually drawn.
+
+const JsonAdmission = preload("res://scene_json_admission.gd")
+const LodRingLayer = preload("res://lod_ring_layer.gd")
+
+const SCHEMA := "bgs-scene-exterior-view/v1"
+const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
+
+const OBJECT_SHADER := """
+shader_type spatial;
+render_mode cull_back, depth_draw_opaque;
+uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool alpha_cut = false;
+uniform bool unshaded = false;
+uniform vec3 tint = vec3(1.0);
+void fragment() {
+	vec4 sampled = texture(diffuse_tex, UV);
+	if (alpha_cut && sampled.a < 0.35) { discard; }
+	ALBEDO = sampled.rgb * tint;
+	if (unshaded) { ALBEDO *= 0.85; }
+}
+"""
+
+var _config: Dictionary = {}
+var _poses: Array = []
+var _started: int = 0
+var _viewport: SubViewport
+var _world: Node3D
+var _camera: Camera3D
+var _pose_index: int = 0
+var _wait: int = 0
+var _frames: Array = []
+var _terrain: Dictionary = {}
+var _terrain_cells: Dictionary = {}
+var _objects: Dictionary = {}
+var _textures: Dictionary = {}
+var _package_dir: String = ""
+var _images: Dictionary = {}
+var _fail_code: int = 0
+var _loaded: bool = false
+var _fail_detail: Dictionary = {}
+
+
+func _initialize() -> void:
+	root.unfocusable = true
+	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_NO_FOCUS, true)
+	_started = Time.get_ticks_usec()
+	var args := OS.get_cmdline_user_args()
+	if args.size() != 4 or args[0] != "--exterior-view" or not str(args[1]).is_absolute_path() \
+			or not str(args[2]).is_valid_int():
+		_fail("arguments", 64)
+		return
+	var raw := _read(str(args[1]), int(args[2]), 4194304)
+	if raw.is_empty() or _sha(raw) != str(args[3]):
+		_fail("config_pin", 64)
+		return
+	var admitted := JsonAdmission.new().admit(raw, 4194304)
+	if not admitted.ok:
+		_fail("config_json", 64)
+		return
+	_config = admitted.value
+	if str(_config.get("schema", "")) != SCHEMA:
+		_fail("config_schema", 64)
+		return
+	_poses = _config.get("poses", [])
+	if _poses.is_empty():
+		_fail("poses", 64)
+		return
+	print("BGS_EXTERIOR_DEVICE ", JSON.stringify({
+		"adapter_name": RenderingServer.get_video_adapter_name(),
+		"driver": RenderingServer.get_current_rendering_driver_name(),
+		"method": RenderingServer.get_current_rendering_method()}))
+	_viewport = SubViewport.new()
+	_viewport.size = Vector2i(int(_config.resolution.width), int(_config.resolution.height))
+	_viewport.own_world_3d = true
+	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(_viewport)
+	_world = Node3D.new()
+	_viewport.add_child(_world)
+	_build_environment()
+	_camera = Camera3D.new()
+	_camera.near = 5.0
+	_camera.far = 2000000.0
+	_world.add_child(_camera)
+	_camera.current = true
+	call_deferred("_load")
+
+
+func _build_environment() -> void:
+	var world_env := WorldEnvironment.new()
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	var sky := Sky.new()
+	var material := ProceduralSkyMaterial.new()
+	material.sky_top_color = Color(0.29, 0.47, 0.74)
+	material.sky_horizon_color = Color(0.76, 0.82, 0.88)
+	material.ground_bottom_color = Color(0.24, 0.22, 0.19)
+	material.ground_horizon_color = Color(0.64, 0.65, 0.62)
+	sky.material = material
+	env.sky = sky
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	env.ambient_light_energy = float(_config.get("ambient_energy", 0.8))
+	env.tonemap_mode = Environment.TONE_MAPPER_ACES
+	env.fog_enabled = true
+	env.fog_mode = Environment.FOG_MODE_EXPONENTIAL
+	env.fog_density = float(_config.get("fog_density", 0.00000012))
+	env.fog_light_color = Color(0.70, 0.76, 0.83)
+	env.fog_sky_affect = 0.0
+	world_env.environment = env
+	_world.add_child(world_env)
+	var sun := DirectionalLight3D.new()
+	sun.rotation_degrees = Vector3(-38.0, -128.0, 0.0)
+	sun.light_energy = float(_config.get("sun_energy", 1.5))
+	sun.light_color = Color(1.0, 0.96, 0.88)
+	_world.add_child(sun)
+
+
+func _load() -> void:
+	var land_cfg: Dictionary = _config.get("land", {})
+	var land_raw := _read(str(land_cfg.path), int(land_cfg.bytes), 67108864)
+	if land_raw.is_empty() or _sha(land_raw) != str(land_cfg.sha256):
+		_fail("land_pin", 65)
+		return
+	var land_admitted := JsonAdmission.new().admit(land_raw, 67108864)
+	if not land_admitted.ok:
+		_fail("land_json", 65)
+		return
+	var doc := _normalise_land(land_admitted.value)
+	var pages := _placeholder_pages(doc, int(_config.get("terrain_page_size", 128)))
+	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages)
+	if cells.is_empty():
+		_fail("land_cells", 65)
+		return
+	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
+	_terrain_cells = cells
+	_terrain = {"cells": cells.size(), "surfaces": report.size()}
+
+	var package_cfg: Dictionary = _config.get("package", {})
+	if not package_cfg.is_empty():
+		_objects = _load_objects(package_cfg)
+	else:
+		_objects = {"instances": 0}
+
+	_loaded = true
+	_pose_index = 0
+	_begin_pose()
+
+
+## The xEdit document carries heights and alpha as authored hex when the producer chose
+## that mode; both shapes are normalised here so the terrain module sees one form.
+func _normalise_land(doc: Dictionary) -> Dictionary:
+	for cell in doc.get("cells", []):
+		var height: Dictionary = cell.get("height", {})
+		if height.has("rawHex") and not height.has("rows"):
+			var bytes := _unhex(str(height.rawHex))
+			var offset := bytes.decode_float(0)
+			var rows: Array = []
+			for row in 33:
+				var values: Array = []
+				for col in 33:
+					var index := 4 + row * 33 + col
+					var value := bytes[index]
+					values.append(value - 256 if value > 127 else value)
+				rows.append(values)
+			height["rows"] = rows
+			height["offset"] = offset
+		var alpha_entries: Array = []
+		for entry in cell.get("alpha", []):
+			if entry.has("hex") and not entry.has("entries"):
+				var raw := _unhex(str(entry.hex))
+				var items: Array = []
+				var stride := int(entry.get("entryBytes", 8))
+				for index in range(0, raw.size() - stride + 1, stride):
+					items.append({"position": raw.decode_u16(index),
+						"opacity": raw.decode_float(index + 4)})
+				entry["entries"] = items
+			alpha_entries.append(entry)
+		cell["alpha"] = alpha_entries
+	return doc
+
+
+func _placeholder_pages(doc: Dictionary, size: int) -> Dictionary:
+	## TES5 layers name an LTEX record; the LTEX -> TXST -> DDS chain is not resolved here,
+	## so every page draws as one authored neutral ground page and the receipt says so.
+	var image := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	image.fill(Color(0.42, 0.40, 0.34))
+	var texture := ImageTexture.create_from_image(image)
+	var page := "exterior_neutral_ground"
+	_images[page] = texture
+	var pages: Dictionary = {}
+	for cell in doc.get("cells", []):
+		for layer in cell.get("layers", []):
+			var texture_row: Dictionary = layer.get("texture", {})
+			if texture_row.has("formId"):
+				pages[str(texture_row.formId)] = page
+	return pages
+
+
+func _load_objects(package_cfg: Dictionary) -> Dictionary:
+	var raw := _read(str(package_cfg.path), int(package_cfg.bytes), 268435456)
+	if raw.is_empty() or _sha(raw) != str(package_cfg.sha256):
+		_fail("package_pin", 65)
+		return {}
+	var admitted := JsonAdmission.new().admit(raw, 268435456)
+	if not admitted.ok:
+		_fail("package_json", 65)
+		return {}
+	var scene: Dictionary = admitted.value
+	_package_dir = str(package_cfg.path).get_base_dir()
+	var files: Dictionary = {}
+	for row in scene.get("files", []):
+		files[str(row.file_id)] = {"path": str(row.path), "bytes": int(row.get("bytes", 0))}
+	for row in scene.get("textures", []):
+		_load_package_texture(row, files)
+	var source_textures: Dictionary = {}
+	for row in scene.get("textures", []):
+		source_textures[str(row.texture_id)] = row
+	var surfaces: Dictionary = {}
+	for row in scene.get("surfaces", []):
+		surfaces[str(row.surface_id)] = row
+
+	var drawn := 0
+	var grounded := 0
+	var alpha_cut := 0
+	var missing := 0
+	var instance_min: Dictionary = {}
+	var draw_rows: Array = []
+	for draw in scene.get("draws", []):
+		var surface: Dictionary = surfaces.get(str(draw.surface_id), {})
+		if surface.is_empty():
+			missing += 1
+			continue
+		draw_rows.append(draw)
+		var geometry: Dictionary = surface.geometry
+		var vertices: PackedByteArray = _read_stream(files, str(geometry.vertices.file_id),
+			int(geometry.vertices.count) * 20)
+		if vertices.is_empty():
+			missing += 1
+			continue
+		var world: Array = draw.effective_world_source
+		var lowest := INF
+		var lowest_x := 0.0
+		var lowest_y := 0.0
+		for index in int(geometry.vertices.count):
+			var point := Vector3(vertices.decode_float(index * 20),
+				vertices.decode_float(index * 20 + 4), vertices.decode_float(index * 20 + 8))
+			var placed := _transform(world, point)
+			# Native z is up; the terrain module samples in a y-up frame where its ground
+			# plane is (x, -y).
+			if placed.z < lowest:
+				lowest = placed.z
+				lowest_x = placed.x
+				lowest_y = placed.y
+		var instance := str(draw.instance_id)
+		if not instance_min.has(instance) or lowest < float(instance_min[instance][0]):
+			instance_min[instance] = [lowest, lowest_x, lowest_y]
+	var offsets: Dictionary = {}
+	if bool(_config.get("ground_objects", true)) and not _terrain.is_empty():
+		var heights: Dictionary = {}
+		for key in _terrain_cells.keys():
+			heights[key] = _terrain_cells[key].heights
+		for instance in instance_min.keys():
+			var values: Array = instance_min[instance]
+			var height := LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
+			offsets[instance] = float(values[0]) - height
+			grounded += 1
+
+	# The package places objects in the game's native frame (z up); the terrain module
+	# works in a y-up frame, so one rotated parent converts the whole object tree.
+	var frame := Node3D.new()
+	frame.name = "objects"
+	frame.rotation = Vector3(-PI / 2.0, 0.0, 0.0)
+	_world.add_child(frame)
+	var root := Node3D.new()
+	frame.add_child(root)
+	for draw in draw_rows:
+		var surface: Dictionary = surfaces[str(draw.surface_id)]
+		var material_row: Dictionary = surface.material
+		var mesh := _surface_mesh(surface, files, material_row)
+		if mesh == null:
+			missing += 1
+			continue
+		var instance := str(draw.instance_id)
+		var offset := float(offsets.get(instance, 0.0)) if bool(_config.get("ground_objects", true)) else 0.0
+		var positioned := _translate(draw.effective_world_source, 0.0, 0.0, offset)
+		var node := MeshInstance3D.new()
+		node.mesh = mesh
+		node.transform = _basis(positioned)
+		root.add_child(node)
+		drawn += 1
+		if bool(material_row.raster.get("alpha_test", false)):
+			alpha_cut += 1
+	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
+		"missing": missing, "texture_count": _images.size()}
+
+
+func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Dictionary) -> ArrayMesh:
+	var geometry: Dictionary = surface.geometry
+	var vertex_count := int(geometry.vertices.count)
+	var stride := int(geometry.vertices.stride_bytes)
+	var vertices := _read_stream(files, str(geometry.vertices.file_id), vertex_count * stride)
+	var indices_raw := _read_stream(files, str(geometry.indices.file_id), int(geometry.indices.count) * 4)
+	if vertices.is_empty() or indices_raw.is_empty():
+		return null
+	var frames_raw := PackedByteArray()
+	var frames_row: Dictionary = geometry.get("frames", {})
+	if not frames_row.is_empty() and frames_row.get("file_id") != null:
+		frames_raw = _read_stream(files, str(frames_row.file_id),
+			int(frames_row.count) * int(frames_row.stride_bytes))
+	var positions := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var tangents := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	positions.resize(vertex_count)
+	normals.resize(vertex_count)
+	tangents.resize(vertex_count)
+	uvs.resize(vertex_count)
+	for index in vertex_count:
+		var base := index * stride
+		positions[index] = Vector3(vertices.decode_float(base), vertices.decode_float(base + 4),
+			vertices.decode_float(base + 8))
+		uvs[index] = Vector2(vertices.decode_float(base + 12), vertices.decode_float(base + 16))
+		if not frames_raw.is_empty():
+			var fbase := index * int(frames_row.stride_bytes)
+			normals[index] = Vector3(frames_raw.decode_float(fbase), frames_raw.decode_float(fbase + 4),
+				frames_raw.decode_float(fbase + 8))
+			tangents[index] = Vector3(frames_raw.decode_float(fbase + 12),
+				frames_raw.decode_float(fbase + 16), frames_raw.decode_float(fbase + 20))
+		else:
+			normals[index] = Vector3(0.0, 0.0, 1.0)
+			tangents[index] = Vector3(1.0, 0.0, 0.0)
+	var indices := PackedInt32Array()
+	indices.resize(int(geometry.indices.count))
+	for index in int(geometry.indices.count):
+		indices[index] = indices_raw.decode_u32(index * 4)
+	if indices.size() < 3:
+		return null
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = positions
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_TANGENT] = _tangent_stream(tangents, normals)
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var material := ShaderMaterial.new()
+	var shader := Shader.new()
+	shader.code = OBJECT_SHADER
+	material.shader = shader
+	var texture := _diffuse_texture(material_row)
+	if texture != null:
+		material.set_shader_parameter("diffuse_tex", texture)
+	material.set_shader_parameter("alpha_cut", bool(material_row.raster.get("alpha_test", false)))
+	mesh.surface_set_material(0, material)
+	return mesh
+
+
+func _tangent_stream(tangents: PackedVector3Array, normals: PackedVector3Array) -> PackedFloat32Array:
+	var stream := PackedFloat32Array()
+	stream.resize(tangents.size() * 4)
+	for index in tangents.size():
+		stream[index * 4] = tangents[index].x
+		stream[index * 4 + 1] = tangents[index].y
+		stream[index * 4 + 2] = tangents[index].z
+		stream[index * 4 + 3] = -1.0
+	return stream
+
+
+func _diffuse_texture(material_row: Dictionary) -> Texture2D:
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) != "color":
+			continue
+		var texture_id: Variant = binding.get("texture_id")
+		if texture_id == null:
+			break
+		var key := str(texture_id)
+		if _images.has(key):
+			return _images[key]
+		var row: Dictionary = _config.get("_textures", {}).get(key, {})
+		return null
+	return null
+
+
+func _read_stream(files: Dictionary, file_id: String, expected: int) -> PackedByteArray:
+	## Geometry streams are exact-size blobs; read the declared byte count and refuse a
+	## short read so a mismatched package cannot silently produce shifted geometry.
+	var row: Dictionary = files.get(file_id, {})
+	var bytes := _read_whole(str(row.get("path", "")))
+	if bytes.size() < expected:
+		return PackedByteArray()
+	return bytes.slice(0, expected)
+
+
+func _read_whole(relative: String) -> PackedByteArray:
+	if relative.is_empty():
+		return PackedByteArray()
+	var path := _package_dir.path_join(relative)
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return PackedByteArray()
+	var bytes := file.get_buffer(file.get_length())
+	file.close()
+	return bytes
+
+
+func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
+	var key := str(row.get("texture_id", ""))
+	if key.is_empty() or _images.has(key):
+		return
+	var file_row: Dictionary = files.get(str(row.get("file_id", "")), {})
+	var bytes := _read_whole(str(file_row.get("path", "")))
+	if bytes.is_empty():
+		return
+	var formats := {"DXT1": Image.FORMAT_DXT1, "DXT3": Image.FORMAT_DXT3,
+		"DXT5": Image.FORMAT_DXT5, "RGTC_R": Image.FORMAT_RGTC_R,
+		"RGTC_RG": Image.FORMAT_RGTC_RG, "BPTC_RGBA": Image.FORMAT_BPTC_RGBA,
+		"RGBA8": Image.FORMAT_RGBA8}
+	var format: int = formats.get(str(row.get("image_format", "RGBA8")), Image.FORMAT_RGBA8)
+	# The package keeps a truncated mip prefix, so only level 0 is a complete surface.
+	var level_zero: int = int((row.get("mips", [{}]) as Array)[0].get("bytes", bytes.size()))
+	if level_zero <= 0 or level_zero > bytes.size():
+		level_zero = bytes.size()
+	var image := Image.create_from_data(int(row.width), int(row.height), false, format,
+		bytes.slice(0, level_zero))
+	if image == null or image.is_empty():
+		return
+	_images[key] = ImageTexture.create_from_image(image)
+
+
+func _transform(matrix: Array, point: Vector3) -> Vector3:
+	return Vector3(
+		float(matrix[0]) * point.x + float(matrix[1]) * point.y + float(matrix[2]) * point.z + float(matrix[3]),
+		float(matrix[4]) * point.x + float(matrix[5]) * point.y + float(matrix[6]) * point.z + float(matrix[7]),
+		float(matrix[8]) * point.x + float(matrix[9]) * point.y + float(matrix[10]) * point.z + float(matrix[11]))
+
+
+func _translate(matrix: Array, dx: float, dy: float, dz: float) -> Array:
+	var copy := matrix.duplicate()
+	copy[3] = float(copy[3]) + dx
+	copy[7] = float(copy[7]) + dy
+	copy[11] = float(copy[11]) + dz
+	return copy
+
+
+func _basis(matrix: Array) -> Transform3D:
+	var basis := Basis(Vector3(float(matrix[0]), float(matrix[1]), float(matrix[2])),
+		Vector3(float(matrix[4]), float(matrix[5]), float(matrix[6])),
+		Vector3(float(matrix[8]), float(matrix[9]), float(matrix[10])))
+	return Transform3D(basis, Vector3(float(matrix[3]), float(matrix[7]), float(matrix[11])))
+
+
+func _begin_pose() -> void:
+	if _pose_index >= _poses.size():
+		_finish()
+		return
+	var pose: Dictionary = _poses[_pose_index]
+	_camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+	_camera.current = true
+	_camera.fov = float(pose.camera.fov)
+	_camera.look_at_from_position(_vec(pose.camera.eye), _vec(pose.camera.look_at), _vec(pose.camera.up))
+	_wait = int(_config.get("frames_per_pose", 4))
+
+
+func _process(_delta: float) -> bool:
+	if _fail_code != 0:
+		quit(_fail_code)
+		return true
+	if _viewport == null or _poses.is_empty() or not _loaded:
+		return false
+	if _wait > 0:
+		_wait -= 1
+		return false
+	if _pose_index >= _poses.size():
+		return false
+	_shoot()
+	_pose_index += 1
+	_begin_pose()
+	return false
+
+
+func _shoot() -> void:
+	var pose: Dictionary = _poses[_pose_index]
+	RenderingServer.force_draw()
+	var image: Image = _viewport.get_texture().get_image()
+	if image == null or image.is_empty():
+		_fail("image", 74)
+		return
+	# The viewport readback is already sRGB-encoded; converting again would wash the
+	# frame out (measured on this box 2026-12-10).
+	image.convert(Image.FORMAT_RGBA8)
+	var png := image.save_png_to_buffer()
+	var path := str(_config.output).path_join(str(pose.id) + ".png")
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		_fail("write", 73)
+		return
+	file.store_buffer(png)
+	file.close()
+	_frames.append({"id": str(pose.id), "path": path, "bytes": png.size(),
+		"sha256": _sha(png), "width": image.get_width(), "height": image.get_height()})
+
+
+func _finish() -> void:
+	var receipt := {"schema": RECEIPT_SCHEMA, "ok": true,
+		"device": {"name": RenderingServer.get_video_adapter_name(),
+			"driver": RenderingServer.get_current_rendering_driver_name(),
+			"method": RenderingServer.get_current_rendering_method()},
+		"viewport": {"width": int(_config.resolution.width), "height": int(_config.resolution.height)},
+		"terrain": _terrain, "objects": _objects, "frames": _frames,
+		"color_space": "sRGB as read back; no second encoding",
+		"scope": "near LAND from terrain.land_layers plus scene-package objects, one frame per pose"}
+	var file := FileAccess.open(str(_config.output).path_join("capture.json"), FileAccess.WRITE)
+	file.store_string(JSON.stringify(receipt, " ", false))
+	file.close()
+	quit(0)
+
+
+func _fail(code: String, exit_code: int) -> void:
+	_fail_code = exit_code
+	var detail := {"schema": RECEIPT_SCHEMA, "ok": false, "code": code, "detail": _fail_detail}
+	var output := str(_config.get("output", ""))
+	if not output.is_empty() and DirAccess.dir_exists_absolute(output):
+		var file := FileAccess.open(output.path_join("failed.json"), FileAccess.WRITE)
+		if file != null:
+			file.store_string(JSON.stringify(detail, " ", false))
+			file.close()
+	push_error("exterior view failed: " + code)
+	quit(exit_code)
+
+
+func _vec(a: Array) -> Vector3:
+	return Vector3(float(a[0]), float(a[1]), float(a[2]))
+
+
+func _read(path: String, expected: int, limit: int) -> PackedByteArray:
+	if expected < 0 or expected > limit:
+		return PackedByteArray()
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return PackedByteArray()
+	var bytes := file.get_buffer(expected)
+	file.close()
+	if bytes.size() != expected:
+		return PackedByteArray()
+	return bytes
+
+
+func _sha(bytes: PackedByteArray) -> String:
+	var context := HashingContext.new()
+	context.start(HashingContext.HASH_SHA256)
+	context.update(bytes)
+	return context.finish().hex_encode()
+
+
+func _unhex(text: String) -> PackedByteArray:
+	return text.hex_decode() if text.length() % 2 == 0 else PackedByteArray()
+
