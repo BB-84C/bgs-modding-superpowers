@@ -554,9 +554,14 @@ func _uv(uv: Variant, legacy: bool, surface: Dictionary, path: String) -> bool:
 func _raster(r: Variant, path: String) -> bool:
 	if not keys(r,["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"],path) or not f(r.alpha) or fp(r.alpha)!=1.0:
 		return fail(path,"unsupported_raster","Opaque alpha=1 required")
+	# The v1 draw arm is opaque with the authored cutout mask: alpha and two-sided
+	# state are projected from the source, so only the depth pair has to hold.
 	for key in ["alpha_blend","alpha_test","two_sided","z_test","z_write"]:
-		if not boolean(r[key],path+"/"+key) or r[key] != (key in ["z_test","z_write"]):
+		if not boolean(r[key],path+"/"+key):
 			return fail(path,"unsupported_raster","Unsupported blend/test/cull/depth")
+	for key in ["z_test","z_write"]:
+		if not r[key]:
+			return fail(path,"unsupported_raster","Surface cannot be depth-composited")
 	return true
 
 
