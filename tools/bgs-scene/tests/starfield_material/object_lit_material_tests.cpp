@@ -183,7 +183,11 @@ void modes_and_precision() {
     for(float bad:{std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity()}) {
         LitTiny f;tint(f,{bad,1,1,0});rejects([&]{object_project(f);});
     }
-    LitTiny vertex;vertex.bool_value(102,true);rejects([&]{object_project(vertex);});
+    // Owner ruling 2026-12-10: a vertex-color tint dependency is recorded, not refused; the base
+    // color is projected unmodulated because LocalMaterial carries no vertex colors.
+    LitTiny vertex;vertex.bool_value(102,true);const auto vertex_out=object_project(vertex);
+    require(vertex_out.evidence.dump().find("vertex_tint_admitted_unmodulated")!=std::string::npos,
+            "admitted vertex tint was not recorded");
     LitTiny mode;tint(mode,{1,1,1,0},"Vertex_Color.No_Gamma");rejects([&]{object_project(mode);});
 }
 void constants_and_file_priority() {

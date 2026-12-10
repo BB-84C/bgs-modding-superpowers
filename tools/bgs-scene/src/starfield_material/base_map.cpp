@@ -457,7 +457,12 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
         else if(p.name=="BSMaterial::ParamBool"&&p.slot==0)color_flags=(color_flags&1)|(unsigned(c.boolean(at(p.value,0),(color_flags&2)!=0,"Layer0.use_vertex_tint","matcomps.cpp:1081-1085 Material ParamBool[0], NOT root/Blender bool"))<<1);
         else if(p.name=="BSMaterial::FlipbookComponent")animated=c.boolean(at(p.value,0),animated,"Layer0.flipbook","matcomps.cpp:564-580");
     }
-    c.guard(!(color_flags&2),"no effective vertex color tint dependency (LocalMaterial cannot carry vertex colors)");
+    // Owner ruling 2026-12-10 (same class as decal/opacity): a material that depends on vertex
+    // color tint still has a well-defined base-color binding, so it is admitted with the tint
+    // recorded as NOT applied instead of refusing the whole surface. LocalMaterial carries no
+    // vertex colors, so no tint is invented here.
+    c.fact("root.vertex_tint_admitted_unmodulated",(color_flags&2)!=0,{},
+        "owner ruling: vertex-color tint dependency is recorded but not applied; base color is projected unmodulated");
     c.guard(!animated,"no active flipbook/UV animation");
     bool identity=(color_flags&1)?tint[3]==0:(tint[0]==1&&tint[1]==1&&tint[2]==1);
     if(c.object_color_mode)project_object_color(c,material,tint,color_flags,identity,*lit);
