@@ -150,6 +150,10 @@ LitAsset load_skyrim_se_classic_lit_object_for_export(ResourceProvider&,std::str
     uint32_t,const LitObjectLimits&,LitExportBudgetState&);
 LitAsset load_skyrim_ng_lit_object_for_export(ResourceProvider&,std::string_view,const FileData*,
     uint32_t,const LitObjectLimits&,LitExportBudgetState&);
+// Fallout 4: the surface NIF is geometry plus a local BGSM material, with the
+// per-surface frame/UV degradation recorded by the loader.
+LitAsset load_fo4_lit_object_for_export(ResourceProvider&,std::string_view,const FileData*,
+    uint32_t,const LitObjectLimits&,LitExportBudgetState&);
 LitScene load_starfield_lit_scene_impl(ResourceProvider&,const FileData*,
     std::span<const LitModelSpec>,std::span<const LitInstanceSpec>,const LitSceneLimits&,
     LitExportBudgetState*,LitExportObjectLoader);
