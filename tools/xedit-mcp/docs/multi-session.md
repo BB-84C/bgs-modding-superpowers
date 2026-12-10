@@ -1,6 +1,6 @@
 # xedit-mcp multi-session design (2026-12-09)
 
-Status: design only, implementation pending. Driver: in DSH the profile has **one** `bgs-xedit-mcp`
+Status: implemented (steps 1-5, 2026-12-10). Smoke: `D:\RE\.dsh\artifacts\dsh-multi-session-smoke\smoke3.log` (15/15). Driver: in DSH the profile has **one** `bgs-xedit-mcp`
 server process shared by every session/workspace, so `xedit_start` in two places overwrites one
 global launch state. Symptoms observed live: `xedit_status` reports `ready` for a dead pid,
 `xedit_read_record` refused by `LOAD001` (target file not in the *other* game's load order),
@@ -69,3 +69,17 @@ global launch state. Symptoms observed live: `xedit_status` reports `ready` for 
 Single-session callers (current skills, acceptance scripts) keep calling tools with no `session`
 argument; they only need to pass it once a second session exists. No tool is removed and no field is
 renamed.
+
+## Implementation notes (2026-12-10)
+
+- `src/runtime.ts` holds `XeditSessionRuntime` (one daemon per session: launch state, toolset, pending-save
+  tracker, last flush, close retention, stock occupancy lease). `main()` only routes.
+- `src/session-table.ts` owns id allocation filtering, resolution and the `session` schema injection.
+- Per-session isolation: audit rows carry `sessionId`; the toolset id is the session id; the owned-stock
+  occupancy latch lives under `<BGS_XEDIT_STOCK_STATE_DIR>/sessions/<sessionId>/`.
+- `xedit_stop` retires the session id; `xedit_restart` keeps it.
+- Known unrelated limitation found while smoking: `records.conflict_status` on very heavy records (for
+  example WRLD `Skyrim.esm` 0x0000003C, child group 303k entries) answers with a reply larger than the
+  owned-read client's 4 MB cap, so that single call fails with `Incomplete or oversized verified pipe reply`
+  and the owned adapter latches `identityFailure` for the rest of the session. Cheap records (for example
+  PLYR 0x00000014) read fine. Not multi-session specific; tracked with the owned-read work.

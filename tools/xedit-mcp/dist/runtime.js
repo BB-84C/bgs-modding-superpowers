@@ -442,7 +442,7 @@ export class XeditSessionRuntime {
                             ok: true,
                             tool: name,
                             data: { ...this.statusFields(), responsive: false },
-                            message: "Delayed xEdit exit confirmed; lifecycle this.state cleared.",
+                            message: "Delayed xEdit exit confirmed; lifecycle state cleared.",
                         });
                     }
                 }
@@ -634,7 +634,7 @@ export class XeditSessionRuntime {
                     ok: true,
                     tool: name,
                     data: { status: "not_started" },
-                    message: "Daemon stopped and MCP runtime this.state cleared.",
+                    message: "Daemon stopped and MCP runtime state cleared.",
                     ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
                     ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
                 });
