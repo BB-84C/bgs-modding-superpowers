@@ -86,6 +86,15 @@ export function buildServerToolset(opts) {
     };
     return {
         list: () => Object.keys(handlers),
+        contextEstablished: () => session.getContext() !== undefined,
+        referencesReport: () => {
+            const caps = session.getContext()?.capabilities;
+            if (!caps)
+                return undefined;
+            if (caps.referencesBuilt === undefined)
+                return undefined;
+            return { built: caps.referencesBuilt, source: caps.referencesSource ?? "contract" };
+        },
         invoke: async (name, args) => {
             const h = handlers[name];
             if (!h) {
@@ -147,6 +156,10 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
     starfieldRedPill: {
         type: "boolean",
         description: "Starfield only: pass the upstream save-unlock trio (-ItJustWorksTM -ThisIsFine -GiveMeTheRedPill) to xEdit. Default true — required to save small/medium/localized ESMs in SF1 mode. Set false to opt out. Side effects when on: window title shows ItJustWorks[TM] Edition; files.create no longer auto-adds Starfield.esm as master (pass initialMasters explicitly).",
+    },
+    buildRefs: {
+        type: "boolean",
+        description: "Default false. Passes xEdit's -buildrefs so the daemon builds its reference table at startup; without it records.referenced_by refuses with code references_not_built. The build costs startup time on a large load order, so opt in per launch, and call xedit_restart to change it on a live session.",
     },
 };
 // Helper to build the MCP CallTool response. Return type is loose so the
@@ -239,7 +252,21 @@ export class XeditSessionRuntime {
         };
     }
     statusFields() {
-        return statusFields(this.state, this.daemonRef, this.lastFlush);
+        return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields() };
+    }
+    /**
+     * Reference-table facts for status/session receipts. `buildRefs` is what this
+     * session asked the launcher for; `referencesBuilt` is what the daemon reports
+     * (null when its contract does not say). The two are separate on purpose: a
+     * launch without -buildrefs is not evidence that no table exists.
+     */
+    referencesFields() {
+        const observed = this.toolset?.referencesReport?.();
+        return {
+            buildRefs: this.target?.buildRefs === true,
+            referencesBuilt: observed?.built ?? null,
+            referencesSource: observed?.source ?? (this.state.status === "ready" ? "not_observed" : "daemon_not_ready"),
+        };
     }
     snapshot() {
         return { sessionId: this.id, ...this.statusFields(), target: this.target };
@@ -500,11 +527,11 @@ export class XeditSessionRuntime {
                         this.clearRuntimeState();
                 }
                 if (this.ordinaryCloseUnconfirmed && (name === "xedit_start" || !this.daemonRef && closeRequest)) {
-                    return jsonResult({ ok: false, tool: name, code: "close_unconfirmed", summary: "Waiting for confirmed original xEdit exit.", data: statusFields(this.state, this.daemonRef, this.lastFlush) }, true);
+                    return jsonResult({ ok: false, tool: name, code: "close_unconfirmed", summary: "Waiting for confirmed original xEdit exit.", data: this.statusFields() }, true);
                 }
             }
             if (this.stockResidual)
-                return jsonResult({ ok: false, tool: name, code: "retained_owned_process", data: { ...statusFields(this.state, this.daemonRef, this.lastFlush), residual: this.stockResidual }, summary: "An owned read-only attempt remains unresolved; inspect the occupancy evidence. No new process was started." }, true);
+                return jsonResult({ ok: false, tool: name, code: "retained_owned_process", data: { ...this.statusFields(), residual: this.stockResidual }, summary: "An owned read-only attempt remains unresolved; inspect the occupancy evidence. No new process was started." }, true);
             // ---- LIFECYCLE / HEALTH tools (always non-blocking) ----
             if (name === "xedit_status") {
                 if (this.refreshLiveness() === "dead") {
@@ -530,7 +557,21 @@ export class XeditSessionRuntime {
                     iKnowWhatImDoing: args.iKnowWhatImDoing === true ? true : undefined,
                     starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
                     moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
+                    buildRefs: typeof args.buildRefs === "boolean" ? args.buildRefs : undefined,
                 };
+                // The reference build is fixed at launch. Telling the caller to restart is more
+                // useful than silently starting a session whose referenced_by will refuse.
+                if (typeof args.buildRefs === "boolean" && this.state.status === "ready"
+                    && args.buildRefs !== (this.target?.buildRefs === true)) {
+                    return jsonResult({
+                        ok: false,
+                        tool: name,
+                        code: "restart_required",
+                        summary: `Session ${this.id} is already ready with buildRefs=${this.target?.buildRefs === true}; the reference build is chosen at launch.`,
+                        data: { ...this.statusFields(), requestedBuildRefs: args.buildRefs },
+                        hint: `Call xedit_restart({ buildRefs: ${args.buildRefs}, force: true }) to relaunch with the reference build ${args.buildRefs ? "on" : "off"}.`,
+                    }, true);
+                }
                 const changed = this.state.status === "not_started" ? [] : targetChangeConflict(this.target, overrides);
                 if (changed.length) {
                     return jsonResult({
@@ -764,7 +805,7 @@ export class XeditSessionRuntime {
                     catch (e) {
                         if (!current.readOnly)
                             this.ordinaryCloseUnconfirmed = current;
-                        return jsonResult({ ok: false, tool: name, code: current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed", summary: String(e), data: statusFields(this.state, this.daemonRef, this.lastFlush) }, true);
+                        return jsonResult({ ok: false, tool: name, code: current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed", summary: String(e), data: this.statusFields() }, true);
                     }
                 }
                 this.clearRuntimeState();
@@ -821,6 +862,7 @@ export class XeditSessionRuntime {
                     iKnowWhatImDoing: args.iKnowWhatImDoing === true ? true : undefined,
                     starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
                     moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
+                    buildRefs: typeof args.buildRefs === "boolean" ? args.buildRefs : undefined,
                 };
                 if (this.state.status === "ready") {
                     if (dirty?.ok) {
@@ -872,7 +914,7 @@ export class XeditSessionRuntime {
                     catch (e) {
                         if (!current.readOnly)
                             this.ordinaryCloseUnconfirmed = current;
-                        return jsonResult({ ok: false, tool: name, code: current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed", summary: String(e), data: statusFields(this.state, this.daemonRef, this.lastFlush) }, true);
+                        return jsonResult({ ok: false, tool: name, code: current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed", summary: String(e), data: this.statusFields() }, true);
                     }
                 }
                 this.clearRuntimeState();
@@ -909,7 +951,13 @@ export class XeditSessionRuntime {
                     ok: true,
                     tool: name,
                     data: this.statusFields(),
-                    hint: this.notReadyHint(),
+                    // A pre-ready xedit_session builds no context (there is no daemon to read),
+                    // so it cannot be counted as "the one xedit_session call". Say so here
+                    // instead of letting the next domain tool refuse with state_violation.
+                    contextEstablished: false,
+                    hint: this.state.status === "starting" || this.state.status === "not_started"
+                        ? `${this.notReadyHint()} The session context is built only once the daemon is ready; call xedit_session again after status='ready' (other domain tools also re-observe automatically).`
+                        : this.notReadyHint(),
                 });
             }
             // Other domain tools require ready
@@ -923,8 +971,31 @@ export class XeditSessionRuntime {
                     hint: this.notReadyHint(),
                 }, true);
             }
+            // The domain tools read the session context that xedit_session builds. It is
+            // per-toolset, so it is lost when the toolset is rebuilt (adoption after an MCP
+            // restart, a relaunch) and it was never built if xedit_session ran while the
+            // daemon was still starting. Re-observe here rather than refusing a call the
+            // caller has already prepared.
+            let contextAutoObserved = false;
+            if (!this.toolset.contextEstablished()) {
+                try {
+                    const observed = await this.toolset.invoke("xedit_session", {});
+                    contextAutoObserved = observed.ok === true;
+                }
+                catch {
+                    // Fall through: the tool itself reports a precise state_violation.
+                }
+            }
             try {
                 const env = await this.toolset.invoke(name, args);
+                if (contextAutoObserved && env.ok) {
+                    return jsonResult({
+                        ...env,
+                        data: env.data && typeof env.data === "object" && !Array.isArray(env.data)
+                            ? { ...env.data, contextAutoObserved: true }
+                            : { contextAutoObserved: true, result: env.data },
+                    }, !env.ok);
+                }
                 return jsonResult(env, !env.ok);
             }
             catch (err) {

@@ -38,7 +38,7 @@ export function precheck(
       tool: call.tool,
       summary: "Daemon not ready",
       code: MCP_ERROR_CODES.STATE_VIOLATION,
-      hint: "Call xedit_session first to ensure the daemon is running.",
+      hint: "Call xedit_session first to ensure the daemon is running. Domain tools re-observe automatically when the daemon is ready, so this refusal means the session had no live daemon to read.",
     });
   }
 
