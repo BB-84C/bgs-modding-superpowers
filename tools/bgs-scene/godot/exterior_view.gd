@@ -517,6 +517,14 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	LodRingLayer.flat_ring_normals = bool(ring_cfg.get("debug_flat_ring_normals", false))
 	if ring_cfg.has("levels"):
 		return _load_lod_ring_levels(near_cells)
+	return _load_ring_band(ring_cfg, near_cells, _near_block_rect(near_cells), true)
+
+
+## One clipped LOD band: its own footprint (the rectangle it is cut outside of), its own tiles
+## and pages, and its own triangle accounting. `require_near_match` is true only for the band
+## that borders the near block.
+func _load_ring_band(band: Dictionary, near_cells: Dictionary, expected: Array,
+		require_near_match: bool) -> Dictionary:
 	var loaded_textures := 0
 	for page in band.get("textures", []):
 		var name := str(page.get("page", ""))
@@ -603,6 +611,18 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 			diffuse = fallback_page
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
+	# A band that produced nothing must say so: an empty page table used to load every tile
+	# with no material, draw nothing and still report success.
+	if tiles.is_empty():
+		_fail_detail = {"level": int(band.get("level", 0)), "skipped": skipped,
+			"footprint": band.get("footprint", [])}
+		_fail("lod_ring_no_tiles", 65)
+		return {}
+	if loaded_textures == 0 and not (band.get("textures") as Array).is_empty():
+		_fail_detail = {"level": int(band.get("level", 0)),
+			"pages": (band.get("textures") as Array).size(), "skipped": skipped}
+		_fail("lod_ring_no_pages", 65)
+		return {}
 	# Downward skirt along the near block edge, textured with the near ground page: it fills the
 	# gap between the 128 BU near-edge polyline and the 2048 BU ring edge (that gap is what showed
 	# the background colour as a line). Hanging below the edge keeps it out of the block interior.
@@ -619,6 +639,9 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	# recorded as the next thing to attack by densifying the ring's clipped inner edge (128 BU
 	# sampling snapped to the near edge polyline).
 	var skirt_triangles := 0
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
 	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
 	var drawn := 0
 	var triangles_in := 0
