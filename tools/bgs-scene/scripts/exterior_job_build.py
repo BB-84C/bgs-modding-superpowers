@@ -438,8 +438,10 @@ def main(argv=None):
                       args.grid_min[1] * 4096.0, (args.grid_max[1] + 1) * 4096.0]
     bands, outer_rect, ring_summary = [], near_footprint, []
     for band_index, level in enumerate(args.ring_levels):
-        manifest = build_lod_level(args, out, root, FREEZE_INDEX, level,
-                                   1 if band_index == 0 else 0)
+        # Every band keeps a one-tile margin: its tiles must extend past the footprint they are
+        # cut outside of, or a band whose tiles exactly fill their own footprint clips away
+        # entirely and draws nothing.
+        manifest = build_lod_level(args, out, root, FREEZE_INDEX, level, 1)
         rectangle = manifest.get("world_rect") or []
         if not rect_contains(rectangle, outer_rect):
             raise SystemExit("level %d covers %r, which does not contain the band footprint %r"
