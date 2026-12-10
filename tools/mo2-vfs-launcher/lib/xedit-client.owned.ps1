@@ -263,7 +263,12 @@ function Invoke-XeditClientAutomationReadOwned([string[]]$Arguments) {
         $reply = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
         if ($reply -isnot [Collections.IDictionary] -or $reply.command -isnot [string] -or $reply.command -cne $request.command -or
             $reply.requestId -isnot [string] -or $reply.requestId -cne $request.requestId -or $reply.ok -isnot [bool] -or
-            ($reply.ok -and $reply.result -isnot [Collections.IDictionary]) -or
+            # A permitted read may legitimately answer ok with a null result
+            # (no winning override / no base record / no conflict status).
+            # PowerShell reports $null -isnot [IDictionary] as $true, so the old
+            # check refused those reads and latched identityFailure for the whole
+            # session (2026-12-09). Match the MCP contract: result may be null.
+            ($reply.ok -and $null -ne $reply.result -and $reply.result -isnot [Collections.IDictionary]) -or
             (-not $reply.ok -and $reply.error -isnot [Collections.IDictionary]) -or $owner.Process.HasExited) {
             throw 'Verified pipe reply does not match the owned read'
         }
