@@ -147,14 +147,14 @@ def build_lod_level(args, out, root, index, level, margin):
     that name keeps the converter's three inputs (BTR, page, frozen root) in one place.
     """
     x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
+    wanted = []
     for gx in range(x0, x1 + 1, level):
         for gy in range(y0, y1 + 1, level):
-            for logical in (lod_logical(args.worldspace_name, level, gx, gy),
-                            lod_page_logical(args.worldspace_name, level, gx, gy)):
-                try:
-                    index.ensure(root, [logical])
-                except Exception as error:
-                    print("ring asset unavailable %s: %s" % (logical, str(error)[:120]), flush=True)
+            wanted.append(lod_logical(args.worldspace_name, level, gx, gy))
+            wanted.append(lod_page_logical(args.worldspace_name, level, gx, gy))
+    created, stuck = freeze_paths(args, index, root, wanted)
+    if stuck:
+        print("ring assets no source carries (level %d): %s" % (level, json.dumps(stuck[:5])), flush=True)
     target = out / "ring" / ("level%d" % level)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
@@ -203,12 +203,47 @@ def terrain_pages(args, out, pages_dir, page_table):
         raise SystemExit("terrain-pages failed:\n%s\n%s" % (done.stdout[-2000:], done.stderr[-2000:]))
 
 
+def freeze_paths(args, index, root, paths):
+    """Freeze logical paths into the root: the archives first, then the game's own loose files.
+
+    FO4 ships its `.bgsm` materials as loose Data files, so an archive-only freeze leaves every
+    object that samples a material missing. A path nothing carries is returned as `stuck` and its
+    models stay skipped (a NIF that names an absolute texture path from a replacer mod can never
+    be lifted out of the stock archives either); that reason is recorded, not retried forever.
+    """
+    created, stuck = [], []
+    for logical in paths:
+        target = root / logical.replace("\\", "/")
+        if target.is_file():
+            continue
+        try:
+            index.extract(root, logical)
+            created.append(logical)
+            continue
+        except Exception:
+            pass
+        loose = args.data_dir / logical.replace("\\", "/")
+        if loose.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(loose, target)
+            created.append(logical)
+        else:
+            stuck.append(logical)
+    return created, stuck
+
+
 def export_package(args, out, work, root, mirror, refr_list, manifest):
-    """Export the block, widening the frozen root until the skipped list stops naming new files."""
+    """Export the block, widening the frozen root until the export stops asking for new files.
+
+    The first rounds usually end refused: the exporter reports `Every model in the roster was
+    skipped` and lists what each model is missing, so a refusal is a freeze request, not the end.
+    """
     package_dir = work / "package"
-    missing_seen = set()
+    frozen = set()
+    stuck = set()
     skipped = []
-    for attempt in range(16):
+    payload = {}
+    for attempt in range(24):
         shutil.rmtree(package_dir, ignore_errors=True)
         argv = [str(args.exporter), "export-scene-package", "--game", args.game,
                 "--root", str(mirror), "--out", str(package_dir), "--work-root", str(work),
@@ -227,29 +262,35 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
                     payload = json.loads(line)
                 except ValueError:
                     payload = {}
-        scene_json = package_dir / "scene.json"
-        if payload.get("ok") is not True or not scene_json.is_file():
-            raise SystemExit("export failed (%d):\n%s\n%s"
-                             % (done.returncode, done.stdout[-2500:], done.stderr[-1500:]))
-        skipped = list((payload.get("data") or {}).get("skipped") or [])
+        error = payload.get("error") or {}
+        # A refused export carries the same per-model ledger under `error.context.skipped`.
+        skipped = list((payload.get("data") or {}).get("skipped")
+                       or (error.get("context") or {}).get("skipped") or [])
         missing = set()
         for entry in skipped:
             match = MISSING_ASSET.search(str(entry))
             if match:
-                missing.add(match.group(1))
-        missing = {path for path in missing if not (mirror / path).is_file()}
-        if not missing or missing <= missing_seen:
-            break
-        missing_seen |= missing
-        try:
-            FREEZE_INDEX.ensure(root, sorted(missing))
-        except Exception as error:
-            # A NIF that names an absolute texture path from a replacer mod can never be lifted
-            # out of the stock archives; that model stays skipped and the reason is recorded.
-            print("freeze skipped: %s" % str(error)[:160], flush=True)
-            continue
-        W.cell_asset_mirror(root, mirror)
-        print("freeze round %d: +%d textures" % (attempt + 1, len(missing)), flush=True)
+                missing.add(match.group(1).replace("\\", "/"))
+        wanted = {path for path in missing if not (root / path).is_file()} - stuck - frozen
+        scene_json = package_dir / "scene.json"
+        if payload.get("ok") is True and scene_json.is_file():
+            if not wanted:
+                break
+        elif not wanted:
+            raise SystemExit("export failed (%d): %s\n%s\n%s"
+                             % (done.returncode, (error.get("message") or "")[:400],
+                                done.stdout[-2500:], done.stderr[-1500:]))
+        created, blocked = freeze_paths(args, FREEZE_INDEX, root, sorted(wanted))
+        frozen |= set(created)
+        stuck |= set(blocked)
+        if created:
+            W.cell_asset_mirror(root, mirror)
+        print("freeze round %d: +%d files, %d unfreezable, %d still skipped"
+              % (attempt + 1, len(created), len(blocked), len(skipped)), flush=True)
+        if not created and payload.get("ok") is not True:
+            raise SystemExit("export stuck (%d): %s\n%s"
+                             % (done.returncode, (error.get("message") or "")[:400],
+                                json.dumps(sorted(stuck)[:10], indent=1)))
     else:
         raise SystemExit("export did not converge")
     final = out / "package"
@@ -358,7 +399,10 @@ def main(argv=None):
     global FREEZE_INDEX
     FREEZE_INDEX = FREEZE.ArchiveIndex(args.bgs_archive, archives)
     FREEZE_INDEX.prefill()
-    FREEZE_INDEX.ensure(root, sorted(models))
+    created, stuck_models = freeze_paths(args, FREEZE_INDEX, root, sorted(models))
+    if stuck_models:
+        print("models no source carries (%d): %s"
+              % (len(stuck_models), json.dumps(stuck_models[:5])), flush=True)
     mirror = out / "root-mirror"
     aliases = W.cell_asset_mirror(root, mirror)
     refr_list = out / "refr-list.txt"

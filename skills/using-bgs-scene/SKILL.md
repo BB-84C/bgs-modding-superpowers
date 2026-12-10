@@ -143,20 +143,31 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
 - **Grid order** is `[x0, y0, x1, y1]`, inclusive; both corners of the grid matter more than
   the cell count (9 cells is the tested size).
 - The receipt carries `camera` (grid centre, ground height + 180 units, level view, fov 70),
-  `roster` (per-cell reference counts, models, instances, markers skipped), `land` (cells and
-  resolved ground pages) and `timings`. Read the image before describing it.
+  `roster` (rows, models, instances, markers skipped), `land` (cells, layers), `pages`
+  (resolved of total) and `ring` (per-band tiles/textures). Read the image before describing it.
 - To aim it yourself pass `camera: {eye, look_at, up, fov}` (or `fov` alone). The camera's
   height is raised above the sampled ground so it can never start underground.
-- A `ring` argument attaches a **pinned** LOD4 ring document produced by the LOD owner
-  (`{footprint, tiles[], textures[]}` with per-file `bytes`/`sha256`); without it the near
-  block ends at its edge. Passing an unpinned or stale document is refused, not repaired.
+- **The far ring is built for you**: two bands by default (LOD 4 then LOD 16, each cut outside
+  the previous footprint, the innermost exactly the near block's bbox). The receipt's
+  `terrain.ring.levels` shows what the renderer drew per band and
+  `terrain.ring.triangles_inside` must stay 0 — anything else means the clip, not the picture,
+  is wrong. `ring` may carry your own pinned `bgs-scene-lod-tiles/v1` document(s) instead
+  (innermost first); unpinned or stale documents are refused, not repaired.
+- The chain itself is `tools/bgs-scene/scripts/exterior_job_build.py` — the same builder the
+  release smoke drives. It freezes assets straight out of the game's archives, so what the call
+  needs from the session is the **Data directory the daemon loaded**; an MO2 profile's loose
+  files are therefore not part of an exterior frame yet (use a cell view for modded interiors).
 - `scene_start` accepts the same arguments. It records a **non-resident** `sc_…` session
   (`resident: false`) because the exterior job poses, captures and exits: `scene_camera` /
   `scene_capture` on it answer `exterior_finite` — call `scene_view` again with another
   camera instead. `scene_close` still removes the session's work directory.
-- First call on a fresh instance costs minutes (roster + ground pages + asset materialisation
-  + export + a Godot job); the asset and package caches make a repeat of the same grid faster.
+- First call on a fresh instance costs minutes (roster + ground pages + archive freeze + export
+  + two ring bands + a Godot job); a repeat of the same grid reuses whatever is already frozen.
 - Starfield is not served by this path (it uses the BTD terrain source); `--cdb` is rejected.
+- Failures name the stage: `worldspace_data` (session has no Data directory), `worldspace_grid`
+  (bad grid), `worldspace_ring` (bad ring document), `worldspace_build` (the chain failed — the
+  message carries the builder's own output, not a one-line summary), `exterior_failed` (the
+  Godot job failed, with `failed.json` detail and the log tail).
 
 ### 3. Move the camera
 
