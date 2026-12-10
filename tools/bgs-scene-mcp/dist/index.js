@@ -158,9 +158,12 @@ function runWorker(config, command, extras = {}) {
         return Promise.resolve({ ok: false, code: "invalid_request", message: error.message });
     }
     const budgetSeconds = command === "start" ? config.readyTimeoutSeconds + 30
-        : command === "close" ? config.exitTimeoutSeconds + 20
-            : command === "world-capture" ? config.jobTimeoutSeconds + 60
-                : config.timeoutSeconds + 30;
+        // A worldspace view is a whole pipeline (roster, terrain, pages, export, a Godot job),
+        // not one worker request: it needs the job budget, not the per-request budget.
+        : command === "view" && extras.worldspace ? config.jobTimeoutSeconds + 300
+            : command === "close" ? config.exitTimeoutSeconds + 20
+                : command === "world-capture" ? config.jobTimeoutSeconds + 60
+                    : config.timeoutSeconds + 30;
     // The worker rejects a TEMP/TMP that contains (or sits inside) its session work
     // root, so give every CLI child a sibling scratch directory instead of the
     // inherited TEMP (which may be the session work root's parent).

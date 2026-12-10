@@ -225,6 +225,9 @@ function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Paramet
   }
   const budgetSeconds =
     command === "start" ? config.readyTimeoutSeconds + 30
+      // A worldspace view is a whole pipeline (roster, terrain, pages, export, a Godot job),
+      // not one worker request: it needs the job budget, not the per-request budget.
+      : command === "view" && extras.worldspace ? config.jobTimeoutSeconds + 300
       : command === "close" ? config.exitTimeoutSeconds + 20
         : command === "world-capture" ? config.jobTimeoutSeconds + 60
           : config.timeoutSeconds + 30;

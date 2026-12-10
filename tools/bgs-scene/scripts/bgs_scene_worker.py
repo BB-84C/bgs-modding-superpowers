@@ -2369,7 +2369,7 @@ def command_worldspace_view(args):
     require(exporter.is_file(), "view_exporter", "--exporter must be an existing executable")
     layout = new_session_layout(args.work_root, args.session_id)
     session_dir = layout["session_dir"]
-    session_dir.mkdir(parents=True)
+    session_dir.mkdir(parents=True, exist_ok=True)
     package_dir = layout["work_root"] / (args.session_id + "-pkg")
     require(not package_dir.exists(), "package_exists", "export directory already exists; use a new session id")
     cache_root = Path(os.environ.get("BGS_SCENE_VIEW_CACHE") or (layout["work_root"] / "view-cache"))
@@ -2426,7 +2426,10 @@ def command_worldspace_view(args):
         write_new_json(pages_path, pages)
         timed("terrain")
     if args.asset_source:
-        roster_digest = _file_digest(refr_list)
+        # The REFR list is written after the mirror exists, so key the cache on the roster
+        # itself: the same logical models at the same placements must hit the same entry.
+        roster_digest = hashlib.sha256("\n".join(sorted(
+            item["logical"] for item in instances)).encode("utf-8")).hexdigest()
         source_key = _cache_key("worldspace-materialize", args.asset_source, roster_digest)
         materialized = cache_root / "materialized" / source_key
         if (materialized / "scene-assets.json").is_file() or any(materialized.rglob("*.nif")):
@@ -2468,9 +2471,11 @@ def command_worldspace_view(args):
                    "--out", str(package_dir), "--work-root", str(layout["work_root"]),
                    "--dataset-id", args.session_id[:48], "--revision", "1",
                    "--source-manifest", str(manifest), "--json",
-                   "--max-scene-models", str(args.max_models),
-                   "--max-scene-instances", str(getattr(args, "max_instances", None) or args.max_models),
-                   "--max-scene-draws", str(args.max_draws)]
+                   # A cell grid is not a room: the interior defaults (512 models / 512 instances)
+                   # refuse a 3x3 exterior whose roster is already past a thousand references.
+                   "--max-scene-models", str(max(int(args.max_models), len(models) + 32)),
+                   "--max-scene-instances", str(max(int(getattr(args, "max_instances", None) or 0), len(instances) + 256, 2048)),
+                   "--max-scene-draws", str(max(int(args.max_draws), (len(instances) + 256) * 4))]
     completed = _run_exporter(exporter, export_argv)
     package_scene = package_dir / "scene.json"
     require(package_scene.is_file(), "export_package", "the exporter wrote no scene.json")
