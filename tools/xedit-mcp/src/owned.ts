@@ -177,7 +177,12 @@ export async function openStockOwned(binding: StockApproval) {
               "--request-file", request, "--response-file", reply, "--timeout-seconds", "8"], 12_000);
             const f = fields(result.stdout);
             if (!result.success || f.get("status") !== "ok" || !sameOwner(owner, ownerFrom(f, token, binding.executable))) {
-              throw new OwnedFailure("Owned read was refused or did not attest the original daemon", "unknown", owner);
+              // Diagnostics stay behind an env switch: the generic message must keep
+              // refusing without leaking argv or paths in normal operation.
+              const detail = process.env.BGS_XEDIT_OWNED_DEBUG === "1"
+                ? ` [exit=${result.success ? 0 : 1} status=${f.get("status") ?? "?"} owner=${ownerFrom(f, token, binding.executable) ? "differs" : "missing"} out=${result.stdout.trim().split(/\r?\n/).slice(-3).join(" | ").slice(0, 300)}]`
+                : "";
+              throw new OwnedFailure("Owned read was refused or did not attest the original daemon" + detail, "unknown", owner);
             }
             if ((await stat(reply)).size > 16 * 1024 * 1024) throw new Error("Owned response too large");
             const raw = (await readFile(reply, "utf8")).replace(/^\uFEFF/, "");

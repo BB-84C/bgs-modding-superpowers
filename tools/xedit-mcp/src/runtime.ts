@@ -1,0 +1,941 @@
+import { tmpdir } from "node:os";
+import { join, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { mkdirSync, statSync } from "node:fs";
+import { createAuditLogger, type AuditLogger } from "./audit.js";
+import { defaultRegistry } from "./rules/registry.js";
+import { xeditSessionTool } from "./tools/session.js";
+import { xeditListCapabilitiesTool } from "./tools/list-capabilities.js";
+import { makeFindRecordHandler } from "./tools/find-record.js";
+import { makeReadRecordHandler } from "./tools/read-record.js";
+import { makeInspectConflictsHandler } from "./tools/inspect-conflicts.js";
+import { makeInspectConflictsDeepHandler } from "./tools/inspect-conflicts-deep.js";
+import { makeFindRecordsByPatternHandler } from "./tools/find-records-by-pattern.js";
+import { makeCreateChildRecordHandler } from "./tools/create-child-record.js";
+import { makeNavigateAncestryHandler } from "./tools/navigate-ancestry.js";
+import { makeCallHandler } from "./tools/call.js";
+import { refuse } from "./envelope.js";
+import { MCP_ERROR_CODES } from "./types.js";
+import type { DaemonAdapter } from "./daemon-adapter.js";
+import type { Envelope, PoseEpoch } from "./types.js";
+import { launchDaemon, RetainedLaunchError, type LaunchOptions, type LaunchedDaemon } from "./launch.js";
+import {
+  PendingSaveTracker,
+  dirtyFileNames,
+  pendingSaveLifecycleRisk,
+  refreshPendingSaveAuthority,
+  withPendingShutdownSave,
+} from "./pending-save.js";
+import { hashArgs } from "./audit-line.js";
+import { makeFlushHandler, retryFailedFlushExit, type FlushSummary } from "./flush.js";
+import { stockOccupancy, openStockOwned, OwnedFailure, ownerEvidence } from "./owned.js";
+import { resolveSelection, resolveStockApproval, type TargetOverrides } from "./targets.js";
+import {
+  dirtyProbeLifecycleDecision,
+  launchKickoffDecision,
+  lifecycleNotReadyHint,
+} from "./lifecycle-decisions.js";
+export interface ServerToolsetOptions {
+  adapter: DaemonAdapter;
+  sessionId: string;
+  auditDir?: string;
+  daemonPid?: number;
+  mcpModeActive?: boolean;
+  pendingSaveTracker?: PendingSaveTracker;
+  audit?: AuditLogger;
+  getPoseEpoch?: () => PoseEpoch | undefined;
+}
+
+export interface ServerToolset {
+  list: () => string[];
+  invoke: (name: string, args: Record<string, unknown>) => Promise<Envelope>;
+}
+
+export function buildServerToolset(opts: ServerToolsetOptions): ServerToolset {
+  const audit = opts.audit ?? createAuditLogger({
+    baseDir: opts.auditDir ?? join(tmpdir(), "xedit-mcp-audit"),
+  });
+  const registry = defaultRegistry();
+  const session = xeditSessionTool({
+    adapter: opts.adapter,
+    sessionId: opts.sessionId,
+    daemonPid: opts.daemonPid ?? process.pid,
+    mcpModeActive: opts.mcpModeActive,
+    audit,
+    onDirtyStateReadback: (result) => opts.pendingSaveTracker?.observeDirtyState(result),
+  });
+  const getCtx = session.getContext;
+
+  const listCaps = xeditListCapabilitiesTool({ adapter: opts.adapter, getContext: getCtx, audit });
+  const find = makeFindRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+  const read = makeReadRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+  const inspect = makeInspectConflictsHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+  const inspectDeep = makeInspectConflictsDeepHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+  const findByPattern = makeFindRecordsByPatternHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+  const createChild = makeCreateChildRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+  const navigateAncestry = makeNavigateAncestryHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+  const call = makeCallHandler({
+    adapter: opts.adapter,
+    registry,
+    audit,
+    getContext: getCtx,
+    getPoseEpoch: opts.getPoseEpoch,
+    onSuccessfulSessionSave: (result) => opts.pendingSaveTracker?.observeSuccessfulSave(result),
+  });
+
+  // xedit_flush is intentionally absent: it is owned by the stdio lifecycle
+  // controller because managed-process exit cannot be handled by this toolset.
+  const handlers: Record<string, (a: Record<string, unknown>) => Promise<Envelope>> = {
+    xedit_session: session.tool,
+    xedit_list_capabilities: listCaps,
+    xedit_find_record: find,
+    xedit_read_record: read,
+    xedit_inspect_conflicts: inspect,
+    xedit_inspect_conflicts_deep: inspectDeep,
+    xedit_find_records_by_pattern: findByPattern,
+    xedit_create_child_record: createChild,
+    xedit_navigate_ancestry: navigateAncestry,
+    xedit_call: call,
+  };
+
+  return {
+    list: () => Object.keys(handlers),
+    invoke: async (name, args) => {
+      const h = handlers[name];
+      if (!h) {
+        return refuse({
+          tool: name,
+          summary: `Unknown tool: ${name}`,
+          code: MCP_ERROR_CODES.INVALID_REQUEST,
+          hint: "List available tools via the MCP listTools request.",
+        });
+      }
+      return h(args);
+    },
+  };
+}
+
+// =============================================================================
+// Production stdio MCP server: NON-BLOCKING state machine.
+// =============================================================================
+//
+// Why non-blocking: launching xEdit through MO2's control plane takes 60-180s
+// because xEdit has to parse the active load order before its automation-serve
+// pipe answers. If tool calls block on that, every MCP client hits its turn
+// timeout and the agent sees a wall of errors. Instead, the server tracks
+// the daemon's lifecycle in memory and ALL tool calls return immediately.
+//
+// Tool surface includes lifecycle/health owners plus ready-gated domain tools.
+//
+//   LIFECYCLE / HEALTH
+//     xedit_status   pure read — returns { status: "not_started" | "starting" | "ready" | "failed", ... }
+//                    Never blocks. Never modifies state. Use this to poll.
+//     xedit_start    if not_started/failed: kick off background launch.
+//                    Returns immediately with current status.
+//     xedit_health   when ready: send system.ping through the named pipe to
+//                    confirm the daemon is still responsive (vs zombie).
+//                    Otherwise: returns the same shape as xedit_status.
+//     xedit_dirty    authoritative 0.23 pending-save + dirty-state readback.
+//     xedit_flush    lifecycle-owned pending-rename drain + confirmed self-exit.
+//
+//   DOMAIN TOOLS (6)
+//     xedit_session            non-blocking. If status=ready: returns the rich
+//                              session envelope. If status=not_started: auto-
+//                              kicks-off launch. Otherwise: returns current
+//                              status + hint to poll xedit_status.
+//     xedit_list_capabilities  status=ready required, otherwise fast-fail with
+//     xedit_find_record        code "not_ready". The fast-fail envelope carries
+//     xedit_read_record        the current status so the agent knows whether to
+//     xedit_inspect_conflicts  poll or kick off a launch.
+//     xedit_call
+//
+// Launch configuration:
+//   Env vars (preferred for harness MCP server config):
+//     BGS_MO2_ROOT             absolute path to the user's MO2 install root
+//                              (the directory containing ModOrganizer.exe).
+//                              Drives the launcher default + plugins.txt
+//                              lookup. REQUIRED for end-user installs.
+//     BGS_XEDIT_CLIENT_SCRIPT  absolute path to tools/mo2-vfs-launcher/xedit-client.ps1
+//     BGS_XEDIT_LAUNCHER_PATH  absolute path to xEdit.exe. If unset and
+//                              BGS_MO2_ROOT is set, defaults to
+//                              <BGS_MO2_ROOT>/tools/xEdit/xEdit.exe.
+//     BGS_XEDIT_GAME_MODE      xEdit game mode string, e.g. "Fallout4"
+//     BGS_MO2_PROFILE          optional, defaults to "Default"
+//   Per-call overrides (xedit_start args, win over env vars):
+//     moRoot, launcherPath, gameMode, dataPath, pluginsFile, moProfile, starfieldRedPill
+//   Auto-detect fallback (dev workflow only):
+//     <plugin-root>/tools/mo2-vfs-launcher/xedit-client.ps1
+//     <plugin-root>/.artifacts/mo2/tools/xEdit/xEdit.exe — used ONLY when
+//     the dev sandbox actually exists. End-user clones don't carry this
+//     tree, so the fallback fails cleanly with a "set BGS_MO2_ROOT" error.
+//
+// Pre-req for any successful launch: MO2 must already be running with the
+// Mo2AgentControl Python plugin loaded. The setting-up-bgs-modding-environment
+// skill installs the Python plugin and launches MO2 visibly via
+// scripts/start-mo2.ps1.
+
+type LaunchOverrides = TargetOverrides;
+
+function resolveLaunchOpts(overrides: LaunchOverrides): LaunchOptions | { error: string } {
+  const productRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+  return resolveSelection(overrides, process.env, resolve(productRoot, "tools/mo2-vfs-launcher/xedit-client.ps1"));
+}
+
+// IMPORTANT: every parameterized tool MUST declare its `properties` and (where the
+// handler enforces them) `required` explicitly. OpenCode's tool-routing layer
+// inspects this JSON Schema to decide whether to forward args at all; a tool
+// whose schema lacks `properties` receives `{}` on every call regardless of what
+// the user/model wrote. See bgs-kb-mcp commit 15adaa7 for the parallel fix that
+// landed this rule on the sibling KB MCP. Keep these schemas in sync with the
+// Zod schemas in `src/tools/*.ts`. Tools with no inputs use the explicit empty
+// `properties: {}` form so the schema is still introspectable.
+const FORM_ID_PATTERN = "^(0x)?[0-9a-fA-F]{1,8}$";
+
+const LAUNCH_OVERRIDE_PROPERTIES = {
+  launchMode: { type:"string" as const, enum:["mo2","stock-read-only"], description:"Explicit owner-attested read-only Stock route (requires a host-approved target), or the existing MO2 route." },
+  moRoot: {
+    type: "string" as const,
+    description:
+      "Absolute path to the user's MO2 install root (the directory containing ModOrganizer.exe). " +
+      "Defaults to $env:BGS_MO2_ROOT. Used for plugins.txt lookup and as the base for the launcher path default <moRoot>/tools/xEdit/xEdit.exe.",
+  },
+  launcherPath: {
+    type: "string" as const,
+    description:
+      "Absolute path to xEdit.exe. Override the default <moRoot>/tools/xEdit/xEdit.exe.",
+  },
+  gameMode: {
+    type: "string" as const,
+    description: "xEdit game mode string, e.g. 'Fallout4', 'SkyrimSE', 'Starfield'.",
+  },
+  dataPath: {
+    type: "string" as const,
+    description:
+      "-D: flag value: absolute path to the game Data directory. Pass MO2's <gamePath>\\Data to avoid xEdit's registry-discovered Steam path. Use backslashes; the launcher normalizes mixed slashes.",
+  },
+  pluginsFile: {
+    type: "string" as const,
+    description:
+      "-P: flag value: absolute path to a custom plugins.txt. Defaults to the active MO2 profile's plugins.txt.",
+  },
+  moProfile: {
+    type: "string" as const,
+    description: "MO2 profile name, e.g. 'Default'. Defaults to $env:BGS_MO2_PROFILE or 'Default'.",
+  },
+  iKnowWhatImDoing: {
+    type: "boolean" as const,
+    description:
+      "If true, launches xEdit with the -IKnowWhatImDoing flag, enabling mutating automation commands (records.create, records.copy_into, records.delete, records.mark_deleted, elements.set_value, files.create header writes, etc.). Default false; mutating intent tools (e.g. xedit_create_child_record) fast-fail with mutation_requires_iknowwhatimdoing when consent is off. Verify via xedit_session.data.consentEnabled === true after launch.",
+  },
+  starfieldRedPill: {
+    type: "boolean" as const,
+    description:
+      "Starfield only: pass the upstream save-unlock trio (-ItJustWorksTM -ThisIsFine -GiveMeTheRedPill) to xEdit. Default true — required to save small/medium/localized ESMs in SF1 mode. Set false to opt out. Side effects when on: window title shows ItJustWorks[TM] Edition; files.create no longer auto-adds Starfield.esm as master (pass initialMasters explicitly).",
+  },
+};
+
+
+// State machine
+export type LaunchState =
+  | { status: "not_started" }
+  | { status: "starting"; startedAt: number }
+  | { status: "ready"; pid: number; since: number }
+  | { status: "failed"; error: string; at: number };
+
+// Helper to build the MCP CallTool response. Return type is loose so the
+// SDK's expected ServerResult shape is satisfied without import-coupling.
+export function jsonResult(body: unknown, isError = false) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(body) }],
+    isError,
+  };
+}
+
+export function statusFields(
+  state: LaunchState,
+  daemon: LaunchedDaemon | null,
+  lastFlush?: FlushSummary,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { status: state.status };
+  if (lastFlush) {
+    const previousSession = state.status === "ready"
+      && daemon !== null
+      && lastFlush.daemonPid !== undefined
+      && lastFlush.daemonPid !== daemon.pid;
+    out[previousSession ? "previousSessionFlush" : "lastFlush"] = lastFlush;
+  }
+  if (state.status === "starting") {
+    out.startedAt = state.startedAt;
+    out.elapsedSeconds = Math.round((Date.now() - state.startedAt) / 1000);
+  } else if (state.status === "ready") {
+    out.pid = state.pid;
+    out.readySince = state.since;
+    if (daemon) out.daemonPid = daemon.pid;
+  } else if (state.status === "failed") {
+    out.error = state.error;
+    out.failedAt = state.at;
+    if (daemon) out.daemonPid = daemon.pid;
+  }
+  return out;
+}
+
+
+// =============================================================================
+// One xEdit session = one daemon + its own launch state, toolset, audit rows.
+// The MCP server can hold several of these at once (multi-session).
+// =============================================================================
+
+export interface SessionRuntimeOptions {
+  id: string;
+  audit: AuditLogger;
+}
+
+export class XeditSessionRuntime {
+  readonly id: string;
+  readonly audit: AuditLogger;
+  target?: LaunchOptions;
+
+  state: LaunchState = { status: "not_started" };
+  toolset: ServerToolset | null = null;
+  daemonRef: LaunchedDaemon | null = null;
+  launchGeneration = 0;
+  closing = false;
+  ordinaryCloseUnconfirmed: LaunchedDaemon | RetainedLaunchError | undefined;
+  stockResidual: object | undefined;
+  pendingSaveTracker = new PendingSaveTracker();
+  lastFlush: FlushSummary | undefined;
+  notReadyHint = () => lifecycleNotReadyHint(this.state.status, this.daemonRef !== null, this.lastFlush);
+
+  constructor(opts: SessionRuntimeOptions) {
+    this.id = opts.id;
+    // Every audit row carries the session id so concurrent sessions stay separable.
+    const base = opts.audit;
+    this.audit = {
+      append: (record) => base.append({ ...record, sessionId: this.id }),
+      appendDecision: base.appendDecision
+        ? (decide) => base.appendDecision!(() => ({ ...decide(), sessionId: this.id }))
+        : undefined,
+    };
+  }
+
+  statusFields() {
+    return statusFields(this.state, this.daemonRef, this.lastFlush);
+  }
+
+  snapshot() {
+    return { sessionId: this.id, ...this.statusFields(), target: this.target };
+  }
+
+  async dispose() {
+    if (this.daemonRef) {
+      try { await this.daemonRef.stop(); } catch { /* best effort */ }
+    }
+  }
+  clearRuntimeState(next: LaunchState = { status: "not_started" }) {
+    this.launchGeneration += 1;
+    this.state = next;
+    this.toolset = null;
+    this.daemonRef = null;
+    this.ordinaryCloseUnconfirmed = undefined;
+    this.pendingSaveTracker.clearForSessionTransition();
+  }
+
+  async getDirtyState() {
+    if (this.state.status !== "ready" || !this.daemonRef) {
+      return {
+        ok: false as const,
+        body: {
+          ok: true,
+          tool: "xedit_dirty",
+          data: withPendingShutdownSave(
+            {
+              ...this.statusFields(), responsive: false,
+              observed: false, pendingShutdownSaveSource: "local_tracker",
+            },
+            this.pendingSaveTracker.snapshot(),
+          ),
+          hint: this.notReadyHint(),
+        },
+      };
+    }
+
+    try {
+      const probe = await refreshPendingSaveAuthority(this.daemonRef.adapter, this.pendingSaveTracker);
+      if (!probe.ok) {
+        const daemonError = probe.error !== null && typeof probe.error === "object"
+          ? probe.error as { code?: unknown; message?: unknown }
+          : undefined;
+        const code = typeof daemonError?.code === "string" ? daemonError.code : "daemon_error";
+        const message = typeof daemonError?.message === "string"
+          ? daemonError.message
+          : probe.error instanceof Error
+            ? probe.error.message
+            : "session.get_dirty_state failed";
+        return {
+          ok: false as const,
+          body: {
+            ok: false,
+            tool: "xedit_dirty",
+            code,
+            summary: message,
+            hint: message,
+            data: withPendingShutdownSave(
+              { ...this.statusFields(), responsive: false },
+              this.pendingSaveTracker.snapshot(),
+            ),
+          },
+        };
+      }
+
+      const result = probe.result as {
+        dirty?: unknown;
+        dirtyFiles?: unknown;
+        unsavedChangeCount?: unknown;
+      };
+      const dirtyFiles = dirtyFileNames(result.dirtyFiles);
+      const unsavedChangeCount =
+        typeof result.unsavedChangeCount === "number" && Number.isFinite(result.unsavedChangeCount)
+          ? result.unsavedChangeCount
+          : dirtyFiles.length;
+
+      return {
+        ok: true as const,
+        body: {
+          ok: true,
+          tool: "xedit_dirty",
+          data: withPendingShutdownSave({
+            ...this.statusFields(),
+            dirty: result.dirty === true,
+            dirtyFiles,
+            unsavedChangeCount,
+          }, this.pendingSaveTracker.snapshot()),
+        },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false as const,
+        body: {
+          ok: false,
+          tool: "xedit_dirty",
+          code: "daemon_error",
+          summary: msg,
+          hint: msg,
+          data: withPendingShutdownSave(
+            { ...this.statusFields(), responsive: false },
+            this.pendingSaveTracker.snapshot(),
+          ),
+        },
+      };
+    }
+  }
+
+  kickoffLaunch(overrides: LaunchOverrides = {}): { kicked: boolean; reason?: string } {
+    const decision = launchKickoffDecision(this.state.status, this.daemonRef !== null);
+    if (!decision.allowed) return { kicked: false, reason: decision.reason };
+
+    const opts = resolveLaunchOpts(overrides);
+    if ("error" in opts) {
+      this.clearRuntimeState({ status: "failed", error: opts.error, at: Date.now() });
+      return { kicked: false, reason: opts.error };
+    }
+
+    this.target = opts;
+    const launchGen = ++this.launchGeneration;
+    this.state = { status: "starting", startedAt: Date.now() };
+
+    // Fire-and-forget: this promise resolves in the background while tool calls
+    // return immediately. State is mutated in the closures below.
+    void (async () => {
+      try {
+        let daemon: LaunchedDaemon;
+        if (opts.launchMode === "stock-read-only") {
+          const approved = resolveStockApproval(opts, process.env);
+          // Owned-stock occupancy is a per-session lease: two stock sessions on
+          // different Data directories must not fight over one latch file.
+          approved.stateDir = join(approved.stateDir, "sessions", this.id);
+          mkdirSync(approved.stateDir, { recursive: true });
+          const lease = stockOccupancy(approved.stateDir);
+          if (lease.retained()) throw new OwnedFailure(`Owned stock occupancy already retained: ${lease.file}`, "unknown");
+          lease.acquire();
+          try {
+            const v = await openStockOwned(approved);
+            daemon = { pid:v.owner.pid, adapter:v.adapter, readOnly:true, owner:ownerEvidence(v.owner), waitForExit: async () => false,
+              stop: async () => { await v.close(); lease.release(); } };
+            lease.update(daemon.owner ?? {});
+          } catch (e) {
+            if (e instanceof OwnedFailure && e.residual === "none") lease.release();
+            else { this.stockResidual = { occupancyFile:lease.file, detail:e instanceof OwnedFailure && e.owner ? ownerEvidence(e.owner) : undefined }; lease.update(this.stockResidual); }
+            throw e;
+          }
+        } else daemon = await launchDaemon(opts);
+        if (launchGen !== this.launchGeneration) {
+          try {
+            await daemon.stop();
+          } catch {
+            /* best effort */
+          }
+          return;
+        }
+        this.daemonRef = daemon;
+        this.toolset = buildServerToolset({
+          adapter: daemon.adapter,
+          sessionId: this.id,
+          daemonPid: daemon.pid,
+          getPoseEpoch: () => !this.closing && this.state.status === "ready" &&
+            this.launchGeneration === launchGen && this.daemonRef === daemon && this.state.pid === daemon.pid
+            ? { daemonPid: this.state.pid, readySince: this.state.since, launchGeneration: launchGen }
+            : undefined,
+          pendingSaveTracker: this.pendingSaveTracker,
+          audit: this.audit,
+        });
+        this.state = { status: "ready", pid: daemon.pid, since: Date.now() };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (launchGen !== this.launchGeneration) {
+          return;
+        }
+        this.state = { status: "failed", error: msg, at: Date.now() };
+        if (err instanceof RetainedLaunchError) this.ordinaryCloseUnconfirmed = err;
+        this.daemonRef = null;
+        this.toolset = null;
+      }
+    })();
+
+    return { kicked: true };
+  }
+
+
+  async handleTool(name: string, args: Record<string, unknown>): Promise<any> {    if (this.closing) return jsonResult({ ok:false, tool:name, code:"lifecycle_busy", summary:"Waiting for owned daemon exit." }, true);
+    const closeRequest = name === "xedit_stop" || name === "xedit_restart";
+    if (closeRequest) this.closing = true;
+    try {
+    if (this.ordinaryCloseUnconfirmed) {
+      // Retain the original launcher identity until a later probe proves exit.
+      // Do not ask a recycled PID for dirty this.state or issue a second close after exit.
+      if (closeRequest || name === "xedit_health") {
+        if (await this.ordinaryCloseUnconfirmed.waitForExit(1_000)) this.clearRuntimeState();
+      }
+      if (this.ordinaryCloseUnconfirmed && (name === "xedit_start" || !this.daemonRef && closeRequest)) {
+        return jsonResult({ok:false, tool:name, code:"close_unconfirmed", summary:"Waiting for confirmed original xEdit exit.", data:statusFields(this.state,this.daemonRef,this.lastFlush)},true);
+      }
+    }
+    if (this.stockResidual) return jsonResult({ ok:false, tool:name, code:"retained_owned_process", data:{...statusFields(this.state,this.daemonRef,this.lastFlush), residual:this.stockResidual}, summary:"An owned read-only attempt remains unresolved; inspect the occupancy evidence. No new process was started." }, true);
+    // ---- LIFECYCLE / HEALTH tools (always non-blocking) ----
+
+    if (name === "xedit_status") {
+      return jsonResult({ ok: true, tool: name, data: this.statusFields() });
+    }
+
+    if (name === "xedit_start") {
+      // Extract override args (all optional). Unknown extra keys ignored.
+      const overrides: LaunchOverrides = {
+        launchMode: args.launchMode as LaunchOverrides["launchMode"],
+        moRoot: typeof args.moRoot === "string" ? args.moRoot : undefined,
+        launcherPath: typeof args.launcherPath === "string" ? args.launcherPath : undefined,
+        gameMode: typeof args.gameMode === "string" ? args.gameMode : undefined,
+        dataPath: typeof args.dataPath === "string" ? args.dataPath : undefined,
+        pluginsFile: typeof args.pluginsFile === "string" ? args.pluginsFile : undefined,
+        iKnowWhatImDoing: args.iKnowWhatImDoing === true ? true : undefined,
+        starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
+        moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
+      };
+      const kick = this.kickoffLaunch(overrides);
+      const body = {
+        ok: true,
+        tool: name,
+        data: this.statusFields(),
+        kicked: kick.kicked,
+        message: kick.kicked
+          ? "Daemon launch initiated in the background. Poll xedit_status until status='ready'."
+          : kick.reason === "already_ready"
+            ? "Daemon is already ready."
+            : kick.reason === "already_starting"
+              ? "Daemon launch already in progress. Poll xedit_status until status='ready'."
+              : kick.reason === "retained_managed_process"
+                ? lifecycleNotReadyHint(this.state.status, this.daemonRef !== null, this.lastFlush)
+              : (kick.reason ?? "Launch could not be initiated."),
+      };
+      return jsonResult(body);
+    }
+
+    if (name === "xedit_health") {
+      if (this.state.status === "failed" && this.daemonRef && this.lastFlush?.daemonExited === false) {
+        const current = this.daemonRef;
+        const updated = await retryFailedFlushExit({
+          waitForExit: current.waitForExit,
+          tracker: this.pendingSaveTracker,
+          lastFlush: this.lastFlush,
+          timeoutMs: 1_000,
+          onConfirmedExit: (summary) => {
+            this.lastFlush = summary;
+            this.clearRuntimeState();
+          },
+        });
+        if (updated) {
+          return jsonResult({
+            ok: true,
+            tool: name,
+            data: { ...this.statusFields(), responsive: false },
+            message: "Delayed xEdit exit confirmed; lifecycle state cleared.",
+          });
+        }
+      }
+      if (this.state.status !== "ready" || !this.daemonRef) {
+        return jsonResult({
+          ok: true,
+          tool: name,
+          data: { ...this.statusFields(), responsive: false },
+          hint: this.notReadyHint(),
+        });
+      }
+      try {
+        const ping = await this.daemonRef.adapter.call({ command: "system.ping", args: {} });
+        return jsonResult({
+          ok: true,
+          tool: name,
+          data: {
+            ...this.statusFields(),
+            responsive: ping.ok === true,
+            pingEnvelope: ping,
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return jsonResult({
+          ok: true,
+          tool: name,
+          data: {
+            ...this.statusFields(),
+            responsive: false,
+            pingError: msg,
+          },
+          hint: "Daemon claimed ready but did not respond to system.ping. It may be a zombie; consider restarting MO2.",
+        });
+      }
+    }
+
+    if (name === "xedit_dirty") {
+      const dirty = await this.getDirtyState();
+      return jsonResult(dirty.body, !dirty.body.ok);
+    }
+
+    if (this.daemonRef?.readOnly && ((name === "xedit_stop" || name === "xedit_restart") && args.force === true || name === "xedit_flush")) {
+      return jsonResult({ok:false,tool:name,code:"readonly_policy_denied",summary:"Owned Stock sessions never force-close, flush or save."},true);
+    }
+    if (name === "xedit_flush") {
+      if (this.state.status !== "ready" || !this.daemonRef) {
+        return jsonResult({
+          ok: false,
+          tool: name,
+          code: "not_ready",
+          summary: `Daemon is not ready (status='${this.state.status}').`,
+          data: this.statusFields(),
+          hint: "Call xedit_start, then poll xedit_status until status='ready'.",
+        }, true);
+      }
+      const current = this.daemonRef;
+      const flush = makeFlushHandler({
+        adapter: current.adapter,
+        tracker: this.pendingSaveTracker,
+        waitForExit: current.waitForExit,
+        getContext: () => ({ sessionId: this.id, daemonPid: current.pid }),
+        audit: this.audit,
+        onConfirmedExit: (summary) => {
+          this.lastFlush = summary;
+          this.clearRuntimeState();
+        },
+        onExitFailure: (message, summary) => {
+          if (summary) this.lastFlush = summary;
+          this.state = { status: "failed", error: message, at: Date.now() };
+          this.toolset = null;
+        },
+      });
+      const env = await flush(args);
+      return jsonResult(env, !env.ok);
+    }
+
+    if (name === "xedit_stop") {
+      const force = args.force === true;
+      const dirty = this.state.status === "ready" ? await this.getDirtyState() : undefined;
+      const dirtyDecision = this.state.status === "ready"
+        ? dirtyProbeLifecycleDecision("stop", dirty?.ok === true, force)
+        : { allowed: true as const, operation: "stop" as const };
+      if (!dirtyDecision.allowed) {
+        await this.audit.append({
+          tool: name,
+          argsHash: hashArgs(args),
+          decision: "refused",
+          ok: false,
+          code: dirtyDecision.code,
+          daemonPid: this.daemonRef?.pid,
+          force,
+          risk: "dirty_state_probe_unavailable",
+          dirtyStateProbeUnavailable: true,
+        });
+        return jsonResult({
+          ok: false,
+          tool: name,
+          code: dirtyDecision.code,
+          summary: "Could not verify xEdit dirty this.state. Refusing to stop without force=true.",
+          data: dirty?.body.data,
+          hint: "Retry xedit_dirty, or use force=true to explicitly accept the unavailable dirty-this.state readback risk.",
+        }, true);
+      }
+      const dirtyStateProbeRisk = dirtyDecision.risk
+        ? { risk: dirtyDecision.risk, force: true }
+        : undefined;
+      const pendingRisk = pendingSaveLifecycleRisk("stop", this.pendingSaveTracker.snapshot(), force);
+      if (pendingRisk && "code" in pendingRisk) {
+        return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
+      }
+
+      if (this.state.status === "not_started") {
+        if (pendingRisk && "abandonment" in pendingRisk) {
+          await this.audit.append({
+            tool: name,
+            argsHash: hashArgs(args),
+            decision: "warned",
+            ok: true,
+            risk: pendingRisk.risk,
+            pendingShutdownSave: pendingRisk.pendingShutdownSave,
+            force,
+            dirtyStateProbeUnavailable: dirtyStateProbeRisk !== undefined,
+          });
+          this.clearRuntimeState();
+        }
+        return jsonResult({
+          ok: true,
+          tool: name,
+          data: this.statusFields(),
+          message: "Daemon already stopped.",
+          ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
+          ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
+        });
+      }
+
+      if (this.state.status === "ready") {
+        if (dirty?.ok) {
+          const data = dirty.body.data as { dirty?: boolean; dirtyFiles?: string[]; unsavedChangeCount?: number };
+          if (data.dirty && !force) {
+            return jsonResult({
+              ok: false,
+              tool: name,
+              code: "dirty_state",
+              summary: "xEdit has unsaved changes. Refusing to stop without force=true.",
+              data,
+              hint: "Either save the dirty files first, or call xedit_stop({ force: true }) to abandon the in-memory edits.",
+            }, true);
+          }
+        }
+      }
+
+      if (this.state.status === "starting") return jsonResult({ok:false,tool:name,code:"lifecycle_busy",summary:"Launch in progress; no second launch was started."},true);
+      const current = this.daemonRef;
+      if (pendingRisk && "abandonment" in pendingRisk) {
+        await this.audit.append({
+          tool: name,
+          argsHash: hashArgs(args),
+          decision: "warned",
+          ok: true,
+          daemonPid: this.state.status === "ready" ? this.state.pid : undefined,
+          risk: pendingRisk.risk,
+          pendingShutdownSave: pendingRisk.pendingShutdownSave,
+          force,
+          dirtyStateProbeUnavailable: dirtyStateProbeRisk !== undefined,
+        });
+      } else if (dirtyStateProbeRisk) {
+        await this.audit.append({
+          tool: name,
+          argsHash: hashArgs(args),
+          decision: "warned",
+          ok: true,
+          daemonPid: this.state.status === "ready" ? this.state.pid : undefined,
+          risk: dirtyStateProbeRisk.risk,
+          force,
+          dirtyStateProbeUnavailable: true,
+        });
+      }
+      if (current) {
+        try { await current.stop(force); }
+        catch (e) {
+          if (!current.readOnly) this.ordinaryCloseUnconfirmed = current;
+          return jsonResult({ok:false,tool:name,code:current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed",summary:String(e),data:statusFields(this.state,this.daemonRef,this.lastFlush)},true);
+        }
+      }
+      this.clearRuntimeState();
+      return jsonResult({
+        ok: true,
+        tool: name,
+        data: { status: "not_started" },
+        message: "Daemon stopped and MCP runtime state cleared.",
+        ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
+        ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
+      });
+    }
+
+    if (name === "xedit_restart") {
+      const force = args.force === true;
+      const dirty = this.state.status === "ready" ? await this.getDirtyState() : undefined;
+      const dirtyDecision = this.state.status === "ready"
+        ? dirtyProbeLifecycleDecision("restart", dirty?.ok === true, force)
+        : { allowed: true as const, operation: "restart" as const };
+      if (!dirtyDecision.allowed) {
+        await this.audit.append({
+          tool: name,
+          argsHash: hashArgs(args),
+          decision: "refused",
+          ok: false,
+          code: dirtyDecision.code,
+          daemonPid: this.daemonRef?.pid,
+          force,
+          risk: "dirty_state_probe_unavailable",
+          dirtyStateProbeUnavailable: true,
+        });
+        return jsonResult({
+          ok: false,
+          tool: name,
+          code: dirtyDecision.code,
+          summary: "Could not verify xEdit dirty this.state. Refusing to restart without force=true.",
+          data: dirty?.body.data,
+          hint: "Retry xedit_dirty, or use force=true to explicitly accept the unavailable dirty-this.state readback risk.",
+        }, true);
+      }
+      const dirtyStateProbeRisk = dirtyDecision.risk
+        ? { risk: dirtyDecision.risk, force: true }
+        : undefined;
+      const pendingRisk = pendingSaveLifecycleRisk("restart", this.pendingSaveTracker.snapshot(), force);
+      if (pendingRisk && "code" in pendingRisk) {
+        return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
+      }
+      const overrides: LaunchOverrides = {
+        launchMode: args.launchMode as LaunchOverrides["launchMode"],
+        moRoot: typeof args.moRoot === "string" ? args.moRoot : undefined,
+        launcherPath: typeof args.launcherPath === "string" ? args.launcherPath : undefined,
+        gameMode: typeof args.gameMode === "string" ? args.gameMode : undefined,
+        dataPath: typeof args.dataPath === "string" ? args.dataPath : undefined,
+        pluginsFile: typeof args.pluginsFile === "string" ? args.pluginsFile : undefined,
+        iKnowWhatImDoing: args.iKnowWhatImDoing === true ? true : undefined,
+        starfieldRedPill: args.starfieldRedPill === false ? false : undefined,
+        moProfile: typeof args.moProfile === "string" ? args.moProfile : undefined,
+      };
+
+      if (this.state.status === "ready") {
+        if (dirty?.ok) {
+          const data = dirty.body.data as { dirty?: boolean; dirtyFiles?: string[]; unsavedChangeCount?: number };
+          if (data.dirty && !force) {
+            return jsonResult({
+              ok: false,
+              tool: name,
+              code: "dirty_state",
+              summary: "xEdit has unsaved changes. Refusing to restart without force=true.",
+              data,
+              hint: "Either save the dirty files first, or call xedit_restart({ force: true, ... }) to abandon the in-memory edits and relaunch with the new overrides.",
+            }, true);
+          }
+        }
+      }
+
+      if (this.state.status === "starting") return jsonResult({ok:false,tool:name,code:"lifecycle_busy",summary:"Launch in progress; no second launch was started."},true);
+      const current = this.daemonRef;
+      if (pendingRisk && "abandonment" in pendingRisk) {
+        await this.audit.append({
+          tool: name,
+          argsHash: hashArgs(args),
+          decision: "warned",
+          ok: true,
+          daemonPid: this.state.status === "ready" ? this.state.pid : undefined,
+          risk: pendingRisk.risk,
+          pendingShutdownSave: pendingRisk.pendingShutdownSave,
+          force,
+          dirtyStateProbeUnavailable: dirtyStateProbeRisk !== undefined,
+        });
+      } else if (dirtyStateProbeRisk) {
+        await this.audit.append({
+          tool: name,
+          argsHash: hashArgs(args),
+          decision: "warned",
+          ok: true,
+          daemonPid: this.state.status === "ready" ? this.state.pid : undefined,
+          risk: dirtyStateProbeRisk.risk,
+          force,
+          dirtyStateProbeUnavailable: true,
+        });
+      }
+      if (current) {
+        try { await current.stop(force); }
+        catch (e) {
+          if (!current.readOnly) this.ordinaryCloseUnconfirmed = current;
+          return jsonResult({ok:false,tool:name,code:current.readOnly ? "owned_close_unconfirmed" : "close_unconfirmed",summary:String(e),data:statusFields(this.state,this.daemonRef,this.lastFlush)},true);
+        }
+      }
+      this.clearRuntimeState();
+      const kick = this.kickoffLaunch(overrides);
+      return jsonResult({
+        ok: true,
+        tool: name,
+        data: this.statusFields(),
+        kicked: kick.kicked,
+        message: kick.kicked
+          ? "Daemon restart initiated in the background. Poll xedit_status until status='ready'."
+          : (kick.reason ?? "Restart could not be initiated."),
+        ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
+        ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
+      });
+    }
+
+    // ---- DOMAIN tools ----
+
+    if (name === "xedit_session") {
+      if (this.state.status === "ready" && this.toolset) {
+        try {
+          const env = await this.toolset.invoke("xedit_session", args);
+          return jsonResult(env, !env.ok);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return jsonResult({ ok: false, tool: name, code: "internal_error", summary: msg, hint: msg }, true);
+        }
+      }
+      // Not ready: auto-kick the launch if not yet started, then surface status.
+      if (this.state.status === "not_started") {
+        this.kickoffLaunch();
+      }
+      return jsonResult({
+        ok: true,
+        tool: name,
+        data: this.statusFields(),
+        hint: this.notReadyHint(),
+      });
+    }
+
+    // Other domain tools require ready
+    if (this.state.status !== "ready" || !this.toolset) {
+      return jsonResult({
+        ok: false,
+        tool: name,
+        code: "not_ready",
+        summary: `Daemon is not ready (status='${this.state.status}').`,
+        data: this.statusFields(),
+        hint: this.notReadyHint(),
+      }, true);
+    }
+
+    try {
+      const env = await this.toolset.invoke(name, args);
+      return jsonResult(env, !env.ok);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return jsonResult({ ok: false, tool: name, code: "internal_error", summary: msg, hint: msg }, true);
+    }
+
+    } finally {
+      if (closeRequest) this.closing = false;
+    }
+
+  }
+}
+
+
+
+
+
