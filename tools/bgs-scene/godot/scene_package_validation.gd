@@ -552,8 +552,9 @@ func _uv(uv: Variant, legacy: bool, surface: Dictionary, path: String) -> bool:
 
 
 func _raster(r: Variant, path: String) -> bool:
-	if not keys(r,["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"],path) or not f(r.alpha) or fp(r.alpha)!=1.0:
-		return fail(path,"unsupported_raster","Opaque alpha=1 required")
+	var alpha_ok = f(r.alpha) and float(r.alpha) >= 0.0 and float(r.alpha) <= 1.0
+	if not keys(r,["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"],path) or not alpha_ok:
+		return fail(path,"unsupported_raster","Authored alpha outside [0,1]")
 	# The v1 draw arm is opaque with the authored cutout mask: alpha and two-sided
 	# state are projected from the source, so only the depth pair has to hold.
 	for key in ["alpha_blend","alpha_test","two_sided","z_test","z_write"]:

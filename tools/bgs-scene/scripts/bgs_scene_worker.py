@@ -1149,56 +1149,6 @@ def read_view_record(pipe, files, file_name, form_id, game):
     }
 
 
-def preflight_cell_models(exporter, root, game, models, work_root, manifest, threads=6,
-                          freezer=None, freeze_attempts=12, dependency_oracle=None):
-    """Probe every distinct NIF on its own and return the ones the exporter cannot load.
-
-    Re-exporting the whole cell once per rejected model is far too slow for a real interior; a
-    single-model export is a cheap load of that NIF plus its textures. Probe dirs are removed.
-    """
-    import concurrent.futures
-
-    probe_root = Path(work_root) / "cell-preflight"
-    probe_root.mkdir(parents=True, exist_ok=True)
-    rejected = {}
-
-    def probe(item, binary=None):
-        logical, model_id = item
-        out = probe_root / model_id
-        shutil.rmtree(out, ignore_errors=True)
-        argv = ["export-scene-package", "--game", game, "--root", str(root), "--json",
-                "--model", "probe", logical, "0",
-                "--place-matrix", "probe", "probe", "1", "0", "0", "0",
-                "0", "1", "0", "0", "0", "0", "1", "0", "0", "0", "0", "1",
-                "--out", str(out), "--work-root", str(work_root), "--dataset-id", "cell-preflight",
-                "--revision", "1", "--source-manifest", str(manifest)]
-        for _attempt in range(freeze_attempts):
-            payload = _exporter_payload(binary or exporter, argv)
-            shutil.rmtree(out, ignore_errors=True)
-            if payload.get("ok") is True:
-                return logical, None
-            error = payload.get("error") or {}
-            missing = missing_logical_paths(error) if freezer is not None else []
-            missing = [item for item in missing if not (Path(root) / item).is_file()]
-            if not missing:
-                return logical, {"code": _find_key(error, "code") or "unsupported_feature",
-                                 "detail": _find_key(error, "message") or ""}
-            freezer.ensure(root, missing)
-        return logical, {"code": "freeze_exhausted", "detail": "dependencies kept appearing"}
-
-    # A newer exporter can skip an unreadable model without naming its missing dependency, so an
-    # older binary that still reports the dependency runs first and fills the frozen root.
-    if dependency_oracle is not None:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
-            list(pool.map(lambda item: probe(item, dependency_oracle), list(models.items())))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
-        for logical, failure in pool.map(probe, list(models.items())):
-            if failure is not None:
-                rejected[logical] = failure
-    shutil.rmtree(probe_root, ignore_errors=True)
-    return rejected
-
-
 def _exporter_payload(exporter, argv):
     completed = subprocess.run([str(exporter)] + argv, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=900)
@@ -1307,6 +1257,38 @@ def build_cell_scene(rows):
                           "matrix": package_placement_matrix(row["translation"], row["angles"],
                                                              row["scale"])})
     return models, instances, markers
+
+
+def _skipped_ledger(payload):
+    """Skipped-model ledger lines from a success receipt or a fully-skipped error envelope."""
+    data = payload.get("data") or {}
+    skipped = data.get("skipped")
+    if isinstance(skipped, list) and skipped:
+        return [line for line in skipped if isinstance(line, str)]
+    error = payload.get("error") or {}
+    cause = error.get("context") or {}
+    nested = cause.get("skipped")
+    if isinstance(nested, list):
+        return [line for line in nested if isinstance(line, str)]
+    return []
+
+
+def _split_skip(line):
+    parts = line.split(":")
+    if len(parts) < 4:
+        return line, "skipped", ""
+    logical, code = parts[0], parts[1]
+    return logical, code, ":".join(parts[2:])
+
+
+def _skip_dependency(line):
+    """The logical path a skipped model named: the tail after the last colon, when it looks like one."""
+    tail = line.rsplit(":", 1)[-1].strip()
+    if "." not in tail or " " in tail:
+        return None
+    if not (tail.startswith("meshes/") or tail.startswith("textures/") or tail.startswith("materials/")):
+        return None
+    return tail
 
 
 def cell_asset_mirror(root, mirror):
@@ -1424,7 +1406,22 @@ def _world_bounds(matrix_rows):
     return {"min": lo, "max": hi}
 
 
-def interior_camera(bounds, fill=0.62):
+def room_floor_z(instances):
+    """The storey's floor height: the most common rounded placement Z in the cell roster.
+
+    A room's AABB is dominated by the roof and hanging props, and a cellar drags its minimum far
+    below the hall, so the eye height has to come from where the furniture actually sits.
+    """
+    counts = {}
+    for item in instances:
+        z = round(item["translation"][2])
+        counts[z] = counts.get(z, 0) + 1
+    if not counts:
+        return 0.0
+    return float(max(counts.items(), key=lambda pair: (pair[1], -abs(pair[0])))[0])
+
+
+def interior_camera(bounds, floor_z=0.0, fill=0.62):
     """Eye-height camera inside a room's bounds, looking across the floor toward the far side.
 
     A whole CELL is a box of walls, floor and roof; the exterior three-quarter camera then sits
@@ -1436,11 +1433,11 @@ def interior_camera(bounds, fill=0.62):
     lo, hi = bounds["min"], bounds["max"]
     center = [(lo[i] + hi[i]) / 2.0 for i in range(3)]
     span_x, span_y = hi[0] - lo[0], hi[1] - lo[1]
-    floor = lo[2]
+    floor = floor_z
     # Chest height is fixed in world units: a room's 1618-unit value span is dominated by the
     # roof and hanging props, so a fraction of it puts the eye above the roof and photographs it.
-    eye_z = floor + 210.0
-    look_z = floor + 120.0
+    eye_z = floor + 170.0
+    look_z = floor + 110.0
     eye = [center[0] - 0.34 * span_x, center[1] - 0.34 * span_y, eye_z]
     look_at = [center[0], center[1], look_z]
     span = max(span_x, span_y) * fill * 0.8
@@ -1641,29 +1638,46 @@ def command_view(args):
                  "--max-scene-draws", str(args.max_draws)])
     degraded = []
     if cell_view is not None:
-        rejected = preflight_cell_models(exporter, export_root, args.game, models,
-                                         layout["work_root"], manifest, freezer=freezer,
-                                         dependency_oracle=args.freeze_exporter)
-        for logical, failure in rejected.items():
-            dropped = [item for item in instances if item["logical"] == logical]
-            instances = [item for item in instances if item["logical"] != logical]
-            models.pop(logical, None)
-            degraded.append({"logical_nif": logical, "reason": failure["code"],
-                             "detail": failure["detail"][:160], "instances": len(dropped)})
-        if degraded:
-            cell_view["degraded"] = degraded
-            cell_view["models"] = len(models)
-            cell_view["instances"] = len(instances)
-            if not instances:
-                raise WorkerError("cell_roster", "every REFR in the cell was degraded away")
+        # The roster export reports every skipped model as `<nif>:<code>:<message>` and a missing
+        # dependency appends its logical path, so freeze those paths and re-export until the
+        # skipped set stops naming anything new.
+        frozen = set()
+        for _attempt in range(24):
+            shutil.rmtree(package_dir, ignore_errors=True)
+            payload = _exporter_payload(exporter, argv)
+            ledger = _skipped_ledger(payload)
+            paths = [path for path in (_skip_dependency(line) for line in ledger)
+                     if path and not (Path(export_root) / path).is_file()]
+            if payload.get("ok") is True and not paths:
+                skipped = ledger
+                break
+            if not paths:
+                detail = payload.get("error") or payload.get("_stderr") or ""
+                raise WorkerError("export", "exporter failed (%d): %s"
+                                  % (payload["_returncode"], json.dumps(detail)[:800]))
+            if freezer is None:
+                raise WorkerError("export", "the cell needs %s but no --asset-archive was given"
+                                  % paths[0])
+            freezer.ensure(export_root, paths)
+            frozen.update(paths)
             write_cell_refr_list(refr_list, instances, aliases)
-    _run_exporter(exporter, argv)
+        else:
+            raise WorkerError("export", "the cell kept asking for new assets")
+        for line in skipped:
+            logical, code, detail = _split_skip(line)
+            degraded.append({"logical_nif": logical, "reason": code, "detail": detail[:200],
+                             "instances": sum(1 for item in instances if item["logical"] == logical)})
+        cell_view["degraded"] = degraded
+        cell_view["frozen_dependencies"] = sorted(frozen)
+    else:
+        _run_exporter(exporter, argv)
     scene = package_dir / "scene.json"
     require(scene.is_file(), "export", "exporter reported success without scene.json")
     if camera is None:
         bounds = package_world_bounds(scene)
         inside = cell_view is not None and args.frame == "interior"
-        camera = interior_camera(bounds) if inside else frame_camera(bounds)
+        camera = (interior_camera(bounds, room_floor_z(instances)) if inside
+                  else frame_camera(bounds))
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
@@ -1908,8 +1922,6 @@ def build_parser():
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
     view.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
-    view.add_argument("--freeze-exporter", type=Path,
-                      help="older exporter used only to report missing asset paths while freezing")
     view.add_argument("--frame", choices=("auto", "interior"), default="interior",
                       help="auto = exterior three-quarter camera; interior = eye-height room camera "
                            "(default, used by --cell)")
