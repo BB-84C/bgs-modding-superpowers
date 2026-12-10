@@ -61,7 +61,7 @@ Mat4 native_placement(Vec3 translation,Vec3 rotation_radians,float scale) {
 //   <instance_id> <logical_nif> <x> <y> <z> <rx> <ry> <rz> <scale>
 // The caller keeps the record identity (form id, base object) in its own list; v1
 // instances carry only the placement, which is what the package can describe.
-void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::vector<LitInstanceSpec>& instances) {
+void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::vector<LitInstanceSpec>& instances,uint32_t max_models) {
     std::ifstream input(path,std::ios::binary);
     if(!input)throw Error("io_error","Cannot open the REFR list",Json::Object{{"path",path_to_utf8(path)}});
     std::map<std::string,std::string> model_ids;std::set<std::string> instance_ids;
@@ -73,14 +73,37 @@ void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::
         std::istringstream stream(line);std::vector<std::string> columns;std::string cell;
         while(stream>>cell)columns.push_back(cell);
         if(columns.empty())continue;
-        if(columns.size()!=9)
-            throw Error("invalid_arguments","A REFR row needs exactly nine columns",
+        // Real archive paths carry spaces ("meshes/clutter/dining set/x.nif"), so the
+        // NIF column is everything up to the first token that ends in .nif and the
+        // seven numbers follow it.
+        size_t path_end=1;
+        while(path_end<columns.size()&&!(columns[path_end].size()>4&&
+            columns[path_end].compare(columns[path_end].size()-4,4,".nif")==0))++path_end;
+        if(path_end>=columns.size())
+            throw Error("invalid_arguments","A REFR row needs a logical NIF path",
+                Json::Object{{"line",line_number}});
+        if(columns.size()-path_end!=8)
+            throw Error("invalid_arguments","A REFR row needs eight columns after the NIF path",
                 Json::Object{{"line",line_number},{"columns",int64_t(columns.size())}});
+        if(path_end>1) {
+            std::string joined=columns[0]+" "+columns[1];
+            for(size_t k=2;k<=path_end;++k)joined+=" "+columns[k];
+            std::vector<std::string> normalized;normalized.reserve(9);
+            std::istringstream head(joined);std::string token;
+            // Re-split the instance id from the joined path: the id never contains a
+            // space, so the first token is the id and the rest is the NIF.
+            head>>token;normalized.push_back(token);
+            std::string rest;std::getline(head,rest);
+            if(!rest.empty()&&rest.front()==' ')rest.erase(0,1);
+            normalized.push_back(rest);
+            for(size_t k=path_end+1;k<columns.size();++k)normalized.push_back(columns[k]);
+            columns.swap(normalized);
+        }
         if(!instance_ids.insert(columns[0]).second)
             throw Error("invalid_arguments","Duplicate REFR instance id",Json::Object{{"line",line_number},{"instance_id",columns[0]}});
         auto found=model_ids.find(columns[1]);
         if(found==model_ids.end()) {
-            if(models.size()>=64)throw Error("resource_limit","A CELL list is limited to 64 distinct NIF models");
+            if(models.size()>=max_models)throw Error("resource_limit","A CELL list exceeds the configured distinct-NIF limit",Json::Object{{"limit",int64_t(max_models)}});
             const auto id="m"+std::to_string(models.size());
             LitModelSpec model;model.id=id;model.logical_nif=columns[1];model.root_block=0;
             models.push_back(std::move(model));found=model_ids.emplace(columns[1],id).first;
@@ -120,11 +143,11 @@ Request parse(const std::vector<std::string>& args) {
         const auto flag=args[i];
         auto take=[&]()->const std::string&{if(++i>=args.size())throw Error("invalid_arguments","Missing option value",Json::Object{{"argument",flag}});return args[i];};
         if(flag=="--model") {
-            if(r.models.size()>=64)throw Error("resource_limit","At most 64 model groups");
+            if(r.models.size()>=r.limits.scene.max_models)throw Error("resource_limit","Model groups exceed the configured limit",Json::Object{{"limit",int64_t(r.limits.scene.max_models)}});
             LitModelSpec m;m.id=take();m.logical_nif=take();m.root_block=uint32_t(integer(take(),flag,UINT32_MAX-1,true));r.models.push_back(std::move(m));continue;
         }
         if(flag=="--place-matrix") {
-            if(r.instances.size()>=64)throw Error("resource_limit","At most 64 instance groups");
+            if(r.instances.size()>=r.limits.scene.max_instances)throw Error("resource_limit","Instance groups exceed the configured limit",Json::Object{{"limit",int64_t(r.limits.scene.max_instances)}});
             LitInstanceSpec p;p.id=take();p.model_id=take();for(auto& n:p.transform.m)n=number(take());r.instances.push_back(std::move(p));continue;
         }
         if(flag=="--protected-root"){r.protected_roots.push_back(fs::absolute(path_from_utf8(take())));continue;}
@@ -161,7 +184,7 @@ Request parse(const std::vector<std::string>& args) {
     if(r.refr_list) {
         if(!r.models.empty()||!r.instances.empty())
             throw Error("invalid_arguments","--refr-list cannot be combined with --model/--place-matrix");
-        read_refr_list(*r.refr_list,r.models,r.instances);
+        read_refr_list(*r.refr_list,r.models,r.instances,r.limits.scene.max_models);
     }    // A member selection picks one geometry block out of the CDB-driven external
     // mesh; the NIF-embedded adapters always load their whole NIF.
     if(r.context.game!="starfield"&&r.member_block.has_value())
@@ -220,6 +243,17 @@ int wmain(int argc,wchar_t** argv) {
         auto data=Json::Object{{"scene",Json::Object{{"path",path_to_utf8(receipt.scene_path)},{"bytes",receipt.scene_bytes},{"sha256",receipt.scene_sha256}}},
             {"dataset_id",r.context.dataset_id},{"revision",r.context.revision},{"game",r.context.game},
             {"counts",receipt.counts},{"budgets",receipt.budgets},
+        // A cell roster keeps going when one model cannot be projected; the receipt
+        // names every skipped model so the gap is auditable.
+        {"skipped",Json::Array([&]{Json::Array out;for(const auto& s:scene.scene.skipped)out.push_back(s);return out;}())},
+        // A projected model can still have degraded: each admitted note names the NIF
+        // and what the projection approximated, so a degradation is a recorded
+        // decision on the receipt rather than a silent loss.
+        {"accepted_approximations",Json::Array([&]{Json::Array out;
+            for(const auto& model:scene.scene.models)
+                for(const auto& note:model.asset->base.unconsumed_features)
+                    out.push_back(model.spec.logical_nif+":"+note);
+            return out;}())},
             {"scope","CPU-only package publication; Godot adoption/capture not established"}};
         if(!starfield)data["material_origin"]=Json::Object{{"mode","surface-nif-embedded-lighting"},
             {"expression","single-layer-v1"},{"cdb_source_id","absent: this adapter has no separate material source"},

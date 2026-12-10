@@ -183,7 +183,11 @@ void modes_and_precision() {
     for(float bad:{std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity()}) {
         LitTiny f;tint(f,{bad,1,1,0});rejects([&]{object_project(f);});
     }
-    LitTiny vertex;vertex.bool_value(102,true);rejects([&]{object_project(vertex);});
+    // Owner ruling 2026-12-10: a vertex-color tint dependency is recorded, not refused; the base
+    // color is projected unmodulated because LocalMaterial carries no vertex colors.
+    LitTiny vertex;vertex.bool_value(102,true);const auto vertex_out=object_project(vertex);
+    require(vertex_out.evidence.dump().find("vertex_tint_admitted_unmodulated")!=std::string::npos,
+            "admitted vertex tint was not recorded");
     LitTiny mode;tint(mode,{1,1,1,0},"Vertex_Color.No_Gamma");rejects([&]{object_project(mode);});
 }
 void constants_and_file_priority() {
@@ -249,7 +253,10 @@ void curvature_and_strict_policy() {
     LitTiny layer(true);layer.bool_value(105,false);rejects([&]{object_project(layer);});
     LitTiny emission;emission.add(100,emission.layered_emissive,word(1,1));rejects([&]{object_project(emission);});
     LitTiny emission2;emission2.add(100,emission2.emissive,word(1,1));rejects([&]{object_project(emission2);});
-    LitTiny alpha;alpha.has_opacity(true);rejects([&]{object_project(alpha);});
+    // Owner ruling 2026-12-10: opacity-flagged materials are admitted and recorded.
+    LitTiny alpha;alpha.has_opacity(true);const auto alpha_out=object_project(alpha);
+    require(alpha_out.evidence.dump().find("\"opacity_admitted_as_opaque\":true")!=std::string::npos,
+            "admitted object opacity was not recorded");
     LitTiny shader;shader.shader_value("Unknown");rejects([&]{object_project(shader);});
     LitTiny skin;skin.shader_value("Skin5Layer");rejects([&]{object_project(skin);});
     LitTiny controller;controller.add(103,controller.controller,{});rejects([&]{object_project(controller);},"unsupported_empty_controller");
@@ -352,7 +359,12 @@ void empty_controller_profile_failures_and_batch_atomicity() {
     }
     user.add(100,user.param,word(0,1));controller_batch_rejects([&]{controller_project(user);},0,"unsupported_selected_type");
     ObjectControllerTiny layer;layer.controller_event();layer.add(100,layer.layer,word(106),1);controller_batch_rejects([&]{controller_project(layer);},0,"unsupported_starfield_lit_material");
-    ObjectControllerTiny decal;decal.controller_event();decal.add(100,decal.decal,word(1,1));controller_batch_rejects([&]{controller_project(decal);},0,"unsupported_starfield_lit_material");
+    // Owner ruling 2026-12-10: the decal component is admitted as an opaque projection and
+    // recorded, so this batch must now project instead of refusing.
+    ObjectControllerTiny decal;decal.controller_event();decal.add(100,decal.decal,word(1,1));
+    const auto decal_out=controller_project(decal);
+    require(decal_out.evidence.dump().find("\"decal_admitted_as_opaque\":true")!=std::string::npos,
+            "admitted decal was not recorded");
     ObjectControllerTiny emission;emission.controller_event();emission.add(100,emission.emissive,word(1,1));controller_batch_rejects([&]{controller_project(emission);},0,"unsupported_starfield_lit_material");
     ObjectControllerTiny uv;uv.controller_event();uv.add(104,uv.channel,string("Two"));controller_batch_rejects([&]{controller_project(uv);},0,"unsupported_starfield_lit_material");
     directory_fixture::DirectoryFixture directory;directory.add();directory.missing_aux=true;auto directory_file=directory.build();

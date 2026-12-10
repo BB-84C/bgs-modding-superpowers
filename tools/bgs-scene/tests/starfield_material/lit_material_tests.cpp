@@ -96,7 +96,11 @@ void strict_negative_and_old_seams() {
     LitTiny tint;tint.add(102,tint.color,floats({0.5f,0.5f,0.5f,1}));rejects([&]{project(tint);});
     LitTiny uv;uv.add(104,uv.channel,string("Two"));rejects([&]{project(uv);});
     LitTiny flip;flip.add(102,flip.flip,word(1,1));rejects([&]{project(flip);});
-    LitTiny alpha;alpha.has_opacity(true);rejects([&]{project(alpha);});
+    // Owner ruling 2026-12-10: opacity-flagged materials are admitted as an opaque projection
+    // and recorded; the consumer decides alpha from the DDS alpha channel.
+    LitTiny alpha;alpha.has_opacity(true);auto alpha_out=project(alpha);
+    require(alpha_out.evidence.dump().find("\"opacity_admitted_as_opaque\":true")!=std::string::npos,
+            "admitted opacity was not recorded");
     // Extra TextureSet channels are recorded and ignored instead of rejecting the material; the
     // five sampled roles must keep binding exactly as before (slice 5 relaxation).
     for(int variant=0;variant<3;++variant) {

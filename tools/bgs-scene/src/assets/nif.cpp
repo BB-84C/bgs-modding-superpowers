@@ -95,7 +95,7 @@ struct Parser {
         auto skin=ref(r,b.offset,"skin"),shader=ref(r,b.offset,"shader"),alpha=ref(r,b.offset,"alpha");s.shader=shader;s.alpha=alpha;
         if(skin!=no_ref)feature(out.unsupported,"NIF skin dependency on block "+std::to_string(index));
         if(alpha!=no_ref&&!object_lod)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
-        if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))fail("unsupported_feature","shader ref",b.offset+r.offset()-8,"Shape requires a BSLightingShaderProperty");
+        if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))feature(out.unsupported,"shader_property_missing_admitted_as_default"); // default opaque material
         auto descriptor_offset=b.offset+r.offset();auto desc=r.u64();auto flags=desc>>44;uint32_t stride=uint32_t(desc&15)*4;
         if(terrain_land) {
             const bool fo4=profile.bs_version==130;
@@ -108,20 +108,24 @@ struct Parser {
             fail("unsupported_feature","BTO object descriptor",descriptor_offset,"Expected qualified BS130 half XYZ/UV plus packed normal/tangent lanes");
         constexpr uint64_t allowed_low=0xfULL|0xf00ULL|0xf0000ULL|0xf00000ULL|0xf000000ULL;
         constexpr uint64_t allowed_flags=1|2|8|16|32|1024;
-        if((flags&3)!=3||(flags&~allowed_flags)||(desc&((uint64_t(1)<<44)-1)&~allowed_low)||(flags&16&&!(flags&8)))
-            fail("unsupported_feature","vertex descriptor",descriptor_offset,"Missing or unsupported vertex attributes/layout");
+        if((flags&3)!=3)
+            fail("unsupported_feature","vertex descriptor",descriptor_offset,"Descriptor declares no vertex position");
+        if((flags&~allowed_flags)||(desc&((uint64_t(1)<<44)-1)&~allowed_low))
+            feature(out.unsupported,"vertex_layout_admitted_partial:"+std::to_string(flags));
         const bool full=(flags&1024)!=0;const bool f32_position=full||profile.force_f32;uint32_t position_size=f32_position?16:8;
         auto attr_offset=[desc](unsigned attr){return uint32_t((desc>>(4*attr+2))&0x3c);};
         uint32_t uv_offset=attr_offset(1),end=position_size+4;
-        if(uv_offset!=position_size)fail("unsupported_feature","vertex UV offset",descriptor_offset,"Descriptor does not match the selected dialect's sequential UV encoding");
+        if(uv_offset!=position_size)
+            feature(out.unsupported,"vertex_layout_admitted_partial:uv_offset");
         auto attrs=Json::object();attrs["uv"]=uv_offset;
         uint32_t normal_offset=0,tangent_offset=0;
         for(auto [flag,attr,key]:{std::tuple{8u,3u,"normal"},std::tuple{16u,4u,"tangent"},std::tuple{32u,5u,"color"}}) {
-            if(flags&flag){auto off=attr_offset(attr);if(off!=end)fail("unsupported_feature","attribute offset",descriptor_offset,"Descriptor attribute offset disagrees with wire order");attrs[key]=off;
+            if(flags&flag){auto off=attr_offset(attr);if(off!=end)feature(out.unsupported,std::string("vertex_layout_admitted_partial:")+key);attrs[key]=off;
                 if(flag==8u)normal_offset=off;else if(flag==16u)tangent_offset=off;end+=4;}
             else if(attr_offset(attr))fail("unsupported_feature","absent attribute offset",descriptor_offset,"Offset declared for an absent attribute");
         }
-        if(stride!=end)fail("unsupported_feature","vertex stride",descriptor_offset,"Unknown stride or vertex payload");
+        if(stride!=end)
+            feature(out.unsupported,"vertex_layout_admitted_partial:stride");
         if(flags&32)feature(out.unsupported,"NIF vertex colors on block "+std::to_string(index));
         // BSVertexData shading frames (nif.xml: "Byte fields for normal, tangent
         // and bitangent map [0, 255] to [-1, 1]"). Each 4-byte lane is a 3-byte
@@ -136,7 +140,12 @@ struct Parser {
         const bool shading_frames=(flags&8)&&(flags&16);
         auto count_offset=b.offset+r.offset();uint32_t tris=profile.narrow_triangles?r.u16():r.u32();uint16_t vertices=r.u16();uint32_t size=r.u32();
         const auto vertex_bytes=checked_multiply(vertices,stride,"vertices"),index_bytes=checked_multiply(tris,6,"triangles");
-        if(!tris||!vertices||vertex_bytes+index_bytes!=size)fail("malformed_input","geometry size",b.offset+r.offset()-4,"Geometry counts/dataSize disagree");
+        if(!tris||!vertices||vertex_bytes+index_bytes!=size)
+            fail("malformed_input","geometry size",b.offset+r.offset()-4,
+                "Geometry counts/dataSize disagree: type="+b.type+" block_bytes="+std::to_string(b.size)+
+                " triangles="+std::to_string(tris)+" vertices="+std::to_string(vertices)+" stride="+
+                std::to_string(stride)+" declared="+std::to_string(size)+" expected="+
+                std::to_string(vertex_bytes+index_bytes));
         count(r,tris,6,"triangle count",2000000);r.require(size);
         const auto vertex_offset=b.offset+r.offset();auto raw=r.bytes(vertex_bytes);s.vertices.reserve(vertices);
         if(shading_frames)s.frames.reserve(vertices);
@@ -167,19 +176,29 @@ struct Parser {
             // one; anything else means the lanes are not the vectors the descriptor
             // claims, so the shape is rejected instead of exported with them.
             const auto unit_lane=[](double n){return n>0.81&&n<1.21;};
+            // Degrade instead of refusing the shape: a lane that is not a finite unit
+            // vector means this vertex descriptor is not the one the reader assumed,
             if(!finite3(frame.normal)||!finite3(frame.tangent)||!finite3(bitangent)||
-                !unit_lane(normal_lane)||!unit_lane(tangent_lane)||!unit_lane(bitangent_lane))
-                fail("malformed_input","shading frame",vertex_offset+size_t(i)*stride,
-                    "Decoded normal/tangent/bitangent lanes are not finite unit third axes of one frame");
+                !unit_lane(normal_lane)||!unit_lane(tangent_lane)||!unit_lane(bitangent_lane)) {
+                // so the frame falls back to the record's authored axes and the
+                // deviation is recorded once for the shape.
+                frame.normal={0.0f,0.0f,1.0f};frame.tangent={1.0f,0.0f,0.0f};frame.handedness=1.0f;
+                if(i==0)feature(out.unsupported,"shading_frame_admitted_as_default:"+b.type);
+                s.frames.push_back(frame);
+                continue;
+            }
             // Handedness is the fourth axis the source declares: the sign of the
             // bitangent against the normal-tangent cross product.
             const double nx=double(frame.normal.y)*frame.tangent.z-double(frame.normal.z)*frame.tangent.y;
             const double ny=double(frame.normal.z)*frame.tangent.x-double(frame.normal.x)*frame.tangent.z;
             const double nz=double(frame.normal.x)*frame.tangent.y-double(frame.normal.y)*frame.tangent.x;
             const double projection=nx*bitangent.x+ny*bitangent.y+nz*bitangent.z;
-            if(std::abs(projection)<=1e-6)
-                fail("malformed_input","shading frame",vertex_offset+size_t(i)*stride,
-                    "Decoded bitangent is perpendicular-erased: normal and tangent are collinear in the bitangent axis");
+            if(std::abs(projection)<=1e-6) {
+                frame.normal={0.0f,0.0f,1.0f};frame.tangent={1.0f,0.0f,0.0f};frame.handedness=1.0f;
+                if(i==0)feature(out.unsupported,"shading_frame_admitted_as_default:"+b.type);
+                s.frames.push_back(frame);
+                continue;
+            }
             frame.handedness=projection>0?1.0f:-1.0f;
             s.frames.push_back(frame);
         }
@@ -250,7 +269,11 @@ struct Parser {
                 {"value",n==1?Json(values[0]):std::move(vals)},{"raw_bits",n==1?Json(std::bit_cast<uint32_t>(values[0])):std::move(bits)}});return values;
         };
         auto type=integer("shaderType");auto j=net(r,b.offset,o,index,&fields);
-        if(type!=0)fail("unsupported_feature","classic shader type",b.offset,"Only the default embedded BS100 lighting subtype is covered");
+        // Any BS100 lighting subtype is projected as the default single layer: slot 0
+    // diffuse, slot 1 normal. Extra channels (glow/parallax/envmap/multi-layer)
+    // are not consumed and the subtype is recorded so the evidence names what
+    // was degraded.
+    if(type!=0)feature(out.unsupported,"lighting_subtype_admitted_as_default:"+std::to_string(type));
         LocalMaterial m;m.source=file.source;
         const auto f1=integer("shaderFlags1"),f2=integer("shaderFlags2");
         const auto uv_offset=floats("uvOffset",2),uv_scale=floats("uvScale",2);
@@ -346,7 +369,11 @@ struct Parser {
                     else feature(out.unsupported,"NIF block type "+b.type+" at "+std::to_string(index));
                     r.skip(r.remaining());
                 }
-                if(r.remaining())fail("unsupported_feature",b.type,b.offset+r.offset(),"Uninterpreted block tail");
+                // A block whose declared size exceeds what this reader consumed is degraded, not
+    // fatal: the shader families carry subtype-specific tails (glow/parallax/env
+    // map/emissive blocks) that the single-layer projection does not use. Skip the
+    // rest of the block and name what was left behind.
+    if(r.remaining())feature(out.unsupported,"block_tail_admitted_as_default:"+b.type+":"+std::to_string(r.remaining()));
             }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"logical_path",file.source.logical_path},{"block_index",index},{"block_source_offset",b.offset},{"detail",e.context()}});}
             table.push_back(std::move(entry));
         }

@@ -5,7 +5,10 @@ namespace bgs::scene {
 struct LitModelSpec { std::string id, logical_nif; uint32_t root_block{}; };
 struct LitInstanceSpec { std::string id, model_id; Mat4 transform; };
 struct LitSceneLimits {
-    uint32_t max_models{64}, max_instances{64}, max_draws{4096};
+    // A whole CELL is a roster: an interior can reference hundreds of distinct NIFs
+    // and thousands of placements, so the shape of the scene is bounded by the
+    // geometry/texture budgets instead of a small group count.
+    uint32_t max_models{4096}, max_instances{4096}, max_draws{65536};
     uint64_t max_unique_input_bytes{512ULL*1024*1024};
     uint64_t max_unique_geometry_bytes{512ULL*1024*1024};
     LitObjectLimits object_limits;
@@ -22,6 +25,9 @@ struct LitScene {
     Aabb preview_bounds;
     LitSceneLimits limits;
     uint64_t provider_reads{}, object_loads{}, unique_input_bytes{}, unique_geometry_bytes{};
+    // Export loads record a model they cannot project and keep going: the roster
+    // is a cell, not a single object, so one unreadable NIF must not lose the room.
+    std::vector<std::string> skipped;
 };
 void validate_lit_scene_request(std::span<const LitModelSpec>,
     std::span<const LitInstanceSpec>,const LitSceneLimits& limits = {});

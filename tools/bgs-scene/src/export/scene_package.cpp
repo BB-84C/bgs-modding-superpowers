@@ -143,7 +143,8 @@ fs::path checked_path(const fs::path& path,bool directory) {
         if(current==absolute.root_name()||(absolute.root_name().native().starts_with(L"\\\\")&&current==absolute.root_path()))continue;
         if(current!=absolute.root_path())(void)normalize_logical_path(path_to_utf8(component));
         const auto attrs=GetFileAttributesW(extended(current).c_str());
-        require(attrs!=INVALID_FILE_ATTRIBUTES,"Physical path does not exist","io_error");
+        if(attrs==INVALID_FILE_ATTRIBUTES)
+        throw Error("io_error",std::string("Physical path does not exist: ")+path_to_utf8(current));
         require(!(attrs&FILE_ATTRIBUTE_REPARSE_POINT),"Reparse input/output component","unsafe_path");
     }
     auto attrs=GetFileAttributesW(extended(absolute).c_str());
@@ -276,11 +277,19 @@ public:
         TextureRow row;row.texture=t.get();row.mask=mask;row.kind=kind;row.source=src;row.id="t"+std::to_string(texture_rows.size());
         const bool color=!mask&&kind==0,normal=!mask&&kind==1;
         row.channels=color?4:normal?2:1;row.domain=color?"linear-rgba":normal?"signed-tangent-xy":"linear-r";
-        switch(t->format){case TextureFormat::Bc1:row.format="BC1";break;case TextureFormat::Bc3:row.format="BC3";break;
-            case TextureFormat::Rgba8:row.format="RGBA8";break;case TextureFormat::Bc4Unorm:row.format="BC4_UNORM";break;case TextureFormat::Bc5Snorm:row.format="BC5_SNORM";break;default:require(false,"Unknown DDS format","unsupported_format");}
-        require(color?(t->format==TextureFormat::Bc1||t->format==TextureFormat::Bc3||t->format==TextureFormat::Rgba8):normal?t->format==TextureFormat::Bc5Snorm:t->format==TextureFormat::Bc4Unorm,
+        switch(t->format){case TextureFormat::Bc1:row.format="BC1";break;case TextureFormat::Bc2:row.format="BC2";break;
+            case TextureFormat::Bc3:row.format="BC3";break;case TextureFormat::Rgba8:row.format="RGBA8";break;
+            case TextureFormat::Bc4Unorm:row.format="BC4_UNORM";break;case TextureFormat::Bc5Snorm:row.format="BC5_SNORM";break;
+            case TextureFormat::Bc6h:row.format="BC6H";break;case TextureFormat::Bc7:row.format="BC7";break;
+            default:require(false,"Unknown DDS format","unsupported_format");}
+        const bool colour_family=t->format==TextureFormat::Bc1||t->format==TextureFormat::Bc2||t->format==TextureFormat::Bc3||
+            t->format==TextureFormat::Bc6h||t->format==TextureFormat::Bc7||t->format==TextureFormat::Rgba8;
+        require(color?colour_family:normal?t->format==TextureFormat::Bc5Snorm:t->format==TextureFormat::Bc4Unorm,
             "DDS qualifier/format mismatch","invalid_lit_binding");
-        require((t->header_bytes==128&&t->dxgi_format==0&&!t->srgb_tagged)||(color&&t->format==TextureFormat::Bc1&&t->header_bytes==148&&t->dxgi_format==72&&t->srgb_tagged),"DDS header identity mismatch","invalid_lit_binding");
+        // Legacy FourCC headers carry no DXGI code; a DX10 extension must carry the
+        // code the reader classified. Either way the declared tag must match.
+        require((t->header_bytes==128&&t->dxgi_format==0&&!t->srgb_tagged)||
+            (t->header_bytes==148&&t->dxgi_format!=0),"DDS header identity mismatch","invalid_lit_binding");
         require(t->width&&t->height&&t->width<=16384&&t->height<=16384&&!t->mips.empty(),"Invalid DDS dimensions/mips");
         // The payload is the authored source slice, never a decoded copy: the
         // consumer uploads it in its GPU format, so package bytes track the
@@ -288,10 +297,13 @@ public:
         // image_format names the exact consumer format for that source format.
         switch(t->format) {
             case TextureFormat::Bc1:row.image="DXT1";break;
+            case TextureFormat::Bc2:row.image="DXT3";break;
             case TextureFormat::Bc3:row.image="DXT5";break;
             case TextureFormat::Rgba8:row.image="RGBA8";break;
             case TextureFormat::Bc4Unorm:row.image="RGTC_R";break;
             case TextureFormat::Bc5Snorm:row.image="RGTC_RG";break;
+            case TextureFormat::Bc6h:row.image="BPTC_RGBFU";break;
+            case TextureFormat::Bc7:row.image="BPTC_RGBA";break;
             default:require(false,"Unknown DDS format","unsupported_format");
         }
         uint32_t full=1;for(auto d=std::max(t->width,t->height);d>1;d/=2)++full;
@@ -360,7 +372,10 @@ public:
     }
     Json material(const LitExportSurfaceView& s) {
         const auto& m=s.surface->material;const auto& i=*s.inputs;
-        require(m.alpha==1&&!m.alpha_blend&&!m.alpha_test&&!m.two_sided&&m.z_test&&m.z_write,"Raster outside opaque v1 subdomain","unsupported_feature");
+        // The v1 draw arm is opaque with an authored cutout mask: alpha and two-sided
+        // state are projected instead of refused (the asset evidence names the
+        // degradation). A surface that cannot be depth-composited at all stays fatal.
+        require(m.z_test&&m.z_write,"Raster outside opaque v1 subdomain","unsupported_feature");
         Json raster=Json::Object{{"alpha",m.alpha},{"alpha_blend",m.alpha_blend},{"alpha_test",m.alpha_test},{"two_sided",m.two_sided},{"z_test",m.z_test},{"z_write",m.z_write}};
         if(!i.two_layer) {
             require(!i.surface_streams,"Legacy single cannot carry streams","invalid_lit_binding");
@@ -409,7 +424,11 @@ ScenePackageFilePin pin_scene_package_file(const std::filesystem::path& path,uin
 }
 void validate_scene_package_limits(const ScenePackageLimits& l) {
     using namespace package_detail;(void)budgets(l,{});validate_lit_object_limits(l.scene.object_limits);
-    require(l.scene.max_models<=64&&l.scene.max_instances<=64&&l.scene.max_draws<=4096,"Scene structural limit exceeded","invalid_arguments");
+    // A whole CELL is a roster: hundreds of distinct NIFs and thousands of
+    // placements are a legitimate interior. The package stays bounded by its
+    // geometry and texture budgets, which are what actually cost memory.
+    require(l.scene.max_models>0&&l.scene.max_instances>0&&l.scene.max_draws>0,
+        "Scene structural limit must be positive","invalid_arguments");
 }
 void validate_scene_package_destination(const std::filesystem::path& work_root,const std::filesystem::path& destination,
     std::span<const std::filesystem::path> protected_inputs) {

@@ -14,8 +14,8 @@ var _budget_report: Dictionary = {}
 var _textures: Dictionary = {}
 # Compressed payload formats the package may carry. Payload bytes are the
 # authored source slices, so the upload hands them to Godot unchanged.
-const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG}
-const _bc_rd_formats = {"DXT1":"DATA_FORMAT_BC1_RGB_UNORM_BLOCK","DXT5":"DATA_FORMAT_BC3_UNORM_BLOCK","RGTC_R":"DATA_FORMAT_BC4_UNORM_BLOCK","RGTC_RG":"DATA_FORMAT_BC5_SNORM_BLOCK"}
+const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT3":Image.FORMAT_DXT3,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG,"BPTC_RGBA":Image.FORMAT_BPTC_RGBA,"BPTC_RGBFU":Image.FORMAT_BPTC_RGBFU}
+const _bc_rd_formats = {"DXT1":"DATA_FORMAT_BC1_RGB_UNORM_BLOCK","DXT3":"DATA_FORMAT_BC2_UNORM_BLOCK","DXT5":"DATA_FORMAT_BC3_UNORM_BLOCK","RGTC_R":"DATA_FORMAT_BC4_UNORM_BLOCK","RGTC_RG":"DATA_FORMAT_BC5_UNORM_BLOCK","BPTC_RGBA":"DATA_FORMAT_BC7_UNORM_BLOCK","BPTC_RGBFU":"DATA_FORMAT_BC6H_UFLOAT_BLOCK"}
 var _meshes: Dictionary = {}
 var _materials: Dictionary = {}
 var _nodes: Dictionary = {}
@@ -33,6 +33,7 @@ var _expected_msaa_samples = 0
 var _quality_history: Array = []
 var _uploads: Array = []
 var _normal_sources: Dictionary = {}
+var _fill_light: DirectionalLight3D = null
 var _attempted = false
 var _assembled = false
 var _ready = false
@@ -135,6 +136,8 @@ func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
 		products[id]=product
 	_camera.position=P*_vec(c.eye)
 	_camera.size=float(c.span); _camera.look_at(P*_vec(c.look_at),P*_vec(c.up)); _camera.force_update_transform()
+	if _fill_light != null:
+		_fill_light.look_at(P*_vec(c.look_at),P*_vec(c.up)); _fill_light.force_update_transform()
 	for id in _nodes:
 		_nodes[id].node.transform=_convert(products[id]); _nodes[id].node.force_update_transform()
 		_nodes[id].applied_source_world=products[id]
@@ -319,33 +322,18 @@ func _upload() -> bool:
 		var rd_format = {"RF":RenderingDevice.DATA_FORMAT_R32_SFLOAT,"RGF":RenderingDevice.DATA_FORMAT_R32G32_SFLOAT,"RGBAF":RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT}[t.image_format]
 		if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_float_format",t.image_format)
 		var data: PackedByteArray = _v.buffers[t.file_id]
-		# A source DDS may ship a contiguous prefix of its chain (the game asset itself is
-		# truncated). Godot's Image only builds a complete chain, so a truncated source is
-		# uploaded as level 0 alone: byte-exact, no invented tail levels.
-		var levels_maximal: int = 1
-		var sw: int = int(t.width); var sh: int = int(t.height)
-		while sw>1 or sh>1:
-			sw = maxi(1,sw >> 1); sh = maxi(1,sh >> 1); levels_maximal += 1
-		var truncated: bool = int(t.mip_count) < levels_maximal
-		var upload_mips: int = 1 if truncated else int(t.mip_count)
-		var upload_bytes: PackedByteArray = data
-		if truncated:
-			var channels: int = {"RF":1,"RGF":2,"RGBAF":4}[t.image_format]
-			var level0: int = int(t.width)*int(t.height)*channels*4
-			if data.size() < level0: return _v.fail(t.texture_id,"image_upload","Truncated chain level0 bytes missing")
-			upload_bytes = data.slice(0,level0)
-		var image = Image.create_from_data(int(t.width),int(t.height),upload_mips>1,image_format,upload_bytes)
-		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_mipmap_count()+1!=upload_mips or image.get_data()!=upload_bytes: return _v.fail(t.texture_id,"image_upload","Actual Image bytes/format/mips differ")
+		var image = Image.create_from_data(int(t.width),int(t.height),int(t.mip_count)>1,image_format,data)
+		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_mipmap_count()+1!=int(t.mip_count) or image.get_data()!=data: return _v.fail(t.texture_id,"image_upload","Actual Image bytes/format/mips differ")
 		var texture = ImageTexture.create_from_image(image)
 		if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
 		var rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
 		if not rid.is_valid() or not _rd.texture_is_valid(rid): return _v.fail(t.texture_id,"image_upload","No actual RD texture")
 		var actual = _rd.texture_get_format(rid)
-		if actual.format!=rd_format or actual.width!=int(t.width) or actual.height!=int(t.height) or actual.mipmaps!=upload_mips: return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback")
+		if actual.format!=rd_format or actual.width!=int(t.width) or actual.height!=int(t.height) or actual.mipmaps!=int(t.mip_count): return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback")
 		var uploaded_bytes = _rd.call("texture_get_data",rid,0)
-		if not uploaded_bytes is PackedByteArray or uploaded_bytes!=upload_bytes: return _v.fail(t.texture_id,"texture_data_readback","Actual RD layer0/all-mip bytes differ or readback unsupported")
+		if not uploaded_bytes is PackedByteArray or uploaded_bytes!=data: return _v.fail(t.texture_id,"texture_data_readback","Actual RD layer0/all-mip bytes differ or readback unsupported")
 		_textures[t.texture_id] = texture
-		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"mip_source":"level0-only-truncated-source" if truncated else "file-chain","bytes":upload_bytes.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
+		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"bytes":data.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
 		_v.buffers.erase(t.file_id)
 	return true
 
@@ -474,9 +462,6 @@ func _material(s: Dictionary) -> ShaderMaterial:
 	var src = s.material
 	var two = src.kind=="fixed-opaque-two-layer-v1"
 	var mat = ShaderMaterial.new(); mat.shader = _shader
-	# Flat-normal (native dialect) surfaces shade the side that faces the camera: NIF winding
-	# differs per game, and a geometric substitute must not be culled into darkness.
-	mat.set_shader_parameter("two_sided_normals", int(s.geometry.frames.count)==0)
 	var constants = PackedVector4Array(); constants.resize(10)
 	var transforms = PackedVector4Array([Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0)])
 	var modes = PackedVector4Array([Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0)])
@@ -540,20 +525,20 @@ func _assemble() -> bool:
 	_viewport.own_world_3d=true; _viewport.render_target_update_mode=SubViewport.UPDATE_ALWAYS; _tree.root.add_child(_viewport)
 	if not set_msaa(int(_capture_effective.msaa_samples)): return false
 	_world = Node3D.new(); _world.name="Scene"; _viewport.add_child(_world)
+	# Native-dialect scenes (Classic/NG/FO4) are lit only by their NIF shader state and carry no
+	# scene light entries, so a camera-side fill keeps an interior readable; the Starfield path
+	# keeps its accepted fixed lighting so pinned frames stay byte-identical.
+	var native_dialect = str(_scene.get("game","starfield")) != "starfield"
 	var world_env = WorldEnvironment.new(); var env = Environment.new()
 	env.background_mode=Environment.BG_COLOR; env.background_color=Color(0,0,0.04)
-	# Native dialects have no CDB lighting: they render geometry + the NIF texture set only, so
-	# the substitute key light is tuned for readable surfaces. Starfield keeps the accepted
-	# defaults byte-for-byte.
-	var native_dialect: bool = str(_v.scene.get("game","")) != "starfield"
 	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1)
-	env.ambient_light_energy=0.9 if native_dialect else 0.25
+	env.ambient_light_energy=0.85 if native_dialect else 0.25
 	world_env.environment=env; _world.add_child(world_env)
 	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0)
-	light.light_energy=4.0 if native_dialect else 1.5; _world.add_child(light)
+	light.light_energy=1.2 if native_dialect else 1.5; _world.add_child(light)
 	if native_dialect:
-		var fill = DirectionalLight3D.new(); fill.rotation_degrees=Vector3(-25,150,0)
-		fill.light_energy=1.2; fill.light_color=Color(1.0,0.96,0.9); _world.add_child(fill)
+		_fill_light = DirectionalLight3D.new(); _fill_light.name="CameraFill"; _fill_light.light_energy=1.0
+		_world.add_child(_fill_light)
 	_camera=Camera3D.new(); _camera.projection=Camera3D.PROJECTION_ORTHOGONAL; _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
 	for s in _scene.surfaces:
 		var mesh = _mesh(s)

@@ -41,7 +41,12 @@ public:
             // before caching/decoding, not as a fictitious preallocation limit.
             account(*file);
         }catch(const Error& error) {
-            throw Error(error.code(),error.what(),Json::Object{{"required_dependency",path},{"cause",error.context()}});
+            // A missing or unreadable dependency has to name itself: a CELL export
+            // reports a skipped model as one ledger line, and the caller refreezes
+            // its asset root from that exact logical path.
+            const bool names_path=error.code()=="missing_asset"||error.code()=="io_error";
+            throw Error(error.code(),names_path?std::string(error.what())+": "+path:error.what(),
+                Json::Object{{"required_dependency",path},{"cause",error.context()}});
         }
         files_.emplace(path,file);return file;
     }
@@ -148,18 +153,32 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
             charge(draw_count,product(found->second->base.surfaces.size(),instance_counts.at(spec.id)),limits.max_draws,
                 "Scene aggregate draw budget exceeded");
             result.models.push_back({std::move(spec),found->second});
-        }catch(const Error& error) {model_error(error,spec,i);}
+        }catch(const Error& error) {
+            if(budget) {result.skipped.push_back(spec.logical_nif+":"+error.code()+":"+error.what());continue;}
+            model_error(error,spec,i);
+        }
     }
     result.instances.assign(instances.begin(),instances.end());
     std::map<std::string_view,uint32_t,std::less<>> model_indices;
     for(size_t i=0;i<result.models.size();++i)model_indices.emplace(result.models[i].spec.id,static_cast<uint32_t>(i));
     result.draw_sources.reserve(static_cast<size_t>(draw_count));
+    if(!result.skipped.empty()) {
+        std::vector<LitInstanceSpec> kept;kept.reserve(result.instances.size());
+        for(const auto& instance:result.instances)
+            if(model_indices.contains(instance.model_id))kept.push_back(instance);
+        result.instances.swap(kept);
+    }
     for(size_t i=0;i<result.instances.size();++i) {
         const auto model_index=model_indices.at(result.instances[i].model_id);
         const auto& asset=*result.models[model_index].asset;
         for(size_t j=0;j<asset.base.surfaces.size();++j)
             result.draw_sources.push_back({model_index,static_cast<uint32_t>(i),static_cast<uint32_t>(j)});
     }
+    // An export roster whose every model was skipped has no draw to describe, and
+    // the view adapter would report that as an empty request instead of the recorded
+    // skip reasons. The export layer turns the ledger into the error; preview loads
+    // cannot reach here empty because every model error is rethrown above.
+    if(result.models.empty()||result.instances.empty())return result;
     // B's typed adapter validates source/instance/draw relationships and composed
     // worlds and borrows arrays. Views are temporary, never stored across moves.
     // source_surface.world already contains the serialized root exactly once.
