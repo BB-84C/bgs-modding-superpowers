@@ -51,12 +51,18 @@ export interface CommandExtras {
   diagnostic?: string;
   keepSession?: boolean;
   keepPackage?: boolean;
-  camera?: Camera;
+  camera?: Camera | Record<string, unknown>;
   captureConfig?: string;
   batch?: string;
   config?: string;
   dryRun?: boolean;
   cell?: string;
+  worldspace?: string;
+  grid?: number[];
+  ring?: string;
+  assetSource?: string;
+  dataDir?: string;
+  jobTimeout?: number;
 }
 
 const sessionArgs = (config: WorkerConfig): string[] => [
@@ -68,7 +74,7 @@ const sessionArgs = (config: WorkerConfig): string[] => [
   String(config.timeoutSeconds),
 ];
 
-const cameraArgs = (camera: Camera): string[] => ["--camera", JSON.stringify(camera)];
+const cameraArgs = (camera: Camera | Record<string, unknown>): string[] => ["--camera", JSON.stringify(camera)];
 
 const joinPath = (base: string, name: string): string => `${base.replace(/[\\/]+$/, "")}\\${name}`;
 
@@ -112,7 +118,13 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       argv.push(...sessionArgs(config), "--exit-timeout", String(config.exitTimeoutSeconds));
       return argv;
     case "view": {
-      const required = { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
+      const hasWorldspace = typeof extras.worldspace === "string" && extras.worldspace.trim() !== "";
+      // A worldspace view runs the exterior chain, which freezes its own assets from the game's
+      // archives: it needs neither a frozen root nor a record/cell, only the grid and the Data
+      // directory the session already runs against.
+      const required = hasWorldspace
+        ? { game: extras.game, xeditPid: extras.xeditPid, exporter: extras.exporter }
+        : { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
       for (const [field, value] of Object.entries(required)) {
         if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
           throw new Error(`view requires ${field}`);
@@ -120,7 +132,28 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       }
       const hasRecords = Array.isArray(extras.records) && extras.records.length > 0;
       const hasCell = typeof extras.cell === "string" && extras.cell.trim() !== "";
-      if (!hasRecords && !hasCell) throw new Error("view requires records or cell");
+      if (!hasRecords && !hasCell && !hasWorldspace) throw new Error("view requires records, cell or worldspace+grid");
+      if (hasWorldspace) {
+        const grid = extras.grid ?? [];
+        if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
+          throw new Error("view --worldspace requires grid [x0, y0, x1, y1]");
+        }
+        if (!extras.dataDir) throw new Error("view --worldspace requires the session's Data directory");
+        argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid),
+          "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
+        argv.push("--exporter", String(extras.exporter), "--data-dir", extras.dataDir);
+        if (extras.ring) argv.push("--ring", extras.ring);
+        if (extras.camera) argv.push(...cameraArgs(extras.camera));
+        argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
+        if (config.godot) argv.push("--godot", config.godot);
+        if (config.productRoot) argv.push("--product-root", config.productRoot);
+        if (config.width !== null) argv.push("--width", String(config.width));
+        if (config.height !== null) argv.push("--height", String(config.height));
+        if (config.msaa !== null) argv.push("--msaa", String(config.msaa));
+        if (extras.jobTimeout !== undefined) argv.push("--job-timeout", String(extras.jobTimeout));
+        if (extras.keepPackage) argv.push("--keep-package");
+        return argv;
+      }
       if (hasRecords && hasCell) throw new Error("view accepts records or cell, not both");
       argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid));
       for (const record of (extras.records ?? []) as string[]) argv.push("--record", record);

@@ -66,6 +66,8 @@ class SceneSession {
     outDir;
     /** Re-attached from the on-disk registry after an MCP restart. */
     adopted = false;
+    /** False for an exterior job: one finite render, no resident worker to drive. */
+    resident = true;
     /** Zero-config session facts: the xEdit session it renders, and its preset/last camera. */
     xeditSession;
     game;
@@ -123,6 +125,7 @@ class SceneSession {
             closed: this.closed,
             outDir: this.outDir ?? null,
             adopted: this.adopted,
+            resident: this.resident,
         };
     }
     /** The durable facts another MCP process needs to re-attach this session. */
@@ -142,6 +145,7 @@ class SceneSession {
             game: this.game,
             xeditPid: this.xeditPid,
             outDir: this.outDir,
+            resident: this.resident,
         };
     }
 }
@@ -154,9 +158,12 @@ function runWorker(config, command, extras = {}) {
         return Promise.resolve({ ok: false, code: "invalid_request", message: error.message });
     }
     const budgetSeconds = command === "start" ? config.readyTimeoutSeconds + 30
-        : command === "close" ? config.exitTimeoutSeconds + 20
-            : command === "world-capture" ? config.jobTimeoutSeconds + 60
-                : config.timeoutSeconds + 30;
+        // A worldspace view is a whole pipeline (roster, terrain, pages, export, a Godot job),
+        // not one worker request: it needs the job budget, not the per-request budget.
+        : command === "view" && extras.worldspace ? config.jobTimeoutSeconds + 300
+            : command === "close" ? config.exitTimeoutSeconds + 20
+                : command === "world-capture" ? config.jobTimeoutSeconds + 60
+                    : config.timeoutSeconds + 30;
     // The worker rejects a TEMP/TMP that contains (or sits inside) its session work
     // root, so give every CLI child a sibling scratch directory instead of the
     // inherited TEMP (which may be the session work root's parent).
@@ -237,6 +244,10 @@ const TOOL_DEFINITIONS = [
                 adapterIndex: { type: "number", description: "Qualified GPU ordinal; defaults from host config." },
                 scene: { type: "string", description: "Alias for package." },
                 out: { type: "string", description: "Absolute directory that receives captured PNGs. Default: a folder inside the session work root, which scene_close deletes — pass this when the image must outlive the session." },
+                worldspace: { type: "string", description: "WRLD form id (e.g. \"0000003C\" for Tamriel): render an exterior cell grid of that worldspace in one call. Also accepted by scene_start." },
+                grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace, e.g. [4, -12, 6, -10]." },
+                ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod4-ring document to attach as the LOD4 ring (produced by the LOD owner, not by this command)." },
+                fov: { type: "number", description: "Exterior camera field of view in degrees (default 70)." },
             },
             required: [],
         },
@@ -313,6 +324,10 @@ const TOOL_DEFINITIONS = [
                 up: { type: "array", items: { type: "number" } },
                 span: { type: "number" },
                 out: { type: "string", description: "Absolute output directory (default under the session work root)." },
+                worldspace: { type: "string", description: "WRLD form id: render an exterior cell grid instead of a record or cell." },
+                grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace." },
+                ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod4-ring document for the LOD4 ring." },
+                fov: { type: "number", description: "Exterior camera field of view in degrees (default 70)." },
                 rootBlock: { type: "number", description: "Explicit NIF footer root block (omitted = auto)." },
                 diagnostic: { type: "string", description: "bgs-scene.exe used to discover Starfield footer roots and model bounds." },
                 keepSession: { type: "boolean", description: "Keep the worker session after capture." },
@@ -342,6 +357,15 @@ function requireAbsoluteFile(value, field) {
         throw new Error(`${field} must be an absolute path`);
     statSync(resolved); // throws ENOENT for callers
     return resolved;
+}
+function exteriorCamera(args) {
+    const camera = args.camera;
+    if (!camera || typeof camera !== "object" || Array.isArray(camera))
+        return undefined;
+    const value = camera;
+    if (typeof args.fov === "number" && Number.isFinite(args.fov))
+        return { ...value, fov: args.fov };
+    return value;
 }
 function imageEnvelope(pngPath, meta) {
     const raw = readFileSync(pngPath);
@@ -395,6 +419,13 @@ async function main() {
         session.game = record.game;
         session.xeditPid = record.xeditPid;
         session.outDir = record.outDir;
+        if (record.resident === false) {
+            // A finite exterior job has no worker to re-attach: drop its record and its frames.
+            removeSessionWorkRoot(settings.workRoot, record.id);
+            deleteSceneSessionRecord(settings.workRoot, record.id);
+            reclaimedSessions.push({ id: record.id, reason: "finite exterior job; record and work directory removed" });
+            continue;
+        }
         // Ask the resident worker itself whether the session is still there; a recorded
         // pid alone can name a recycled process, and re-attaching to nothing would make
         // every later call look like a worker bug.
@@ -441,6 +472,85 @@ async function main() {
         if (name === "scene_start") {
             const xeditArg = typeof args.xeditSession === "string" ? args.xeditSession : args.session;
             const xeditSelector = typeof xeditArg === "string" && xeditArg.trim().startsWith("xs_") ? xeditArg.trim() : "";
+            if (typeof args.worldspace === "string" && args.worldspace.trim() !== "") {
+                // Exterior start: the same one-command grid render as scene_view. The exterior job
+                // is finite (it poses and captures, then exits), so the session is a record of that
+                // frame rather than a resident worker — `resident:false` says so.
+                if (!xeditSelector) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "scene_start {worldspace, grid} needs the xEdit session as session/xeditSession (xs_…)" }, true);
+                }
+                const xsession = readXeditSession(xeditSelector);
+                if (!xsession) {
+                    return jsonResult({ ok: false, tool: name, code: "unknown_session", summary: `No live xEdit session ${xeditSelector} is registered.` }, true);
+                }
+                if (!isPidAlive(xsession.daemonPid)) {
+                    return jsonResult({ ok: false, tool: name, code: "session_dead", summary: `xEdit session ${xeditSelector} daemon pid ${xsession.daemonPid} is gone.` }, true);
+                }
+                const game = (typeof args.game === "string" ? args.game : resolveViewGame(xsession));
+                if (!game)
+                    return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: `gameMode "${xsession.gameMode}" has no scene product profile.` }, true);
+                if (game === "starfield") {
+                    return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: "starfield exteriors use the BTD terrain source; worldspace view is TES5/FO4" }, true);
+                }
+                const grid = Array.isArray(args.grid) ? args.grid.map((value) => Number(value)) : [];
+                if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "worldspace needs grid [x0, y0, x1, y1] (inclusive cell grid)" }, true);
+                }
+                // The exterior chain freezes assets straight out of the game's archives, so the one fact
+                // it needs from the session is the Data directory the daemon loaded.
+                if (!xsession.dataPath) {
+                    return jsonResult({ ok: false, tool: name, code: "assets", summary: `Session ${xeditSelector} records no Data directory to freeze exterior assets from.` }, true);
+                }
+                let outDir;
+                try {
+                    outDir = resolveOutDir(args.out);
+                }
+                catch (error) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
+                }
+                const id = newSessionId();
+                const workRoot = join(settings.workRoot, id);
+                mkdirSync(workRoot, { recursive: true });
+                const config = {
+                    python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
+                    workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
+                    adapterIndex: settings.adapterIndex, deviceName: settings.deviceName, width: settings.width,
+                    height: settings.height, msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
+                    exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
+                };
+                const outcome = await runWorker(config, "view", {
+                    game, xeditPid: xsession.daemonPid, worldspace: String(args.worldspace).trim(), grid,
+                    ring: typeof args.ring === "string" ? args.ring : undefined, dataDir: xsession.dataPath,
+                    exporter: settings.exporter, out: outDir ?? join(workRoot, "out"),
+                    camera: exteriorCamera(args), jobTimeout: settings.jobTimeoutSeconds,
+                });
+                if (!outcome.ok)
+                    return failure(name, outcome);
+                const data = outcome.data ?? {};
+                const session = sessions.add(new SceneSession({
+                    id, workRoot,
+                    scenePath: String(data.package?.path ?? ""),
+                    pid: null, sessionDir: workRoot, captureSize: null, deviceName: settings.deviceName,
+                }));
+                session.resident = false;
+                session.xeditSession = xeditSelector;
+                session.game = game;
+                session.xeditPid = xsession.daemonPid;
+                session.outDir = outDir;
+                persist(session);
+                const body = {
+                    ok: true, tool: name, sessionId: id,
+                    data: { ...data, exterior: { worldspace: String(args.worldspace).trim(), grid, resident: false }, session: session.snapshot() },
+                };
+                const png = data.png?.path;
+                if (typeof png === "string") {
+                    try {
+                        return imageEnvelope(png, body);
+                    }
+                    catch { /* fall through to text */ }
+                }
+                return jsonResult(body);
+            }
             if (xeditSelector) {
                 // Zero-configuration start: everything (pid, game, assets, cache) comes from
                 // the xEdit session; the worker is left resident and becomes a sc_ session.
@@ -456,9 +566,10 @@ async function main() {
                     return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: `gameMode "${xsession.gameMode}" has no scene product profile.` }, true);
                 const xeditPid = xsession.daemonPid;
                 const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
+                const wantsWorldspace = typeof args.worldspace === "string" && args.worldspace.trim() !== "";
                 const records = Array.isArray(args.record) ? args.record.filter((entry) => typeof entry === "string" && entry.includes(":")) : [];
-                if (!wantsCell && records.length === 0) {
-                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass record or cell with the xEdit session" }, true);
+                if (!wantsCell && !wantsWorldspace && records.length === 0) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass record, cell or worldspace+grid with the xEdit session" }, true);
                 }
                 let preset;
                 try {
@@ -660,6 +771,11 @@ async function main() {
             mkdirSync(workRoot, { recursive: true });
             let records = Array.isArray(args.record) ? args.record.filter((entry) => typeof entry === "string" && entry.includes(":")) : [];
             const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
+            const wantsWorldspace = typeof args.worldspace === "string" && args.worldspace.trim() !== "";
+            const worldspaceGrid = Array.isArray(args.grid) ? args.grid.map((value) => Number(value)) : undefined;
+            if (wantsWorldspace && (!worldspaceGrid || worldspaceGrid.length !== 4 || worldspaceGrid.some((value) => !Number.isInteger(value)))) {
+                return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "worldspace needs grid [x0, y0, x1, y1] (inclusive cell grid)" }, true);
+            }
             const xeditSessionId = typeof args.session === "string" && args.session.trim().startsWith("xs_") ? args.session.trim() : "";
             let resolvedGame = typeof args.game === "string" ? args.game : undefined;
             let resolvedPid = typeof args.xeditPid === "number" ? args.xeditPid : undefined;
@@ -689,7 +805,7 @@ async function main() {
                 }
                 resolvedPid = resolvedPid ?? sessionRecord.daemonPid;
                 derived = { session: xeditSessionId, pid: resolvedPid, game: resolvedGame, launchMode: sessionRecord.launchMode };
-                if (!resolvedRoot) {
+                if (!resolvedRoot && !wantsWorldspace) {
                     try {
                         const roster = await readRoster({
                             python: settings.python, script: settings.script, game: resolvedGame,
@@ -719,18 +835,20 @@ async function main() {
                         }, true);
                     }
                 }
-                if (!wantsCell && records.length === 0) {
-                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass record or cell with the xEdit session" }, true);
+                if (!wantsCell && !wantsWorldspace && records.length === 0) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass record, cell or worldspace+grid with the xEdit session" }, true);
                 }
             }
             let camera;
-            try {
-                camera = normalizeCamera(args.camera ?? (args.eye || args.look_at || args.span
-                    ? { eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span }
-                    : undefined));
-            }
-            catch (error) {
-                return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
+            if (!wantsWorldspace) {
+                try {
+                    camera = normalizeCamera(args.camera ?? (args.eye || args.look_at || args.span
+                        ? { eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span }
+                        : undefined));
+                }
+                catch (error) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
+                }
             }
             const config = {
                 python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
@@ -751,6 +869,12 @@ async function main() {
                 rootBlock: typeof args.rootBlock === "number" ? args.rootBlock : undefined,
                 diagnostic: typeof args.diagnostic === "string" ? args.diagnostic : undefined,
                 camera,
+                worldspace: wantsWorldspace ? String(args.worldspace).trim() : undefined,
+                grid: wantsWorldspace ? worldspaceGrid : undefined,
+                ring: typeof args.ring === "string" ? args.ring : undefined,
+                dataDir: wantsWorldspace
+                    ? (readXeditSession(xeditSessionId) ?? {}).dataPath
+                    : undefined,
                 keepSession: args.keepSession === true,
                 keepPackage: args.keepPackage === true,
             });
@@ -796,6 +920,30 @@ async function main() {
         if (session.isClosed)
             return jsonResult({ ok: false, tool: name, code: "session_closed", summary: `Session ${session.id} is already closed.` }, true);
         const config = session.config();
+        if (!session.resident) {
+            // An exterior job posed and captured once and exited; there is no worker to drive.
+            if (name === "scene_status") {
+                return jsonResult({
+                    ok: true, tool: name, sessionId: session.id,
+                    data: {
+                        session: session.snapshot(), status: "exterior_finite",
+                        adoptedAtStartup: adoptedSessions, reclaimedAtStartup: reclaimedSessions,
+                    },
+                });
+            }
+            if (name === "scene_close") {
+                session.markClosed();
+                sessions.delete(session.id);
+                deleteSceneSessionRecord(settings.workRoot, session.id);
+                const cleanup = removeSessionWorkRoot(settings.workRoot, session.id);
+                return jsonResult({ ok: true, tool: name, sessionId: session.id, data: { status: "closed", cleanup } });
+            }
+            return jsonResult({
+                ok: false, tool: name, code: "exterior_finite", sessionClosed: false,
+                summary: `Session ${session.id} is one finite exterior render; it has no resident worker for ${name}.`,
+                hint: "Call scene_view or scene_start with worldspace+grid (and camera/fov) to render another frame.",
+            }, true);
+        }
         switch (name) {
             case "scene_camera": {
                 const literalLookAt = Array.isArray(args.look_at) ? args.look_at : undefined;

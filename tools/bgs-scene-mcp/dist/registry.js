@@ -53,6 +53,7 @@ function parseRecord(value) {
         game: typeof row.game === "string" ? row.game : undefined,
         xeditPid: typeof row.xeditPid === "number" ? row.xeditPid : undefined,
         outDir: typeof row.outDir === "string" ? row.outDir : undefined,
+        resident: typeof row.resident === "boolean" ? row.resident : undefined,
     };
 }
 export function readSceneSessionRecords(workRoot) {
