@@ -337,23 +337,35 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 
 
 ## Piecewise-linear height profiles of a level's OUTER rectangle, built from the level's own
-## (unclipped) tile geometry. Index 0..3 = x_min, x_max, z_min, z_max, matching _boundary_plane.
+## surface triangles (skirt triangles are excluded: their vertices hang below the tile edge and
+## would drag the next level's boundary into a curtain). Index 0..3 = x_min, x_max, z_min, z_max.
 static func edge_profiles(tiles: Dictionary, rect: Array) -> Array:
 	var profiles: Array = [[], [], [], []]
 	if rect.size() != 4:
 		return profiles
 	for name in tiles.keys():
 		var positions: Array = tiles[name].get("positions", [])
-		for entry in positions:
-			var point := Vector3(float(entry[0]), float(entry[1]), float(entry[2]))
-			var plane := _boundary_plane(point, rect)
-			if plane < 0:
+		var indices: Array = tiles[name].get("indices", [])
+		for i in range(0, indices.size() - 2, 3):
+			var a := Vector3(float(positions[int(indices[i])][0]),
+				float(positions[int(indices[i])][1]), float(positions[int(indices[i])][2]))
+			var b := Vector3(float(positions[int(indices[i + 1])][0]),
+				float(positions[int(indices[i + 1])][1]), float(positions[int(indices[i + 1])][2]))
+			var c := Vector3(float(positions[int(indices[i + 2])][0]),
+				float(positions[int(indices[i + 2])][1]), float(positions[int(indices[i + 2])][2]))
+			var normal := (b - a).cross(c - a)
+			if normal.length() <= 0.0 or absf(normal.normalized().y) < SKIRT_NORMAL_Y:
 				continue
-			var param := point.x if plane < 2 else point.z
-			profiles[plane].append([param, point.y])
+			for entry in [a, b, c]:
+				var point: Vector3 = entry
+				var plane := _boundary_plane(point, rect)
+				if plane < 0:
+					continue
+				var param: float = point.x if plane < 2 else point.z
+				profiles[plane].append([param, point.y])
 	for plane in 4:
 		var rows: Array = profiles[plane]
-		rows.sort_custom(func(a, b): return float(a[0]) < float(b[0]))
+		rows.sort_custom(func(x, y): return float(x[0]) < float(y[0]))
 		var deduped: Array = []
 		for row in rows:
 			if deduped.is_empty() or absf(float(deduped[-1][0]) - float(row[0])) > 0.5:
