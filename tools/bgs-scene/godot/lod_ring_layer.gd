@@ -23,6 +23,39 @@ const SCHEMA := "bgs-scene-fo4-lod-rings/v3"
 const MAX_ALPHA_LAYERS := 4
 const LOD4_GRID_STEP_BU := 384.0
 const SKIRT_NORMAL_Y := 0.25
+## The ring boundary is sunk this far below the near heights so the near surface wins the depth
+## test at the shared cut line instead of z-fighting with it (visible as dashes under sun light).
+const STITCH_SINK_BU := 1.5
+
+## Agreed light interface (with starfield-world): sun direction is a world-space unit vector that
+## points from the surface toward the sun; sun colour and ambient are linear RGB in 0..1.
+static var scene_sun_direction := Vector3(0.42, 0.79, 0.44).normalized()
+static var scene_sun_color := Vector3(1.0, 0.97, 0.90)
+static var scene_ambient_light := Vector3(0.34, 0.37, 0.42)
+static var _light_materials: Array = []
+
+
+## Called by the lighting owner; every ring/near material created so far is updated and future
+## ones pick the values up from the statics.
+static func set_scene_light(direction: Vector3, color: Vector3, ambient: Vector3) -> void:
+	scene_sun_direction = direction.normalized() if direction.length() > 0.0 else Vector3.UP
+	scene_sun_color = color
+	scene_ambient_light = ambient
+	var alive: Array = []
+	for entry in _light_materials:
+		var material = entry.get_ref()
+		if material == null:
+			continue
+		_apply_scene_light(material)
+		alive.append(entry)
+	_light_materials = alive
+
+
+static func _apply_scene_light(material) -> void:
+	material.set_shader_parameter("scene_sun_direction", scene_sun_direction)
+	material.set_shader_parameter("scene_sun_color", scene_sun_color)
+	material.set_shader_parameter("scene_ambient_light", scene_ambient_light)
+
 const STITCH_DISTANCE_BU := 2.0
 
 const SKIRT_SHADER := """shader_type spatial;
@@ -44,8 +77,9 @@ uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enabl
 uniform vec4 debug_color = vec4(0.0);
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_normal = false;
-uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float ambient = 0.62;
+uniform vec3 scene_sun_direction = vec3(0.42, 0.79, 0.44);
+uniform vec3 scene_sun_color = vec3(1.0, 0.97, 0.90);
+uniform vec3 scene_ambient_light = vec3(0.34, 0.37, 0.42);
 varying vec3 vertex_normal;
 void vertex() {
 	// Smooth area-weighted vertex normals from the tile loader; the LOD mesh is decimated, so a
@@ -54,8 +88,13 @@ void vertex() {
 }
 void fragment() {
 	vec3 albedo = texture(diffuse_tex, UV).rgb;
-	float light = ambient + (1.0 - ambient) * max(dot(normalize(vertex_normal),
-		normalize(sun_direction)), 0.0);
+	// Agreed light interface: ambient + sun colour weighted by the (up-facing) vertex normal.
+	vec3 n = normalize(vertex_normal);
+	if (n.y < 0.0) {
+		n = -n;
+	}
+	vec3 light = scene_ambient_light + scene_sun_color * max(dot(n,
+		normalize(scene_sun_direction)), 0.0);
 	if (debug_color.a > 0.5) {
 		albedo = debug_color.rgb;
 	}
@@ -70,8 +109,9 @@ uniform vec4 debug_color = vec4(0.0);
 uniform sampler2D base2_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_normal = false;
-uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float normal_strength = 1.0;
+uniform vec3 scene_sun_direction = vec3(0.42, 0.79, 0.44);
+uniform vec3 scene_sun_color = vec3(1.0, 0.97, 0.90);
+uniform vec3 scene_ambient_light = vec3(0.34, 0.37, 0.42);
 uniform sampler2D layer0_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer1_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer2_tex : source_color, filter_linear_mipmap, repeat_enable;
@@ -81,11 +121,13 @@ uniform float tiling_bu = 1024.0;
 varying vec3 world_pos;
 varying vec4 layer_weights;
 varying float base2_weight;
+varying vec3 vertex_normal;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	layer_weights = COLOR;
 	// UV is unused by LAND; it carries the neighbour-quadrant base blend.
 	base2_weight = UV.x;
+	vertex_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
 	vec2 uv = world_pos.xz / tiling_bu;
@@ -104,21 +146,13 @@ void fragment() {
 		col += texture(layer2_tex, uv).rgb * layer_weights.z;
 		col += texture(layer3_tex, uv).rgb * layer_weights.w;
 	}
-	// One sun term for every surface: the geometric normal carries the macro relief (the near
-	// terrain is a heightfield), an authored LAND normal map adds the micro detail. Lighting every
-	// surface the same way keeps quadrant pages from reading as brightness patches.
-	vec3 geo = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
-	if (geo.y < 0.0) {
-		geo = -geo;
+	// Same agreed global light as the LOD ring; smooth vertex normals come from the mesh builder.
+	vec3 n = normalize(vertex_normal);
+	if (n.y < 0.0) {
+		n = -n;
 	}
-	vec3 n = geo;
-	if (use_normal) {
-		vec3 sampled = texture(normal_tex, uv).rgb * 2.0 - 1.0;
-		vec3 detail = normalize(vec3(sampled.x * normal_strength, max(sampled.y, 0.05),
-			sampled.z * normal_strength));
-		n = normalize(mix(geo, detail, 0.65));
-	}
-	float light = clamp(0.62 + 0.38 * max(dot(n, normalize(sun_direction)), 0.0), 0.0, 1.0);
+	vec3 light = scene_ambient_light + scene_sun_color * max(dot(n,
+		normalize(scene_sun_direction)), 0.0);
 	col *= light;
 	if (debug_color.a > 0.5) {
 		col = debug_color.rgb;
@@ -308,6 +342,9 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			arrays[Mesh.ARRAY_VERTEX] = vertices
 			arrays[Mesh.ARRAY_COLOR] = colors
 			arrays[Mesh.ARRAY_TEX_UV] = base2_uv
+			var near_normals := smooth_normals(vertices, index_array)
+			if near_normals.size() == vertices.size():
+				arrays[Mesh.ARRAY_NORMAL] = near_normals
 			arrays[Mesh.ARRAY_INDEX] = index_array
 			var mesh := ArrayMesh.new()
 			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
@@ -583,6 +620,7 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			var height: float = height_fn.call(vertex)
 			if is_nan(height):
 				continue
+			height -= STITCH_SINK_BU
 			var delta := height - vertex.y
 			var param := vertex.x if plane < 2 else vertex.z
 			deltas[plane].append([param, delta])
@@ -824,6 +862,9 @@ static func _material(code: String) -> ShaderMaterial:
 	var shader := Shader.new()
 	shader.code = code
 	material.shader = shader
+	if code == RING_SHADER or code == NEAR_SHADER:
+		_apply_scene_light(material)
+		_light_materials.append(weakref(material))
 	return material
 
 

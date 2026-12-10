@@ -101,6 +101,9 @@ func _initialize() -> void:
 	_viewport.own_world_3d = true
 	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	root.add_child(_viewport)
+	# Agreed light defaults (starfield-world overrides through LodRingLayer.set_scene_light).
+	LodRingLayer.set_scene_light(Vector3(0.42, 0.79, 0.44), Vector3(1.0, 0.97, 0.90),
+		Vector3(0.34, 0.37, 0.42))
 	_world = Node3D.new()
 	_viewport.add_child(_world)
 	_build_environment()
@@ -359,7 +362,11 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 			# for `overlap_bu` and the depth buffer decides, so the cut line never shows.
 			ring_rect = [float(ring_rect[0]) + overlap_bu, float(ring_rect[1]) - overlap_bu,
 				float(ring_rect[2]) + overlap_bu, float(ring_rect[3]) - overlap_bu]
-		var stitch_here: bool = stitch_enabled and not (index > 0 and overlap_bu > 0.0)
+		# The near->finest-level seam is its own switch (stitch_near, default on); the
+		# level-to-level boundaries use `stitch_boundary` or switch to overlap.
+		var stitch_near: bool = bool(ring_cfg.get("stitch_near", true))
+		var stitch_here: bool = stitch_near if index == 0 \
+			else (stitch_enabled and overlap_bu <= 0.0)
 		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
 			near_heights if (index == 0 and stitch_here) else {}, false,
 			profiles if stitch_here else [], feather_bu if stitch_here else 0.0)
@@ -376,6 +383,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		level_reports.append({"level": int(level_cfg.get("level", 0)),
 			"tiles": tiles.size(), "triangles_in": level_in,
 			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
+			"unified_page": str(level_cfg.get("unified_page", "")),
 			"footprint": footprint})
 		var world_rect: Array = level_cfg.get("world_rect", [])
 		if world_rect.size() == 4:
@@ -479,6 +487,24 @@ func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
 			normal = ""
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"diffuse": diffuse, "normal": normal}
+	if unified_page.is_empty() and not tiles.is_empty():
+		# One page per level: pick the one most of this level's tiles reference, so the level reads
+		# as one continuous surface instead of a grid of tone patches.
+		var counts: Dictionary = {}
+		for name in tiles.keys():
+			var page := str(tiles[name].get("diffuse", ""))
+			counts[page] = int(counts.get(page, 0)) + 1
+		var best := ""
+		var best_count := 0
+		for page in counts.keys():
+			if int(counts[page]) > best_count:
+				best = str(page)
+				best_count = int(counts[page])
+		if not best.is_empty():
+			unified_page = best
+			for name in tiles.keys():
+				tiles[name]["diffuse"] = best
+	level_cfg["unified_page"] = unified_page
 	return tiles
 
 
