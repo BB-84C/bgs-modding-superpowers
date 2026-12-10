@@ -796,7 +796,22 @@ async function main(): Promise<void> {
       }
       case "scene_capture": {
         const outcome = await runWorker(config, "capture");
-        if (!outcome.ok) return failure(name, outcome);
+        if (!outcome.ok) {
+          // The worker quits when a frame shows no valid shaded geometry (its own
+          // shader diagnostic). For an interactive session that is a framing problem,
+          // not a dead worker: say so and drop the session so the caller can restart.
+          const detail = JSON.stringify(outcome.detail ?? {});
+          if (outcome.exitCode === 79 || detail.includes("shader_diagnostic") || detail.includes("Invalid visible normal")) {
+            session.markClosed();
+            sessions.delete(session.id);
+            return jsonResult({
+              ok: false, tool: name, code: "invalid_frame", sessionClosed: true,
+              summary: "the frame has no visible shaded geometry; the worker closed itself. The camera or a record edit took everything out of view — restart the session (or reframe) and retry.",
+              exitCode: outcome.exitCode ?? null, detail: outcome.detail ?? null,
+            }, true);
+          }
+          return failure(name, outcome);
+        }
         const data = outcome.data ?? {};
         const png = data.png;
         if (typeof png !== "string") return jsonResult({ ok: false, tool: name, code: "worker_contract", summary: "capture result has no png path" }, true);
