@@ -1,0 +1,235 @@
+#include "detail.hpp"
+#include "bgs_scene/lit_asset.hpp"
+#include <array>
+
+namespace bgs::scene::assets {
+namespace {
+// One header/mip/EOF parser. The legacy entry always uses its original strict
+// policy; only the opt-in lit entry recognizes these two additional fourCCs.
+std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file, bool lit = false) {
+    Reader r(file->bytes,"DDS header");r.require(128);
+    if(r.string(4)!="DDS ")fail("malformed_input","DDS magic",0,"Invalid DDS signature");
+    if(r.u32()!=124)fail("malformed_input","DDS header size",4,"DDS header must be 124 bytes");
+    auto flags=r.u32(), height=r.u32(), width=r.u32(), pitch=r.u32(), depth=r.u32(), mip_count=r.u32();
+    if((flags&0x1007)!=0x1007)fail("malformed_input","DDS flags",8,"Required DDS header flags absent");
+    if(!width||!height)fail("malformed_input","DDS dimensions",12,"Zero texture dimension");
+    if(width>16384||height>16384)fail("resource_limit","DDS dimensions",12,"Texture exceeds first-slice dimension budget");
+    if(depth>1||(flags&0x800000))fail("unsupported_format","DDS depth",24,"Only single-layer 2D DDS is covered");
+    if(!mip_count) {
+        if(flags&0x20000)fail("malformed_input","DDS mip count",28,"Mip count flag with zero mip levels");
+        mip_count=1;
+    }
+    uint32_t max_mips=1;for(uint32_t size=std::max(width,height);size>1;size>>=1)++max_mips;
+    if(mip_count>max_mips)fail("malformed_input","DDS mip count",28,"Mip count exceeds dimensions");
+    r.skip(44);
+    if(r.u32()!=32)fail("malformed_input","DDS pixel format",76,"Invalid DDS pixel-format size");
+    auto pf=r.u32(),fourcc=r.u32(),bits=r.u32(),red=r.u32(),green=r.u32(),blue=r.u32(),alpha=r.u32();
+    auto caps=r.u32(),caps2=r.u32(),caps3=r.u32(),caps4=r.u32(),reserved=r.u32();
+    if(!(caps&0x1000))fail("malformed_input","DDS caps",108,"DDS texture cap missing");
+    if(caps2||caps3||caps4||reserved)fail("unsupported_format","DDS caps",112,"Cube/volume or unknown extended DDS caps not covered");
+    auto t=std::make_shared<DdsTexture>();t->file=std::move(file);t->width=width;t->height=height;t->srgb_tagged=false;
+    uint32_t block_bytes=0;
+    if(pf&4) {
+        if(fourcc==0x31545844)t->format=TextureFormat::Bc1,block_bytes=8;
+        else if(fourcc==0x35545844)t->format=TextureFormat::Bc3,block_bytes=16;
+        else if(lit&&fourcc==0x55344342)t->format=TextureFormat::Bc4Unorm,block_bytes=8;
+        else if(lit&&fourcc==0x53354342)t->format=TextureFormat::Bc5Snorm,block_bytes=16;
+        else if(fourcc==0x30315844) {
+            // Read the entire extension before classifying support. A short DX10
+            // header is malformed even if its partial format field is unknown.
+            r.require(20);
+            auto format=r.u32(),dimension=r.u32(),misc=r.u32(),array_size=r.u32(),alpha_mode=r.u32();
+            if(bits||red||green||blue||alpha)fail("malformed_input","DDS DX10 pixel format",88,"DX10 pixel format has conflicting legacy channel declarations");
+            if(format!=72)fail("unsupported_format","DDS DXGI format",128,"Only DX10 BC1_UNORM_SRGB (72) is covered");
+            if(dimension!=3)fail("unsupported_format","DDS resource dimension",132,"Only DX10 TEXTURE2D (3) is covered");
+            if(misc)fail("unsupported_format","DDS misc flags",136,"DX10 cubes and unknown resource misc flags are not covered");
+            if(array_size!=1)fail("unsupported_format","DDS array size",140,"Only one DX10 2D resource is covered");
+            // Unknown (0), straight (1), and opaque (3) need no RGB unpremultiply
+            // or custom-alpha interpretation. Preserve encoded block alpha in
+            // CPU probes; LocalMaterial still owns the preview's opaque output.
+            // Reject reserved bits as well as premultiplied/custom alpha modes.
+            if(alpha_mode!=0&&alpha_mode!=1&&alpha_mode!=3)
+                fail("unsupported_format","DDS alpha mode",144,"Only unknown, straight or opaque DX10 alpha modes are covered");
+            t->format=TextureFormat::Bc1;block_bytes=8;
+            t->header_bytes=148;t->dxgi_format=format;t->srgb_tagged=true;
+        }
+        else fail("unsupported_format","DDS fourCC",84,"Only legacy DXT1/BC1, DXT5/BC3 and DX10 BC1-sRGB are covered");
+        if(pf&~5u)fail("unsupported_format","DDS pixel flags",80,"Unknown compressed pixel-format flags");
+    } else {
+        if(pf!=0x41||bits!=32||red!=0xff||green!=0xff00||blue!=0xff0000||alpha!=0xff000000)
+            fail("unsupported_format","DDS channel layout",80,"Only explicit byte-ordered R8G8B8A8 is covered");
+        if(fourcc)fail("malformed_input","DDS fourCC",84,"RGBA layout has nonzero fourCC");
+        t->format=TextureFormat::Rgba8;
+        if((flags&8)&&pitch!=checked_multiply(width,4,"RGBA row pitch"))fail("unsupported_format","DDS row pitch",20,"Padded RGBA rows not covered");
+    }
+    size_t end=t->header_bytes;uint32_t w=width,h=height;
+    for(uint32_t level=0;level<mip_count;++level) {
+        const size_t row=block_bytes?checked_multiply((w+3)/4,block_bytes,"DDS block row"):checked_multiply(w,4,"DDS RGBA row");
+        const size_t size=checked_multiply(row,block_bytes?(h+3)/4:h,"DDS mip bytes");
+        if(level==0&&block_bytes&&(flags&0x80000)&&pitch!=size)fail("malformed_input","DDS linear size",20,"Top mip linear size disagrees with payload layout");
+        r.require(size);t->mips.push_back({w,h,uint32_t(row),end,size});r.skip(size);end+=size;
+        w=std::max(1u,w/2);h=std::max(1u,h/2);
+    }
+    if(r.remaining())fail("malformed_input","DDS EOF",end,"Bytes remain after the declared mip chain");
+    return t;
+}
+using Color=std::array<uint32_t,4>;
+Color rgb565(uint16_t v) {
+    uint32_t r=(v>>11)&31,g=(v>>5)&63,b=v&31;
+    return {(r<<3)|(r>>2),(g<<2)|(g>>4),(b<<3)|(b>>2),255};
+}
+uint32_t address(double uv,uint32_t size,bool wrap) {
+    if(!std::isfinite(uv))throw Error("malformed_input","Nonfinite transformed texture coordinate");
+    double v=wrap?uv-std::floor(uv):std::clamp(uv,0.0,1.0);
+    return std::min(size-1,static_cast<uint32_t>(std::floor(v*size)));
+}
+// Shared encoded-color decode, independent of JSON output and UV addressing.
+Color encoded_texel(const DdsTexture& t,const MipLevel& mip,uint32_t x,uint32_t y,size_t& offset) {
+    Color color{};
+    if(t.format==TextureFormat::Rgba8) {
+        offset=mip.offset+size_t(y)*mip.row_pitch+x*4;Reader r(std::span(t.file->bytes).subspan(offset,4));
+        for(auto& channel:color)channel=r.u8();
+    } else {
+        const bool bc3=t.format==TextureFormat::Bc3;const uint32_t bytes=bc3?16:8;
+        offset=mip.offset+size_t(y/4)*mip.row_pitch+(x/4)*bytes;
+        Reader r(std::span(t.file->bytes).subspan(offset,bytes),"DDS probe block");
+        std::array<uint32_t,8> ap{};uint64_t ai{};
+        if(bc3) {
+            ap[0]=r.u8();ap[1]=r.u8();for(unsigned i=0;i<6;++i)ai|=uint64_t(r.u8())<<(8*i);
+            if(ap[0]>ap[1])for(unsigned i=2;i<8;++i)ap[i]=((8-i)*ap[0]+(i-1)*ap[1])/7;
+            else {for(unsigned i=2;i<6;++i)ap[i]=((6-i)*ap[0]+(i-1)*ap[1])/5;ap[6]=0;ap[7]=255;}
+        }
+        auto c0=r.u16(),c1=r.u16();auto selectors=r.u32();std::array<Color,4> palette{rgb565(c0),rgb565(c1),Color{},Color{}};
+        const bool four=bc3||c0>c1;
+        for(unsigned c=0;c<3;++c) {
+            palette[2][c]=four?(2*palette[0][c]+palette[1][c])/3:(palette[0][c]+palette[1][c])/2;
+            palette[3][c]=four?(palette[0][c]+2*palette[1][c])/3:0;
+        }
+        palette[2][3]=255;palette[3][3]=four?255:0;
+        const uint32_t pixel=(y%4)*4+x%4;color=palette[(selectors>>(pixel*2))&3];
+        if(bc3)color[3]=ap[(ai>>(pixel*3))&7];
+    }
+    return color;
+}
+
+void validate_role(LitRole role) {
+    switch(role) {
+    case LitRole::color: case LitRole::normal: case LitRole::roughness:
+    case LitRole::metalness: case LitRole::occlusion: return;
+    }
+    throw Error("invalid_arguments","Unknown lit texture role");
+}
+void require_role(TextureFormat format,LitRole role) {
+    validate_role(role);
+    const bool color = format==TextureFormat::Bc1||format==TextureFormat::Bc3||format==TextureFormat::Rgba8;
+    const bool allowed = role==LitRole::color ? color : role==LitRole::normal ?
+        format==TextureFormat::Bc5Snorm : format==TextureFormat::Bc4Unorm;
+    if(!allowed)throw Error("unsupported_format","DDS format does not match the lit channel role",
+        Json::Object{{"role",uint32_t(role)},{"format",uint32_t(format)}});
+}
+
+// DirectXTex BC4BC5.cpp, c66874e710decc60718ea0bd191477f50b6ce199.
+// Interpolate floats, not the rounded eight-bit alpha palette used for BC3.
+float rgtc_texel(std::span<const uint8_t> bytes,uint32_t pixel,bool signed_channel) {
+    Reader r(bytes,"BC4/BC5 channel");
+    const auto raw0=r.u8(), raw1=r.u8();
+    const int e0=signed_channel&&raw0>=128?int(raw0)-256:int(raw0);
+    const int e1=signed_channel&&raw1>=128?int(raw1)-256:int(raw1);
+    const float denominator=signed_channel?127.0f:255.0f;
+    const float a=float(signed_channel?std::max(-127,e0):e0)/denominator;
+    const float b=float(signed_channel?std::max(-127,e1):e1)/denominator;
+    std::array<float,8> palette{a,b};
+    // Branch on ORIGINAL signed endpoints. (-127,-128) is implementation-
+    // dependent across GPU decoders: this is the declared CPU authority, not
+    // an assertion of GPU equality. DdsTexture.file retains both original bytes.
+    if(e0>e1)for(unsigned i=2;i<8;++i)palette[i]=((8-i)*a+(i-1)*b)/7.0f;
+    else {
+        for(unsigned i=2;i<6;++i)palette[i]=((6-i)*a+(i-1)*b)/5.0f;
+        palette[6]=signed_channel?-1.0f:0.0f;palette[7]=1.0f;
+    }
+    uint64_t selectors{};for(unsigned i=0;i<6;++i)selectors|=uint64_t(r.u8())<<(8*i);
+    return palette[(selectors>>(pixel*3))&7];
+}
+float srgb_linear(uint32_t channel) {
+    const double v=double(channel)/255.0;
+    return float(v<=0.04045?v/12.92:std::pow((v+0.055)/1.055,2.4));
+}
+} // namespace
+
+std::shared_ptr<const DdsTexture> read_dds(std::shared_ptr<const FileData> file) {
+    return parse_dds(std::move(file));
+}
+Json sample_probe(const DdsTexture& t,Vec2 uv,const LocalMaterial& m) {
+    const double u=double(uv.x)*m.uv_scale.x+m.uv_offset.x,v=double(uv.y)*m.uv_scale.y+m.uv_offset.y;
+    auto x=address(u,t.width,m.wrap_u),y=address(v,t.height,m.wrap_v);auto& mip=t.mips.at(0);
+    size_t offset{};const auto color=encoded_texel(t,mip,x,y,offset);
+    return Json::Object{{"source_uv",uv_json(uv)},{"material_uv",Json::Array{u,v}},{"texel",Json::Array{x,y}},
+        {"source_offset",offset},{"encoded_rgba",Json::Array{color[0],color[1],color[2],color[3]}},
+        {"method","mip0 nearest CPU probe; wrap/clamp; no V flip; encoded sRGB-role bytes, not rendered pixels"},{"opaque_output_alpha",255}};
+}
+} // namespace bgs::scene::assets
+
+namespace bgs::scene {
+namespace {
+void validate_mask_purpose(ScalarMaskPurpose purpose) {
+    if(purpose!=ScalarMaskPurpose::blender&&purpose!=ScalarMaskPurpose::global_detail)
+        throw Error("invalid_arguments","Unknown scalar mask purpose");
+}
+}
+DdsTexture read_scalar_mask_dds(std::shared_ptr<const FileData> file,ScalarMaskPurpose purpose) {
+    validate_mask_purpose(purpose);
+    if(!file)throw Error("missing_asset","Scalar mask requires actual immutable file bytes");
+    auto texture=assets::parse_dds(std::move(file),true);
+    if(texture->format!=TextureFormat::Bc4Unorm||texture->srgb_tagged)
+        throw Error("unsupported_format","Scalar masks require linear BC4_UNORM",Json::Object{{"purpose",uint32_t(purpose)}});
+    return *texture;
+}
+float probe_scalar_mask_texel(const DdsTexture& t,ScalarMaskPurpose purpose,uint32_t level,uint32_t x,uint32_t y) {
+    validate_mask_purpose(purpose);
+    if(t.format!=TextureFormat::Bc4Unorm||t.srgb_tagged)
+        throw Error("unsupported_format","Scalar mask probe requires linear BC4_UNORM");
+    if(level>=t.mips.size())throw Error("invalid_arguments","Scalar mask mip index out of range");
+    const auto& mip=t.mips[level];
+    if(x>=mip.width||y>=mip.height)throw Error("invalid_arguments","Scalar mask texel coordinate out of range");
+    if(!t.file)throw Error("malformed_input","Scalar mask lost its retained source");
+    const size_t row=checked_multiply((size_t(mip.width)+3)/4,8,"scalar mask block row");
+    const size_t bytes=checked_multiply(row,(size_t(mip.height)+3)/4,"scalar mask mip bytes");
+    if(mip.row_pitch!=row||mip.size_bytes!=bytes||mip.offset>t.file->bytes.size()||bytes>t.file->bytes.size()-mip.offset)
+        throw Error("malformed_input","Scalar mask mip disagrees with retained source range");
+    const size_t offset=mip.offset+size_t(y/4)*mip.row_pitch+size_t(x/4)*8;
+    const auto block=std::span<const uint8_t>(t.file->bytes).subspan(offset,8);
+    return assets::rgtc_texel(block,(y%4)*4+x%4,false);
+}
+DdsTexture read_lit_dds(const FileData& file,LitRole role) {
+    assets::validate_role(role);
+    auto texture=assets::parse_dds(std::make_shared<FileData>(file),true);
+    assets::require_role(texture->format,role);
+    return *texture;
+}
+
+std::array<float,4> probe_lit_texel(const DdsTexture& t,LitRole role,uint32_t level,uint32_t x,uint32_t y) {
+    assets::require_role(t.format,role);
+    if(level>=t.mips.size())throw Error("invalid_arguments","Lit DDS mip index out of range");
+    const auto& mip=t.mips[level];
+    if(x>=mip.width||y>=mip.height)throw Error("invalid_arguments","Lit DDS texel coordinate out of range");
+    if(!t.file)throw Error("malformed_input","Lit DDS has no retained source file");
+    const uint32_t block_bytes=t.format==TextureFormat::Bc1||t.format==TextureFormat::Bc4Unorm?8:
+        t.format==TextureFormat::Rgba8?0:16;
+    const size_t row=block_bytes?checked_multiply((size_t(mip.width)+3)/4,block_bytes,"lit DDS block row"):
+        checked_multiply(mip.width,4,"lit DDS RGBA row");
+    const size_t size=checked_multiply(row,block_bytes?(size_t(mip.height)+3)/4:mip.height,"lit DDS mip bytes");
+    if(mip.row_pitch!=row||mip.size_bytes!=size||mip.offset>t.file->bytes.size()||size>t.file->bytes.size()-mip.offset)
+        throw Error("malformed_input","Lit DDS mip view disagrees with retained source range");
+    if(role==LitRole::color) {
+        size_t offset{};const auto encoded=assets::encoded_texel(t,mip,x,y,offset);
+        return {assets::srgb_linear(encoded[0]),assets::srgb_linear(encoded[1]),assets::srgb_linear(encoded[2]),float(encoded[3])/255.0f};
+    }
+    const size_t offset=mip.offset+size_t(y/4)*mip.row_pitch+size_t(x/4)*block_bytes;
+    const auto block=std::span<const uint8_t>(t.file->bytes).subspan(offset,block_bytes);
+    const uint32_t pixel=(y%4)*4+x%4;
+    const bool normal=role==LitRole::normal;
+    const float red=assets::rgtc_texel(block.first(8),pixel,normal);
+    const float green=normal?assets::rgtc_texel(block.subspan(8,8),pixel,true):0.0f;
+    return {red,green,0,1};
+}
+} // namespace bgs::scene

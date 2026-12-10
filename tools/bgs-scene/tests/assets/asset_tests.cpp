@@ -1,0 +1,279 @@
+#include "bgs_scene/asset.hpp"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+
+using namespace bgs::scene;
+namespace {
+constexpr uint32_t none = 0xffffffff;
+size_t checks=0;
+void check(bool ok, const char* what) { ++checks;if (!ok) throw std::runtime_error(what); }
+struct Wire {
+    std::vector<uint8_t> b;
+    std::map<std::string,size_t> at;
+    void mark(std::string key) { at[std::move(key)] = b.size(); }
+    void u8(uint8_t v) { b.push_back(v); }
+    void u16(uint16_t v) { u8(uint8_t(v)); u8(uint8_t(v>>8)); }
+    void u32(uint32_t v) { u16(uint16_t(v)); u16(uint16_t(v>>16)); }
+    void u64(uint64_t v) { u32(uint32_t(v)); u32(uint32_t(v>>32)); }
+    void f(float v) { u32(std::bit_cast<uint32_t>(v)); }
+    void raw(std::string_view s) { b.insert(b.end(),s.begin(),s.end()); }
+    void str(std::string_view s, bool nul=false) { u32(uint32_t(s.size()+(nul?1:0))); raw(s); if(nul) u8(0); }
+    void patch(size_t p, uint32_t v) { check(p+4<=b.size(),"test patch bounds"); for(int i=0;i<4;++i)b[p+i]=uint8_t(v>>(i*8)); }
+};
+Wire material(bool nul_empty=false) {
+    Wire w; w.raw("BGSM"); w.u32(2); w.mark("tile"); w.u32(2); // U wraps, V clamps.
+    w.mark("uv"); w.f(.25f);w.f(-.5f);w.f(2);w.f(3);w.mark("alpha");w.f(1);
+    w.mark("blend"); w.u8(0);w.u32(6);w.u32(7);w.u8(128);
+    w.mark("test");w.u8(0);w.mark("z_write");w.u8(1);w.mark("z_test");w.u8(1);w.u8(0);w.u8(0);
+    for(auto key:{"decal","two_sided","decal_no_fade","non_occluder","refraction","refraction_falloff"}){w.mark(key);w.u8(0);}
+    w.f(0);w.u8(0);w.f(1);w.mark("palette");w.u8(0);
+    for(int i=0;i<9;++i) { w.mark("slot"+std::to_string(i)); w.str(i==0?"Synthetic/Albedo.dds":"",i==0||nul_empty); }
+    w.u8(0);w.mark("rim");w.u8(0);w.f(0);w.f(0);w.u8(0);w.f(0);w.mark("specular");w.u8(1);
+    for(int i=0;i<12;++i)w.f(i==0?.125f:1.f); // specular + nine scalar fields, NOT diffuse tint.
+    w.mark("root");w.str("Materials/Wet/Template.bgsm",true);
+    w.u8(0);w.mark("emit");w.u8(0);w.f(1);w.u8(0);w.u8(0);w.u8(0);
+    for(int i=0;i<8;++i)w.u8(0);w.mark("hair");w.u8(0);
+    w.f(.2f);w.f(.3f);w.f(.4f);
+    w.mark("tree");for(int i=0;i<4;++i)w.u8(0);
+    for(int i=0;i<6;++i)w.f(0);
+    w.u8(0);return w;
+}
+Wire dds(std::string_view format="DXT1") {
+    Wire w;w.raw("DDS ");w.u32(124);w.u32(0x81007);w.u32(4);w.u32(4);w.u32(format=="DXT1"?8:16);w.u32(0);w.u32(1);
+    for(int i=0;i<11;++i)w.u32(0);
+    w.u32(32);w.u32(4);w.raw(format);for(int i=0;i<5;++i)w.u32(0);
+    w.u32(0x1000);for(int i=0;i<4;++i)w.u32(0);
+    if(format=="DXT5") { w.u8(0);w.u8(255);for(int i=0;i<6;++i)w.u8(0); }
+    w.u16(0xf800);w.u16(0x07e0);w.u32(0x39551be4);return w;
+}
+void net(Wire& w,uint32_t name) { w.u32(name);w.u32(0);w.mark("controller");w.u32(none); }
+void av(Wire& w,uint32_t name, Vec3 t={}, float scale=1, bool rotate=false) {
+    net(w,name);w.u32(14);w.mark("transform");w.f(t.x);w.f(t.y);w.f(t.z);
+    const std::array<float,9> r=rotate?std::array<float,9>{0,-1,0,1,0,0,0,0,1}:std::array<float,9>{1,0,0,0,1,0,0,0,1};
+    for(float f:r)w.f(f);w.f(scale);w.u32(none);
+}
+Wire node(uint32_t name,std::initializer_list<uint32_t> children,Vec3 t={},float scale=1,bool rotate=false) {
+    Wire w;av(w,name,t,scale,rotate);w.u32(uint32_t(children.size()));w.mark("children");for(auto c:children)w.u32(c);return w;
+}
+Wire shape(uint32_t name,uint32_t shader,bool full=false) {
+    Wire w;av(w,name,{1,0,0});for(int i=0;i<4;++i)w.f(1);
+    w.mark("skin");w.u32(none);w.mark("shader");w.u32(shader);w.mark("alpharef");w.u32(none);
+    const uint32_t p=full?16:8, stride=p+12;
+    uint64_t desc=(uint64_t(27|(full?1024:0))<<44)|(stride/4)|(uint64_t(p/4)<<8)|(uint64_t((p+4)/4)<<16)|(uint64_t((p+8)/4)<<20);
+    w.mark("descriptor");w.u64(desc);w.u32(1);w.u16(3);w.u32(3*stride+6);w.mark("vertices");
+    for(int i=0;i<3;++i) {
+        if(full) { w.f(float(i));w.f(0);w.f(0);w.f(0); }
+        else { w.u16(i==0?0:i==1?0x3c00:0x4000);w.u16(0);w.u16(0);w.u16(0); }
+        w.u16(0xb800);w.u16(0x4000);w.u32(0);w.u32(0);
+    }
+    w.mark("indices");w.u16(0);w.u16(1);w.u16(2);return w;
+}
+Wire shader(uint32_t name) {
+    Wire w;w.u32(0);net(w,name);w.mark("flags1");w.u32(0);w.u32(0);
+    w.f(0);w.f(0);w.f(1);w.f(1);w.u32(none);
+    for(int i=0;i<4;++i)w.f(0);w.u32(5);w.u32(3);w.mark("alpha");w.f(1);
+    for(int i=0;i<8;++i)w.f(0);
+    for(int i=0;i<8;++i)w.f(0);return w;
+}
+struct Fixture {
+    Wire nif, bgsm=material(), texture=dds();
+    std::vector<Wire> blocks;
+    std::vector<uint16_t> types{0,0,1,2,1,2};
+    uint32_t root_block=0;
+    std::vector<size_t> offsets;
+    Fixture(bool full=false) {
+        blocks={node(0,{1},{10,0,0},2,true),node(1,{2,4},{0,3,0},3),shape(2,3,full),shader(3),shape(4,5,full),shader(3)};
+        rebuild();
+    }
+    void rebuild() {
+        Wire w;w.raw("Gamebryo File Format, Version 20.2.0.7\n");w.u32(0x14020007);w.u8(1);w.u32(12);w.u32(uint32_t(blocks.size()));w.mark("bs");w.u32(130);
+        for(int i=0;i<4;++i)w.u8(0);
+        w.u16(3);w.str("NiNode");w.str("BSTriShape");w.str("BSLightingShaderProperty");
+        check(types.size()==blocks.size(),"synthetic block type table size");
+        for(auto i:types)w.u16(i);for(const auto& b:blocks)w.u32(uint32_t(b.b.size()));
+        w.u32(6);w.u32(200);
+        std::string author="Q";author+=":\\authored\\Data\\MaTeRiAlS\\Synthetic\\Test.BGSM";
+        for(auto s:std::vector<std::string>{"root","parent","first",author,"second",""})w.str(s);
+        w.u32(0);offsets.clear();for(const auto& b:blocks){offsets.push_back(w.b.size());w.b.insert(w.b.end(),b.b.begin(),b.b.end());}
+        w.mark("footer");w.u32(1);w.u32(root_block);nif=std::move(w);
+    }
+};
+struct Memory : ResourceProvider {
+    std::map<std::string,std::shared_ptr<FileData>> files;
+    std::vector<std::string> reads;
+    void put(std::string name,const Wire& w) {
+        auto f=std::make_shared<FileData>();f->bytes=w.b;f->source={name,{},w.b.size(),sha256(w.b)};files[name]=f;
+    }
+    explicit Memory(const Fixture& f) { put("meshes/test.nif",f.nif);put("materials/synthetic/test.bgsm",f.bgsm);put("textures/synthetic/albedo.dds",f.texture); }
+    std::shared_ptr<const FileData> read(std::string_view path) override {
+        auto p=normalize_logical_path(path);reads.push_back(p);auto i=files.find(p);
+        if(i==files.end())throw Error("missing_asset","Missing synthetic dependency",Json::Object{{"logical_path",p}});return i->second;
+    }
+    std::string scope() const override{return "test-memory";}
+};
+template<class F> void error(std::string_view code,F f) {
+    try { f(); } catch(const Error& e) { check(e.code()==code,"wrong typed error");return; }throw std::runtime_error("expected typed error");
+}
+void bad_nif(const std::function<void(Fixture&)>& mutate,std::string_view code="malformed_input") { Fixture f;mutate(f);Memory p(f);error(code,[&]{load_fo4_asset(p,"meshes/test.nif");}); }
+void bad_material(const std::function<void(Wire&)>& mutate,std::string_view code="malformed_input") { Fixture f;mutate(f.bgsm);Memory p(f);error(code,[&]{load_fo4_asset(p,"meshes/test.nif");}); }
+Fixture reverse_numbered_chain(uint32_t node_count) {
+    Fixture f;f.blocks={shape(2,1),shader(3)};f.types={1,2};
+    // Each parent has a larger block ID than its child. validate()'s cached
+    // per-ID walk is shallow, but the actual footer-root traversal is not.
+    for(uint32_t i=0;i<node_count;++i){f.blocks.push_back(node(0,{i?i+1:0}));f.types.push_back(0);}
+    f.root_block=node_count+1;f.rebuild();return f;
+}
+Json run_depth_limit() {
+    auto boundary=reverse_numbered_chain(512);Memory valid(boundary);
+    check(load_fo4_asset(valid,"meshes/test.nif").surfaces.size()==1,"reverse-numbered depth 512 is a legal drawable chain");
+    auto excessive=reverse_numbered_chain(513);Memory invalid(excessive);
+    try {load_fo4_asset(invalid,"meshes/test.nif");}
+    catch(const Error& e) {
+        check(e.code()=="resource_limit","reverse-numbered depth rejection must be resource_limit");
+        return Json::Object{{"accepted_depth",512},{"rejected_depth",513},{"error",e.code()},{"context",e.context()}};
+    }
+    throw std::runtime_error("reverse-numbered depth 513 must return resource_limit");
+}
+Json run_material_nonzero() {
+    Fixture f;
+    for(auto key:{"two_sided","z_write","z_test","specular"})f.bgsm.b[f.bgsm.at[key]]=2;
+    f.bgsm.b[f.bgsm.at["rim"]]=255;
+    Memory provider(f);auto a=load_fo4_asset(provider,"meshes/test.nif");const auto& m=a.surfaces.at(0).material;
+    check(m.two_sided&&m.z_write&&m.z_test,"BGSM u8 value 2 maps to true in supported Boolean consumers");
+    check(a.unsupported_features.empty(),"unused nonzero lighting flags do not introduce format errors or unsupported draws");
+    auto metadata=m.metadata;
+    check(metadata["source_bytes_consumed"]==Json(f.bgsm.b.size()),"nonzero flag parsing consumes exact BGSM size");
+    for(auto [key,field]:{std::pair{"blend","bAlphaBlend"},std::pair{"test","bAlphaTest"},std::pair{"palette","bGrayscaleToPaletteColor"},std::pair{"tree","bTree"},std::pair{"hair","bHair"}}) {
+        Fixture enabled;enabled.bgsm.b[enabled.bgsm.at[key]]=2;Memory p(enabled);
+        auto loaded=load_fo4_asset(p,"meshes/test.nif");
+        const std::string reason=std::string("BGSM ")+field+": materials/synthetic/test.bgsm";
+        check(std::find(loaded.unsupported_features.begin(),loaded.unsupported_features.end(),reason)!=loaded.unsupported_features.end(),
+            "nonzero unsupported enable retains unsupported_features classification, not malformed_input");
+    }
+    return Json::Object{{"two_sided",m.two_sided},{"z_write",m.z_write},{"z_test",m.z_test},{"material",std::move(metadata)}};
+}
+Json run_emittance_nonzero() {
+    Fixture f;auto at=f.bgsm.at["emit"];f.bgsm.b[at]=2;
+    Wire color;color.f(.1f);color.f(.2f);color.f(.3f);
+    f.bgsm.b.insert(f.bgsm.b.begin()+at+1,color.b.begin(),color.b.end());
+    Memory provider(f);auto a=load_fo4_asset(provider,"meshes/test.nif");auto metadata=a.surfaces.at(0).material.metadata;
+    check(a.surfaces.size()==2&&a.unsupported_features.empty(),"nonzero emittance flag consumes conditional color without changing local base-color support");
+    check(metadata["source_bytes_consumed"]==Json(f.bgsm.b.size()),"emittance value 2 consumes all 12 conditional color bytes and exact EOF");
+    check(a.surfaces[0].material.alpha==1&&a.surfaces[0].material.uv_scale.y==3,"conditional color does not shift subsequent material state");
+    return Json::Object{{"material",std::move(metadata)},{"source_bytes",f.bgsm.b.size()},{"conditional_color_bytes",12}};
+}
+void run_synthetic(const std::filesystem::path& root) {
+    run_depth_limit();run_material_nonzero();run_emittance_nonzero();
+    Fixture f;Memory p(f);auto a=load_fo4_asset(p,"MESHES\\TEST.NIF");
+    check(a.surfaces.size()==2,"all two shapes must survive");
+    check(a.required_files.size()==3,"unique required resources, not wet/lighting refs");
+    check(a.unsupported_features.empty(),"supported synthetic opaque input");
+    for(const auto& s:a.surfaces) {
+        check(s.vertices.size()==3&&s.indices==std::vector<uint32_t>{0,1,2},"native arrays");
+        check(s.vertices[0].uv.x==-.5f&&s.vertices[0].uv.y==2,"half UV, no flip or clamp");
+        auto pt=transform_point(s.world,s.vertices[1].position);
+        check(pt.x==4&&pt.y==12&&pt.z==0,"parent*local T*R*S composition");
+        check(s.material.uv_scale.x==2&&s.material.uv_scale.y==3&&s.material.uv_offset.x==.25f,"local BGSM UV overrides NIF");
+        check(s.material.wrap_u&&!s.material.wrap_v,"BGSM tile bits: U=2 V=1");
+        check(!s.material.alpha_blend&&!s.material.alpha_test&&s.material.alpha==1,"opaque material");
+        check(!s.material.root_template.empty(),"retain wet template");
+        check(s.diffuse&&s.diffuse->mips.size()==1&&s.diffuse->mips[0].row_pitch==8,"BC1 mip layout");
+        Json expected=Json::array();
+        for(int i=0;i<3;++i)expected.push_back(Json::Object{{"source_uv",Json::Array{-.5f,2.f}},
+            {"material_uv",Json::Array{-.75,5.5}},{"texel",Json::Array{1u,3u}},{"source_offset",size_t(128)},
+            {"encoded_rgba",Json::Array{170u,85u,0u,255u}},
+            {"method","mip0 nearest CPU probe; wrap/clamp; no V flip; encoded sRGB-role bytes, not rendered pixels"},{"opaque_output_alpha",255}});
+        auto metadata=s.metadata;check(metadata["diffuse_cpu_probes"]==expected,"negative UV wraps, out-of-range V clamps, no V flip and no specular/hair tint");
+    }
+    check(std::all_of(p.reads.begin(),p.reads.end(),[](const auto& s){return s.find(':')==std::string::npos;}),"author path never physically opened");
+    check(a.unconsumed_features.size()>0,"unconsumed lighting/root is explicit");
+    auto doc=asset_to_json(a);check(doc.dump().find("source_offset")!=std::string::npos,"recomputable source offsets");
+    Fixture full(true);Memory fp(full);auto fa=load_fo4_asset(fp,"meshes/test.nif");check(fa.surfaces[0].vertices[2].position.x==2,"descriptor full precision");
+    Fixture empty;empty.bgsm=material(true);Memory ep(empty);check(load_fo4_asset(ep,"meshes/test.nif").surfaces.size()==2,"NUL-empty slots accepted");
+    Fixture bc3;bc3.texture=dds("DXT5");Memory bp(bc3);auto ba=load_fo4_asset(bp,"meshes/test.nif");check(ba.surfaces[0].diffuse->format==TextureFormat::Bc3&&!ba.surfaces[0].material.alpha_blend,"BC3 alpha does not enable blend");
+    Fixture rgba;rgba.texture.b.resize(128);rgba.texture.patch(8,0x2100f);rgba.texture.patch(20,16);rgba.texture.patch(28,3);
+    rgba.texture.patch(80,0x41);rgba.texture.patch(84,0);rgba.texture.patch(88,32);rgba.texture.patch(92,0xff);
+    rgba.texture.patch(96,0xff00);rgba.texture.patch(100,0xff0000);rgba.texture.patch(104,0xff000000);rgba.texture.patch(108,0x401008);
+    for(int i=0;i<21;++i){rgba.texture.u8(17);rgba.texture.u8(61);rgba.texture.u8(99);rgba.texture.u8(0);}
+    Memory rp(rgba);auto ra=load_fo4_asset(rp,"meshes/test.nif");auto rt=ra.surfaces[0].diffuse;
+    check(rt->format==TextureFormat::Rgba8&&rt->mips.size()==3&&rt->mips[1].offset==192&&rt->mips[2].row_pitch==4,"explicit RGBA8 complete mips and source offsets");
+    Fixture emitted;auto emit=emitted.bgsm.at["emit"];emitted.bgsm.b[emit]=1;Wire rgb;rgb.f(.1f);rgb.f(.2f);rgb.f(.3f);
+    emitted.bgsm.b.insert(emitted.bgsm.b.begin()+emit+1,rgb.b.begin(),rgb.b.end());Memory em(emitted);
+    check(load_fo4_asset(em,"meshes/test.nif").surfaces.size()==2,"BGSM conditional emittance fields retained");
+    bad_nif([](auto& x){x.nif.b.pop_back();});
+    bad_nif([](auto& x){x.nif.patch(x.nif.at["bs"],173);},"unsupported_format");
+    bad_nif([](auto& x){x.nif.patch(39,0);},"unsupported_format");
+    bad_nif([](auto& x){x.nif.patch(x.offsets[2]+x.blocks[2].at["indices"],99);});
+    bad_nif([](auto& x){x.nif.patch(x.offsets[2]+x.blocks[2].at["descriptor"],0);},"unsupported_feature");
+    bad_nif([](auto& x){x.nif.patch(x.offsets[0]+x.blocks[0].at["children"],999);});
+    bad_nif([](auto& x){x.nif.patch(x.nif.at["footer"]+4,999);});
+    bad_nif([](auto& x){x.nif.patch(x.offsets[2],999);});
+    bad_nif([](auto& x){x.nif.patch(x.offsets[2]+x.blocks[2].at["shader"],1);},"unsupported_feature");
+    bad_nif([](auto& x){x.nif.patch(x.offsets[1]+x.blocks[1].at["children"],0);});
+    bad_nif([](auto& x){x.nif.patch(x.offsets[1]+x.blocks[1].at["children"]+4,2);},"unsupported_feature");
+    bad_nif([](auto& x){x.nif.patch(x.offsets[2]+x.blocks[2].at["vertices"]+8,0x7c00);});
+    bad_material([](auto& x){x.b.pop_back();});
+    bad_material([](auto& x){x.patch(4,3);},"unsupported_format");
+    bad_material([](auto& x){x.patch(x.at["uv"],0x7f800000);});
+    bad_material([](auto& x){x.patch(0,0x4d454742);},"unsupported_format");
+    bad_material([](auto& x){auto at=x.at["slot0"];Reader r(x.b);r.seek(at);auto n=r.u32();x.b.erase(x.b.begin()+at+4,x.b.begin()+at+4+n);x.patch(at,0);},"missing_asset");
+    bad_material([](auto& x){x.patch(x.at["slot0"],0xffffffff);},"resource_limit");
+    for(auto flag:{"blend","test","palette"}) {
+        Fixture u;u.bgsm.b[u.bgsm.at[flag]]=1;Memory up(u);
+        check(!load_fo4_asset(up,"meshes/test.nif").unsupported_features.empty(),"active material feature reported, not fallback");
+    }
+    for(auto key:{"skin","alpharef","controller"}) {
+        Fixture u;u.nif.patch(u.offsets[2]+u.blocks[2].at[key],3);Memory up(u);
+        check(!load_fo4_asset(up,"meshes/test.nif").unsupported_features.empty(),"shape unsupported dependency reported");
+    }
+    for(auto dependency:{"meshes/test.nif","materials/synthetic/test.bgsm","textures/synthetic/albedo.dds"}) {
+        Fixture missing;Memory mp(missing);mp.files.erase(dependency);error("missing_asset",[&]{load_fo4_asset(mp,"meshes/test.nif");});
+    }
+    for(auto path:{"../escape.nif","/root.nif","meshes/../escape.nif","meshes//x.nif"})error("unsafe_path",[&]{load_fo4_asset(p,path);});
+    for(int mode=0;mode<5;++mode) {
+        Fixture d;if(mode==0)d.texture.b.pop_back();if(mode==1)d.texture.patch(112,0x200);if(mode==3)d.texture.b.push_back(0);
+        if(mode==2) {
+            // A complete DX10 extension with unsupported BC1_UNORM (71).
+            // The previous negative changed only FourCC and was truncated.
+            Wire extension;extension.u32(71);extension.u32(3);extension.u32(0);extension.u32(1);extension.u32(0);
+            d.texture.patch(84,0x30315844);d.texture.b.insert(d.texture.b.begin()+128,extension.b.begin(),extension.b.end());
+        }
+        if(mode==4)d.texture.patch(84,0x30315844); // Separate malformed short extension.
+        Memory dp(d);error(mode==1||mode==2?"unsupported_format":"malformed_input",[&]{load_fo4_asset(dp,"meshes/test.nif");});
+    }
+    // Every real filesystem write is beneath the explicitly supplied, new owned root.
+    const auto owned=root/"frozen";std::filesystem::create_directories(owned/"MeShEs");
+    auto path=owned/"MeShEs"/"TeSt.NiF";{std::ofstream out(path,std::ios::binary);out.write(reinterpret_cast<const char*>(f.nif.b.data()),std::streamsize(f.nif.b.size()));check(bool(out),"fixture write");}
+    FrozenRootProvider frozen(owned);check(frozen.read("MESHES\\test.nif")->bytes==f.nif.b,"frozen case/slash");
+    error("unsafe_path",[&]{frozen.read("../escape");});
+    check(sha256(f.nif.b)==frozen.read("meshes/test.nif")->source.sha256,"native source hash");
+}
+}
+int main(int argc,char** argv) {
+    try {
+        const bool selected_case=argc==4&&std::string_view(argv[2])=="--case";
+        if(argc!=2&&argc!=4)throw Error("invalid_arguments","Pass new owned test directory, optionally fixture root and logical NIF or --case NAME");
+        auto root=path_from_utf8(argv[1]);
+        if(!root.is_absolute()||root==root.root_path()||root.parent_path()==root.root_path()||!std::filesystem::is_directory(root.parent_path())||std::filesystem::exists(root))throw Error("unsafe_path","Test root must be a new directory beneath an existing non-root parent");
+        std::filesystem::create_directory(root);
+        struct Cleanup { std::filesystem::path p;~Cleanup(){std::error_code e;std::filesystem::remove_all(p,e);} } cleanup{root};
+        Json regression;
+        if(selected_case) {
+            std::string_view name=argv[3];
+            if(name=="depth-limit")regression=run_depth_limit();
+            else if(name=="material-nonzero")regression=run_material_nonzero();
+            else if(name=="emittance-nonzero")regression=run_emittance_nonzero();
+            else throw Error("invalid_arguments","Unknown asset regression case");
+        } else run_synthetic(root);
+        Json result=Json::Object{{"ok",true},{"synthetic_tests","passed"},{"checks",checks},{"scope","native asset only; no renderer or CLI acceptance"}};
+        if(selected_case)result["regression"]=std::move(regression);
+        else if(argc==4) {FrozenRootProvider provider(path_from_utf8(argv[2]));auto actual=load_fo4_asset(provider,argv[3]);result["actual"]=asset_to_json(actual);}
+        std::cout<<result.dump()<<'\n';return 0;
+    }catch(const Error& e){std::cout<<Json(Json::Object{{"ok",false},{"error",e.code()},{"message",e.what()},{"context",e.context()}}).dump()<<'\n';return 1;}
+    catch(const std::exception& e){std::cout<<Json(Json::Object{{"ok",false},{"assertion",e.what()}}).dump()<<'\n';return 1;}
+}

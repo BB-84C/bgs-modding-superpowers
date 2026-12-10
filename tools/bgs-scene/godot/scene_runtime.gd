@@ -1,0 +1,593 @@
+extends RefCounted
+## Shared main-thread renderer. Callers own scheduling, output and process exit.
+const Validation = preload("res://scene_package_validation.gd")
+const CaptureConfig = preload("res://scene_capture_config.gd")
+const P = Basis(Vector3(1,0,0),Vector3(0,0,-1),Vector3(0,1,0))
+const ROLES = ["color","normal","roughness","metalness","occlusion"]
+var _v
+var _tree: SceneTree
+var _args: Dictionary = {}
+var _scene: Dictionary = {}
+var _tables: Dictionary = {}
+var _scene_pin: Dictionary = {}
+var _budget_report: Dictionary = {}
+var _textures: Dictionary = {}
+# Compressed payload formats the package may carry. Payload bytes are the
+# authored source slices, so the upload hands them to Godot unchanged.
+const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG}
+const _bc_rd_formats = {"DXT1":"DATA_FORMAT_BC1_RGB_UNORM_BLOCK","DXT5":"DATA_FORMAT_BC3_UNORM_BLOCK","RGTC_R":"DATA_FORMAT_BC4_UNORM_BLOCK","RGTC_RG":"DATA_FORMAT_BC5_SNORM_BLOCK"}
+var _meshes: Dictionary = {}
+var _materials: Dictionary = {}
+var _nodes: Dictionary = {}
+var _viewport: SubViewport
+var _world: Node3D
+var _camera: Camera3D
+var _shader: Shader
+var _rd: RenderingDevice
+var _capture_effective: Dictionary = {}
+var _capture_origins: Dictionary = {}
+var _capture_preflight: Dictionary = {}
+var _device_limit_2d = 0
+var _depth_usage_observation: Dictionary = {}
+var _expected_msaa_samples = 0
+var _quality_history: Array = []
+var _uploads: Array = []
+var _normal_sources: Dictionary = {}
+var _attempted = false
+var _assembled = false
+var _ready = false
+var _busy = false
+var _initialization_exit_code = 79
+var _draw_quality: Dictionary = {}
+var _draw_members: Dictionary = {}
+var _draw_started = 0
+
+
+func _notification(what: int) -> void:
+	if what==NOTIFICATION_PREDELETE and is_instance_valid(_viewport):
+		# SceneTree owns child nodes, not this RefCounted. Release our viewport
+		# subtree on final reference release; never close the tree/process here.
+		if OS.get_thread_caller_id()==OS.get_main_thread_id(): _viewport.free()
+		else: _viewport.call_deferred("free")
+
+
+func initialize(tree: SceneTree, validation: RefCounted, arguments: Dictionary, effective: Dictionary, origins: Dictionary) -> bool:
+	if _attempted: return _v.fail("$runtime","initialize_once","Runtime cannot be rebuilt or rebound")
+	_attempted=true
+	_v=validation
+	if not _main_thread() or not _v.error.is_empty(): return false
+	_tree=tree
+	_args=arguments.duplicate(true)
+	_capture_effective=effective.duplicate(true)
+	_capture_origins=origins.duplicate(true)
+	# Keep package/source metadata private. Only the admitted payload buffers are
+	# consumed from validation; they are released after their real uploads.
+	_scene=_v.scene.duplicate(true)
+	_tables=_v.tables.duplicate(true)
+	_scene_pin=_v.scene_pin.duplicate(true)
+	_budget_report=_v.budget_report.duplicate(true)
+	_initialization_exit_code=65
+	_capture_preflight=CaptureConfig.preflight(_capture_effective)
+	if not _capture_preflight.ok:
+		_v.error=_capture_preflight.error.duplicate(true)
+		return false
+	for key in ["width","height","eye","target","up","span","--expected-device-name"]:
+		if not _args.has(key): return _v.fail("$runtime/arguments","record_keys","Missing initial capture argument: "+key)
+	for key in ["width","height","eye","up","span"]:
+		if _args[key]!=_capture_effective[key]: return _v.fail("$runtime/arguments/"+key,"capture_settings","Arguments differ from admitted effective capture settings")
+	if _args.target!=_capture_effective.look_at: return _v.fail("$runtime/arguments/target","capture_settings","Target differs from admitted look_at")
+	_expected_msaa_samples=int(_capture_effective.msaa_samples)
+	_initialization_exit_code=78
+	if not _device(): return false
+	_initialization_exit_code=65
+	if not _device_capture_preflight(): return false
+	_initialization_exit_code=79
+	if not _upload() or not _assemble(): return false
+	_assembled=true
+	var placements: Dictionary = {}
+	for id in _tables.instances: placements[id]=_tables.instances[id].placement_source.duplicate()
+	if not apply_absolute({"eye":_args.eye,"look_at":_args.target,"up":_args.up,"span":_args.span},placements): return false
+	_ready=true
+	_initialization_exit_code=0
+	return true
+
+
+func _main_thread() -> bool:
+	return OS.get_thread_caller_id()==OS.get_main_thread_id() or _v.fail("$runtime","main_thread","Rendering operations require the main thread")
+
+
+func setup_receipt() -> Dictionary:
+	return {"uploads":_uploads.duplicate(true),"resource_counts":{"meshes":_meshes.size(),"materials":_materials.size(),"textures":_textures.size()},
+		"capture_preflight":_capture_preflight.duplicate(true),"quality_observed":_quality_history.duplicate(true),
+		"fixed_quality":_fixed_quality(),"initialization_exit_code":_initialization_exit_code}
+
+
+func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
+	if not _main_thread() or not _v.error.is_empty(): return false
+	if not _assembled or _busy: return _v.fail("$runtime","state_busy","Apply requires an assembled runtime without an in-flight draw")
+	# This is a full merged state, not a patch. Prepare every matrix before any
+	# camera/node mutation. Caller request admission uses its own fresh validator.
+	if not _v.keys(camera,["eye","look_at","up","span"],"$runtime/camera"): return false
+	var checked=CaptureConfig._layer(camera,"$runtime/camera",false)
+	if not checked.error.is_empty(): _v.error=checked.error.duplicate(true); return false
+	var c: Dictionary = checked.values
+	# Same finite/f32/nondegenerate camera arithmetic as CaptureConfig, without
+	# the finite CLI's mandatory distinct changed_eye experiment.
+	var up=CaptureConfig._direction(c.up)
+	if up.is_empty(): return _v.fail("$runtime/camera/up","camera","Up must be nonzero in f32")
+	var delta: Array = []
+	for i in range(3):
+		var component=c.look_at[i]-c.eye[i]
+		if not CaptureConfig._finite_f32(component): return _v.fail("$runtime/camera/eye","camera","Eye-target difference exceeds f32")
+		delta.append(_v.fp(component))
+	var forward=CaptureConfig._direction(delta)
+	if forward.is_empty(): return _v.fail("$runtime/camera/eye","camera","Eye must differ from look_at in f32")
+	var cross=[forward[1]*up[2]-forward[2]*up[1],forward[2]*up[0]-forward[0]*up[2],forward[0]*up[1]-forward[1]*up[0]]
+	if cross[0]==0.0 and cross[1]==0.0 and cross[2]==0.0: return _v.fail("$runtime/camera/eye","camera","Eye-target direction and up must not be parallel")
+	if not _v.keys(placements,_tables.instances.keys(),"$runtime/placements"): return false
+	for id in placements:
+		if not _v.matrix(placements[id],"$runtime/placements/"+str(id)): return false
+	var products: Dictionary = {}
+	for id in _nodes:
+		var d=_nodes[id].source
+		var product=_v.mul_f32(placements[d.instance_id],_tables.surfaces[d.surface_id].source_world)
+		if not _v.matrix(product,"$runtime/draws/"+str(id)): return false
+		products[id]=product
+	_camera.position=P*_vec(c.eye)
+	_camera.size=float(c.span); _camera.look_at(P*_vec(c.look_at),P*_vec(c.up)); _camera.force_update_transform()
+	for id in _nodes:
+		_nodes[id].node.transform=_convert(products[id]); _nodes[id].node.force_update_transform()
+		_nodes[id].applied_source_world=products[id]
+	return true
+
+
+func set_diagnostic(enabled: bool) -> void:
+	if not _main_thread() or not _v.error.is_empty(): return
+	if not _assembled or _busy:
+		_v.fail("$runtime","state_busy","Diagnostic change requires an assembled runtime without an in-flight draw")
+		return
+	for id in _materials: _materials[id].set_shader_parameter("diagnostic_normals",enabled)
+
+
+func set_msaa(samples: int) -> bool:
+	if not _main_thread() or not _v.error.is_empty(): return false
+	if _viewport==null or _busy: return _v.fail("$runtime","state_busy","MSAA change requires a viewport without an in-flight draw")
+	var value=_msaa_enum(samples)
+	if value<0: return _v.fail("$quality/msaa","msaa_samples","Unknown named MSAA sample count")
+	_expected_msaa_samples=samples
+	_viewport.msaa_3d=value
+	var observed=quality_snapshot()
+	_quality_history.append({"event":"setter_getter","quality":observed})
+	return quality_matches(observed)
+
+
+func draw(callback: Callable) -> bool:
+	if not _main_thread() or not _v.error.is_empty(): return false
+	if not _ready or _busy or not callback.is_valid(): return _v.fail("$runtime","draw_admission","Draw requires ready, single-flight runtime and valid callback")
+	_draw_quality=quality_snapshot()
+	if not quality_matches(_draw_quality): return false
+	_draw_members=members()
+	_busy=true
+	_draw_started=Time.get_ticks_usec()
+	# The one-shot bound argument retains this RefCounted until deferred readback
+	# and callback complete, even if the caller drops its own runtime reference.
+	if RenderingServer.frame_post_draw.connect(_capture.bind(self,callback),CONNECT_ONE_SHOT|CONNECT_DEFERRED)!=OK:
+		_busy=false
+		return _v.fail("$runtime","draw_signal","Cannot connect one-shot post-draw readback")
+	RenderingServer.force_draw(false,0.0)
+	return true
+
+
+func _capture(_keep_alive: RefCounted, callback: Callable) -> void:
+	var result=_readback()
+	_busy=false
+	callback.call(result)
+
+
+func _readback() -> Dictionary:
+	if not _main_thread() or not _v.error.is_empty(): return _draw_failure()
+	var image = _viewport.get_texture().get_image()
+	if image==null or image.is_empty() or image.get_size()!=Vector2i(_args.width,_args.height):
+		_v.fail("$frame","capture","Empty/wrong real viewport image"); return _draw_failure()
+	var quality_after=quality_snapshot()
+	if not quality_matches(quality_after): return _draw_failure()
+	if quality_after!=_draw_quality:
+		_v.fail("$quality","quality_readback","Quality changed during draw/readback"); return _draw_failure()
+	var members_after=members()
+	if _members_hash(members_after)!=_members_hash(_draw_members):
+		_v.fail("$frame","members_changed","Viewport/camera/node/resource state changed during draw/readback"); return _draw_failure()
+	var original=image.get_format(); image.convert(Image.FORMAT_RGBA8); var data=image.get_data()
+	if data.size()!=int(_args.width)*int(_args.height)*4:
+		_v.fail("$frame","raw_bytes","Actual RGBA8 image length differs"); return _draw_failure()
+	return {"ok":true,"image":image,"raw":data,"original_format":original,"quality_before":_draw_quality.duplicate(true),
+		"quality_after":quality_after,"members":members_after,"draw_to_capture_us":Time.get_ticks_usec()-_draw_started}
+
+
+func _draw_failure() -> Dictionary:
+	return {"ok":false,"error":_v.error.duplicate(true)}
+
+
+func _members_hash(value: Dictionary) -> String:
+	return _v.sha(JSON.stringify(value,"",true,true).to_utf8_buffer())
+
+
+func device_facts() -> Dictionary:
+	return {"driver":RenderingServer.get_current_rendering_driver_name(),"method":RenderingServer.get_current_rendering_method(),
+		"adapter_type":RenderingServer.get_video_adapter_type(),"name":RenderingServer.get_video_adapter_name(),
+		"vendor":RenderingServer.get_video_adapter_vendor(),"api_version":RenderingServer.get_video_adapter_api_version(),
+		"render_loop_enabled":RenderingServer.call("is_render_loop_enabled"),
+		"fallbacks":{"d3d12":ProjectSettings.get_setting("rendering/rendering_device/fallback_to_d3d12",null),
+			"vulkan":ProjectSettings.get_setting("rendering/rendering_device/fallback_to_vulkan",null),
+			"opengl3":ProjectSettings.get_setting("rendering/rendering_device/fallback_to_opengl3",null)}}
+
+
+func _device() -> bool:
+	var version = Engine.get_version_info()
+	if version.major!=4 or version.minor!=7 or version.patch!=2 or version.status!="stable" or OS.has_feature("mono"): return _v.fail("$device","version","Requires qualified standard Godot 4.7.2 stable")
+	for name in ["get_current_rendering_driver_name","get_current_rendering_method","get_video_adapter_type","get_video_adapter_name","get_video_adapter_vendor","get_video_adapter_api_version","is_render_loop_enabled","texture_get_rd_texture"]:
+		if not RenderingServer.has_method(name): return _v.fail("$device","api","Required actual API unavailable: "+name)
+	var facts = device_facts()
+	print("BGS_SCENE_DEVICE ",JSON.stringify(facts))
+	if not _capture_effective.device_kind in ["hardware","software-regression"]: return _v.fail("$device","device_kind","Unknown resolved device kind; no implicit CPU policy")
+	var expected_type=RenderingDevice.DEVICE_TYPE_DISCRETE_GPU if _capture_effective.device_kind=="hardware" else RenderingDevice.DEVICE_TYPE_CPU
+	if facts.driver!="d3d12" or facts.method!="mobile" or facts.adapter_type!=expected_type or facts.name!=_args["--expected-device-name"] or typeof(facts.render_loop_enabled)!=TYPE_BOOL or facts.render_loop_enabled:
+		return _v.fail("$device","device","Actual D3D12/mobile/kind/exact-name/loop-disabled device differs; no hardware/software/backend fallback")
+	for key in ["d3d12","vulkan","opengl3"]:
+		var value = facts.fallbacks[key]
+		if typeof(value)!=TYPE_BOOL or value: return _v.fail("$device","fallback","Fallback not explicitly disabled")
+	_rd = RenderingServer.get_rendering_device()
+	return _rd!=null or _v.fail("$device","device","No actual RenderingDevice")
+
+
+func _device_capture_preflight() -> bool:
+	# Qualified Godot RenderingDevice API; never substitute a guessed capability.
+	if not _rd.has_method("limit_get") or not _rd.has_method("texture_is_format_supported_for_usage"):
+		return _v.fail("$capture_preflight/device","capture_api","RenderingDevice limit_get/texture format usage API unavailable")
+	var maximum=_rd.limit_get(RenderingDevice.LIMIT_MAX_TEXTURE_SIZE_2D)
+	if typeof(maximum)!=TYPE_INT or maximum<=0 or maximum>Validation.MAX_U: return _v.fail("$capture_preflight/device","device_limit",JSON.stringify({"api":"limit_get(LIMIT_MAX_TEXTURE_SIZE_2D)","observed":maximum,"reason":"invalid/unavailable"}))
+	_device_limit_2d=maximum
+	if _args.width>maximum or _args.height>maximum: return _v.fail("$capture_preflight/device","device_limit","Requested native viewport exceeds actual 2D texture limit")
+	if _args.width>2147483647 or _args.height>2147483647: return _v.fail("$capture_preflight/device","viewport_integer_domain","Requested native viewport cannot be represented by Vector2i")
+	var usage=RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+	var supported=_rd.texture_is_format_supported_for_usage(RenderingDevice.DATA_FORMAT_D24_UNORM_S8_UINT,usage)
+	if typeof(supported)!=TYPE_BOOL: return _v.fail("$capture_preflight/depth","format_usage","D24 usage query did not return actual bool")
+	_depth_usage_observation={"format":"D24_UNORM_S8_UINT","format_enum":RenderingDevice.DATA_FORMAT_D24_UNORM_S8_UINT,
+		"usage_names":["sampling","depth_stencil_attachment","can_copy_from"],"usage_bits":usage,"supported":supported,
+		"authority":"actual RenderingDevice texture_is_format_supported_for_usage",
+		"native_attachment_format_observed":null,"native_attachment_samples_observed":null}
+	if _expected_msaa_samples>0 and supported: return _v.fail("$capture_preflight/depth","msaa_format_profile","D24 usage is supported; approved Mobile D32S8 MSAA derivation profile does not apply")
+	_capture_preflight["device_texture_limit_2d"]={"api":"RenderingDevice.limit_get(LIMIT_MAX_TEXTURE_SIZE_2D)","value":maximum,"authority":"observed"}
+	var package_estimate=_budget_report.working_set_estimate_bytes.consumer_observed
+	if not _v.uint(package_estimate,0,Validation.MAX_U,"$capture_preflight/package_estimate"): return false
+	var combined=_v.add(int(package_estimate),int(_capture_preflight.capture_estimated_bytes),"$capture_preflight/combined_estimate")
+	if combined<0: return false
+	_capture_preflight["package_cpu_estimated_bytes"]=int(package_estimate)
+	_capture_preflight["combined_estimated_bytes"]=combined
+	_capture_preflight["combined_scope"]="sum of conservative stage estimates, not simultaneous resident bytes/VRAM and NOT an additional capture-limit gate"
+	_capture_preflight["native_attachment_samples_observed"]=null
+	_capture_preflight["parent_adoption_authority"]="parent actual format-capability probe + pinned source merge/clamp profile; not the frontend getter"
+	return true
+
+
+func _fixed_quality() -> Dictionary:
+	return CaptureConfig.FIXED_QUALITY.duplicate(true)
+
+
+func _msaa_enum(samples: int) -> int:
+	if samples==0: return Viewport.MSAA_DISABLED
+	if samples==2: return Viewport.MSAA_2X
+	if samples==4: return Viewport.MSAA_4X
+	if samples==8: return Viewport.MSAA_8X
+	return -1
+
+
+func _msaa_name(value: int) -> String:
+	if value==Viewport.MSAA_DISABLED: return "MSAA_DISABLED"
+	if value==Viewport.MSAA_2X: return "MSAA_2X"
+	if value==Viewport.MSAA_4X: return "MSAA_4X"
+	if value==Viewport.MSAA_8X: return "MSAA_8X"
+	return "unknown"
+
+
+func quality_snapshot() -> Dictionary:
+	return {"requested_msaa_samples":_expected_msaa_samples,"requested_msaa_name":_msaa_name(_msaa_enum(_expected_msaa_samples)),
+		"msaa_3d_enum":_viewport.msaa_3d,"msaa_3d_name":_msaa_name(_viewport.msaa_3d),
+		"viewport_size":[_viewport.size.x,_viewport.size.y],"viewport_rid":str(_viewport.get_viewport_rid()),"viewport_instance_id":_viewport.get_instance_id(),
+		"scaling_3d_scale":_viewport.scaling_3d_scale,"scaling_3d_mode_enum":_viewport.scaling_3d_mode,
+		"screen_space_aa_enum":_viewport.screen_space_aa,"use_taa":_viewport.use_taa,"use_hdr_2d":_viewport.use_hdr_2d,
+		"d24_usage_query":_depth_usage_observation.duplicate(true),"native_attachment_samples_observed":null,"effective_samples_derived":null,
+		"scope":"frontend properties/usage query observed; native sample adoption belongs to parent source+capability derivation"}
+
+
+func quality_matches(snapshot: Dictionary) -> bool:
+	if snapshot.viewport_size[0]!=_args.width or snapshot.viewport_size[1]!=_args.height or snapshot.msaa_3d_enum!=_msaa_enum(_expected_msaa_samples) or snapshot.scaling_3d_scale!=1.0 or snapshot.scaling_3d_mode_enum!=Viewport.SCALING_3D_MODE_BILINEAR or snapshot.screen_space_aa_enum!=Viewport.SCREEN_SPACE_AA_DISABLED or snapshot.use_taa or snapshot.use_hdr_2d:
+		return _v.fail("$quality","quality_readback",JSON.stringify({"expected_size":[_args.width,_args.height],"expected_msaa_name":_msaa_name(_msaa_enum(_expected_msaa_samples)),"fixed_quality":_fixed_quality(),"observed":snapshot,"reason":"no downgrade/repair"}))
+	return true
+
+
+func _upload() -> bool:
+	if not _rd.has_method("texture_get_data"): return _v.fail("$device","texture_readback_api","RenderingDevice.texture_get_data unavailable; no upload-data fallback")
+	for t in _scene.textures:
+		if _bc_image_formats.has(t.image_format):
+			# Compressed payloads take their own path and never reach the float
+			# branch below; keeping the dispatch here means the float arm stays
+			# untouched for whatever still carries f32 payloads.
+			if not _upload_texture_bc(t,_v.buffers[t.file_id]): return false
+			_v.buffers.erase(t.file_id)
+			continue
+		var image_format = {"RF":Image.FORMAT_RF,"RGF":Image.FORMAT_RGF,"RGBAF":Image.FORMAT_RGBAF}[t.image_format]
+		var rd_format = {"RF":RenderingDevice.DATA_FORMAT_R32_SFLOAT,"RGF":RenderingDevice.DATA_FORMAT_R32G32_SFLOAT,"RGBAF":RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT}[t.image_format]
+		if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_float_format",t.image_format)
+		var data: PackedByteArray = _v.buffers[t.file_id]
+		# A source DDS may ship a contiguous prefix of its chain (the game asset itself is
+		# truncated). Godot's Image only builds a complete chain, so a truncated source is
+		# uploaded as level 0 alone: byte-exact, no invented tail levels.
+		var levels_maximal: int = 1
+		var sw: int = int(t.width); var sh: int = int(t.height)
+		while sw>1 or sh>1:
+			sw = maxi(1,sw >> 1); sh = maxi(1,sh >> 1); levels_maximal += 1
+		var truncated: bool = int(t.mip_count) < levels_maximal
+		var upload_mips: int = 1 if truncated else int(t.mip_count)
+		var upload_bytes: PackedByteArray = data
+		if truncated:
+			var channels: int = {"RF":1,"RGF":2,"RGBAF":4}[t.image_format]
+			var level0: int = int(t.width)*int(t.height)*channels*4
+			if data.size() < level0: return _v.fail(t.texture_id,"image_upload","Truncated chain level0 bytes missing")
+			upload_bytes = data.slice(0,level0)
+		var image = Image.create_from_data(int(t.width),int(t.height),upload_mips>1,image_format,upload_bytes)
+		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_mipmap_count()+1!=upload_mips or image.get_data()!=upload_bytes: return _v.fail(t.texture_id,"image_upload","Actual Image bytes/format/mips differ")
+		var texture = ImageTexture.create_from_image(image)
+		if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
+		var rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
+		if not rid.is_valid() or not _rd.texture_is_valid(rid): return _v.fail(t.texture_id,"image_upload","No actual RD texture")
+		var actual = _rd.texture_get_format(rid)
+		if actual.format!=rd_format or actual.width!=int(t.width) or actual.height!=int(t.height) or actual.mipmaps!=upload_mips: return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback")
+		var uploaded_bytes = _rd.call("texture_get_data",rid,0)
+		if not uploaded_bytes is PackedByteArray or uploaded_bytes!=upload_bytes: return _v.fail(t.texture_id,"texture_data_readback","Actual RD layer0/all-mip bytes differ or readback unsupported")
+		_textures[t.texture_id] = texture
+		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,"rd_format_enum":actual.format,"mips":actual.mipmaps,"mip_source":"level0-only-truncated-source" if truncated else "file-chain","bytes":upload_bytes.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
+		_v.buffers.erase(t.file_id)
+	return true
+
+
+## Compressed-source texture upload: the payload is the authored mip chain, so the
+## bytes reach the GPU unmodified and no texel is reconstructed on the CPU. Godot
+## only accepts a full chain for `mipmaps=true`, so a truncated authored chain is
+## uploaded as level 0 alone and the receipt records which case happened.
+func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
+	var image_format = _bc_image_formats[t.image_format]
+	var rd_name = _bc_rd_formats[t.image_format]
+	if not ClassDB.class_has_integer_constant("RenderingDevice",rd_name): return _v.fail(t.texture_id,"unsupported_compressed_format",rd_name)
+	var rd_format = ClassDB.class_get_integer_constant("RenderingDevice",rd_name)
+	if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_compressed_format",t.image_format)
+	var w = int(t.width); var h = int(t.height)
+	var maximum = 1; var side = maxi(w,h)
+	while side > 1:
+		side = maxi(1,side >> 1); maximum += 1
+	var mips: Array = t.mips
+	var full_chain = int(t.mip_count) == maximum
+	var upload = data
+	var levels = mips.size()
+	var mip_source = "bc-source-chain"
+	if not full_chain:
+		upload = data.slice(0,int(mips[0].bytes))
+		levels = 1
+		mip_source = "level0-only-truncated-source"
+	var image = Image.create_from_data(w,h,levels>1,image_format,upload)
+	if image==null or image.is_empty() or image.get_format()!=image_format or image.get_width()!=w or image.get_height()!=h or image.get_data()!=upload:
+		return _v.fail(t.texture_id,"image_upload","Actual compressed Image bytes/format/dimensions differ")
+	var texture = ImageTexture.create_from_image(image)
+	if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
+	var rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
+	if not rid.is_valid() or not _rd.texture_is_valid(rid): return _v.fail(t.texture_id,"image_upload","No actual RD texture")
+	var actual = _rd.texture_get_format(rid)
+	if actual.format!=rd_format or actual.width!=w or actual.height!=h or int(actual.mipmaps)!=levels: return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback (expect format=%d mips=%s got format=%d width=%d height=%d mips=%s)" % [rd_format,str(levels>1),actual.format,actual.width,actual.height,str(actual.mipmaps)])
+	var uploaded_bytes = _rd.call("texture_get_data",rid,0)
+	if not uploaded_bytes is PackedByteArray: return _v.fail(t.texture_id,"texture_data_readback","RD readback of a compressed texture is unsupported")
+	if uploaded_bytes!=upload: return _v.fail(t.texture_id,"texture_data_readback","RD compressed bytes differ from the authored source slice")
+	_textures[t.texture_id] = texture
+	_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
+		"rd_format_enum":actual.format,"mips":levels,"bytes":upload.size(),"source_format":t.source_format,
+		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes)})
+	return true
+
+
+func _mesh(s: Dictionary) -> ArrayMesh:
+	var g = s.geometry
+	var vertices: PackedByteArray = _v.buffers[g.vertices.file_id]
+	# A native dialect without a frame stream gets flat geometric normals (de-indexed below);
+	# the indexed Starfield path is byte-identical.
+	var frames: PackedByteArray = _v.buffers[g.frames.file_id] if int(g.frames.count)>0 else PackedByteArray()
+	var positions = PackedVector3Array(); var normals = PackedVector3Array(); var tangents = PackedFloat32Array()
+	var uv1 = PackedVector2Array(); var uv2 = PackedVector2Array(); var colors = PackedColorArray(); var indices = PackedInt32Array()
+	for i in range(int(s.vertex_count)):
+		positions.append(P*_float3(vertices,i*20))
+		if not frames.is_empty():
+			normals.append(P*_float3(frames,i*28))
+			var t = P*_float3(frames,i*28+12)
+			tangents.append_array(PackedFloat32Array([t.x,t.y,t.z,frames.decode_float(i*28+24)]))
+		uv1.append(Vector2(vertices.decode_float(i*20+12),vertices.decode_float(i*20+16)))
+		if g.uv2.file_id!=null:
+			var data: PackedByteArray = _v.buffers[g.uv2.file_id]
+			uv2.append(Vector2(data.decode_float(i*8),data.decode_float(i*8+4)))
+		if g.rgba8.file_id!=null:
+			var data: PackedByteArray = _v.buffers[g.rgba8.file_id]
+			colors.append(Color(data[i*4]/255.0,data[i*4+1]/255.0,data[i*4+2]/255.0,data[i*4+3]/255.0))
+	var data: PackedByteArray = _v.buffers[g.indices.file_id]
+	for i in range(int(s.index_count)): indices.append(data.decode_u32(i*4))
+	var arrays: Array = []; arrays.resize(Mesh.ARRAY_MAX)
+	var flat: bool = frames.is_empty()
+	if flat:
+		var fp_positions = PackedVector3Array(); var fp_normals = PackedVector3Array(); var fp_tangents = PackedFloat32Array()
+		var fp_uv1 = PackedVector2Array(); var fp_uv2 = PackedVector2Array(); var fp_colors = PackedColorArray()
+		for tri in range(0,indices.size(),3):
+			var i0: int = indices[tri]; var i1: int = indices[tri+1]; var i2: int = indices[tri+2]
+			var a: Vector3 = positions[i0]
+			var face: Vector3 = (positions[i1]-a).cross(positions[i2]-a)
+			var normal: Vector3 = face.normalized() if face.length_squared()>0.0 else Vector3.UP
+			var edge: Vector3 = positions[i1]-a
+			var tangent_raw: Vector3 = edge - normal*normal.dot(edge)
+			var tangent: Vector3 = tangent_raw.normalized() if tangent_raw.length_squared()>0.0 else (Vector3.RIGHT if absf(normal.x)<0.9 else Vector3.UP).cross(normal).normalized()
+			for index in [i0,i1,i2]:
+				fp_positions.append(positions[index]); fp_normals.append(normal)
+				fp_tangents.append_array(PackedFloat32Array([tangent.x,tangent.y,tangent.z,1.0]))
+				fp_uv1.append(uv1[index])
+				if not uv2.is_empty(): fp_uv2.append(uv2[index])
+				if not colors.is_empty(): fp_colors.append(colors[index])
+		arrays[Mesh.ARRAY_VERTEX]=fp_positions; arrays[Mesh.ARRAY_NORMAL]=fp_normals; arrays[Mesh.ARRAY_TANGENT]=fp_tangents
+		arrays[Mesh.ARRAY_TEX_UV]=fp_uv1
+		if not fp_uv2.is_empty(): arrays[Mesh.ARRAY_TEX_UV2]=fp_uv2
+		if not fp_colors.is_empty(): arrays[Mesh.ARRAY_COLOR]=fp_colors
+	else:
+		arrays[Mesh.ARRAY_VERTEX]=positions; arrays[Mesh.ARRAY_NORMAL]=normals; arrays[Mesh.ARRAY_TANGENT]=tangents
+		arrays[Mesh.ARRAY_TEX_UV]=uv1; arrays[Mesh.ARRAY_INDEX]=indices
+		if not uv2.is_empty(): arrays[Mesh.ARRAY_TEX_UV2]=uv2
+		if not colors.is_empty(): arrays[Mesh.ARRAY_COLOR]=colors
+	var mesh = ArrayMesh.new(); mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+	if flat:
+		_normal_sources[s.surface_id] = "flat"
+	else:
+		_normal_sources[s.surface_id] = "tangent"
+	if mesh.get_surface_count()!=1: _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	if flat:
+		if mesh.surface_get_array_len(0)!=int(s.index_count) or mesh.surface_get_array_index_len(0)!=0: _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	elif mesh.surface_get_array_len(0)!=int(s.vertex_count) or mesh.surface_get_array_index_len(0)!=int(s.index_count): _v.fail(s.surface_id,"mesh_upload","ArrayMesh differs"); return null
+	return mesh
+
+
+func normal_source() -> Dictionary:
+	var kinds: Array = []
+	for id in _normal_sources:
+		if not _normal_sources[id] in kinds: kinds.append(_normal_sources[id])
+	var kind := "mixed"
+	if kinds.size()==1: kind = str(kinds[0])
+	return {"kind":kind,"surfaces":_normal_sources.duplicate(true)}
+
+
+func _uv_parameters(uv: Dictionary, legacy: bool) -> Dictionary:
+	var wrap_u = uv.wrap_u if legacy else int(uv.address)==0
+	var wrap_v = uv.wrap_v if legacy else int(uv.address)==0
+	return {"transform":Vector4(uv.scale[0],uv.scale[1],uv.offset[0],uv.offset[1]),"mode":Vector4(int(uv.coordinates),1 if wrap_u else 0,1 if wrap_v else 0,0)}
+
+
+func _material(s: Dictionary) -> ShaderMaterial:
+	var src = s.material
+	var two = src.kind=="fixed-opaque-two-layer-v1"
+	var mat = ShaderMaterial.new(); mat.shader = _shader
+	# Flat-normal (native dialect) surfaces shade the side that faces the camera: NIF winding
+	# differs per game, and a geometric substitute must not be culled into darkness.
+	mat.set_shader_parameter("two_sided_normals", int(s.geometry.frames.count)==0)
+	var constants = PackedVector4Array(); constants.resize(10)
+	var transforms = PackedVector4Array([Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0)])
+	var modes = PackedVector4Array([Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0)])
+	var tints = PackedVector4Array([Vector4(1,1,1,0),Vector4(1,1,1,0)])
+	var parameters = PackedVector4Array([Vector4(1,0,0,0),Vector4(1,0,0,0)])
+	var layers = src.layers if two else [src]
+	var bits = 0
+	for i in range(layers.size()):
+		var layer = layers[i]
+		var uv = _uv_parameters(layer.uv,not two)
+		transforms[i]=uv.transform; modes[i]=uv.mode
+		tints[i]=_vec4(layer.color_transform.linear_tint)
+		parameters[i]=Vector4(layer.normal_strength,int(layer.color_transform.operation),0,0)
+		for role in range(5):
+			var b = layer.bindings[role]
+			constants[i*5+role]=_vec4(b.constant)
+			if b.kind=="texture":
+				bits |= 1 << (i*5+role)
+				var name = "l%d_%s"%[i,ROLES[role]]
+				mat.set_shader_parameter(name,_textures[b.texture_id])
+				mat.set_shader_parameter(name+"_mips",int(_tables.textures[b.texture_id].mip_count))
+	if two:
+		var b = src.blender
+		var mask_values = Vector2.ZERO
+		for i in range(2):
+			var mask = src.blender_mask if i==0 else src.detail_mask
+			var uv = _uv_parameters(mask.uv,false)
+			transforms[i+2]=uv.transform; modes[i+2]=uv.mode; mask_values[i]=mask.linear_r
+			var name = "blender" if i==0 else "detail"
+			mat.set_shader_parameter(name+"_is_texture",mask.kind=="texture")
+			if mask.kind=="texture":
+				mat.set_shader_parameter(name+"_tex",_textures[mask.texture_id])
+				mat.set_shader_parameter(name+"_mips",int(_tables.textures[mask.texture_id].mip_count))
+		var channels = 0
+		var order = ["color","roughness","metalness","occlusion","normal"]
+		for i in range(5):
+			if b.channels[order[i]]: channels |= 1 << i
+		for key in ["vertex_channel","normal_mode"]: mat.set_shader_parameter(key,int(b[key]))
+		for key in ["use_vertex_mask","use_detail_mask"]: mat.set_shader_parameter(key,b[key])
+		mat.set_shader_parameter("detail_enabled",src.detail_enabled)
+		mat.set_shader_parameter("channel_bits",channels)
+		mat.set_shader_parameter("mask_constants",mask_values)
+		mat.set_shader_parameter("blend_position_contrast_intensity",Vector3(b.position,b.effective_contrast_uniform,b.mask_intensity))
+	mat.set_shader_parameter("two_layer",two); mat.set_shader_parameter("constants",constants)
+	mat.set_shader_parameter("uv_transform",transforms); mat.set_shader_parameter("uv_modes",modes)
+	mat.set_shader_parameter("tints",tints); mat.set_shader_parameter("layer_parameters",parameters)
+	mat.set_shader_parameter("texture_bits",bits)
+	return mat
+
+
+func _assemble() -> bool:
+	_shader = Shader.new(); _shader.code = FileAccess.get_file_as_string(ProjectSettings.globalize_path("res://bgs_preview.gdshader"))
+	var names: Array = []
+	for row in _shader.get_shader_uniform_list(): names.append(row.name)
+	for name in ["l0_color","l0_color_mips","blender_mips","detail_mips","diagnostic_normals","two_layer"]:
+		if not name in names: return _v.fail("$shader","shader_compile","Shader/uniform reflection failed; retain raw native compiler log")
+	_tree.root.disable_3d = true
+	_viewport = SubViewport.new(); _viewport.name="CaptureViewport"; _viewport.size=Vector2i(_args.width,_args.height)
+	_viewport.scaling_3d_mode=Viewport.SCALING_3D_MODE_BILINEAR; _viewport.scaling_3d_scale=1.0
+	_viewport.use_hdr_2d=false; _viewport.use_taa=false; _viewport.screen_space_aa=Viewport.SCREEN_SPACE_AA_DISABLED
+	_viewport.own_world_3d=true; _viewport.render_target_update_mode=SubViewport.UPDATE_ALWAYS; _tree.root.add_child(_viewport)
+	if not set_msaa(int(_capture_effective.msaa_samples)): return false
+	_world = Node3D.new(); _world.name="Scene"; _viewport.add_child(_world)
+	var world_env = WorldEnvironment.new(); var env = Environment.new()
+	env.background_mode=Environment.BG_COLOR; env.background_color=Color(0,0,0.04)
+	# Native dialects have no CDB lighting: they render geometry + the NIF texture set only, so
+	# the substitute key light is tuned for readable surfaces. Starfield keeps the accepted
+	# defaults byte-for-byte.
+	var native_dialect: bool = str(_v.scene.get("game","")) != "starfield"
+	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color=Color(0.8,0.85,1)
+	env.ambient_light_energy=0.9 if native_dialect else 0.25
+	world_env.environment=env; _world.add_child(world_env)
+	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0)
+	light.light_energy=4.0 if native_dialect else 1.5; _world.add_child(light)
+	if native_dialect:
+		var fill = DirectionalLight3D.new(); fill.rotation_degrees=Vector3(-25,150,0)
+		fill.light_energy=1.2; fill.light_color=Color(1.0,0.96,0.9); _world.add_child(fill)
+	_camera=Camera3D.new(); _camera.projection=Camera3D.PROJECTION_ORTHOGONAL; _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
+	for s in _scene.surfaces:
+		var mesh = _mesh(s)
+		if mesh==null: return false
+		_meshes[s.surface_id]=mesh; _materials[s.surface_id]=_material(s)
+	for i in range(_scene.draws.size()):
+		var d = _scene.draws[i]
+		var node = MeshInstance3D.new(); node.name="draw_%06d"%i
+		node.mesh=_meshes[d.surface_id]; node.material_override=_materials[d.surface_id]; _world.add_child(node)
+		_nodes[d.draw_id]={"node":node,"source":d}
+	_v.buffers.clear()  # All once-read geometry has been consumed by shared meshes.
+	return true
+
+
+func members() -> Dictionary:
+	var nodes: Dictionary = {}
+	for id in _nodes:
+		var d=_nodes[id].source
+		nodes[id]={"node":str(_nodes[id].node.get_path()),"model_id":d.model_id,"instance_id":d.instance_id,"surface_id":d.surface_id,
+			"applied_source_world":_nodes[id].applied_source_world.duplicate(),"applied_godot_matrix":_transform(_nodes[id].node.transform)}
+	var surfaces: Dictionary = {}; var textures: Dictionary = {}
+	for id in _meshes: surfaces[id]={"mesh_rid":str(_meshes[id].get_rid()),"material_rid":str(_materials[id].get_rid())}
+	for id in _textures: textures[id]=str(_textures[id].get_rid())
+	return {"viewport_instance_id":_viewport.get_instance_id(),"viewport_rid":str(_viewport.get_viewport_rid()),"world_rid":str(_viewport.find_world_3d().scenario),
+		"camera_observed":{"transform":_transform(_camera.global_transform),"projection_enum":_camera.projection,"size":_camera.size,"near":_camera.near,"far":_camera.far},
+		"nodes":nodes,"surface_resources":surfaces,"texture_resources":textures,"scene_pin":_scene_pin.duplicate(true),"dataset_id":_scene.dataset_id,"revision":_scene.revision}
+
+
+func _vec(a: Array) -> Vector3: return Vector3(_v.fp(a[0]),_v.fp(a[1]),_v.fp(a[2]))
+func _vec4(a: Array) -> Vector4: return Vector4(a[0],a[1],a[2],a[3])
+func _float3(a: PackedByteArray, i: int) -> Vector3: return Vector3(a.decode_float(i),a.decode_float(i+4),a.decode_float(i+8))
+func _convert(a: Array) -> Transform3D:
+	var source=Transform3D(Basis(Vector3(_v.fp(a[0]),_v.fp(a[4]),_v.fp(a[8])),Vector3(_v.fp(a[1]),_v.fp(a[5]),_v.fp(a[9])),Vector3(_v.fp(a[2]),_v.fp(a[6]),_v.fp(a[10]))),Vector3(_v.fp(a[3]),_v.fp(a[7]),_v.fp(a[11])))
+	var p=Transform3D(P,Vector3.ZERO)
+	return p*source*p.affine_inverse()
+func _transform(t: Transform3D) -> Dictionary:
+	return {"basis_columns":[[t.basis.x.x,t.basis.x.y,t.basis.x.z],[t.basis.y.x,t.basis.y.y,t.basis.y.z],[t.basis.z.x,t.basis.z.y,t.basis.z.z]],"origin":[t.origin.x,t.origin.y,t.origin.z]}

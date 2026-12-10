@@ -3,6 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { getTool, _clearToolsForTests } from "../../src/tool-registry.js";
+import { decodeIniPath } from "../../src/tool-item-warnings.js";
 import { PlanCache } from "../../src/plan-apply.js";
 import { SnapshotManager } from "../../src/snapshot.js";
 import { AuditLogger } from "../../src/audit.js";
@@ -60,6 +61,60 @@ describe("mo2_list_executables", () => {
 
   it("registers as T1", () => {
     expect(getTool("mo2_list_executables")?.tier).toBe("T1");
+  });
+
+  it("annotates the tool items so a .bat wrapper is visible without a T3 call", async () => {
+    const ctx = await _fixture();
+    const root = ctx.config!.mo2Root;
+    const bat = join(root, "runTES5EditCN.bat");
+    await writeFile(bat, "hdtTES5EditUTF8_loader.exe SSEEdit.exe\n", "utf8");
+    await writeFile(
+      join(root, "ModOrganizer.ini"),
+      [
+        "[General]",
+        "game=skyrimSE",
+        "[Settings]",
+        `base_directory=${root}`,
+        "[customExecutables]",
+        "size=2",
+        "1\\title=SSEEdit",
+        `1\\binary=${bat}`,
+        "2\\title=LOOT",
+        "2\\binary=C:/LOOT/LOOT.exe",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const tool = getTool("mo2_list_executables")!;
+    const result = (await tool.handler({}, ctx)) as {
+      ok: boolean;
+      result: {
+        count: number;
+        wrapper_items: string[];
+        missing_items: string[];
+        warnings: string[];
+        executables: Array<{
+          title: string;
+          binary_kind: string;
+          wrapper_launch: { binary: string; arguments: string } | null;
+        }>;
+      };
+    };
+    expect(result.ok).toBe(true);
+    expect(result.result.wrapper_items).toEqual(["SSEEdit"]);
+    // LOOT points at a path that does not exist in this fixture: that is the\n    // "missing binary" class, and it is reported separately from wrappers.\n    expect(result.result.missing_items).toEqual(["LOOT"]);
+    const sse = result.result.executables[0];
+    expect(sse.binary_kind).toBe("batch_wrapper");
+    expect(sse.wrapper_launch?.binary.replace(/\\/g, "/")).toContain("hdtTES5EditUTF8_loader.exe");
+    expect(sse.wrapper_launch?.arguments).toBe("SSEEdit.exe");
+    expect(result.result.warnings.join("\n")).toMatch(/batch wrapper/);
+  });
+
+  it("decodes MO2's \\xHHHH escapes before deciding a binary is missing", async () => {
+    // Real value from the Classic instance (Nemesis tool item).
+    const raw = String.raw`C:/mods/\x590d\x4ec7\x5973\x795e-Nemesis/Nemesis.exe`;
+    const decoded = decodeIniPath(raw);
+    expect(decoded).toBe("C:/mods/复仇女神-Nemesis/Nemesis.exe");
   });
 
   it("returns 2 executables", async () => {
