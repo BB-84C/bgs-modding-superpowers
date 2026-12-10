@@ -523,6 +523,33 @@ export async function main(): Promise<void> {
 
     if (name === "xedit_status") {
       const requested = typeof args.session === "string" ? args.session.trim() : "";
+      // Retire sessions whose daemon died outside the MCP before answering, so a
+      // stale "ready" cannot linger and a dead id never counts toward ambiguity.
+      const deadIds: string[] = [];
+      const failedIds: string[] = [];
+      for (const runtime of sessions.all()) {
+        if (runtime.refreshLiveness() === "dead") deadIds.push(runtime.id);
+        else if (runtime.isDefunct()) failedIds.push(runtime.id);
+      }
+      const retire = (id: string, code: string, summary: string) => {
+        sessions.delete(id);
+        return jsonResult({
+          ok: false,
+          tool: name,
+          code,
+          summary,
+          data: { sessions: sessions.all().map((runtime) => runtime.snapshot()) },
+        }, true);
+      };
+      if (requested && deadIds.includes(requested)) {
+        return retire(requested, "session_dead", `Session ${requested}: the xEdit daemon exited unexpectedly; the session is retired.`);
+      }
+      if (requested && failedIds.includes(requested)) {
+        const failure = sessions.get(requested)?.failureError() ?? "launch failed";
+        return retire(requested, "session_failed", `Session ${requested}: ${failure} (no daemon left; the session is retired).`);
+      }
+      for (const deadId of deadIds) sessions.delete(deadId);
+      for (const failedId of failedIds) sessions.delete(failedId);
       if (!requested && sessions.size !== 1) {
         return jsonResult({
           ok: true,

@@ -175,7 +175,13 @@ export async function openStockOwned(binding) {
     const owner = ownerFrom(answer, token, binding.executable);
     if (!launched.success || answer.get("status") !== "ok" || !owner
         || answer.get("owned-launch-mode") !== "stock-read-only") {
-        throw new OwnedFailure("Strict native launcher did not confirm owned readiness", answer.get("residual") === "none" ? "none" : owner && answer.get("residual") === "owned-running" ? "owned-running" : "unknown", owner);
+        // The launcher knows why the start was refused (target held by another editor,
+        // pin mismatch, readiness timeout, ...). Surface that reason instead of a bare
+        // readiness sentence: without it a held Data directory looks like a daemon bug.
+        const status = answer.get("status") ?? "unknown";
+        const reason = answer.get("reason");
+        const suffix = reason ? ` (${status}: ${reason})` : ` (${status})`;
+        throw new OwnedFailure("Strict native launcher did not confirm owned readiness" + suffix, answer.get("residual") === "none" ? "none" : owner && answer.get("residual") === "owned-running" ? "owned-running" : "unknown", owner);
     }
     const ownerArgs = ["--owner-token", token, "--session-id", owner.sessionId];
     async function lifecycle(verb) {
@@ -301,9 +307,22 @@ export async function openStockOwned(binding) {
         }
     }
     catch (error) {
-        if (error instanceof OwnedFailure && error.owner)
-            throw error;
-        throw new OwnedFailure("Stock startup attestations unavailable; no close was sent", "unknown", owner);
+        // The daemon is already running at this point. If a post-launch attestation
+        // fails we must not leave it holding the Data directory: close it, then report
+        // the original failure with the residual this close actually proved.
+        let residual = "unknown";
+        try {
+            const closed = await lifecycle("close-owned");
+            if (closed === "none" || closed === "owned-running")
+                residual = closed;
+        }
+        catch {
+            // best effort: the failure below still carries the original reason
+        }
+        if (error instanceof OwnedFailure) {
+            throw new OwnedFailure(error.message, residual, error.owner ?? owner, error.kind);
+        }
+        throw new OwnedFailure("Stock startup attestations unavailable; a close was attempted", residual, owner);
     }
     return {
         owner, adapter,
