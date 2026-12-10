@@ -334,5 +334,104 @@ class CellRosterTests(unittest.TestCase):
         self.assertEqual([call[1]["offset"] for call in pipe.calls], [0, 1])
 
 
+class WorldspaceViewTests(unittest.TestCase):
+    """One command for an exterior grid: the roster, the height decode and the camera."""
+
+    def _land_document(self, grid=(5, -11)):
+        # Two-by-two height grids keep the arithmetic readable: base = offset * 8, a row
+        # starts from the running cross-row total, then every sample adds its own delta.
+        return {"cells": [{"grid": list(grid),
+                           "height": {"offset": 2.0, "rows": [[1, 2], [0, 0]]}}]}
+
+    def test_land_height_decode_follows_the_documented_vhgt_convention(self):
+        heights = worker.land_heights(self._land_document())
+        self.assertEqual(heights[(5, -11)], [[24.0, 40.0], [24.0, 24.0]])
+
+    def test_height_sample_maps_world_position_into_the_grid(self):
+        heights = worker.land_heights(self._land_document())
+        origin_x = 5 * worker.WORLDSPACE_CELL_UNITS
+        origin_y = -11 * worker.WORLDSPACE_CELL_UNITS
+        # The first sample sits on the cell corner, the last one a cell away.
+        self.assertEqual(worker.land_height_at(heights, origin_x, origin_y), 24.0)
+        self.assertEqual(worker.land_height_at(heights, origin_x + 0.9 * worker.WORLDSPACE_CELL_UNITS,
+                                               origin_y + 0.9 * worker.WORLDSPACE_CELL_UNITS), 24.0)
+        self.assertIsNone(worker.land_height_at(heights, origin_x + 3 * worker.WORLDSPACE_CELL_UNITS,
+                                                origin_y))
+
+    def test_default_camera_sits_at_the_grid_centre_and_stays_level(self):
+        units = worker.WORLDSPACE_CELL_UNITS
+        camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [])
+        self.assertEqual(camera["eye"][0], 5.5 * units)
+        self.assertEqual(camera["eye"][2], 10.5 * units)
+        # Level view: eye and look_at share the height, and it is the ground plus eye height.
+        self.assertEqual(camera["eye"][1], camera["look_at"][1])
+        self.assertEqual(camera["eye"][1], 24.0 + worker.WORLDSPACE_EYE_HEIGHT)
+        self.assertEqual(camera["source"], "grid-centre-level")
+        # No objects: aim one cell north (game +y is -z in the job's frame).
+        self.assertEqual(camera["look_at"][2], 10.5 * units + units)
+
+    def test_default_camera_aims_at_the_placed_objects(self):
+        instances = [{"translation": [23000.0, -41000.0, 100.0]},
+                     {"translation": [22000.0, -43000.0, 120.0]}]
+        camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], instances)
+        self.assertEqual(camera["look_at"][0], 22500.0)
+        self.assertEqual(camera["look_at"][2], 42000.0)
+        self.assertEqual(camera["eye"][1], camera["look_at"][1])
+
+    def test_exterior_camera_argument_takes_fov_and_rejects_span_only_shapes(self):
+        parsed = worker.exterior_camera_argument(
+            '{"eye": [1, 2, 3], "look_at": [1, 2, 300], "up": [0, 1, 0], "fov": 60}')
+        self.assertEqual(parsed["fov"], 60.0)
+        self.assertEqual(parsed["up"], [0.0, 1.0, 0.0])
+        with self.assertRaises(worker.WorkerError):
+            worker.exterior_camera_argument('{"span": 220}')
+
+    def test_worldspace_roster_uses_the_wrld_grid_form_and_converts_degrees_once(self):
+        pages = [{"references": [
+            {"formId": "00000001", "base": {"formId": "00000002",
+             "modelLogical": "meshes/landscape/tree.nif"},
+             "position": {"x": 1.0, "y": 2.0, "z": 3.0},
+             "rotation": {"x": 0.0, "y": 0.0, "z": 90.0}, "scale": 1.0},
+        ], "hasMore": False}]
+        pipe = _RosterPipe(pages)
+        rows = worker.read_cell_references(pipe, "Skyrim.esm", "0000003C", grid=[5, -11])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["angles"], [0.0, 0.0, math.radians(90.0)])
+        command, payload = pipe.calls[0]
+        self.assertEqual(command, "cell.references")
+        self.assertEqual(payload["grid"], [5, -11])
+        self.assertEqual(payload["formId"], "0000003C")
+        self.assertGreaterEqual(payload["maxRefs"], 20000)
+
+    def test_worldspace_view_refuses_a_missing_or_inverted_grid(self):
+        base = {"game": "skyrim-se-classic", "cdb": None, "ring": None, "root": None,
+                "asset_source": None, "work_root": None, "session_id": "ws"}
+        inverted = type("Args", (), {**base, "grid": [6, -12, 4, -10], "worldspace": "0000003C"})
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.command_worldspace_view(inverted)
+        self.assertEqual(raised.exception.code, "worldspace_grid")
+        missing = type("Args", (), {**base, "grid": None, "worldspace": "0000003C"})
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.command_worldspace_view(missing)
+        self.assertEqual(raised.exception.code, "worldspace_grid")
+
+    def test_ring_document_pins_are_verified_before_the_job_sees_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tile = Path(folder) / "tamriel.4.0.-16.json"
+            tile.write_text("{}", encoding="utf-8")
+            raw = tile.read_bytes()
+            document = {"tiles": [{"tile": "tamriel.4.0.-16", "path": str(tile),
+                                   "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}]}
+            path = Path(folder) / "ring.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            ring = worker.read_lod_ring(path, [4, -12], [6, -10])
+            self.assertEqual(ring["footprint"], [4 * 4096.0, 7 * 4096.0, -12 * 4096.0, -9 * 4096.0])
+            document["tiles"][0]["sha256"] = "0" * 64
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaises(worker.WorkerError) as raised:
+                worker.read_lod_ring(path, [4, -12], [6, -10])
+            self.assertEqual(raised.exception.code, "worldspace_ring")
+
+
 if __name__ == "__main__":
     unittest.main()

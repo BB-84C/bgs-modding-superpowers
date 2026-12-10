@@ -233,4 +233,45 @@ describe("buildWorkerArgv view", () => {
     expect(() => buildWorkerArgv(config(), "view", { ...extras, records: [] })).toThrow(/records/);
     expect(() => buildWorkerArgv(config(), "view", { ...extras, xeditPid: undefined })).toThrow(/xeditPid/);
   });
+
+  test("builds the worldspace view argv without a frozen root", () => {
+    const workerConfig = {
+      python: "python", script: "worker.py", godot: "godot.exe", productRoot: "C:\\product",
+      workRoot: "C:\\work", sessionId: "sv_1", timeoutSeconds: 120, device: "hardware",
+      adapterIndex: 1, deviceName: "NVIDIA GeForce RTX 4090", width: 1280, height: 720, msaa: 0,
+      readyTimeoutSeconds: 300, exitTimeoutSeconds: 60, jobTimeoutSeconds: 1800,
+    };
+    const argv = buildWorkerArgv(workerConfig, "view", {
+      game: "skyrim-se-classic", xeditPid: 4242, worldspace: "0000003C", grid: [4, -12, 6, -10],
+      assetSource: "data:C:\\Skyrim\\Data|C:\\state\\plugins.txt",
+      exporter: "C:\\product\\bin\\bgs-scene-export.exe", out: "C:\\work\\out",
+      jobTimeout: 1800,
+    });
+    expect(argv).toContain("--worldspace");
+    expect(argv[argv.indexOf("--worldspace") + 1]).toBe("0000003C");
+    expect(argv.slice(argv.indexOf("--grid"), argv.indexOf("--grid") + 5)).toEqual(["--grid", "4", "-12", "6", "-10"]);
+    expect(argv[argv.indexOf("--asset-source") + 1]).toContain("data:");
+    expect(argv).toContain("--job-timeout");
+    // A worldspace view materialises its own assets: no --root, and no --record/--cell either.
+    expect(argv).not.toContain("--root");
+    expect(argv).not.toContain("--record");
+    expect(argv).not.toContain("--cell");
+  });
+
+  test("rejects a worldspace view without a grid or an asset source", () => {
+    const workerConfig = {
+      python: "python", script: "worker.py", godot: "godot.exe", productRoot: "C:\\product",
+      workRoot: "C:\\work", sessionId: "sv_1", timeoutSeconds: 120, device: "hardware",
+      adapterIndex: 1, deviceName: "NVIDIA GeForce RTX 4090", width: 1280, height: 720, msaa: 0,
+      readyTimeoutSeconds: 300, exitTimeoutSeconds: 60, jobTimeoutSeconds: 1800,
+    };
+    expect(() => buildWorkerArgv(workerConfig, "view", {
+      game: "fallout4", xeditPid: 1, worldspace: "0000003C", grid: [6, 6, 8],
+      assetSource: "data:C:\\Fallout4\\Data", exporter: "C:\\x.exe", out: "C:\\work\\out",
+    })).toThrow(/grid/);
+    expect(() => buildWorkerArgv(workerConfig, "view", {
+      game: "fallout4", xeditPid: 1, worldspace: "0000003C", grid: [6, 6, 8, 8],
+      exporter: "C:\\x.exe", out: "C:\\work\\out",
+    })).toThrow(/asset source/);
+  });
 });

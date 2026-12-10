@@ -68,7 +68,12 @@ export function buildWorkerArgv(config, command, extras = {}) {
             argv.push(...sessionArgs(config), "--exit-timeout", String(config.exitTimeoutSeconds));
             return argv;
         case "view": {
-            const required = { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
+            const hasWorldspace = typeof extras.worldspace === "string" && extras.worldspace.trim() !== "";
+            // A worldspace view materialises its own assets, so it needs neither a frozen root
+            // nor a record/cell: the grid is the input.
+            const required = hasWorldspace
+                ? { game: extras.game, xeditPid: extras.xeditPid, exporter: extras.exporter }
+                : { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
             for (const [field, value] of Object.entries(required)) {
                 if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
                     throw new Error(`view requires ${field}`);
@@ -76,8 +81,38 @@ export function buildWorkerArgv(config, command, extras = {}) {
             }
             const hasRecords = Array.isArray(extras.records) && extras.records.length > 0;
             const hasCell = typeof extras.cell === "string" && extras.cell.trim() !== "";
-            if (!hasRecords && !hasCell)
-                throw new Error("view requires records or cell");
+            if (!hasRecords && !hasCell && !hasWorldspace)
+                throw new Error("view requires records, cell or worldspace+grid");
+            if (hasWorldspace) {
+                const grid = extras.grid ?? [];
+                if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
+                    throw new Error("view --worldspace requires grid [x0, y0, x1, y1]");
+                }
+                argv.push(...sessionArgs(config), "--game", extras.game, "--xedit-pid", String(extras.xeditPid), "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
+                if (extras.ring)
+                    argv.push("--ring", extras.ring);
+                if (!extras.assetSource)
+                    throw new Error("view --worldspace requires an asset source (mo2:<root>[:<profile>] or data:<Data>[|<plugins>])");
+                argv.push("--asset-source", extras.assetSource);
+                if (extras.camera)
+                    argv.push(...cameraArgs(extras.camera));
+                argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
+                if (config.godot)
+                    argv.push("--godot", config.godot);
+                if (config.productRoot)
+                    argv.push("--product-root", config.productRoot);
+                if (config.width !== null)
+                    argv.push("--width", String(config.width));
+                if (config.height !== null)
+                    argv.push("--height", String(config.height));
+                if (config.msaa !== null)
+                    argv.push("--msaa", String(config.msaa));
+                if (extras.jobTimeout !== undefined)
+                    argv.push("--job-timeout", String(extras.jobTimeout));
+                if (extras.keepPackage)
+                    argv.push("--keep-package");
+                return argv;
+            }
             if (hasRecords && hasCell)
                 throw new Error("view accepts records or cell, not both");
             argv.push(...sessionArgs(config), "--game", extras.game, "--xedit-pid", String(extras.xeditPid));
