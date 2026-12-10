@@ -33,6 +33,33 @@ def work_dir(extra: list[str]) -> Path:
     return Path(os.environ.get("BGS_EXTERIOR_WORK", "exterior-work")).resolve()
 
 
+PATH_OPTIONS = ("--refs", "--bases", "--data", "--cli", "--archive", "--work")
+
+
+def absolutise(extra: list[str]) -> list[str]:
+    """Resolve the build's path options against this launcher's cwd.
+
+    Shards run with the work directory as their cwd, so a relative --refs/--bases would
+    resolve against the wrong place; the launcher owns the translation."""
+    out: list[str] = []
+    index = 0
+    while index < len(extra):
+        token = extra[index]
+        if token in PATH_OPTIONS and index + 1 < len(extra):
+            out.append(token)
+            out.append(str(Path(extra[index + 1]).resolve()))
+            index += 2
+            continue
+        matched = next((option for option in PATH_OPTIONS if token.startswith(option + "=")), None)
+        if matched:
+            out.append(matched + "=" + str(Path(token.split("=", 1)[1]).resolve()))
+            index += 1
+            continue
+        out.append(token)
+        index += 1
+    return out
+
+
 def tail(path: Path, lines: int = 8) -> list[str]:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -53,7 +80,7 @@ def main() -> int:
     # Everything before a literal `--` configures this launcher; everything after goes to the build.
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
-    own, extra = argv[:split], argv[split + 1:]
+    own, extra = argv[:split], absolutise(argv[split + 1:])
     ap = argparse.ArgumentParser()
     ap.add_argument("count", type=int, nargs="?", default=6)
     ap.add_argument("--stall-seconds", type=int, default=1800)

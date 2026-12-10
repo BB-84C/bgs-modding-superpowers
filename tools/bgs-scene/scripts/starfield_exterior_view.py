@@ -1,0 +1,287 @@
+# -*- coding: utf-8 -*-
+"""Assemble a `bgs-scene-exterior-view/v1` job for a Starfield exterior.
+
+The three inputs are the two outputs the exterior build already produces:
+
+  --scene           directory with `meshes.json`, `instances.json`, `textures/*.dds`
+  --terrain-assets  directory with `terrain.json`, `terrain_index.bin`, `mat*.dds`
+  --btd-root/--btd  frozen root + logical BTD path for the height mesh (`bgs-scene-btd`)
+
+It writes into --work:
+
+  terrain_mesh.bin     <u32 vcount><u32 tcount><f32 xyz...><f32 uv...><u32 idx...> (y-up)
+  terrain_heights.bin  f32 grid, native Z per material sample
+  package/             scene-package JSON plus the vertex/index/image streams it names
+  exterior-job.json    the pinned job config the worker's `exterior-view` command consumes
+
+Coordinates: the viewer places package objects in the game's native z-up frame and rotates that
+frame into its y-up world, so object vertices and matrices are converted back to native here.
+
+  python starfield_exterior_view.py --scene ... --terrain-assets ... --btd-root ... --work ... \
+      --device-name "NVIDIA GeForce RTX 4090"
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA = "bgs-scene-exterior-view/v1"
+PACKAGE_SCHEMA = "bgs-scene-scene-package/v1"
+
+# native (x, y, z) -> godot (x, z, -y);  C is that map, CI its inverse.
+C = ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0))
+CI = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
+
+DDS_FOURCC = {b"DXT1": "DXT1", b"DXT3": "DXT3", b"DXT5": "DXT5",
+              b"ATI2": "RGTC_RG", b"BC5U": "RGTC_RG", b"DX10": "DX10"}
+
+
+def sha256(path: Path) -> str:
+    dig = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            dig.update(block)
+    return dig.hexdigest()
+
+
+def pin(path: Path) -> dict:
+    return {"path": str(path.resolve()), "bytes": path.stat().st_size, "sha256": sha256(path)}
+
+
+def mat3_mul(a, b):
+    return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)) for i in range(3))
+
+
+def apply3(m, v):
+    return tuple(sum(m[i][k] * v[k] for k in range(3)) for i in range(3))
+
+
+def godot_to_native_matrix(m: list[float]) -> list[float]:
+    """Row-major 4x4 with translation in the last column: M_native = CI * M_godot * C."""
+    a = tuple(tuple(float(m[i * 4 + j]) for j in range(3)) for i in range(3))
+    t = (float(m[3]), float(m[7]), float(m[11]))
+    a_native = mat3_mul(mat3_mul(CI, a), C)
+    t_native = apply3(CI, t)
+    out = [0.0] * 16
+    for i in range(3):
+        for j in range(3):
+            out[i * 4 + j] = a_native[i][j]
+    out[3], out[7], out[11] = t_native
+    out[15] = 1.0
+    return out
+
+
+def dds_level_zero(path: Path) -> dict:
+    raw = path.read_bytes()
+    if len(raw) < 128 or raw[:4] != b"DDS ":
+        raise SystemExit("not a DDS: %s" % path)
+    height, width = struct.unpack_from("<II", raw, 12)
+    fourcc = raw[84:88]
+    fmt = DDS_FOURCC.get(fourcc)
+    if fmt is None:
+        raise SystemExit("unsupported DDS fourcc %r in %s" % (fourcc, path))
+    level_zero = max(1, (width + 3) // 4) * max(1, (height + 3) // 4) * 8
+    return {"width": width, "height": height, "format": fmt, "level_zero": level_zero,
+            "bytes": raw[128:128 + level_zero]}
+
+
+def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
+                 z_sign: float = -1.0) -> tuple[bytes, int, int]:
+    """One quad grid over the 5x5 BTD cells, in y-up axes, with the native-Z height grid."""
+    samples = 128
+    cells = (-2, -1, 0, 1, 2)
+    step = 100.0 / samples
+    origin = -200.0
+    big = samples * len(cells)
+    heights = [0.0] * (big * big)
+    for cx in cells:
+        for cy in cells:
+            p = subprocess.run([str(btd_exe), "inspect-btd-cell", "--root", str(root),
+                                "--input", logical, "--x", str(cx), "--y", str(cy)],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+            out = json.loads((p.stdout or "{}").strip().splitlines()[-1])
+            if not out.get("ok"):
+                raise SystemExit("btd cell %d,%d: %s" % (cx, cy, json.dumps(out.get("error"))[:300]))
+            data = out["data"]
+            codes = data["height_codes"]
+            lo = float(data["header_range"][0])
+            hi = float(data["header_range"][1])
+            for index, code in enumerate(codes):
+                v, u = divmod(index, samples)
+                z = lo + (hi - lo) * float(code) / 65535.0
+                gx = (cx + 2) * samples + u
+                gy = (cy + 2) * samples + v
+                heights[gy * big + gx] = z
+    vertices: list[float] = []
+    uvs: list[float] = []
+    indices: list[int] = []
+    for gy in range(big):
+        for gx in range(big):
+            x = origin + gx * step
+            y = origin + gy * step
+            z = heights[gy * big + gx]
+            # y-up frame the viewer works in after its own object-frame rotation.
+            vertices.extend((x, z, z_sign * y))
+            uvs.extend((x / 100.0, y / 100.0))
+    for gy in range(big - 1):
+        for gx in range(big - 1):
+            i0 = gy * big + gx
+            i1 = i0 + 1
+            i2 = i0 + big
+            i3 = i2 + 1
+            indices.extend((i0, i1, i2, i1, i3, i2))
+    heights_out.write_bytes(struct.pack("<%df" % len(heights), *heights))
+    blob = bytearray()
+    blob += struct.pack("<II", len(vertices) // 3, len(indices) // 3)
+    blob += struct.pack("<%df" % len(vertices), *vertices)
+    blob += struct.pack("<%df" % len(uvs), *uvs)
+    blob += struct.pack("<%dI" % len(indices), *indices)
+    return bytes(blob), big, len(indices) // 3
+
+
+def convert_package(scene: Path, out_dir: Path) -> Path:
+    """Turn the builder's per-mesh bins plus instances into a scene package."""
+    meshes = json.loads((scene / "meshes.json").read_text(encoding="utf-8"))
+    rows = json.loads((scene / "instances.json").read_text(encoding="utf-8"))["instances"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files: list[dict] = []
+    textures: list[dict] = []
+    surfaces: list[dict] = []
+    draws: list[dict] = []
+    texture_by_name: dict[str, str] = {}
+
+    def add_file(name: str, blob: bytes) -> str:
+        file_id = name
+        (out_dir / name).write_bytes(blob)
+        files.append({"file_id": file_id, "path": name, "bytes": len(blob)})
+        return file_id
+
+    for mesh_key, meta in meshes.items():
+        raw = (scene / str(meta["bin"])).read_bytes()
+        vcount, tcount = struct.unpack_from("<II", raw, 0)
+        positions = struct.unpack_from("<%df" % (vcount * 3), raw, 8)
+        uv_off = 8 + vcount * 12
+        uvs = struct.unpack_from("<%df" % (vcount * 2), raw, uv_off)
+        idx_off = uv_off + vcount * 8
+        indices = struct.unpack_from("<%dI" % (tcount * 3), raw, idx_off)
+        verts = bytearray()
+        for v in range(vcount):
+            gx, gy, gz = positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]
+            # back to the native z-up frame the viewer expects
+            verts += struct.pack("<fffff", gx, -gz, gy, uvs[v * 2], uvs[v * 2 + 1])
+        vfile = add_file("v_%s.bin" % hashlib.sha256(mesh_key.encode()).hexdigest()[:16], bytes(verts))
+        ifile = add_file("i_%s.bin" % hashlib.sha256(mesh_key.encode()).hexdigest()[:16],
+                         struct.pack("<%dI" % len(indices), *indices))
+        texture_id = None
+        texture_name = meta.get("texture")
+        if texture_name:
+            if texture_name not in texture_by_name:
+                info = dds_level_zero(scene / "textures" / texture_name)
+                img_file = add_file("t_%s.bin" % texture_name.replace(".dds", ""), info["bytes"])
+                texture_id = "tex_%s" % hashlib.sha256(texture_name.encode()).hexdigest()[:16]
+                textures.append({"texture_id": texture_id, "file_id": img_file,
+                                 "width": info["width"], "height": info["height"],
+                                 "image_format": info["format"],
+                                 "mips": [{"bytes": info["level_zero"]}]})
+                texture_by_name[texture_name] = texture_id
+            else:
+                texture_id = texture_by_name[texture_name]
+        constant = meta.get("color")
+        surface_id = "s_%s" % hashlib.sha256(mesh_key.encode()).hexdigest()[:16]
+        surfaces.append({
+            "surface_id": surface_id,
+            "geometry": {"vertices": {"file_id": vfile, "count": vcount, "stride_bytes": 20},
+                         "indices": {"file_id": ifile, "count": len(indices)}},
+            "material": {"bindings": [{"role": "color", "texture_id": texture_id}],
+                         "raster": {"alpha_test": False},
+                         "constant_color": constant},
+        })
+        draws.append({"surface_id": surface_id, "mesh": mesh_key})
+    surface_of = {row["mesh"]: row["surface_id"] for row in draws}
+    draw_rows = []
+    for inst in rows:
+        draw_rows.append({"instance_id": str(inst["refr"]),
+                          "surface_id": surface_of[str(inst["mesh"])],
+                          "effective_world_source": godot_to_native_matrix(
+                              [float(v) for v in inst["matrix"]])})
+    package = {"schema": PACKAGE_SCHEMA, "files": files, "textures": textures,
+               "surfaces": surfaces, "draws": draw_rows}
+    path = out_dir / "scene.json"
+    path.write_text(json.dumps(package), encoding="utf-8")
+    return path
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", type=Path, help="builder output directory; omitted = terrain-only job")
+    ap.add_argument("--terrain-assets", required=True, type=Path)
+    ap.add_argument("--btd-root", required=True, type=Path, help="frozen root holding the BTD")
+    ap.add_argument("--btd", default="terrain/settletheeleosretreatworld.btd")
+    ap.add_argument("--btd-exe", required=True, type=Path)
+    ap.add_argument("--work", required=True, type=Path)
+    ap.add_argument("--device-name", required=True)
+    ap.add_argument("--z-sign", type=float, default=-1.0, help="world z = z_sign * native y")
+    ap.add_argument("--resolution", default="1280x720")
+    a = ap.parse_args()
+
+    work = a.work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    terrain = json.loads((a.terrain_assets / "terrain.json").read_text(encoding="utf-8"))
+    heights_path = work / "terrain_heights.bin"
+    blob, grid, triangles = terrain_mesh(a.btd_exe, a.btd_root.resolve(), a.btd, heights_path, a.z_sign)
+    mesh_path = work / "terrain_mesh.bin"
+    mesh_path.write_bytes(blob)
+    index_path = work / "terrain_index.bin"
+    index_path.write_bytes((a.terrain_assets / "terrain_index.bin").read_bytes())
+    materials = [pin(a.terrain_assets / str(row["file"])) for row in terrain["materials"]]
+    package_path = None
+    if a.scene is not None:
+        package_path = convert_package(a.scene.resolve(), work / "package")
+    width, height = (int(v) for v in a.resolution.lower().split("x"))
+    job = {
+        "schema": SCHEMA,
+        "device_name": a.device_name,
+        "resolution": {"width": width, "height": height},
+        "frames_per_pose": 6,
+        "ground_objects": True,
+        "terrain": {
+            "source": "btd_surface",
+            "mesh": pin(mesh_path),
+            "index": pin(index_path),
+            "heights": pin(heights_path),
+            "materials": materials,
+            "grid": {"width": grid, "height": grid, "cells": 25,
+                     "worldOrigin": float(terrain["worldOrigin"]),
+                     "sampleStep": float(terrain["sampleStep"]),
+                     "tiling": float(terrain.get("tilingDistance", 10.0)),
+                     "ambient": 0.45},
+        },
+        **({} if package_path is None else {"package": pin(package_path)}),
+        "poses": [
+            {"id": "eleos-s9-ground",
+             "camera": {"eye": [90.8, 23.1, -132.8], "look_at": [80.77, 30.0, -94.77],
+                        "up": [0.0, 1.0, 0.0], "fov": 65.0}},
+            {"id": "eleos-s9-wide",
+             "camera": {"eye": [-120.0, 180.0, 60.0], "look_at": [80.0, 22.0, -95.0],
+                        "up": [0.0, 1.0, 0.0], "fov": 55.0}},
+        ],
+    }
+    job_path = work / "exterior-job.json"
+    job_path.write_text(json.dumps(job, indent=1), encoding="utf-8")
+    summary = {"job": str(job_path), "terrainVertices": grid * grid,
+               "terrainTriangles": triangles}
+    if package_path is not None:
+        package = json.loads(package_path.read_text(encoding="utf-8"))
+        summary.update({"draws": len(package["draws"]), "surfaces": len(package["surfaces"]),
+                        "textures": len(package["textures"])})
+    print(json.dumps(summary, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
