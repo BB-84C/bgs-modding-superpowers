@@ -18,6 +18,7 @@ CLI：`python -B tools/bgs-scene/scripts/bgs_scene_worker.py <cmd> …`。所有
 | `camera` | 提交 `state.apply`，只换绝对相机（`eye/look_at/up/span`） | 等到本次 response 或超时 |
 | `capture` | 提交 `capture`，取当前状态一帧 PNG+RGBA | 等到本次 response 或超时 |
 | `apply-records` | 提交一批 xEdit 记录更新（7 个 REFR 原始 f32 叶，见[记录更新批量消息](godot-record-updates.md)），CLI 推导位姿后一次 `state.apply` | 等到本次 response 或超时 |
+| `reconnect` | 提交一次 xEdit 会话观察，状态机决定 attach/refresh/reconnect/noop/stale/reject（见[会话重连](godot-reconnect.md)），需要时应用同一批形状的记录更新 | 等到本次 response 或超时 |
 | `status` | 只读 ready/closed/control，不改会话 | 单次读 |
 | `close` | 提交 `session.close`，等进程真实退出并记录退出码 | 等到进程退出（默认 60 s） |
 | `demo` | `start` → 换相机取帧 → 再换相机取帧 → `close` 串成一次验收 | 同各步 |
