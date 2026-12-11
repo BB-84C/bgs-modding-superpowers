@@ -1411,8 +1411,8 @@ def materialize_until_complete(run, root, ensure_missing, attempts=24, after_rou
 # Seconds. Keep in lockstep with the Starfield cell parent budget in the MCP.
 # Asset work and package publication have separate deadlines: neither can
 # consume the renderer's time. Freeze includes both initial NIFs and dependencies.
-STARFIELD_CELL_BUDGET = {"preflight": 40, "archive_index": 20, "freeze": 210,
-                         "scan": 25, "export": 135, "godot_ready": 55,
+STARFIELD_CELL_BUDGET = {"preflight": 40, "archive_index": 20, "freeze": 60,
+                         "scan": 25, "export": 135, "godot_ready": 120,
                          "capture": 15, "close": 15, "delivery": 15}
 
 

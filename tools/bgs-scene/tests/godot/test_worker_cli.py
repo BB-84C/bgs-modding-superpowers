@@ -226,8 +226,10 @@ class StarfieldCellBudgetTests(unittest.TestCase):
 
     def test_stage_allocations_fit_the_mcp_envelope(self):
         phases = worker.STARFIELD_CELL_BUDGET
-        self.assertEqual(sum(phases.values()), 530)
-        self.assertLessEqual(sum(phases.values()) - phases["preflight"], 510)
+        self.assertEqual(phases["freeze"], 60)
+        self.assertEqual(phases["godot_ready"], 120)
+        self.assertEqual(sum(phases.values()), 445)
+        self.assertLess(sum(phases.values()) - phases["preflight"], 510)
         self.assertLessEqual(phases["preflight"] + 510, 600)
 
 
