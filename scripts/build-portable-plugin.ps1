@@ -152,6 +152,8 @@ Write-Host "[build-portable-plugin] mcp path strategy: $McpPathStrategy"
 $RequiredArtifacts = @(
   "tools/xedit-mcp/dist/index.js",
   "tools/bgs-kb-mcp/dist/index.js",
+  "tools/mo2-mcp/dist/index.js",
+  "tools/bgs-scene-mcp/dist/index.js",
   "tools/xedit-hook-bridge/dist/xEditHookBridge.dll"
 )
 foreach ($rel in $RequiredArtifacts) {
@@ -363,6 +365,14 @@ Copy-Tree -From "skills" -To "skills"
 Copy-McpPackage -PackageName "xedit-mcp"
 Copy-McpPackage -PackageName "bgs-kb-mcp"
 Copy-McpPackage -PackageName "mo2-mcp"
+Copy-McpPackage -PackageName "bgs-scene-mcp"
+# Ship the worker source and project alongside its server. Godot and native
+# exporters are host tools; a release tree that has pinned binaries can include them.
+Copy-Tree -From "tools/bgs-scene/scripts" -To "tools/bgs-scene/scripts" -ExcludeNames "__pycache__"
+Copy-Tree -From "tools/bgs-scene/godot" -To "tools/bgs-scene/godot" -ExcludeNames ".godot"
+if (Test-Path -LiteralPath (Join-Path $RepoRoot "tools/bgs-scene/bin") -PathType Container) {
+  Copy-Tree -From "tools/bgs-scene/bin" -To "tools/bgs-scene/bin"
+}
 
 # ---- 5. retired tools/xedit-hook-bridge artifact ---------------------------
 Copy-Tree -From "tools/xedit-hook-bridge/dist" -To "tools/xedit-hook-bridge/dist"
@@ -585,15 +595,12 @@ function Resolve-McpEntryPath {
   }
 }
 
-if (-not $mcp.mcpServers -or -not $mcp.mcpServers.xedit -or -not $mcp.mcpServers.bgs_kb -or -not $mcp.mcpServers.mo2) {
-  throw "Materialized .mcp.json is missing mcpServers.xedit, mcpServers.bgs_kb, or mcpServers.mo2. The source .mcp.json shape changed; update this script."
+foreach ($pair in @(@('xedit','xedit-mcp'), @('bgs_kb','bgs-kb-mcp'), @('mo2','mo2-mcp'), @('bgs_scene','bgs-scene-mcp'))) {
+  $name, $package = $pair
+  $row = $mcp.mcpServers.$name
+  if (-not $row) { throw "Materialized .mcp.json is missing mcpServers.$name." }
+  $row.args = @(Resolve-McpEntryPath -EntryRel "tools/$package/dist/index.js")
 }
-$xeditMcpPath = Resolve-McpEntryPath -EntryRel "tools/xedit-mcp/dist/index.js"
-$bgsKbMcpPath = Resolve-McpEntryPath -EntryRel "tools/bgs-kb-mcp/dist/index.js"
-$mo2McpPath = Resolve-McpEntryPath -EntryRel "tools/mo2-mcp/dist/index.js"
-$mcp.mcpServers.xedit.args = @($xeditMcpPath)
-$mcp.mcpServers.bgs_kb.args = @($bgsKbMcpPath)
-$mcp.mcpServers.mo2.args = @($mo2McpPath)
 
 # Pretty-print without BOM, LF line endings.
 $mcpOut = ($mcp | ConvertTo-Json -Depth 10).Replace("`r`n", "`n")
@@ -668,8 +675,9 @@ Write-Host "[build-portable-plugin] DONE"
 Write-Host "[build-portable-plugin]   plugin root: $PluginRoot"
 Write-Host "[build-portable-plugin]   files:       $fileCount"
 Write-Host "[build-portable-plugin]   total size:  $totalMB MB (runtime node_modules included)"
-Write-Host "[build-portable-plugin]   .mcp.json xedit args:  $xeditMcpPath"
-Write-Host "[build-portable-plugin]   .mcp.json bgs_kb args: $bgsKbMcpPath"
+foreach ($name in @('xedit', 'bgs_kb', 'mo2', 'bgs_scene')) {
+  Write-Host "[build-portable-plugin]   .mcp.json $name args: $($mcp.mcpServers.$name.args -join ' ')"
+}
 Write-Host ""
 Write-Host "Next step for consumers:"
 Write-Host "  Install/copy the materialized plugin tree; MCP runtime dependencies are already included."

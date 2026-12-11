@@ -1932,4 +1932,3 @@ func _sha(bytes: PackedByteArray) -> String:
 
 func _unhex(text: String) -> PackedByteArray:
 	return text.hex_decode() if text.length() % 2 == 0 else PackedByteArray()
-
