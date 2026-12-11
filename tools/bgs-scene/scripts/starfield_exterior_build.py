@@ -43,6 +43,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -292,11 +293,59 @@ def preload_material_assets(stem: str) -> int:
             got += 1
     return got
 
+MEMBER_INDEX_FILE = WORK / "archive_members.json"
+_MEMBER_INDEX: dict[str, str] = {}
+
+
+def member_index() -> dict[str, str]:
+    """Logical path -> archive name, from one listing per archive, cached in the work dir.
+
+    Spawning one gs-archive extract per candidate archive costs up to len(ARCHIVES)
+    processes for every single mesh; the listing turns that into exactly one."""
+    if _MEMBER_INDEX:
+        return _MEMBER_INDEX
+    cached = _read_json(MEMBER_INDEX_FILE)
+    if cached:
+        _MEMBER_INDEX.update(cached)
+        return _MEMBER_INDEX
+    for name in ARCHIVES:
+        path = DATA / name
+        if not path.exists():
+            continue
+        p = subprocess.run([str(BGS_ARCHIVE), "--json", "list", str(path)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        text = (p.stdout or "").strip()
+        if not text:
+            continue
+        try:
+            listed = json.loads(text.splitlines()[-1])
+        except ValueError:
+            continue
+        payload = listed.get("data") or []
+        rows = payload.get("members") or [] if isinstance(payload, dict) else payload
+        for row in rows:
+            member = str(row.get("path") or row.get("name") or "").lower()
+            if member:
+                # later archives win, so a patch archive overrides the base one
+                _MEMBER_INDEX[member] = name
+    if _MEMBER_INDEX:
+        try:
+            _atomic_write(MEMBER_INDEX_FILE, json.dumps(_MEMBER_INDEX).encode("utf-8"))
+        except OSError:
+            pass
+    return _MEMBER_INDEX
+
+
 def extract(logical: str) -> Path | None:
     """Put one logical file (mesh, material database) on disk through bgs-archive."""
     dest = FROZEN / logical
     if dest.exists():
         return dest
+    known = member_index().get(logical.lower().replace("\\", "/"))
+    if known is not None:
+        _archive_extract(known, logical)
+        if dest.exists():
+            return dest
     for name in ARCHIVES:
         if not (DATA / name).exists():
             continue
@@ -422,6 +471,165 @@ def _asset_paths(node, found: list[str]) -> list[str]:
     return found
 
 
+MATERIAL_STRING = re.compile(rb"[Mm]aterials[\\/][A-Za-z0-9_\\/.\-]+\.mat")
+
+
+def nif_material_paths(nif_path: Path) -> list[str]:
+    """Material logical paths cited by a NIF, in file order, de-duplicated.
+
+    The product's lit projection refuses layered/lit Starfield materials before it names a base
+    map ('Layer0 tint operation is mathematically identity'), and its scene dump then reports no
+    material. The NIF still cites the material, so a byte scan recovers the path that the
+    material database can resolve to a colour page.
+    """
+    try:
+        raw = nif_path.read_bytes()
+    except OSError:
+        return []
+    found: list[str] = []
+    for match in MATERIAL_STRING.findall(raw):
+        text = match.decode("latin-1").replace("\\\\", "/")
+        if text not in found:
+            found.append(text)
+    return found
+
+
+def material_color_page(cdb: Path, material: str) -> tuple[str | None, str]:
+    """Slot 0 colour page of one material, from the material database."""
+    out = run_json([str(CLI), "inspect-material", "--game", "starfield", "--cdb", str(cdb),
+                    "--material", material, "--json"])
+    if not out.get("ok"):
+        return None, error_code(out)
+    derived = ((out.get("data") or {}).get("inspection") or {}).get("derived") or {}
+    for row in derived.get("textures") or []:
+        if int(row.get("slot", -1)) != 0:
+            continue
+        path = str(row.get("normalized_path") or "")
+        if path.lower().endswith("_color.dds"):
+            return path, "material_texture_set"
+        return None, "material_slot0_not_color"
+    return None, "material_no_textures"
+
+
+_ALPHA_CACHE: dict[str, dict] = {}
+
+
+def material_alpha(cdb: Path, material: str) -> dict:
+    """Alpha cut-out settings of one material: HasOpacity, its threshold and the opacity page.
+
+    Foliage materials carry `BSMaterial::AlphaSettingsComponent` with HasOpacity=true, an
+    AlphaTestThreshold around 0.31 and an `_opacity.dds` in texture slot 2. Anything else has
+    no cut-out.
+    """
+    out = run_json([str(CLI), "inspect-material", "--game", "starfield", "--cdb", str(cdb),
+                    "--material", material, "--json"])
+    if not out.get("ok"):
+        return {}
+    inspection = (out.get("data") or {}).get("inspection") or {}
+    result: dict = {"alpha_test": False, "threshold": 0.5, "opacity": None, "normal": None}
+    for obj in inspection.get("objects") or []:
+        for comp in (obj.get("components") or []):
+            if comp.get("class_name") != "BSMaterial::AlphaSettingsComponent":
+                continue
+            for field in ((comp.get("value") or {}).get("fields") or []):
+                name = field.get("name")
+                value = (field.get("value") or {}).get("value")
+                if name == "HasOpacity" and value is True:
+                    result["alpha_test"] = True
+                elif name == "AlphaTestThreshold" and isinstance(value, (int, float)):
+                    result["threshold"] = float(value)
+    for row in ((inspection.get("derived") or {}).get("textures") or []):
+        if int(row.get("slot", -1)) == 1:
+            path = str(row.get("normalized_path") or "")
+            if path.lower().endswith("_normal.dds"):
+                result["normal"] = path
+            continue
+        if int(row.get("slot", -1)) == 2:
+            path = str(row.get("normalized_path") or "")
+            if path.lower().endswith("_opacity.dds"):
+                result["opacity"] = path
+                result["alpha_test"] = True
+                break
+    return result
+
+
+def resolve_alpha_for(nif_logical: str) -> dict:
+    """Cut-out settings for one NIF: first cited material that reports HasOpacity."""
+    cached = _ALPHA_CACHE.get(nif_logical.lower())
+    if cached is not None:
+        return cached
+    cdb = extract(CDB)
+    nif = extract(nif_logical)
+    if cdb is None or nif is None:
+        return {}
+    for material in prefer_own_material(nif_logical, nif_material_paths(nif))[:6]:
+        alpha = material_alpha(cdb, material)
+        if alpha.get("alpha_test"):
+            _ALPHA_CACHE[nif_logical.lower()] = alpha
+            return alpha
+    _ALPHA_CACHE[nif_logical.lower()] = {}
+    return {}
+
+
+def prefer_own_material(nif_logical: str, materials: list[str]) -> list[str]:
+    """Put the material named after the NIF first.
+
+    A tree/prop NIF usually cites bark, leaf and decal materials; the one whose stem matches the
+    model is the one the ref is about, so it must win over mere file order.
+    """
+    stem = os.path.basename(nif_logical).rsplit(".", 1)[0].lower()
+    if not stem:
+        return materials
+    own = [m for m in materials if os.path.basename(m).rsplit(".", 1)[0].lower() == stem]
+    return own + [m for m in materials if m not in own]
+
+
+def guess_color_page(material: str) -> tuple[str | None, str]:
+    """Colour page by name, for materials the database refuses.
+
+    Rock materials come back as `unsupported_directory_metadata`, yet the page exists under the
+    parallel textures path (`materials/landscape/rocks/sharp/RockSharpBoulder02.mat` ->
+    `textures/landscape/rocks/sharp/rocksharpboulder02_color.dds`), so the texture index can
+    settle it without touching the material database.
+    """
+    index = texture_index()
+    if not index:
+        return None, "texture_index_empty"
+    path = material.replace("\\", "/").lower()
+    if path.startswith("materials/"):
+        path = "textures/" + path[len("materials/"):]
+    directory, _, filename = path.rpartition("/")
+    stem = filename.rsplit(".", 1)[0]
+    exact = "%s/%s_color.dds" % (directory, stem)
+    if exact in index:
+        return exact, "texture_by_material_name"
+    if stem.endswith("n") and "%s/%s_color.dds" % (directory, stem[:-1]) in index:
+        return "%s/%s_color.dds" % (directory, stem[:-1]), "texture_by_material_name"
+    return None, "texture_name_miss"
+
+
+def resolve_material_color(nif_logical: str) -> tuple[str | None, str]:
+    """Fallback for materials the lit projection refuses: NIF material scan -> CDB slot 0."""
+    cdb = extract(CDB)
+    nif = extract(nif_logical)
+    if cdb is None or nif is None:
+        return None, "cdb_or_nif_missing"
+    code = "material_scan_empty"
+    materials = prefer_own_material(nif_logical, nif_material_paths(nif))[:6]
+    for material in materials:
+        color, code = material_color_page(cdb, material)
+        if color:
+            alpha = material_alpha(cdb, material)
+            if alpha:
+                _ALPHA_CACHE[nif_logical.lower()] = alpha
+            return color, code
+        # The database refused this material; a rock or trim page usually still exists by name.
+        color, code = guess_color_page(material)
+        if color:
+            return color, code
+    return None, code
+
+
 def resolve_color_texture(nif_logical: str, material_stem: str = "") -> tuple[str | None, list | None, str]:
     """Base colour of one NIF, taken from the product's own lit-object projection.
 
@@ -443,6 +651,15 @@ def resolve_color_texture(nif_logical: str, material_stem: str = "") -> tuple[st
     if hit and (hit.get("color") or hit.get("constant")):
         return hit.get("color"), hit.get("constant"), hit.get("how", "cache")
     code = "unknown"
+
+    def remember(color, how, constant=None):
+        key = nif_logical.lower()
+        _LIT[key] = {"color": color, "how": how}
+        if constant is not None:
+            _LIT[key]["constant"] = constant
+        _atomic_write(LIT_CACHE, json.dumps(_LIT).encode("utf-8"))
+        return color, constant, how
+
     for _ in range(24):
         out = run_json([str(CLI), "inspect-lit-object", "--game", "starfield", "--root", str(FROZEN),
                         "--input", nif_logical, "--cdb", str(cdb), "--root-block", "0", "--json"])
@@ -451,20 +668,17 @@ def resolve_color_texture(nif_logical: str, material_stem: str = "") -> tuple[st
             added = sum(supply(logical) for logical in _asset_paths(out.get("error") or {}, []))
             if added:
                 continue
+            # The product refuses some layered/lit materials outright; the material database
+            # still knows their base colour, so degrade to that instead of leaving the object grey.
+            color, fallback = resolve_material_color(nif_logical)
+            if color:
+                return remember(color, fallback)
             return None, None, code
         base = ((out.get("data") or {}).get("asset") or {}).get("base") or {}
         meta = base.get("metadata") or {}
         files = [f.get("logical_path", "") for f in (base.get("required_files") or [])
                  if isinstance(f, dict)]
         colors = [f for f in files if f.lower().endswith("_color.dds")]
-
-        def remember(color, how, constant=None):
-            key = nif_logical.lower()
-            _LIT[key] = {"color": color, "how": how}
-            if constant is not None:
-                _LIT[key]["constant"] = constant
-            _atomic_write(LIT_CACHE, json.dumps(_LIT).encode("utf-8"))
-            return color, constant, how
 
         def constant_color() -> list | None:
             """Layer0 linear tint of the first surface the product flagged as constant-coloured."""
@@ -555,6 +769,90 @@ def write_bin(path: Path, verts: list[float], uvs: list[float], idx: list[int]) 
         f.write(struct.pack("<%dI" % len(idx), *idx))
 
 
+def recolour_scene(bases_path: Path) -> int:
+    """Fill in base colours for an existing scene output, without re-parsing any geometry.
+
+    The lit projection refuses some layered materials outright, so a full build leaves those
+    meshes with no colour. The material database still knows their slot 0 page, so this pass
+    resolves it, copies the DDS into scene/textures and rewrites meshes.json.
+    """
+    scene = WORK / "scene"
+    meshes = _read_json(scene / "meshes.json") or {}
+    base_draws = _read_json(scene / "base_draws.json") or {}
+    bases_doc = _read_json(bases_path) or {}
+    bases = bases_doc.get("bases") if isinstance(bases_doc.get("bases"), dict) else bases_doc
+    if not meshes or not base_draws or not bases:
+        print("recolour: scene output or bases file missing", flush=True)
+        return 2
+    texdir = scene / "textures"
+    texdir.mkdir(parents=True, exist_ok=True)
+
+    def copy_texture(logical: str) -> str | None:
+        path = extract_texture(logical)
+        if path is None:
+            return None
+        name = "tex_" + hashlib.sha256(logical.encode()).hexdigest()[:16] + ".dds"
+        dest = texdir / name
+        if not dest.exists():
+            dest.write_bytes(path.read_bytes())
+        return name
+
+    recoloured = 0
+    with_alpha = 0
+    reasons: dict[str, int] = {}
+    for base, draws in base_draws.items():
+        rows = [d for d in draws if isinstance(d, dict)]
+        plain = [d for d in rows
+                 if not meshes.get(str(d.get("mesh")), {}).get("texture")
+                 and not meshes.get(str(d.get("mesh")), {}).get("color")]
+        if not plain:
+            continue
+        entry = bases.get(str(base)) or bases.get(base) or {}
+        modl = str(entry.get("modl") or "").replace("\\\\", "/").lower()
+        if not modl:
+            reasons["no_model"] = reasons.get("no_model", 0) + 1
+            continue
+        if not modl.startswith("meshes/"):
+            modl = "meshes/" + modl
+        alpha = resolve_alpha_for(modl)
+        normal_name = copy_texture(alpha["normal"]) if alpha.get("normal") else None
+        if normal_name:
+            for draw in rows:
+                row = meshes.get(str(draw.get("mesh")))
+                if row is not None:
+                    row["normal"] = normal_name
+        if alpha.get("alpha_test"):
+            opacity_name = copy_texture(alpha["opacity"]) if alpha.get("opacity") else None
+            for draw in rows:
+                row = meshes.get(str(draw.get("mesh")))
+                if row is None:
+                    continue
+                row["alpha_test"] = True
+                row["alpha_threshold"] = float(alpha.get("threshold", 0.5))
+                if opacity_name:
+                    row["opacity"] = opacity_name
+            with_alpha += 1
+        if not plain:
+            continue
+        color, how = resolve_material_color(modl)
+        if not color:
+            reasons[how] = reasons.get(how, 0) + 1
+            continue
+        name = copy_texture(color)
+        if not name:
+            reasons["texture_extract_failed"] = reasons.get("texture_extract_failed", 0) + 1
+            continue
+        for draw in plain:
+            row = meshes.get(str(draw.get("mesh")))
+            if row is not None:
+                row["texture"] = name
+        recoloured += 1
+    _atomic_write(scene / "meshes.json", json.dumps(meshes).encode("utf-8"))
+    print(json.dumps({"recolouredBases": recoloured, "alphaCutBases": with_alpha,
+                      "skipReasons": reasons}, indent=1), flush=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--refs", required=True, help="reference placement JSON")
@@ -575,8 +873,12 @@ def main() -> int:
                     help="merge N shard dirs into scene/ (bins and textures deduped by name)")
     ap.add_argument("--prepare", action="store_true",
                     help="warm the shared cache once (CDB + texture index) before starting shards")
+    ap.add_argument("--recolour", action="store_true",
+                    help="re-resolve base colours for an existing scene/ output (no geometry work)")
     a = ap.parse_args()
     configure(a)
+    if a.recolour:
+        return recolour_scene(Path(a.bases))
     t0 = time.time()
 
     global LIT_CACHE
@@ -599,7 +901,7 @@ def main() -> int:
             raise SystemExit("--shard wants I/N, e.g. 0/6")
         if not 0 <= shard_index < shard_count:
             raise SystemExit("--shard index out of range")
-        LIT_CACHE = HERE / ("lit_object_cache.shard%d.json" % shard_index)
+        LIT_CACHE = WORK / ("lit_object_cache.shard%d.json" % shard_index)
         cached = _read_json(LIT_CACHE)
         if cached:
             _LIT.update(cached)
@@ -612,6 +914,13 @@ def main() -> int:
     spec.loader.exec_module(ref_math)
 
     refs = json.loads(Path(a.refs).read_text(encoding="utf-8"))["refs"]
+    # The worldspace also carries orbiting/sky-box objects tens of kilometres up; they are not part
+    # of an exterior ground view (one is a rock at z=100046). Anything beyond this shell is dropped
+    # and counted, never silently kept.
+    shell = float(os.environ.get("BGS_EXTERIOR_ABOVE_SHELL", "5000"))
+    before_shell = len(refs)
+    refs = [r for r in refs if abs(float((r.get("pos") or [0.0, 0.0, 0.0])[2])) <= shell]
+    refs_outside_shell = before_shell - len(refs)
     bases = json.loads(Path(a.bases).read_text(encoding="utf-8"))["bases"]
 
     inside = [r for r in refs
@@ -638,6 +947,13 @@ def main() -> int:
     refs_total = len(modelled)
     if a.shard:
         modelled = modelled[shard_index::shard_count]
+    if not a.merge and not a.recolour:
+        print("  selection: refs=%d inside25=%d modelled=%d (bases with model=%d)" % (
+            len(refs), len(inside), refs_total,
+            sum(1 for v in bases.values() if isinstance(v, dict) and v.get("modl"))), flush=True)
+        if refs_total < 5000:
+            print("  WARNING: fewer modelled references than the 25 cells carry (%d); "
+                  "check --bases is a full scan" % refs_total, flush=True)
 
     outdir = WORK / "scene"
     if a.shard:
@@ -669,6 +985,7 @@ def main() -> int:
     pathA_failures: dict[str, int] = {}
     bases_with_texture = 0
     bases_with_constant = 0
+    bases_with_alpha_cut = 0
     texture_skips: dict[str, int] = {}
     displacement_max = 0.0
     displaced_over_1 = 0
@@ -767,6 +1084,20 @@ def main() -> int:
                         for row in draws:
                             mesh_meta[row["mesh"]]["texture"] = tex_name
                         bases_with_texture += 1
+                        alpha = _ALPHA_CACHE.get(nif.lower()) or {}
+                        normal_name = ensure_texture(alpha["normal"]) if alpha.get("normal") else None
+                        if normal_name:
+                            for row in draws:
+                                mesh_meta[row["mesh"]]["normal"] = normal_name
+                        if alpha.get("alpha_test"):
+                            opacity_name = ensure_texture(alpha["opacity"]) if alpha.get("opacity") else None
+                            for row in draws:
+                                row_meta = mesh_meta[row["mesh"]]
+                                row_meta["alpha_test"] = True
+                                row_meta["alpha_threshold"] = float(alpha.get("threshold", 0.5))
+                                if opacity_name:
+                                    row_meta["opacity"] = opacity_name
+                            bases_with_alpha_cut += 1
                     elif const_color:
                         for row in draws:
                             mesh_meta[row["mesh"]]["color"] = const_color
@@ -835,6 +1166,7 @@ def main() -> int:
     (outdir / "base_draws.json").write_text(json.dumps(base_draws, indent=1), encoding="utf-8")
     census = {
         "refsIn25Cells": len(inside),
+        "refsOutsideVerticalShell": refs_outside_shell,
         "refsWithModelledBase": refs_total,
         "distinctBases": len({r["base"] for r in inside}),
         "distinctBasesWithModel": len({r["base"] for r in inside if bases.get(r["base"], {}).get("modl")}),
@@ -850,6 +1182,8 @@ def main() -> int:
         "meshesWithConstantColor": sum(1 for m in mesh_meta.values() if m.get("color")),
 
         "meshesWithColorTexture": sum(1 for m in mesh_meta.values() if m.get("texture")),
+        "basesWithAlphaCut": bases_with_alpha_cut,
+        "meshesWithAlphaCut": sum(1 for m in mesh_meta.values() if m.get("alpha_test")),
         "colorTextureSkips": texture_skips,
         "instancesDisplacedOver1UnitByNodeChain": displaced_over_1,
         "maxDrawDisplacementFromRefrOnly": round(displacement_max, 3),
@@ -901,7 +1235,7 @@ def merge_shards(count: int) -> int:
     global _MERGE_T0
     _MERGE_T0 = time.time()
     t0 = _MERGE_T0
-    scene = HERE / "scene"
+    scene = WORK / "scene"
     dirs = [scene / ("shard%d" % i) for i in range(count)]
     missing = [str(d) for d in dirs if not (d / "census_part.json").exists()]
     if missing:

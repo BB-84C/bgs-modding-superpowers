@@ -261,3 +261,31 @@ both be nonempty`, which is the empty-*request* check firing on the loaded scene
 recorded causes. The starfield loader now raises `unsupported_feature: Every model in the roster
 was skipped` with the `skipped` array first, matching the non-starfield loader, so a caller sees
 `missing_asset`/parse reasons instead of an empty-list complaint.
+## Multi-level rings (`lod_ring.levels`, 2026-12-10)
+
+One `lod_ring` block may now carry `levels: [{level, footprint, tiles[], textures[]}]`
+instead of the flat `footprint`/`tiles`/`textures` triple. Each level is its own clipped band:
+its `footprint` is the rectangle **that level is cut outside of**, so bands nest instead of
+overlapping:
+
+```text
+near LAND block
+  └─ level 4   tiles, footprint = near-block bbox        (the accepted single-band behaviour)
+      └─ level 32 tiles, footprint = the level-4 tile bbox
+```
+
+A block without `levels` keeps the pre-existing single-band behaviour byte for byte, which is
+why every job written before this change keeps rendering identically. The receipt gains
+`levels: [{level, tiles, triangles_drawn}]` on top of the existing totals.
+
+Measured TES5 facts (classic install, 2026-12-10):
+
+- `meshes/terrain/tamriel/tamriel.<N>.<X>.<Y>.btr` exists for N = 4, 8, 16, 32 with 2304 / 576 /
+  144 / 36 tiles; X and Y are multiples of N and one tile covers N×N cells.
+- The `inspect-land` envelope carries `source_world_matrix_row_major` = diag(N, N, N), so tile
+  origin `(X*4096, Y*4096)` and the Godot frame `Vector3(origin_x + p.x*N, p.z*N, -(origin_y + p.y*N))`
+  work unchanged for every level. The basename parser already yields that origin.
+- One level-32 tile is cheap: ~1.2k vertices / 6.9k indices per tile. Its own atlas is
+  `texture_keys[0] = textures/terrain/tamriel/tamriel.<N>.<X>.<Y>.dds` (slot 1 is the `_n`).
+- `inspect-land` takes exactly `--game G --root R --input I`; an extra flag makes the CLI reject
+  the call with `invalid_arguments` (its stdout is always JSON, there is no `--json`).

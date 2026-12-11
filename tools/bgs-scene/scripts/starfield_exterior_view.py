@@ -37,8 +37,25 @@ PACKAGE_SCHEMA = "bgs-scene-scene-package/v1"
 C = ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0))
 CI = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
 
+# Godot's Image formats: classic DDS fourCC on one side, DX10 DXGI ids on the other. Starfield
+# ships BC1 through a DX10 header, whose 20 extra bytes must be skipped or every image arrives
+# 20 bytes out of step and refuses to initialise.
 DDS_FOURCC = {b"DXT1": "DXT1", b"DXT3": "DXT3", b"DXT5": "DXT5",
-              b"ATI2": "RGTC_RG", b"BC5U": "RGTC_RG", b"DX10": "DX10"}
+              b"ATI1": "RGTC_R", b"BC4U": "RGTC_R", b"BC4S": "RGTC_R",
+              b"ATI2": "RGTC_RG", b"BC5U": "RGTC_RG", b"BC5S": "RGTC_RG"}
+DXGI_FORMATS = {71: "DXT1", 72: "DXT1", 74: "DXT3", 75: "DXT3", 77: "DXT5", 78: "DXT5",
+                80: "RGTC_R", 81: "RGTC_R", 83: "RGTC_RG", 84: "RGTC_RG",
+                98: "BPTC_RGBA", 99: "BPTC_RGBA", 28: "RGBA8", 29: "RGBA8"}
+
+
+def level_zero_bytes(width: int, height: int, image_format: str) -> int:
+    blocks_x = max(1, (width + 3) // 4)
+    blocks_y = max(1, (height + 3) // 4)
+    if image_format in ("DXT1", "RGTC_R"):
+        return blocks_x * blocks_y * 8
+    if image_format in ("DXT3", "DXT5", "RGTC_RG", "BPTC_RGBA"):
+        return blocks_x * blocks_y * 16
+    return width * height * 4
 
 
 def sha256(path: Path) -> str:
@@ -76,18 +93,27 @@ def godot_to_native_matrix(m: list[float]) -> list[float]:
     return out
 
 
-def dds_level_zero(path: Path) -> dict:
+def dds_level_zero(path: Path) -> dict | None:
     raw = path.read_bytes()
     if len(raw) < 128 or raw[:4] != b"DDS ":
         raise SystemExit("not a DDS: %s" % path)
     height, width = struct.unpack_from("<II", raw, 12)
     fourcc = raw[84:88]
-    fmt = DDS_FOURCC.get(fourcc)
-    if fmt is None:
-        raise SystemExit("unsupported DDS fourcc %r in %s" % (fourcc, path))
-    level_zero = max(1, (width + 3) // 4) * max(1, (height + 3) // 4) * 8
-    return {"width": width, "height": height, "format": fmt, "level_zero": level_zero,
-            "bytes": raw[128:128 + level_zero]}
+    offset = 128
+    if fourcc == b"DX10":
+        if len(raw) < 148:
+            return None
+        image_format = DXGI_FORMATS.get(struct.unpack_from("<I", raw, 128)[0])
+        offset = 148
+    else:
+        image_format = DDS_FOURCC.get(fourcc)
+    if image_format is None:
+        return None
+    size = level_zero_bytes(width, height, image_format)
+    if len(raw) < offset + size:
+        return None
+    return {"width": width, "height": height, "format": image_format,
+            "level_zero": size, "bytes": raw[offset:offset + size]}
 
 
 def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
@@ -179,9 +205,16 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                          struct.pack("<%dI" % len(indices), *indices))
         texture_id = None
         texture_name = meta.get("texture")
+        opacity_id = None
+        opacity_name_meta = meta.get("opacity")
+        normal_id = None
+        normal_name_meta = meta.get("normal")
         if texture_name:
             if texture_name not in texture_by_name:
                 info = dds_level_zero(scene / "textures" / texture_name)
+                if info is None:
+                    texture_by_name[texture_name] = ""
+                    texture_name = None
                 img_file = add_file("t_%s.bin" % texture_name.replace(".dds", ""), info["bytes"])
                 texture_id = "tex_%s" % hashlib.sha256(texture_name.encode()).hexdigest()[:16]
                 textures.append({"texture_id": texture_id, "file_id": img_file,
@@ -191,14 +224,49 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                 texture_by_name[texture_name] = texture_id
             else:
                 texture_id = texture_by_name[texture_name]
+        if opacity_name_meta:
+            if opacity_name_meta not in texture_by_name:
+                info = dds_level_zero(scene / "textures" / opacity_name_meta)
+                if info is not None:
+                    img_file = add_file("t_%s.bin" % opacity_name_meta.replace(".dds", ""), info["bytes"])
+                    opacity_id = "tex_%s" % hashlib.sha256(opacity_name_meta.encode()).hexdigest()[:16]
+                    textures.append({"texture_id": opacity_id, "file_id": img_file,
+                                     "width": info["width"], "height": info["height"],
+                                     "image_format": info["format"],
+                                     "mips": [{"bytes": info["level_zero"]}]})
+                    texture_by_name[opacity_name_meta] = opacity_id
+                else:
+                    texture_by_name[opacity_name_meta] = ""
+            else:
+                opacity_id = texture_by_name[opacity_name_meta] or None
+        if normal_name_meta:
+            if normal_name_meta not in texture_by_name:
+                info = dds_level_zero(scene / "textures" / normal_name_meta)
+                if info is not None:
+                    img_file = add_file("t_%s.bin" % normal_name_meta.replace(".dds", ""), info["bytes"])
+                    normal_id = "tex_%s" % hashlib.sha256(normal_name_meta.encode()).hexdigest()[:16]
+                    textures.append({"texture_id": normal_id, "file_id": img_file,
+                                     "width": info["width"], "height": info["height"],
+                                     "image_format": info["format"],
+                                     "mips": [{"bytes": info["level_zero"]}]})
+                    texture_by_name[normal_name_meta] = normal_id
+                else:
+                    texture_by_name[normal_name_meta] = ""
+            else:
+                normal_id = texture_by_name[normal_name_meta] or None
         constant = meta.get("color")
+        alpha_test = bool(meta.get("alpha_test")) and (opacity_id is not None)
         surface_id = "s_%s" % hashlib.sha256(mesh_key.encode()).hexdigest()[:16]
         surfaces.append({
             "surface_id": surface_id,
             "geometry": {"vertices": {"file_id": vfile, "count": vcount, "stride_bytes": 20},
                          "indices": {"file_id": ifile, "count": len(indices)}},
-            "material": {"bindings": [{"role": "color", "texture_id": texture_id}],
-                         "raster": {"alpha_test": False},
+            "material": {"bindings": [{"role": "color", "texture_id": texture_id},
+                                      {"role": "opacity", "texture_id": opacity_id},
+                                      {"role": "normal", "texture_id": normal_id}],
+                         "raster": {"alpha_test": alpha_test,
+                                    "alpha_threshold": float(meta.get("alpha_threshold", 0.5))},
+                         "tint": constant,
                          "constant_color": constant},
         })
         draws.append({"surface_id": surface_id, "mesh": mesh_key})
@@ -209,8 +277,20 @@ def convert_package(scene: Path, out_dir: Path) -> Path:
                           "surface_id": surface_of[str(inst["mesh"])],
                           "effective_world_source": godot_to_native_matrix(
                               [float(v) for v in inst["matrix"]])})
+    textured_surfaces = sum(1 for row in surfaces
+                            if any(b.get("texture_id") for b in row["material"]["bindings"]
+                                   if b.get("role") == "color"))
+    alpha_surfaces = sum(1 for row in surfaces if row["material"]["raster"].get("alpha_test"))
+    tinted_surfaces = sum(1 for row in surfaces if row["material"].get("tint"))
+    surface_textured = {row["surface_id"]: bool(
+        any(b.get("texture_id") for b in row["material"]["bindings"])) for row in surfaces}
+    textured_draws = sum(1 for row in draw_rows if surface_textured.get(row["surface_id"]))
     package = {"schema": PACKAGE_SCHEMA, "files": files, "textures": textures,
-               "surfaces": surfaces, "draws": draw_rows}
+               "surfaces": surfaces, "draws": draw_rows,
+               "summary": {"surfaces": len(surfaces), "texturedSurfaces": textured_surfaces,
+                            "tintedSurfaces": tinted_surfaces,
+                            "alphaCutSurfaces": alpha_surfaces, "draws": len(draw_rows),
+                            "texturedDraws": textured_draws}}
     path = out_dir / "scene.json"
     path.write_text(json.dumps(package), encoding="utf-8")
     return path
@@ -238,6 +318,11 @@ def main() -> int:
     mesh_path.write_bytes(blob)
     index_path = work / "terrain_index.bin"
     index_path.write_bytes((a.terrain_assets / "terrain_index.bin").read_bytes())
+    # The weight rides in its own 8-bit page so the shader can filter it linearly while the layer
+    # indices stay nearest: hard per-sample material steps become a smooth blend.
+    index_raw = (a.terrain_assets / "terrain_index.bin").read_bytes()
+    weight_path = work / "terrain_weight.bin"
+    weight_path.write_bytes(bytes(index_raw[i] for i in range(2, len(index_raw), 4)))
     materials = [pin(a.terrain_assets / str(row["file"])) for row in terrain["materials"]]
     package_path = None
     if a.scene is not None:
@@ -253,6 +338,7 @@ def main() -> int:
             "source": "btd_surface",
             "mesh": pin(mesh_path),
             "index": pin(index_path),
+            "weight": pin(weight_path),
             "heights": pin(heights_path),
             "materials": materials,
             "grid": {"width": grid, "height": grid, "cells": 25,
