@@ -81,6 +81,23 @@ TES5 and FO4 preserve fractional authored surface alpha when the local
 material or NiAlphaProperty asks for blending without alpha test; tested
 foliage and opaque-alpha decals keep their old treatment.
 
+## Single-layer emissive previews
+
+`material.emissive` is optional on `single-layer-v1`. It holds a nonnegative
+finite linear RGB `color` array and nonnegative finite `multiplier`. An
+optional `texture` is an existing `lit-role` color texture ID sampled using
+the material UV transform; decode its RGB as sRGB and multiply it with
+`color * multiplier`. Absent `emissive` adds no self-light. This is material
+self-lighting only, not a scene light, GI, or a bloom guarantee.
+
+The preview carries TES5 BSLighting emissive color/strength and the declared
+`Glow_Map` slot. FO4 BGSM v2 uses local emittance and its flagged glow slot;
+BGEM v2 unlit effects use base RGB/scale as an approximation. Starfield's
+projection supports enabled first-layer `EmissiveSettingsComponent` or
+`LayeredEmissivityComponent` with authored `LuminousEmittance`, using a
+single color page or tint without adaptive exposure or additional masks.
+CE2's value is preserved; it is not physically calibrated to another game.
+
 ## Discover missing assets without publishing a package
 
 Add `--collect-missing <new-json-file>` to an export request. The `--help`
