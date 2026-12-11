@@ -157,6 +157,10 @@ object with one entry per phase plus cache_hit_* flags.
   Authored LIGH radii are engine-local spheres (a candle is ~10 BU); the preview widens them to a
   readable pool (`clamp(radius * 10, 320, 1100)`) and the receipt states how many lights came from
   the package (`cell.lights`, `cell.cell_lighting`).
+- For native interiors with a nonempty authored light set, the synthetic directional key and fill
+  do not contribute specular light. Their established diffuse energy and the authored lights are
+  unchanged. The runtime setup receipt reports the two lights' effective settings under
+  `preview_synthetic_lights`. Unlit packages, exteriors and Starfield retain their existing values.
 - Flicker is carried by the contract but not animated yet; the worker hands the exporter the
   17-column arm and drops the optional flicker triples.
 
