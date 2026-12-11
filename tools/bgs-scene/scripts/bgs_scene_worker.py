@@ -1094,7 +1094,8 @@ def command_capture(args):
     shot = verify_capture(response, layout, control.get("capture_size"))
     control["last_capture"] = shot
     save_control(layout, control)
-    return {"ok": True, "status": "completed", "sequence": int(response["sequence"]), "state_revision": int(response["state_revision"]), **shot}
+    return {"ok": True, "status": "completed", "sequence": int(response["sequence"]),
+            "state_revision": int(response["state_revision"]), "camera": state_camera(response), **shot}
 
 
 def apply_record_batch(layout, control, batch_value, *, reason, timeout, session=None, generation=None, batch_pin=None, game=None):
@@ -1250,12 +1251,23 @@ def _file_for_form_id(files, form_id):
     raise WorkerError("xedit_base", "no loaded file owns form prefix %s" % prefix)
 
 
-def read_view_record(pipe, files, file_name, form_id, game):
+def read_view_record(pipe, files, file_name, form_id, game, *, winning=False):
     """Read one REFR's seven leaves, its base object and that base model filename through xEdit."""
     text = form_id[2:] if form_id[:2].lower() == "0x" else form_id
     if not (1 <= len(text) <= 8 and all(c in "0123456789abcdefABCDEF" for c in text)):
         raise WorkerError("record_form_id", "record form id must be 1..8 hex digits: %s" % form_id)
     text = text.upper().zfill(8)
+    record_file = file_name
+    if winning:
+        resolved = _xedit_call(pipe, "records.winning_override", {"file": file_name, "formId": text},
+                               "%s:%s winning override" % (file_name, text))
+        winner = resolved.get("object") or {}
+        locator = resolved.get("locator") or {}
+        require(winner.get("signature") in {"REFR", "ACHR"} and not winner.get("isDeleted")
+                and str(locator.get("formId", "")).upper() == text and bool(locator.get("file")),
+                "record_rebind", "Cannot refresh deleted or replaced placement %s:%s" % (file_name, text))
+        file_name = locator["file"]
+        record_file = _file_for_form_id(files, text)
     fields = []
     bit_source = "payload-bits"
     for path in REFR_FIELDS:
@@ -1293,7 +1305,8 @@ def read_view_record(pipe, files, file_name, form_id, game):
     base_file = _file_for_form_id(files, base_id)
     nif = _logical_nif(_xedit_model_path(pipe, base_file, base_id))
     return {
-        "record": {"file": file_name, "formId": text},
+        "record": {"file": record_file, "formId": text},
+        "sourceFile": file_name,
         "bit_source": bit_source,
         "signature": signature,
         "base": {"file": base_file, "formId": base_id, "display": display[:200]},
@@ -2363,8 +2376,10 @@ def command_roster(args):
                 if key in seen:
                     continue
                 seen.append(key)
-                row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game)
+                row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game,
+                                       winning=getattr(args, "winning", False))
                 records.append({"file": row["record"]["file"], "formId": row["record"]["formId"],
+                                "sourceFile": row["sourceFile"],
                                 "signature": row["signature"], "nif": row["nif"],
                                 "instance_id": "refr-" + row["record"]["formId"][-6:],
                                 "fields": [{"path": field["path"], "bits": field["bits"]}
@@ -4046,6 +4061,7 @@ def build_parser():
     roster.add_argument("--game", required=True, choices=VIEW_GAMES)
     roster.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
     roster.add_argument("--record", action="append", metavar="FILE:FORMID")
+    roster.add_argument("--winning", action="store_true", help="read placement leaves from winning overrides")
     roster.add_argument("--cell", help="CELL form id; the command reads that cell's own REFR roster")
     view = commands.add_parser("view", help="read xEdit records, export their package and render one frame")
     _add_session_arguments(view)

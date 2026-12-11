@@ -31,6 +31,8 @@ export interface SceneSessionRecord {
   xeditSession?: string;
   game?: string;
   xeditPid?: number;
+  xeditSource?: string;
+  trackedRecords?: string[];
   /** Directory the caller asked captured PNGs to be copied to, when it named one. */
   outDir?: string;
   /** False for a finite exterior job (no resident worker to adopt). */
@@ -101,6 +103,9 @@ function parseRecord(value: unknown): SceneSessionRecord | undefined {
     xeditSession: typeof row.xeditSession === "string" ? row.xeditSession : undefined,
     game: typeof row.game === "string" ? row.game : undefined,
     xeditPid: typeof row.xeditPid === "number" ? row.xeditPid : undefined,
+    xeditSource: typeof row.xeditSource === "string" ? row.xeditSource : undefined,
+    trackedRecords: Array.isArray(row.trackedRecords)
+      ? row.trackedRecords.filter((item): item is string => typeof item === "string") : undefined,
     outDir: typeof row.outDir === "string" ? row.outDir : undefined,
     resident: typeof row.resident === "boolean" ? row.resident : undefined,
     ...(row.closeReason === "idle_timeout" || row.closeReason === "parent_exited" ? { closeReason: row.closeReason } : {}),
