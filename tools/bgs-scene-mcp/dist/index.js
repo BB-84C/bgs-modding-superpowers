@@ -1109,7 +1109,7 @@ async function main() {
                 inlineReceipt,
                 rootBlock: typeof args.rootBlock === "number" ? args.rootBlock : undefined,
                 diagnostic: typeof args.diagnostic === "string" ? args.diagnostic : undefined,
-                camera,
+                camera: wantsWorldspace ? exteriorCamera(args) : camera,
                 worldspace: wantsWorldspace ? String(args.worldspace).trim() : undefined,
                 grid: wantsWorldspace ? worldspaceGrid : undefined,
                 ring: typeof args.ring === "string" ? args.ring : undefined,
