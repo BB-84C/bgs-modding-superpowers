@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildWorkerArgv, classifyWorkerFailure, normalizeCamera, parseWorkerStdout, sessionRefusalSummary, SessionTable, withSessionSelector, } from "./worker.js";
-import { FROZEN_CACHE_MAX_BYTES, isPidAlive, materializeAssetRoot, pruneFrozenCache, readRoster, readXeditSession, resolveViewGame, xeditRegistryRoot, } from "./zero-config.js";
+import { FROZEN_CACHE_MAX_BYTES, isPidAlive, materializeAssetRoot, pruneFrozenCache, readRoster, readXeditSession, resolveViewCdb, resolveViewGame, stockStarfieldCellArchives, xeditRegistryRoot, } from "./zero-config.js";
 import { readdirSync as readRegistryDir } from "node:fs";
 import { deleteSceneSessionRecord, observeSceneSessionClose, planAdoption, readSceneSessionRecords, removeSessionWorkRoot, writeSceneSessionRecord, } from "./registry.js";
 import { buildRecordBatch, framePosition, isRecordSelector, moveCamera, orbitCamera, positionFromFields, } from "./interactive.js";
@@ -47,6 +47,8 @@ const settings = (() => {
         // Same release build as the product, so the exporter contract and the Godot
         // budget validator can never drift apart (toolchain ships it with -BuildSceneExporter).
         exporter: env.BGS_SCENE_EXPORTER?.trim() || join(productRoot, "bin", "bgs-scene-export.exe"),
+        bgsArchive: env.BGS_SCENE_BGS_ARCHIVE?.trim() || (existsSync("D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe")
+            ? "D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe" : "bgs-archive"),
         assetsEngineSrc: env.BGS_SCENE_ASSETS_ENGINE_SRC?.trim()
             || join(productRoot, "..", "mo2-assets-engine", "src"),
         assetsTimeoutSeconds: number(env.BGS_SCENE_ASSETS_TIMEOUT_SECONDS, 1800),
@@ -164,9 +166,10 @@ function runWorker(config, command, extras = {}) {
         // A worldspace view is a whole pipeline (roster, terrain, pages, export, a Godot job),
         // not one worker request: it needs the job budget, not the per-request budget.
         : command === "view" && extras.worldspace ? config.jobTimeoutSeconds + 300
-            : command === "close" ? config.exitTimeoutSeconds + 20
-                : command === "world-capture" ? config.jobTimeoutSeconds + 60
-                    : config.timeoutSeconds + 30;
+            : command === "view" && extras.game === "starfield" && extras.cell ? Math.max(360, config.readyTimeoutSeconds + 300)
+                : command === "close" ? config.exitTimeoutSeconds + 20
+                    : command === "world-capture" ? config.jobTimeoutSeconds + 60
+                        : config.timeoutSeconds + 30;
     // The worker rejects a TEMP/TMP that contains (or sits inside) its session work
     // root, so give every CLI child a sibling scratch directory instead of the
     // inherited TEMP (which may be the session work root's parent).
@@ -882,6 +885,9 @@ async function main() {
                 let resolvedPid = typeof args.xeditPid === "number" ? args.xeditPid : undefined;
                 let resolvedRoot = typeof args.root === "string" ? args.root : undefined;
                 let assetSource;
+                let assetArchives;
+                let cdb = undefined;
+                const explicitCdb = typeof args.cdb === "string" ? args.cdb : undefined;
                 let resolvedExporter = typeof args.exporter === "string" ? args.exporter : settings.exporter;
                 let derived;
                 if (xeditSessionId) {
@@ -907,7 +913,22 @@ async function main() {
                     }
                     resolvedPid = resolvedPid ?? sessionRecord.daemonPid;
                     derived = { session: xeditSessionId, pid: resolvedPid, game: resolvedGame, launchMode: sessionRecord.launchMode };
-                    if (!resolvedRoot && !wantsWorldspace) {
+                    const stockStarfieldCell = resolvedGame === "starfield" && wantsCell && !wantsWorldspace
+                        && !resolvedRoot && stockCellAssetSource(sessionRecord);
+                    try {
+                        cdb = await resolveViewCdb({ game: resolvedGame, explicit: explicitCdb, dataPath: sessionRecord.dataPath,
+                            workRoot: settings.workRoot, archiveTool: settings.bgsArchive });
+                        if (stockStarfieldCell && sessionRecord.dataPath) {
+                            assetArchives = stockStarfieldCellArchives(sessionRecord.dataPath);
+                            if (assetArchives.length === 0)
+                                throw new Error("No stock Starfield cell archives in session Data");
+                        }
+                    }
+                    catch (error) {
+                        return jsonResult({ ok: false, tool: name, code: "assets",
+                            summary: `Could not prepare Starfield assets for ${xeditSessionId}: ${error.message}` }, true);
+                    }
+                    if (!resolvedRoot && !wantsWorldspace && !assetArchives?.length) {
                         try {
                             const roster = await readRoster({
                                 python: settings.python, script: settings.script, game: resolvedGame,
@@ -971,7 +992,9 @@ async function main() {
                     cell: wantsCell ? String(args.cell).trim() : undefined,
                     root: resolvedRoot,
                     assetSource,
-                    cdb: typeof args.cdb === "string" ? args.cdb : undefined,
+                    assetArchives,
+                    bgsArchive: assetArchives?.length ? settings.bgsArchive : undefined,
+                    cdb: cdb?.path ?? explicitCdb,
                     exporter: resolvedExporter,
                     out: typeof args.out === "string" ? args.out : undefined,
                     rootBlock: typeof args.rootBlock === "number" ? args.rootBlock : undefined,
@@ -991,7 +1014,8 @@ async function main() {
                     const failed = failure(name, outcome);
                     return derived ? jsonResult({ ok: false, tool: name, code: outcome.code, summary: outcome.message, resolved: derived }, true) : failed;
                 }
-                const data = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
+                const data = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}),
+                    ...(cdb ? { cdb } : {}) };
                 const png = data.png?.path;
                 if (typeof png === "string") {
                     try {

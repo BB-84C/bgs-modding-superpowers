@@ -3004,7 +3004,7 @@ def command_view(args):
     convergence_deadline = time.monotonic() + convergence_seconds
     scan_supported = cell_view is not None and args.game == "starfield" and b"--collect-missing" in exporter.read_bytes()
     # Leave time for Starfield's package publication after the read-only asset scan.
-    scan_deadline = convergence_deadline - min(75.0, convergence_seconds * 0.35)
+    scan_deadline = convergence_deadline - min(35.0, convergence_seconds * 0.20)
     extraction_deadline = scan_deadline if scan_supported else convergence_deadline
     if cell_view is not None and args.asset_archive:
         import scene_asset_freeze
@@ -3089,7 +3089,7 @@ def command_view(args):
                  "--dataset-id", args.session_id[:48], "--revision", "1",
                  "--source-manifest", str(manifest), "--json",
                  "--max-scene-models", str(args.max_models),
-                 "--max-scene-instances", str(getattr(args, "max_instances", None) or args.max_models),
+                 "--max-scene-instances", str(getattr(args, "max_instances", None) or 4096),
                  "--max-scene-draws", str(args.max_draws)])
     degraded = []
     if cell_view is not None:
@@ -4066,8 +4066,8 @@ def build_parser():
                       help="bgs-scene-terrain executable (else next to --exporter)")
     view.add_argument("--max-models", type=int, default=512,
                       help="model ceiling handed to the exporter (default 512)")
-    view.add_argument("--max-instances", type=int, default=None,
-                      help="instance ceiling handed to the exporter (defaults to --max-models)")
+    view.add_argument("--max-instances", type=int, default=4096,
+                      help="instance ceiling handed to the exporter (default: 4096)")
     view.add_argument("--max-draws", type=int, default=8192,
                       help="draw ceiling handed to the exporter (default 8192)")
     view.add_argument("--asset-archive", action="append", type=Path,

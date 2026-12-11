@@ -28,7 +28,9 @@ import {
   pruneFrozenCache,
   readRoster,
   readXeditSession,
+  resolveViewCdb,
   resolveViewGame,
+  stockStarfieldCellArchives,
   xeditRegistryRoot,
   type ViewGame,
   type XeditSessionRecord,
@@ -88,6 +90,8 @@ const settings = (() => {
     // Same release build as the product, so the exporter contract and the Godot
     // budget validator can never drift apart (toolchain ships it with -BuildSceneExporter).
     exporter: env.BGS_SCENE_EXPORTER?.trim() || join(productRoot, "bin", "bgs-scene-export.exe"),
+    bgsArchive: env.BGS_SCENE_BGS_ARCHIVE?.trim() || (existsSync("D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe")
+      ? "D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe" : "bgs-archive"),
     assetsEngineSrc: env.BGS_SCENE_ASSETS_ENGINE_SRC?.trim()
       || join(productRoot, "..", "mo2-assets-engine", "src"),
     assetsTimeoutSeconds: number(env.BGS_SCENE_ASSETS_TIMEOUT_SECONDS, 1800),
@@ -233,6 +237,7 @@ function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Paramet
       // A worldspace view is a whole pipeline (roster, terrain, pages, export, a Godot job),
       // not one worker request: it needs the job budget, not the per-request budget.
       : command === "view" && extras.worldspace ? config.jobTimeoutSeconds + 300
+      : command === "view" && extras.game === "starfield" && extras.cell ? Math.max(360, config.readyTimeoutSeconds + 300)
       : command === "close" ? config.exitTimeoutSeconds + 20
         : command === "world-capture" ? config.jobTimeoutSeconds + 60
           : config.timeoutSeconds + 30;
@@ -914,6 +919,9 @@ async function main(): Promise<void> {
       let resolvedPid = typeof args.xeditPid === "number" ? args.xeditPid : undefined;
       let resolvedRoot = typeof args.root === "string" ? args.root : undefined;
       let assetSource: string | undefined;
+      let assetArchives: string[] | undefined;
+      let cdb: Awaited<ReturnType<typeof resolveViewCdb>> = undefined;
+      const explicitCdb = typeof args.cdb === "string" ? args.cdb : undefined;
       let resolvedExporter = typeof args.exporter === "string" ? args.exporter : settings.exporter;
       let derived: Record<string, unknown> | undefined;
       if (xeditSessionId) {
@@ -939,7 +947,20 @@ async function main(): Promise<void> {
         }
         resolvedPid = resolvedPid ?? sessionRecord.daemonPid;
         derived = { session: xeditSessionId, pid: resolvedPid, game: resolvedGame, launchMode: sessionRecord.launchMode };
-        if (!resolvedRoot && !wantsWorldspace) {
+        const stockStarfieldCell = resolvedGame === "starfield" && wantsCell && !wantsWorldspace
+          && !resolvedRoot && stockCellAssetSource(sessionRecord);
+        try {
+          cdb = await resolveViewCdb({ game: resolvedGame, explicit: explicitCdb, dataPath: sessionRecord.dataPath,
+            workRoot: settings.workRoot, archiveTool: settings.bgsArchive });
+          if (stockStarfieldCell && sessionRecord.dataPath) {
+            assetArchives = stockStarfieldCellArchives(sessionRecord.dataPath);
+            if (assetArchives.length === 0) throw new Error("No stock Starfield cell archives in session Data");
+          }
+        } catch (error) {
+          return jsonResult({ ok: false, tool: name, code: "assets",
+            summary: `Could not prepare Starfield assets for ${xeditSessionId}: ${(error as Error).message}` }, true);
+        }
+        if (!resolvedRoot && !wantsWorldspace && !assetArchives?.length) {
           try {
             const roster = await readRoster({
               python: settings.python, script: settings.script, game: resolvedGame as ViewGame,
@@ -1000,7 +1021,9 @@ async function main(): Promise<void> {
         cell: wantsCell ? String(args.cell).trim() : undefined,
         root: resolvedRoot,
         assetSource,
-        cdb: typeof args.cdb === "string" ? args.cdb : undefined,
+        assetArchives,
+        bgsArchive: assetArchives?.length ? settings.bgsArchive : undefined,
+        cdb: cdb?.path ?? explicitCdb,
         exporter: resolvedExporter,
         out: typeof args.out === "string" ? args.out : undefined,
         rootBlock: typeof args.rootBlock === "number" ? args.rootBlock : undefined,
@@ -1020,7 +1043,8 @@ async function main(): Promise<void> {
         const failed = failure(name, outcome);
         return derived ? jsonResult({ ok: false, tool: name, code: (outcome as { code?: string }).code, summary: (outcome as { message?: string }).message, resolved: derived }, true) : failed;
       }
-      const data: Record<string, unknown> = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
+      const data: Record<string, unknown> = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}),
+        ...(cdb ? { cdb } : {}) };
       const png = (data.png as { path?: string } | undefined)?.path;
       if (typeof png === "string") {
         try {

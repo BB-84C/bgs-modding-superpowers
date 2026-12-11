@@ -74,7 +74,8 @@ export function buildWorkerArgv(config, command, extras = {}) {
             // directory the session already runs against.
             const required = hasWorldspace
                 ? { game: extras.game, xeditPid: extras.xeditPid, exporter: extras.exporter }
-                : { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
+                : { game: extras.game, xeditPid: extras.xeditPid,
+                    ...(extras.assetArchives?.length ? {} : { root: extras.root }), exporter: extras.exporter };
             for (const [field, value] of Object.entries(required)) {
                 if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
                     throw new Error(`view requires ${field}`);
@@ -131,7 +132,12 @@ export function buildWorkerArgv(config, command, extras = {}) {
                 argv.push("--record", record);
             if (hasCell)
                 argv.push("--cell", String(extras.cell));
-            argv.push("--root", extras.root);
+            if (extras.root)
+                argv.push("--root", extras.root);
+            for (const archive of extras.assetArchives ?? [])
+                argv.push("--asset-archive", archive);
+            if (extras.bgsArchive)
+                argv.push("--bgs-archive", extras.bgsArchive);
             if (extras.assetSource)
                 argv.push("--asset-source", extras.assetSource);
             if (extras.cdb)
