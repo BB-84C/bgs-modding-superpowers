@@ -3800,7 +3800,8 @@ def validate_exterior_poses(job):
             normalized = world_contract.normalize_camera(pose.get("camera"))
         except world_contract.ContractError as error:
             raise WorkerError("exterior_poses", f"{pose_id}: {error}") from None
-        require(normalized["projection"] == "perspective", "exterior_poses", f"{pose_id}: provide fov")
+        require(normalized["projection"] == "perspective" or isinstance(job.get("world_overview"), dict),
+                "exterior_poses", f"{pose_id}: provide fov (orthographic is for world_overview jobs)")
         offset = pose.get("ground_offset_bu")
         if "ground_offset_bu" in pose:
             require(isinstance(offset, (int, float)) and not isinstance(offset, bool) and 5 < offset <= 5000,

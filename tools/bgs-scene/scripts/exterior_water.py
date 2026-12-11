@@ -160,7 +160,7 @@ def _read_watr(pipe, game, form_id, files):
     return None if material is None else dict(material, record=locator, editor_id=obj.get('editorId'))
 
 
-def collect_water(pipe, land, extent_min, extent_max, lod, game):
+def collect_water(pipe, land, extent_min, extent_max, lod, game, *, lod_extent=None):
     world = land['worldspace']
     locator = {k:world[k] for k in ('file','formId')}
     wrld = _winner(pipe, locator)
@@ -171,7 +171,22 @@ def collect_water(pipe, land, extent_min, extent_max, lod, game):
     far_default = read_height(_element(pipe, wrld, 'LOD Data\\NAM4'))[0]
     near = {tuple(c['grid']): c for c in land.get('cells', []) if c.get('cell')}
     halo = {}
-    if lod and 'No LOD Water' not in flags.split(', '):
+    if lod_extent is not None:
+        if not modern:
+            raise ValueError('full map water needs xEdit includeWater metadata')
+        if 'No LOD Water' not in flags.split(', '):
+            x0,y0,x1,y1 = lod_extent
+            for y in range(y0,y1+1,8):
+                for x in range(x0,x1+1,8):
+                    end_x,end_y = min(x+7,x1),min(y+7,y1)
+                    ext = _get(pipe, 'terrain.land_layers', dict(file=world['file'], formId=world['formId'],
+                        gridMin=[x,y], gridMax=[end_x,end_y], maxCells=(end_x-x+1)*(end_y-y+1),
+                        alpha='none', includeWater=True))
+                    for row in ext['cells']:
+                        grid = tuple(row['grid'])
+                        if grid not in near and row.get('cell') and (row.get('water') or {}).get('has') is True:
+                            halo[grid] = row
+    elif lod and 'No LOD Water' not in flags.split(', '):
         # Query a one-cell border, not the whole ring: don't flood unmapped/dry cells at DNAM.
         x0,y0 = extent_min
         x1,y1 = extent_max

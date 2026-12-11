@@ -499,7 +499,10 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		level_reports.append({"level": int(level_cfg.get("level", 0)),
 			"tiles": tiles.size(), "triangles_in": level_in,
 			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
-			"skirt_triangles": level_skirts, "unified_page": str(level_cfg.get("unified_page", "")),
+			"skirt_triangles": level_skirts,
+			"pages": level_cfg.get("textures", []).size(),
+			"page_gaps": _ring_page_gaps.filter(func(gap): return int(gap.get("level", -1)) == int(level_cfg.get("level", 0))),
+			"unified_page": str(level_cfg.get("unified_page", "")),
 			"footprint": footprint})
 		var world_rect: Array = level_cfg.get("world_rect", [])
 		if world_rect.size() == 4:
@@ -1343,7 +1346,11 @@ func _begin_pose() -> void:
 	elif _config.has("overview_clearance"):
 		var aspect := float(_viewport.size.x) / float(_viewport.size.y)
 		_applied_camera = CameraClearance.choose(_applied_camera, _config.overview_clearance.get("alternate", {}), _occluder_bounds, aspect)
-	_camera.fov = float(_applied_camera.fov)
+	if _applied_camera.has("span"):
+		_camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+		_camera.size = float(_applied_camera.span)
+	else:
+		_camera.fov = float(_applied_camera.fov)
 	_camera.look_at_from_position(_vec(_applied_camera.eye), _vec(_applied_camera.look_at), _vec(_applied_camera.up))
 	_wait = int(_config.get("frames_per_pose", 4))
 

@@ -142,6 +142,56 @@ def ring_rect(grid_min, grid_max, level, margin):
     return x0, x1, y0, y1
 
 
+
+def overview_map_bounds(pipe, file, worldspace):
+    as_record = W._xedit_call(pipe, 'records.winning_override', dict(file=file, formId=worldspace), 'overview WRLD')
+    result = W._xedit_call(pipe, 'elements.children', {**as_record['locator'], 'path':'MNAM', 'limit':12}, 'overview map bounds')
+    for entry in result['children']:
+        field = entry['object']
+        if field.get('name') == 'Cell Coordinates':
+            xy = list(map(int, re.findall(r'-?\d+', field.get('summary', ''))))
+            if len(xy) == 4 and xy[0] <= xy[2] and xy[3] <= xy[1] and max(xy[2]-xy[0],xy[1]-xy[3]) < 256:
+                return xy[0], xy[3], xy[2], xy[1]
+    raise ValueError('winning WRLD MNAM does not give bounded Cell Coordinates')
+
+
+def plan_overview(grid_min, grid_max, map_rect):
+    plans = {}
+    for level in (4,8,16,32):
+        lo, hi = (map_rect[:2], map_rect[2:]) if level == 32 else (grid_min, grid_max)
+        x0,x1,y0,y1 = ring_rect(lo,hi,level,0 if level == 32 else 1)
+        plans[level] = [(x,y) for x in range(x0,x1+1,level) for y in range(y0,y1+1,level)]
+    return plans
+
+
+def overview_coverage(rect, levels, land):
+    from collections import Counter
+    x0,y0,x1,y1 = rect
+    hits, missing = Counter(), []
+    tiles = [(row['level'],set(map(tuple,row['coords']))) for row in levels]
+    for y in range(y0,y1+1):
+        for x in range(x0,x1+1):
+            if (x,y) in land:
+                hits['LAND'] += 1
+                continue
+            for level, coords in tiles:
+                if (x//level*level,y//level*level) in coords:
+                    hits[f'LOD{level}'] += 1
+                    break
+            else:
+                missing.append([x,y])
+    return dict(covered_cells=sum(hits.values()),total_cells=(x1-x0+1)*(y1-y0+1),missing_cells=missing,owners=dict(hits))
+
+
+def overview_cameras(map_rect, grid_min, grid_max):
+    x = (grid_min[0]+grid_max[0]+1)*2048.0
+    z = -(grid_min[1]+grid_max[1]+1)*2048.0
+    x0,y0,x1,y1 = map_rect
+    mx, mz = (x0+x1+1)*2048.0, -(y0+y1+1)*2048.0
+    span = 1.08*4096*max(y1-y0+1,(x1-x0+1)*720/1280)
+    return [dict(id='aerial',camera=dict(eye=[x,36000.,z],look_at=[x+12000.,0.,z-14000.],up=[0.,1.,0.],fov=80.)),
+            dict(id='whole-map',camera=dict(eye=[mx,36000.,mz],look_at=[mx,0.,mz],up=[0.,0.,-1.],span=span))]
+
 def lod_logical(worldspace, level, x, y):
     return "meshes/terrain/%s/%s.%d.%d.%d.btr" % (worldspace, worldspace, level, x, y)
 
@@ -150,7 +200,7 @@ def lod_page_logical(worldspace, level, x, y):
     return "textures/terrain/%s/%s.%d.%d.%d.dds" % (worldspace, worldspace, level, x, y)
 
 
-def build_lod_level(args, out, root, index, level, margin):
+def build_lod_level(args, out, root, index, level, margin, *, coords=None):
     """One ring band: freeze its BTRs, then let `lod-tiles` produce `lod-tiles.json`.
 
     The tiles are named explicitly (`--tile X:Y`) instead of by rectangle: the converter
@@ -158,8 +208,9 @@ def build_lod_level(args, out, root, index, level, margin):
     extracts and converts them itself (TES5's LOD page DDS is uncompressed and Godot
     cannot read it straight from DDS, so it ships as PNG).
     """
-    x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
-    coords = [(gx, gy) for gx in range(x0, x1 + 1, level) for gy in range(y0, y1 + 1, level)]
+    if coords is None:
+        x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
+        coords = [(gx, gy) for gx in range(x0, x1 + 1, level) for gy in range(y0, y1 + 1, level)]
     created, stuck = freeze_paths(
         args, index, root, [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
     if stuck:
@@ -612,6 +663,7 @@ def main(argv=None):
     parser.add_argument("--ring-levels", default="4,16",
                         help="LOD levels of the far ring, innermost first (default 4,16)")
     parser.add_argument("--no-ring", action="store_true", help="build without the far LOD ring")
+    parser.add_argument("--world-overview", action="store_true", help="render a 5x5 LAND block with LOD4/8/16/32 to winning WRLD map bounds")
     parser.add_argument("--fov", type=float, default=68.0)
     parser.add_argument("--eye", type=float, nargs=3, default=None)
     parser.add_argument("--look-at", type=float, nargs=3, default=None)
@@ -623,6 +675,11 @@ def main(argv=None):
     if args.worldspace_name is None:
         args.worldspace_name = GAMES[args.game]["worldspace"]
     args.ring_levels = [] if args.no_ring else parse_levels(args.ring_levels)
+    if args.world_overview:
+        if args.no_ring or not args.xedit_pid or len(block_grids(args.grid_min,args.grid_max)) != 25 or any(
+                args.grid_max[i] - args.grid_min[i] != 4 for i in (0,1)):
+            raise ValueError('--world-overview requires live xEdit and an ordered 5x5 LAND grid')
+        args.ring_levels = [4,8,16,32]
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -632,6 +689,7 @@ def main(argv=None):
 
     # 1. Ground document, water and roster.
     water_pin = None
+    map_bounds = None
     if args.land_json and args.roster_json:
         land = json.loads(args.land_json.read_text(encoding="utf-8"))
         rows = json.loads(args.roster_json.read_text(encoding="utf-8"))
@@ -661,7 +719,8 @@ def main(argv=None):
             if reply.get("ok") is not True:
                 raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
             land = reply["result"]
-            water = exterior_water.collect_water(pipe, land, args.grid_min, args.grid_max, bool(args.ring_levels), args.game)
+            map_bounds = overview_map_bounds(pipe,args.file,args.worldspace) if args.world_overview else None
+            water = exterior_water.collect_water(pipe, land, args.grid_min, args.grid_max, bool(args.ring_levels), args.game, lod_extent=map_bounds)
             water_path = out / "water-planes.json"
             W.write_new_json(water_path, water)
             water_pin = pin(water_path)
@@ -757,22 +816,26 @@ def main(argv=None):
     near_footprint = [args.grid_min[0] * 4096.0, (args.grid_max[0] + 1) * 4096.0,
                       args.grid_min[1] * 4096.0, (args.grid_max[1] + 1) * 4096.0]
     bands, outer_rect, ring_summary = [], near_footprint, []
+    tile_plan = plan_overview(args.grid_min,args.grid_max,map_bounds) if map_bounds else {}
+    cover_levels = []
     for band_index, level in enumerate(args.ring_levels):
         # Every band keeps a one-tile margin: its tiles must extend past the footprint they are
         # cut outside of, or a band whose tiles exactly fill their own footprint clips away
         # entirely and draws nothing.
-        manifest = build_lod_level(args, out, root, FREEZE_INDEX, level, 1)
+        manifest = build_lod_level(args, out, root, FREEZE_INDEX, level, 1, coords=tile_plan.get(level))
         rectangle = manifest.get("world_rect") or []
         if not rect_contains(rectangle, outer_rect):
             raise SystemExit("level %d covers %r, which does not contain the band footprint %r"
                              % (level, rectangle, outer_rect))
         bands.append({"level": level, "footprint": [float(value) for value in outer_rect],
                       "tiles": manifest.get("tiles") or [],
-                      "textures": manifest.get("textures") or []})
+                      "textures": manifest.get("textures") or [], "world_rect": rectangle})
         ring_summary.append({"level": level, "tiles": len(manifest.get("tiles") or []),
                              "textures": len(manifest.get("textures") or []),
                              "skipped": len(manifest.get("skipped") or []),
                              "cell_rect": manifest.get("cell_rect")})
+        if map_bounds:
+            cover_levels.append(dict(level=level, coords=[list(map(int,x['tile'].split('.')[-2:])) for x in bands[-1]['tiles']]))
         outer_rect = [float(value) for value in rectangle]
     summary["lod_ring"] = ring_summary
     print("lod ring: %s" % json.dumps(ring_summary), flush=True)
@@ -802,6 +865,11 @@ def main(argv=None):
         job["lod_ring"] = {"levels": bands}
     if water_pin is not None:
         job["water_planes"] = water_pin
+    if map_bounds:
+        coverage = overview_coverage(map_bounds,cover_levels,{tuple(c['grid']) for c in land['cells']})
+        job['world_overview'] = dict(cell_bounds=map_bounds, asset_envelope=coverage)
+        summary['world_overview'] = job['world_overview']
+        job['poses'] = overview_cameras(map_bounds,args.grid_min,args.grid_max)
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")

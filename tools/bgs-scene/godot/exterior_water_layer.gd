@@ -29,9 +29,15 @@ void fragment() {
 	float absorption = 1.0 - exp(-distance_bu * max(0.2, fog_amount) * 4.0 / depth_bu);
 	vec4 body = mix(shallow, deep, absorption);
 	float mirrored = clamp(reflectivity * mix(fresnel_base, 1.0, reflectance), 0.0, 1.0);
+	// WATR alpha is transmission/absorption, not the visibility of the air-water interface.
+	// Keep a separate sky sheen even when FO4 authors fully transparent shallows.
+	float sky_sheen = 0.15 + 0.23 * reflectance;
 	float shimmer = 0.002 * (ripple.x + ripple.y);
-	ALBEDO = mix(body.rgb, reflection.rgb, mirrored) + shimmer;
-	ALPHA = body.a + (1.0 - body.a) * mirrored;
+	vec3 transmitted = mix(body.rgb, reflection.rgb, mirrored);
+	vec3 sky = mix(reflection.rgb, vec3(0.23, 0.34, 0.46), 0.70);
+	float volume_alpha = body.a + (1.0 - body.a) * mirrored;
+	ALPHA = sky_sheen + (1.0 - sky_sheen) * volume_alpha;
+	ALBEDO = (sky * sky_sheen + transmitted * (1.0 - sky_sheen) * volume_alpha) / ALPHA + shimmer;
 }
 """
 
