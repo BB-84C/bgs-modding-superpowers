@@ -14,6 +14,8 @@ class WindowTests(unittest.TestCase):
     def test_floor_and_godot_north_sign(self):
         self.assertEqual(camera_cell([-1, 180, 1]), (-1, -1))
         self.assertEqual(camera_cell([4096, 180, -4096]), (1, 1))
+        self.assertEqual(camera_cell([100, 180, -100], 100), (1, 1))
+        self.assertEqual(camera_cell([-0.01, 180, 0.01], 100), (-1, -1))
 
     def test_axial_shift_and_disjoint_regions(self):
         a, b = window((7, 7), 5), window((8, 7), 5)

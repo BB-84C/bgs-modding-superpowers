@@ -13,8 +13,8 @@ import time
 CELL_BU = 4096
 
 
-def camera_cell(eye):
-    return math.floor(eye[0] / CELL_BU), math.floor(-eye[2] / CELL_BU)
+def camera_cell(eye, cell_units=CELL_BU):
+    return math.floor(eye[0] / cell_units), math.floor(-eye[2] / cell_units)
 
 
 def window(center, size):
@@ -340,7 +340,7 @@ class StockBuilder:
 
 
 class Renderer:
-    def __init__(self, args, layout, lod, product):
+    def __init__(self, args, layout, lod, product, *, terrain=None):
         import bgs_scene_worker as W
         self.W, self.layout, self.seq = W, layout, 0
         self.root = layout['session_dir']
@@ -351,6 +351,8 @@ class Renderer:
         job = dict(schema='bgs-scene-exterior-view/v1', stream_control=str(self.control),
                    resolution=dict(width=args.width, height=args.height), output=str(self.output),
                    device_name=args.device_name, lod_ring=lod, frames_per_pose=3, ground_objects=True)
+        if terrain is not None:
+            job["terrain"] = terrain
         config = W.write_new_json(layout['staged_config'], job)
         W.stage_project(product, layout['stage'], W.EXTERIOR_CLOSURE)
         W.prepare_profile(layout)
@@ -474,6 +476,138 @@ class LiveWindow:
         return frame
 
 
+class StarfieldWindow:
+    """The same renderer mailbox as LAND streaming, with fixed BTD and cell object roots."""
+    def __init__(self, args, work, renderer, size, bounds, freeze, unavailable):
+        self.args, self.work, self.renderer, self.size = args, work, renderer, size
+        self.bounds, self.freeze, self.unavailable = bounds, freeze, unavailable
+        self.mounted = {}
+        self.previous = None
+        self.pose = None
+        self.exports = []
+        self.pending = []
+        self.aborted = False
+
+    @staticmethod
+    def key(cell):
+        return '%d,%d' % cell
+
+    def shift(self, pose, *, fill=False):
+        import bgs_scene_worker as W
+        import exterior_job_build as B
+        import xedit_pipe
+        self.pose = pose
+        center = camera_cell(pose['camera']['eye'], B.SF.BTD.BTD_CELL_UNITS)
+        x0, x1, y0, y1 = self.bounds
+        desired = {p for p in window(center, self.size) if x0 <= p[0] < x1 and y0 <= p[1] < y1}
+        dropped = sorted(self.mounted.keys() - desired)
+        reply = self.renderer.request(op='update', pose=pose, center=list(center), size=self.size,
+                                      drop=[self.key(p) for p in dropped], mount={})
+        for cell in dropped:
+            self.mounted.pop(cell)
+        new = sorted(desired - self.mounted.keys(), key=lambda p: (abs(p[0]-center[0])+abs(p[1]-center[1]), p))
+        # Prioritize one entering cell; fill the rest while the controller is idle.
+        admitted = new if fill else new[:1]
+        for cell in admitted:
+            started = time.monotonic()
+            x, y = cell
+            with xedit_pipe.XeditPipe(self.args.xedit_pid) as pipe:
+                rows = B.roster_from_pipe(pipe, self.args.file, self.args.worldspace, cell, cell)
+            # A persistent ref may be returned in several cells; give it one
+            # stable anchor cell rather than mounting and drawing it twice.
+            rows = list({r['refr']:r for r in rows if (math.floor(r['translation'][0]/100),
+                math.floor(r['translation'][1]/100)) == cell and abs(r['translation'][2]) <= 5000}.values())
+            models, instances, _, _ = W.build_cell_scene(rows, full_form_ids=True, water_deferred=[])
+            self.freeze(models)
+            batches = B.partition_starfield_placements(instances)
+            area = self.work / ('cell-%s-%s' % cell)
+            area.mkdir()
+            def export(batch, label):
+                return B.export_starfield_batch(self.args, area, self.work/'assets', self.freeze,
+                    self.unavailable, models, batch, label, (x,y,x,y), scan=True)
+            def mount(pin):
+                path = Path(pin['path']).resolve(strict=True)
+                if path.parent.parent != area or path.name != 'scene.json':
+                    raise ValueError('package is outside its owned cell')
+                ack = self.renderer.request(op='update', pose=pose, center=list(center), size=self.size,
+                    drop=[], mount={self.key(cell): {'packages':[pin]}})
+                if ack.get('mounted_sha256') != pin['sha256']:
+                    raise RuntimeError('renderer did not confirm the package SHA')
+                shutil.rmtree(path.parent)
+                return {'sha256':pin['sha256'], 'released':True}
+            try:
+                _, parts = B.export_starfield_chains(batches, export, workers=1, consumer=mount)
+                if not parts:
+                    self.renderer.request(op='update', pose=pose, center=list(center), size=self.size,
+                                          drop=[], mount={self.key(cell):{'packages':[]}})
+                self.mounted[cell] = stats = {'cell':list(cell),'eligible':len(instances),
+                    'placements':sum((q.get('counts') or {}).get('instances',0) for q in parts),
+                    'packages':len(parts),'export_s':round(sum(q['elapsed_s'] for q in parts),3),
+                    'ready_s':round(time.monotonic()-started,3)}
+                self.exports.append(stats)
+            except BaseException:
+                # An unacknowledged mailbox request may still be reading the package.
+                # Terminate this resident session before the MCP reclaims the work tree.
+                self.aborted = True
+                raise
+            else:
+                shutil.rmtree(area)
+        self.previous = center
+        self.pending = sorted(desired-self.mounted.keys())
+        return reply, {'center':list(center),'entered':[self.mounted[c] for c in admitted],
+                       'left':dropped,'ready_cells':sorted(self.mounted),
+                       'pending':sorted(desired-self.mounted.keys()),'pid':self.renderer.process.pid}
+
+    def frame(self, pose):
+        reply = self.renderer.request(op='frame',pose=pose,center=list(self.previous),size=self.size,drop=[],mount={})
+        from world_capture_contract import sha256_file
+        pin=reply['frame']
+        if sha256_file(Path(pin['path'])) != pin['sha256']:
+            raise RuntimeError('captured PNG changed after renderer reply')
+        reply.update(camera_cell=self.previous,camera_cell_near_ready=self.previous in self.mounted,
+                     camera_cell_placements=self.mounted.get(self.previous,{}).get('placements',0),
+                     near_pending=self.pending,failed={},pid=self.renderer.process.pid)
+        return reply
+
+
+def run_starfield(W, args, job, poses, size, layout):
+    import exterior_job_build as B
+    import xedit_pipe
+    work = layout['session_dir']
+    (work/'assets').mkdir()
+    staging=work/'btd'
+    staging.mkdir()
+    args.file = args.file or 'Starfield.esm'
+    args.cdb = None
+    args.frozen_members = getattr(args,'frozen_members',None)
+    freeze, unavailable, reuse = B.starfield_frozen_assets(args, work/'assets')
+    diagnostic = args.exporter.with_name('bgs-scene.exe')
+    cell = camera_cell(poses[0]['camera']['eye'], B.SF.BTD.BTD_CELL_UNITS)
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        files = B.SF.call(pipe,'files.list',{}).get('files',[])
+        terrain, _ = B.SF.build(pipe,args.file,args.worldspace,lambda f: W._file_for_form_id(files,f),
+                                args.terrain,diagnostic,work/'assets',staging,(*cell,*cell),
+                                lambda paths: freeze(paths,required=True))
+    grid = terrain['grid']
+    # In camera-cell units; the last seam sample is inside the authored extent.
+    bounds = (int(grid['originX']/100), int(grid['originX']/100)+grid['width']//128,
+              int(grid['originY']/100), int(grid['originY']/100)+grid['height']//128)
+    renderer = Renderer(args,layout,{},args.product_root,terrain=terrain)
+    result = dict(schema='bgs-scene-exterior-stream-result/v1',window_size=size,pid=renderer.process.pid,
+                  session_id=args.session_id,frames=[],transitions=[],exports=[])
+    try:
+        live = StarfieldWindow(args, work, renderer, size, bounds, freeze, unavailable)
+        _, movement=live.shift(poses[0])
+        result['transitions'].append(movement)
+        serve(W,live,poses[0],result,[a*100 for a in bounds],starfield=True)
+        result['exports']=live.exports
+    finally:
+        result['worker_exit_code']=renderer.close()
+    result['ok']=result['worker_exit_code']==0
+    W.write_new_json(work/'stream-receipt.json',result)
+    return result
+
+
 def run(args):
     import bgs_scene_worker as W
     job = W.read_json(args.config)
@@ -482,6 +616,14 @@ def run(args):
     size = job.get('window_size', 5)
     poses = job['poses']
     W.validate_exterior_poses({'poses': poses})
+    if args.game == 'starfield':
+        if not args.interactive or args.asset_source:
+            raise ValueError('Starfield stream requires an interactive stock session')
+        file,args.worldspace = W.worldspace_selector(args.worldspace)
+        args.file = file or args.file or 'Starfield.esm'
+        layout = W.new_session_layout(args.work_root,args.session_id)
+        layout['session_dir'].mkdir(parents=True)
+        return run_starfield(W,args,job,poses,size,layout)
     centers = [camera_cell(pose['camera']['eye']) for pose in poses]
     coverage = set().union(*(window(center, size) for center in centers))
     if args.interactive:
@@ -534,13 +676,15 @@ def run(args):
     return result
 
 
-def serve(W, live, initial, result, bounds):
+def serve(W, live, initial, result, bounds, *, starfield=False):
     def publish(**row):
         print(json.dumps(row, ensure_ascii=True, allow_nan=False), flush=True)
 
-    live.camera(initial)
-    live.sync(force=True)
-    publish(ok=True, ready=True, pid=result['pid'], size=live.size, coverage=bounds)
+    if not starfield:
+        live.camera(initial)
+        live.sync(force=True)
+    publish(ok=True, ready=True, pid=result['pid'], size=live.size, coverage=bounds,
+            **({'movement':result['transitions'][0]} if starfield else {}))
     x0,x1,y0,y1 = bounds
     requests = queue.Queue()
 
@@ -556,7 +700,11 @@ def serve(W, live, initial, result, bounds):
         try:
             line = requests.get(timeout=.2)
         except queue.Empty:
-            live.sync()
+            if not starfield:
+                live.sync()
+            elif live.pending:
+                _, movement = live.shift(live.pose)
+                result['transitions'].append(movement)
             continue
         if line is None:
             return
@@ -568,22 +716,33 @@ def serve(W, live, initial, result, bounds):
                 publish(ok=True, seq=seq, closing=True)
                 return
             if msg['op'] == 'camera':
-                pose = dict(id=f'pose-{seq}', camera=msg['camera'], ground_offset_bu=180)
+                pose = dict(id=f'pose-{seq}', camera=msg['camera'])
+                if not starfield:
+                    pose['ground_offset_bu'] = 180
                 W.validate_exterior_poses({'poses':[pose]})
                 x, _, z = pose['camera']['eye']
                 if not (x0 <= x < x1 and y0 <= -z < y1):
                     raise ValueError("camera outside this session's fixed LOD coverage")
-                movement = live.camera(pose)
-                camera, _ = live.sync(force=True)
+                if starfield:
+                    camera, movement = live.shift(pose)
+                else:
+                    movement = live.camera(pose)
+                    camera, _ = live.sync(force=True)
                 publish(ok=True, seq=seq, movement=movement, camera=camera['camera'], ground=camera['ground'])
             elif msg['op'] == 'capture':
                 frame = live.frame(dict(live.pose, id=f'shot-{seq}'))
                 publish(ok=True, seq=seq, **{k: v for k,v in frame.items() if k not in ('ok','seq')})
             elif msg['op'] == 'status':
-                state = live.cache.snapshot()
-                publish(ok=True, seq=seq, center=live.previous, ready_cells=sorted(state['ready']),
-                        pending_cells=state['pending'], peak_parallel=state['peak_parallel'])
+                if starfield:
+                    publish(ok=True, seq=seq, center=live.previous, ready_cells=sorted(live.mounted),
+                            pending_cells=live.pending, peak_parallel=1, exports=live.exports[-16:], pid=result['pid'])
+                else:
+                    state = live.cache.snapshot()
+                    publish(ok=True, seq=seq, center=live.previous, ready_cells=sorted(state['ready']),
+                            pending_cells=state['pending'], peak_parallel=state['peak_parallel'])
             else:
                 raise ValueError('unsupported exterior stream request')
         except (KeyError, ValueError, RuntimeError, W.WorkerError) as error:
             publish(ok=False, seq=seq, error=str(error))
+            if starfield and live.aborted:
+                raise

@@ -1490,6 +1490,16 @@ func _stream_publish(name: String, payload: Dictionary) -> void:
 
 
 func _stream_load() -> void:
+	var btd: Dictionary = _config.get("terrain", {})
+	if btd.get("source") == "btd_surface":
+		_terrain_source = "btd_surface"
+		_terrain = _load_btd_terrain(btd)
+		if _fail_code != 0:
+			return
+		_loaded = true
+		_stream_publish("ready.json", {"pid": OS.get_process_id(), "adapter": RenderingServer.get_video_adapter_name(),
+			"viewport": _viewport.get_instance_id(), "terrain": _terrain})
+		return
 	_terrain = {"ring": _load_lod_ring_levels({})}
 	if _fail_code != 0:
 		return
@@ -1533,7 +1543,38 @@ func _stream_mount(key: String, spec: Dictionary) -> void:
 	_stream_cell_roots[key] = holder
 
 
+var _stream_cell_seen: Dictionary = {}
+var _stream_cell_normal_rids: Dictionary = {}
+var _stream_mounted_sha := ""
+
+func _stream_mount_btd(key: String, spec: Dictionary) -> void:
+	if not _stream_cell_roots.has(key):
+		var holder := Node3D.new()
+		_world.add_child(holder)
+		_stream_cell_roots[key] = holder
+		_stream_cell_seen[key] = {}
+		_stream_cell_normal_rids[key] = []
+	for pin in spec.get("packages", []):
+		_surface_cache.clear()
+		_material_cache.clear()
+		_package_images.clear()
+		_load_objects(pin, _stream_cell_seen[key], _stream_cell_roots[key])
+		if _fail_code != 0:
+			return
+		_stream_cell_normal_rids[key].append_array(_owned_normal_rids)
+		_owned_normal_rids.clear()
+		_stream_mounted_sha = str(pin.sha256)
+
+func _stream_free_normals(rids: Array) -> void:
+	await process_frame
+	var device := RenderingServer.get_rendering_device()
+	if device:
+		for rid in rids:
+			if device.texture_is_valid(rid):
+				device.free_rid(rid)
+
 func _stream_apply(message: Dictionary) -> void:
+	_stream_mounted_sha = ""
 	for key in message.get("drop", []):
 		if _stream_cell_roots.has(key):
 			var holder: Node3D = _stream_cell_roots[key]
@@ -1541,7 +1582,17 @@ func _stream_apply(message: Dictionary) -> void:
 			holder.queue_free()
 			_stream_cell_roots.erase(key)
 			_terrain_cells.erase(key)
+			if _stream_cell_normal_rids.has(key):
+				_stream_free_normals(_stream_cell_normal_rids[key])
+				_stream_cell_normal_rids.erase(key)
+				_stream_cell_seen.erase(key)
 	var entries: Dictionary = message.get("mount", {})
+	if _terrain_source == "btd_surface":
+		for key in entries:
+			_stream_mount_btd(str(key), entries[key])
+			if _fail_code != 0:
+				return
+		return
 	for key in entries:
 		if not _stream_cell_roots.has(key):
 			_stream_mount(str(key), entries[key])
@@ -1619,7 +1670,8 @@ func _stream_process() -> void:
 		_stream_pending = message
 	else:
 		_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq,
-			"camera": _applied_camera, "ground": _pose_ground, "resident_keys": _stream_cell_roots.keys()})
+			"camera": _applied_camera, "ground": _pose_ground, "resident_keys": _stream_cell_roots.keys(),
+			"mounted_sha256": _stream_mounted_sha})
 
 
 func _begin_pose() -> void:

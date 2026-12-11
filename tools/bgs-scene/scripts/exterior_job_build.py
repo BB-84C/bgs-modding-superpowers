@@ -629,24 +629,14 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
     return pin(package / "scene.json"), info, carry
 
 
-def build_starfield(args):
-    """Same exterior job shape; BTD replaces LAND, not the roster or renderer."""
-    started = time.monotonic()
-    out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    root = out / "root"
-    root.mkdir()
-    args.file = args.file or GAMES[args.game]["master"]
-    if not args.xedit_pid:
-        raise ValueError("Starfield worldspace build needs the live WRLD and LTEX records")
-    grid = (*args.grid_min, *args.grid_max)
+def starfield_frozen_assets(args, root):
+    """One archive index and frozen root for every request of one Starfield world."""
     # Stock BA2s are the same archive/loose source used by the shared worldspace path.
     archives = sorted((p for p in args.data_dir.glob("*.ba2")
                        if not p.name.lower().startswith("starfield - voices")),
                       key=lambda p: ("patch" not in p.name.lower(), p.name.lower()))
     index = FREEZE.ArchiveIndex(args.bgs_archive, archives)
     index.prefill()
-    index_s = round(time.monotonic() - started, 2)
     unavailable = set()
     member_cache = args.frozen_members
     reuse = dict(hits=0, published=0, bypassed=0, extraction_s=0.0)
@@ -700,6 +690,23 @@ def build_starfield(args):
         if required and any(not (root / path).is_file() for path in paths):
             raise ValueError("Required Starfield terrain assets are missing: %s" %
                              [path for path in paths if not (root / path).is_file()])
+
+    return freeze, unavailable, reuse
+
+
+def build_starfield(args):
+    """Same exterior job shape; BTD replaces LAND, not the roster or renderer."""
+    started = time.monotonic()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    root = out / "root"
+    root.mkdir()
+    args.file = args.file or GAMES[args.game]["master"]
+    if not args.xedit_pid:
+        raise ValueError("Starfield worldspace build needs the live WRLD and LTEX records")
+    grid = (*args.grid_min, *args.grid_max)
+    freeze, unavailable, reuse = starfield_frozen_assets(args, root)
+    index_s = round(time.monotonic() - started, 2)
 
     t = time.monotonic()
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:

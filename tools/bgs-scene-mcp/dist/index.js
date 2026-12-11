@@ -651,9 +651,10 @@ async function main() {
                 };
                 if (args.stream === true) {
                     let stream;
+                    let memberLease;
                     try {
-                        if (game !== "fallout4" && game !== "skyrim-se-classic" && game !== "skyrim-ng") {
-                            throw new Error("streaming currently supports Fallout 4 and Skyrim SE (Classic and NG)");
+                        if (game !== "fallout4" && game !== "skyrim-se-classic" && game !== "skyrim-ng" && game !== "starfield") {
+                            throw new Error("unsupported exterior streaming game");
                         }
                         if (game !== resolveViewGame(xsession))
                             throw new Error("streaming game differs from xEdit session");
@@ -666,16 +667,22 @@ async function main() {
                         else if (xsession.launchMode !== "stock-read-only") {
                             throw new Error("streaming requires an MO2 or stock-read-only xEdit session");
                         }
+                        if (game === "starfield" && assetSource)
+                            throw new Error("Starfield streaming currently requires stock-read-only");
                         const worldspace = String(args.worldspace).trim();
                         if (grid[2] < grid[0] || grid[3] < grid[1] || grid[2] - grid[0] >= 32 || grid[3] - grid[1] >= 32) {
                             throw new Error("streaming grid must be ordered and at most 32x32 cells");
                         }
-                        const size = args.windowSize ?? 5;
+                        const size = args.windowSize ?? (game === "starfield" ? 3 : 5);
                         if (typeof size !== "number" || !Number.isInteger(size) || size < 1 || size > 9 || size % 2 === 0)
                             throw new Error("windowSize must be odd, in 1..9");
-                        const x = (grid[0] + grid[2] + 1) * 2048;
-                        const z = -(grid[1] + grid[3] + 1) * 2048;
-                        const camera = streamCamera(args.camera ?? { eye: [x, 0, z], look_at: [x + 800, -28, z], fov: args.fov ?? 68 });
+                        const halfCell = game === "starfield" ? 50 : 2048;
+                        const x = (grid[0] + grid[2] + 1) * halfCell;
+                        const z = -(grid[1] + grid[3] + 1) * halfCell;
+                        const defaults = game === "starfield"
+                            ? { eye: [x, 85, z], look_at: [x + 38, 30, z - 20], fov: args.fov ?? 70 }
+                            : { eye: [x, 0, z], look_at: [x + 800, -28, z], fov: args.fov ?? 68 };
+                        const camera = streamCamera(args.camera ?? defaults);
                         for (const key of ["width", "height"]) {
                             if (args[key] === undefined)
                                 continue;
@@ -684,8 +691,12 @@ async function main() {
                                 throw new Error(`${key} must be an integer in 64..4096`);
                             config[key] = n;
                         }
+                        if (game === "starfield")
+                            memberLease = leaseExteriorMembers(settings.workRoot, game, xsession);
                         stream = new ExteriorStream(config, { worldspace, game, assetSource, grid, size, camera, dataDir: xsession.dataPath,
-                            xeditPid: xsession.daemonPid, exporter: settings.exporter, terrain: process.env.BGS_SCENE_TERRAIN,
+                            xeditPid: xsession.daemonPid, exporter: settings.exporter,
+                            terrain: game === "starfield" ? process.env.BGS_SCENE_BTD : process.env.BGS_SCENE_TERRAIN,
+                            frozenMembers: memberLease?.root,
                             archive: process.env.BGS_SCENE_BGS_ARCHIVE || process.env.BGS_ARCHIVE_EXE || "D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe" });
                         const ready = await stream.ready;
                         if (typeof ready.pid !== "number" || !isPidAlive(ready.pid))
@@ -700,6 +711,8 @@ async function main() {
                         stream.exited.then(() => {
                             sessions.delete(id);
                             removeSessionWorkRoot(settings.workRoot, id);
+                            memberLease?.release();
+                            maintainFrozenCache();
                         });
                         // Stdio EOF closes this owner-bound session; no legacy resident re-adoption.
                         return jsonResult({ ok: true, tool: name, sessionId: id, data: { ...ready, session: session.snapshot() } });
@@ -713,8 +726,12 @@ async function main() {
                         }
                         const stderrTail = streamStderrTail(workRoot);
                         // The shared finally may clean this only once the controller and its child are down.
-                        if (stream?.active)
+                        if (stream?.active) {
                             scratch.keep = true;
+                            stream.exited.then(() => memberLease?.release());
+                        }
+                        else
+                            memberLease?.release();
                         return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: error.message,
                             ...(stderrTail ? { stderrTail } : {}) }, true);
                     }
