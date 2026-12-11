@@ -135,6 +135,67 @@ def roster_from_pipe(pipe, file_name, worldspace, grid_min, grid_max, max_refs=1
     return rows
 
 
+def _large_ref_children(pipe, location, path, *, optional=False):
+    result = []
+    while True:
+        reply = pipe.call('elements.children', {**location, 'path': path, 'limit': 512, 'offset': len(result)})
+        if not reply.get('ok'):
+            error = reply.get('error') or {}
+            if optional and error.get('code') in ('element_not_found', 'path_not_found'):
+                return []
+            raise ValueError('Cannot read Starfield large-reference index: %s' % error)
+        data = reply['result']
+        rows = data.get('children', [])
+        result.extend(rows)
+        if not data.get('truncated'):
+            return result
+        if not rows:
+            raise ValueError('Empty continuation in Starfield large-reference index')
+
+
+def starfield_large_refs(pipe, file_name, worldspace, grid, existing):
+    """RNAM buckets describe occupied cells; each entry points to the REFR's source cell."""
+    base = {'file': file_name, 'formId': worldspace}
+    winning = SF.call(pipe, 'records.winning_override', base)['locator']
+    winner = {'file': winning['file'], 'formId': winning['formId']}
+    locations = [base] if winner == base else [winner, base]
+    x0,y0,x1,y1 = grid
+    already = {row['refr'] for row in existing}
+    targets = {}
+    index_cells = 0
+    for location in locations:
+        for row in _large_ref_children(pipe, location, 'Large References', optional=True):
+            match = re.fullmatch(r'X: (-?\d+), Y: (-?\d+)', row['object'].get('summary', ''))
+            if not match:
+                raise ValueError('Malformed Starfield RNAM coverage cell')
+            x, y = map(int, match.groups())
+            if not (x0 <= x <= x1 and y0 <= y <= y1):
+                continue
+            index_cells += 1
+            path = row['locator']['path'] + '\\References'
+            for item in _large_ref_children(pipe, location, path):
+                ref = re.fullmatch(r'\[REFR:([0-9A-Fa-f]{8})\]', item['object'].get('summary', ''))
+                if ref is None:
+                    continue
+                identifier = ref[1].upper()
+                if identifier in already or identifier in targets:
+                    continue
+                fields = {child['object']['name']: child['object'].get('value') for child in
+                          _large_ref_children(pipe, location, item['locator']['path'])}
+                targets[identifier] = int(fields['X']), int(fields['Y'])
+    cells = {}
+    for identifier, coord in targets.items():
+        cells.setdefault(coord, set()).add(identifier)
+    added = {}
+    for coord, identifiers in sorted(cells.items()):
+        for row in roster_from_pipe(pipe, file_name, worldspace, coord, coord):
+            if row['refr'] in identifiers and row.get('model'):
+                added[row['refr']] = row
+    return list(added.values()), {'indexCells': index_cells, 'sourceCells': len(cells),
+        'candidates': len(targets), 'added': len(added), 'addedRefs': sorted(added),
+        'unresolvedRefs': sorted(targets.keys() - added.keys())}
+
+
 def ring_rect(grid_min, grid_max, level, margin):
     """The tile-aligned cell rectangle of one LOD level, `margin` tiles around the block."""
     x0 = (min(grid_min[0], grid_max[0]) // level - margin) * level
@@ -735,6 +796,8 @@ def build_starfield(args):
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         files = SF.call(pipe, "files.list", {}).get("files", [])
         rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
+        additions, large_refs = starfield_large_refs(pipe, args.file, args.worldspace, grid, rows)
+        rows.extend(additions)
         roster_s = round(time.monotonic() - t, 2)
         diagnostic = args.diagnostic or args.exporter.with_name("bgs-scene.exe")
         terrain, terrain_receipt = SF.build(
@@ -766,6 +829,7 @@ def build_starfield(args):
     deferred = [row for row in deferred if row["refr"] not in accepted]
     roster["water_surface_deferred"] = len(deferred)
     roster["water_projected_approx"] = len(accepted)
+    roster["largeReferences"] = large_refs
     if deferred:
         (out / "water_surface_deferred.json").write_text(json.dumps(deferred, indent=1), encoding="utf-8")
     batches = partition_starfield_placements(instances)

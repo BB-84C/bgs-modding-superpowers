@@ -18,6 +18,28 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         with self.assertRaises(worker.WorkerError):
             worker.worldspace_selector('Starfield.esm:not-a-form')
 
+    def test_large_refs_use_coverage_buckets_not_anchor_grid(self):
+        def row(path, summary='', name='', value=''):
+            return {'locator': {'path': path}, 'object': {'summary': summary, 'name': name, 'value': value}}
+        refs = {
+            'Large References': [row('near', 'X: 1, Y: 2'), row('far', 'X: 2, Y: 2')],
+            'near\\References': [row('a', '[REFR:00000011]'), row('b', '[REFR:00000022]'), row('c', '[REFR:00000022]')],
+            'b': [row('', name='X', value='2'), row('', name='Y', value='2')],
+        }
+        pipe = Mock()
+        def request(command, args):
+            if command == 'records.winning_override':
+                return {'ok': True, 'result': {'locator': {'file': 'Master.esm', 'formId': '00000001'}}}
+            return {'ok': True, 'result': {'children': refs[args['path']], 'truncated': False}}
+        pipe.call.side_effect = request
+        existing = [{'refr': '00000011'}]
+        add = {'refr': '00000022', 'model': 'mesh'}
+        with patch.object(builder, 'roster_from_pipe', return_value=[add, {'refr': '00000033'}]) as roster:
+            added, stats = builder.starfield_large_refs(pipe, 'Master.esm', '00000001', (1,2,1,2), existing)
+        self.assertEqual(added, [add])
+        self.assertEqual(stats['added'], 1)
+        roster.assert_called_once_with(pipe, 'Master.esm', '00000001', (2,2), (2,2))
+
     def test_surface_indices_retain_discrete_ids_and_alpha(self):
         # Two palette slots; the other two codes are base-only and out of table.
         raw, unresolved = sf.surface_texels([100, 200], [0, (2048 << 3) | 1, 1, (1024 << 3) | 7],
