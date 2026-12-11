@@ -93,6 +93,18 @@ describe("buildWorkerArgv", () => {
     expect(flagValue(world, "--work-root")).toBe("D:\\work\\sc_abc");
   });
 
+  test("Starfield stock cell launch takes the resolved CDB and archives without a frozen root", () => {
+    const argv = buildWorkerArgv(config(), "view", { game: "starfield", xeditPid: 20,
+      cell: "00000025", exporter: "D:\\tools\\export.exe", cdb: "D:\\cache\\materialsbeta.cdb",
+      assetArchives: ["D:\\Data\\Starfield - Meshes01.ba2", "D:\\Data\\Starfield - Materials.ba2"],
+      bgsArchive: "D:\\tools\\bgs-archive.exe" });
+    expect(flagValue(argv, "--cdb")).toBe("D:\\cache\\materialsbeta.cdb");
+    expect(flagValue(argv, "--bgs-archive")).toBe("D:\\tools\\bgs-archive.exe");
+    expect(argv).toContain("--bounded-starfield-cell");
+    expect(argv.filter(arg => arg === "--asset-archive")).toHaveLength(2);
+    expect(argv).not.toContain("--root");
+  });
+
   test("missing required extras fail before spawning", () => {
     expect(() => buildWorkerArgv(config(), "camera")).toThrow(/camera requires/);
     expect(() => buildWorkerArgv(config(), "start")).toThrow(/scene package/);
