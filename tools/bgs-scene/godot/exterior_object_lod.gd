@@ -3,10 +3,14 @@ extends RefCounted
 ## BTOs never suppress coarser objects. Terrain has its own independent coverage.
 const FO4 = preload("res://fo4_object_lod_import.gd")
 const TES5 = preload("res://skyrim_object_lod_import.gd")
+const Terrain = preload("res://lod_ring_layer.gd")
 const Admit = preload("res://scene_json_admission.gd")
 const SCHEMA := "bgs-scene-object-lod-layer/v1"
 const SHADER := """shader_type spatial;
-render_mode cull_disabled;
+render_mode cull_disabled, unshaded;
+uniform vec3 lod_sun_direction = vec3(0.42,0.79,0.44);
+uniform vec3 lod_sun_color = vec3(1.0,0.97,0.90);
+uniform bool snow_variant = false;
 uniform sampler2D color_image : source_color, filter_linear_mipmap, repeat_disable;
 uniform sampler2D owner_image : filter_nearest, repeat_disable;
 uniform ivec2 min_cell;
@@ -35,10 +39,18 @@ void fragment() {
 	if (int(round(texelFetch(owner_image,cell,0).r*255.0)) != object_level) discard;
 	vec4 texel = use_color_image ? texture(color_image,UV) : vec4(0.34,0.34,0.30,1.0);
 	if (alpha_capable && clip_enabled && !alpha_pass(texel.a)) discard;
-	ALBEDO = texel.rgb;
-	vec3 n = normalize(cross(dFdx(VERTEX), dFdy(VERTEX)));
-	NORMAL = dot(n, VIEW) < 0.0 ? -n : n;
-	ROUGHNESS = 0.9;
+	vec3 n_view = normalize(cross(dFdx(VERTEX), dFdy(VERTEX)));
+	vec3 n = mat3(INV_VIEW_MATRIX) * (dot(n_view, VIEW) < 0.0 ? -n_view : n_view);
+	// Object packets have no vertex normals. Use the same directional light as
+	// terrain, with a neutral diffuse floor instead of double-sided sky-only BRDF.
+	float diffuse = clamp(0.25 + 0.75*dot(n,lod_sun_direction),0.0,1.0);
+	vec3 base = texel.rgb;
+	if (snow_variant) {
+		// Approximate the separately named snow material: retain the atlas and
+		// add a restrained upward-facing snow tint, not a runtime snow claim.
+		base = mix(base, vec3(0.52,0.56,0.60),0.57*smoothstep(0.18,0.84,n.y));
+	}
+	ALBEDO = base * (vec3(0.64) + 0.58*lod_sun_color*diffuse);
 }
 """
 
@@ -85,6 +97,8 @@ static func attach(root: Node3D, bytes: PackedByteArray) -> Dictionary:
 	var near: Array = layer.near
 	if bounds.size()!=4 or near.size()!=4 or int(bounds[2])-int(bounds[0]) not in range(0,256) or int(bounds[3])-int(bounds[1]) not in range(0,256):
 		return {"ok":false,"code":"object_lod_extent"}
+	if layer.tiles.size() > 192 or layer.textures.size() > 24:
+		return {"ok":false,"code":"object_lod_manifest_budget"}
 	var shader := Shader.new()
 	shader.code = SHADER
 	var gray := Image.create_empty(1,1,false,Image.FORMAT_RGBA8)
@@ -160,6 +174,9 @@ static func attach(root: Node3D, bytes: PackedByteArray) -> Dictionary:
 			stats[tier].parts += 1
 			stats[tier].triangles += count
 			triangles += count
+			material.set_shader_parameter("lod_sun_direction",Terrain.scene_sun_direction)
+			material.set_shader_parameter("lod_sun_color",Terrain.scene_sun_color)
+			material.set_shader_parameter("snow_variant", layer.game != "fallout4" and str(part.get("name", "")).to_lower().begins_with("objsnow"))
 			nodes.append([mesh,material,level])
 	var mask := ImageTexture.create_from_image(ownership(bounds,near,accepted))
 	var container := Node3D.new()
