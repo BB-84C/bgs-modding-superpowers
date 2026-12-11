@@ -330,6 +330,19 @@ class _RosterPipe:
 
 
 class CellRosterTests(unittest.TestCase):
+    def test_no_generated_light_list_for_a_cell_without_lights(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with patch.object(worker, "exporter_accepts_light_list", return_value=True), \
+                patch.dict(worker.os.environ, {"BGS_SCENE_LIGHT_LIST": ""}), \
+                patch("cell_lights.collect", return_value={"lights": []}), \
+                patch("cell_lights.render_text", return_value="cell file Fallout4.esm\n") as render:
+            args = SimpleNamespace(work_root=Path("unused"), session_id="cell")
+            self.assertIsNone(worker.resolve_light_list(
+                args, None, "Fallout4.esm", "0000DB41", [{"references": []}], "fallout4", None))
+            render.assert_not_called()
+
     def test_rotation_is_converted_from_degrees_exactly_once_and_disabled_rows_are_skipped(self):
         pages = [{"references": [
             {"formId": "00000001", "base": {"formId": "00000002",

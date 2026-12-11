@@ -1981,6 +1981,9 @@ def resolve_light_list(args, pipe, cell_file, cell_id, pages, game, exporter):
                                        lambda file_name, form_id, path="": cell_children(
                                            pipe, file_name, form_id, path),
                                        cell_file, game=game, cache={})
+        if not document.get("lights"):
+            # The exporter rejects metadata-only lists; keep the unlit package path.
+            return None
         body = cell_lights.render_text(document)
         # The runtime keeps lights constant (flicker is not animated yet) and the 5ff0643 exporter
         # arm accepts 17 columns, so drop the optional flicker triples before handing the file over.
