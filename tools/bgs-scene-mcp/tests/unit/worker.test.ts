@@ -89,7 +89,8 @@ describe("buildWorkerArgv", () => {
     expect(flagValue(world, "--adapter-index")).toBe("1");
     expect(flagValue(world, "--job-timeout")).toBe("3600");
     expect(world).toContain("--dry-run");
-    expect(world).not.toContain("--session-id");
+    expect(flagValue(world, "--session-id")).toBe("sc_abc");
+    expect(flagValue(world, "--work-root")).toBe("D:\\work\\sc_abc");
   });
 
   test("missing required extras fail before spawning", () => {
