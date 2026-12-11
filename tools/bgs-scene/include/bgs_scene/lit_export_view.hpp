@@ -18,6 +18,8 @@ struct LitExportRetention {
     uint64_t input_bytes{}, geometry_bytes{};
     // Nonempty only for explicit single-member export. Actual root roster order.
     std::vector<uint32_t> original_member_blocks;
+    // Export-only degradations, not fatal Legacy LitAsset validation flags.
+    std::vector<std::string> unsupported_features;
 };
 struct LitExportLoadPolicy {
     uint64_t max_working_set_estimate_bytes;
@@ -91,6 +93,8 @@ struct LitExportBudgetState {
     LitExportLoadStats& stats;
     uint64_t unique_input_bytes{}, committed_geometry_bytes{}, pending_geometry_bytes{};
     std::optional<uint32_t> member_block;
+    // One parsed CDB and event index across all model loads of this request.
+    std::shared_ptr<sfmat::Database> material_database;
     void observe() {
         auto n=export_add(unique_input_bytes,export_product(4,export_add(committed_geometry_bytes,pending_geometry_bytes)));
         n=export_add(n,export_product(2,stats.max_source_file_bytes));

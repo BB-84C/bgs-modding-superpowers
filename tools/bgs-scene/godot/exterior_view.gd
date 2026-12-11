@@ -12,6 +12,9 @@ const LodRingLayer = preload("res://lod_ring_layer.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
+# Ground contact is a small preview correction, not a replacement for authored Z.
+# The observed FO4 LAND vs LOD seam error reaches 68 BU; allow one 8-BU step past it.
+const FO4_LAND_CONTACT_TOLERANCE_BU := 72.0
 
 const OBJECT_SHADER := """shader_type spatial;
 render_mode cull_disabled;
@@ -229,7 +232,8 @@ func _load() -> void:
 		return
 	var doc := _normalise_land(land_admitted.value)
 	var pages := _resolved_pages(doc, int(_config.get("terrain_page_size", 128)))
-	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages, _page_normals)
+	var blend_quadrant_bases := bool(terrain_cfg.get("blend_quadrant_bases", false))
+	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages, _page_normals, blend_quadrant_bases)
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
@@ -245,7 +249,7 @@ func _load() -> void:
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
 		"pages": _images.size(), "page_source": _page_source,
 		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips,
-		"normal_pages": _normal_pages}
+		"normal_pages": _normal_pages, "blend_quadrant_bases": blend_quadrant_bases}
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
@@ -363,6 +367,10 @@ func _tint_subtree(node: Node, color, prefix: String) -> void:
 ## Nested LOD ladder: level i is cut outside its `footprint` (the previous level's world rect or,
 ## for the finest level, the near block), and its clipped boundary is stitched onto the previous
 ## level's outer edge profile so the two heightfields meet without a step.
+#: Levels that declared pages but resolved none, recorded in the ring receipt as page_gaps.
+var _ring_page_gaps: Array = []
+
+
 func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	var levels: Array = ring_cfg.get("levels", [])
@@ -370,11 +378,11 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var pages_seen: Dictionary = {}
 	for level_cfg in levels:
 		for page in level_cfg.get("textures", []):
-			var name := str(page.get("page", ""))
+			var name := str(page.get("name", page.get("page", "")))
 			if pages_seen.has(name):
 				continue
-			pages_seen[name] = true
 			if _load_ring_page(page):
+				pages_seen[name] = true
 				loaded_textures += 1
 	if _images.has("exterior_neutral_ground"):
 		pass
@@ -384,12 +392,14 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var expected := _near_block_rect(near_cells)
 	var skipped: Array = []
 	var level_reports: Array = []
+	var ring_page_gaps: Array = _ring_page_gaps
 	var profiles: Array = []
 	var previous_rect: Array = []
 	var previous_native: Array = []
 	var drawn := 0
 	var triangles_in := 0
 	var inside := 0
+	var skirt_triangles := 0
 	for index in levels.size():
 		var level_cfg: Dictionary = levels[index]
 		var footprint: Array = level_cfg.get("footprint", [])
@@ -420,34 +430,31 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 			continue
 		var stitch_enabled: bool = bool(ring_cfg.get("stitch_boundary", true))
 		var feather_bu: float = float(ring_cfg.get("feather_bu", 1024.0))
-		var overlap_bu: float = float(ring_cfg.get("overlap_bu", 0.0))
-		if index > 0 and overlap_bu > 0.0:
-			# Keep the coarse level a little inside the finer level's rect: the two surfaces overlap
-			# for `overlap_bu` and the depth buffer decides, so the cut line never shows.
-			ring_rect = [float(ring_rect[0]) + overlap_bu, float(ring_rect[1]) - overlap_bu,
-				float(ring_rect[2]) + overlap_bu, float(ring_rect[3]) - overlap_bu]
-		# The near->finest-level seam is its own switch (stitch_near, default on); the
-		# level-to-level boundaries use `stitch_boundary` or switch to overlap.
+		# Never inset this cut: overlapping heightfields can cross even with depth testing.
+		# Cover the vertical gap at coarser joins without expanding their horizontal coverage.
 		var stitch_near: bool = bool(ring_cfg.get("stitch_near", true))
-		var stitch_here: bool = stitch_near if index == 0 \
-			else (stitch_enabled and overlap_bu <= 0.0)
+		var stitch_here: bool = stitch_near if index == 0 else stitch_enabled
 		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
 			near_heights if (index == 0 and stitch_here) else {}, false,
-			profiles if stitch_here else [], feather_bu if stitch_here else 0.0)
+			profiles if stitch_here else [], feather_bu if stitch_here else 0.0,
+			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU)
 		var level_drawn := 0
 		var level_in := 0
 		var level_inside := 0
+		var level_skirts := 0
 		for row in report:
 			level_drawn += int(row.get("triangles_drawn", 0))
 			level_in += int(row.get("triangles_in", 0))
 			level_inside += int(row.get("triangles_inside", 0))
+			level_skirts += int(row.get("skirt_triangles", 0))
+		skirt_triangles += level_skirts
 		drawn += level_drawn
 		triangles_in += level_in
 		inside += level_inside
 		level_reports.append({"level": int(level_cfg.get("level", 0)),
 			"tiles": tiles.size(), "triangles_in": level_in,
 			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
-			"unified_page": str(level_cfg.get("unified_page", "")),
+			"skirt_triangles": level_skirts, "unified_page": str(level_cfg.get("unified_page", "")),
 			"footprint": footprint})
 		var world_rect: Array = level_cfg.get("world_rect", [])
 		if world_rect.size() == 4:
@@ -463,11 +470,11 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		_fail("lod_ring_inside_near_block", 65)
 		return {}
 	var first_footprint: Array = levels[0].get("footprint", []) if not levels.is_empty() else []
-	return {"levels": level_reports, "level_count": level_reports.size(),
+	return {"levels": level_reports, "page_gaps": _ring_page_gaps,
 		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
 		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
-		"triangles_inside": inside, "skirt_triangles": 0, "footprint": first_footprint,
-		"skipped": skipped, "stitch": "level-edges"}
+		"triangles_inside": inside, "skirt_triangles": skirt_triangles, "footprint": first_footprint,
+		"skipped": skipped, "stitch": "exact-cut-with-inner-skirts"}
 
 
 func _peek_ring_tile_count(levels: Array) -> int:
@@ -492,7 +499,8 @@ func _load_ring_page(page: Dictionary) -> bool:
 		ok = image.load_png_from_buffer(raw_page) == OK and image.get_width() > 0
 	if not ok:
 		return false
-	image.generate_mipmaps()
+	if not image.is_compressed() and not image.has_mipmaps():
+		image.generate_mipmaps()
 	_images[name] = ImageTexture.create_from_image(image)
 	return true
 
@@ -555,19 +563,18 @@ func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
 	# water), and a per-level "most common page" wipes those materials out. A job may still pin
 	# unified_page explicitly; the tile borders are cross-faded in add_ring instead.
 	level_cfg["unified_page"] = unified_page
-	# A level that produced no tile must say so: an empty page table used to load every tile
-	# with no material, draw nothing and still report success (silent failure).
 	if tiles.is_empty():
 		_fail_detail = {"level": int(level_cfg.get("level", 0)), "skipped": skipped,
 			"footprint": level_cfg.get("footprint", [])}
 		_fail("lod_ring_no_tiles", 65)
 		return {}
+	# Per-tile pages are valid without a unified page. If none load, report the degradation
+	# and retain the ring geometry and its fallback material.
 	var pages_declared: Array = level_cfg.get("textures", [])
-	if not pages_declared.is_empty() and unified_page.is_empty():
-		_fail_detail = {"level": int(level_cfg.get("level", 0)), "pages": pages_declared.size(),
-			"skipped": skipped}
-		_fail("lod_ring_no_pages", 65)
-		return {}
+	if not pages_declared.is_empty() and not pages_declared.any(func(page):
+			return _images.has(str(page.get("name", page.get("page", ""))))):
+		_ring_page_gaps.append({"level": int(level_cfg.get("level", 0)),
+			"pages_declared": pages_declared.size(), "tiles": tiles.size()})
 	return tiles
 
 
@@ -940,7 +947,12 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 				ground = _btd_ground_offset(float(values[1]), -float(values[2]))
 			else:
 				ground = LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
-			offsets[instance] = float(values[0]) - ground
+			var offset := float(values[0]) - ground
+			if _terrain_source == "land_layers" and str(scene.get("game", "")) == "fallout4":
+				offset = _fo4_land_contact_offset(float(values[0]), ground)
+				if not is_finite(offset):
+					continue
+			offsets[instance] = offset
 			grounded += 1
 
 	# The package places objects in the game's native frame (z up); the terrain module
@@ -977,6 +989,13 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
 		"missing": missing, "texture_count": _package_images.size(),
 		"unique_placements": local_instances.size()}
+
+
+## Snap only plausible terrain contacts; hanging meshes and raised structures
+## keep their record placement. This offset is added to world translation Z.
+static func _fo4_land_contact_offset(lowest_z: float, terrain_z: float) -> float:
+	var delta := terrain_z - lowest_z
+	return delta if is_finite(delta) and absf(delta) <= FO4_LAND_CONTACT_TOLERANCE_BU else NAN
 
 
 func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Dictionary) -> ArrayMesh:

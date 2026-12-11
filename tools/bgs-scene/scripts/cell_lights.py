@@ -3,14 +3,13 @@
 This is the product module for zero-configuration lighting: the worker already has the
 cell roster, and a light list is derived from it without the caller passing anything.
 
-    document = collect(cell_refs, children)
+    document = collect(cell_refs, children, file)
     text = render_text(document)
 
-`cell_refs` is the `result` object of a `cell.references` reply (refs whose base is a
-LIGH are the light sources). `children` is a callable
-`children(file, formId, path) -> [element node, ...]` wrapping one `elements.children`
-round trip of the xEdit session; everything else here is pure, which is what the unit
-tests exercise against recorded element trees.
+`cell_refs` is the `result` object of a `cell.references` reply, or the combined
+roster from `fetch_cell_references`. For TES5 and FO4, inline `baseLight`, `lightRadius`
+and `cellLighting` avoid `elements.children`; `children(file, formId, path)` serves
+only as the fallback when those fields are unavailable.
 
 Field names come from xEdit's own element labels (measured 2026-12-10 against the
 Sleeping Giant Inn): a LIGH's `DATA - Data` struct carries Radius / Color{Red,Green,Blue}
@@ -21,7 +20,7 @@ the block is read as well because those inherited fields win at runtime.
 Output document (bgs-scene-lights/v1):
 
     {"schema","game","units","cell":{"file","formId","editorId","interior"},
-     "cellLighting":{"local":{...},"template":{"formId","values"}},
+     "cellLighting":{"local":{...},"template":{"formId","values"},"effective":{...}},
      "lights":[{"id","formId","base","baseEditorId","kind","position","rotationDegrees",
                 "scale","radius","radiusSource","xrdsRaw","color","flags","fadeTime",
                 "value","weight","flicker":{"period","intensity","movement"},
@@ -36,7 +35,6 @@ import re
 
 SCHEMA = "bgs-scene-lights/v1"
 LIGHT_ROW_SCHEMA = "bgs-scene-light-list/v1"
-FLAG_BITS = {"dynamic": 0x1, "negative": 0x4, "flicker": 0x8, "shadow": 0x1000}
 MAX_WALK_DEPTH = 5
 # A light REFR only contributes its XRDS radius override, which is a direct child of the
 # record: no recursion at all.
@@ -133,17 +131,9 @@ def color(fields, *words):
 # --------------------------------------------------------------------------- record parsing
 
 
-def _flags_text(bits):
-    """Element-style names for a raw LIGH flags bit set (contract 0.37 raw encoding)."""
-    names = [name for name, bit in (("Dynamic", 0x1), ("Negative", 0x4), ("Flicker", 0x8),
-                                    ("Shadow Omnidirectional", 0x1000)) if bits & bit]
-    return ", ".join(names)
-
-
 def parse_ligh(fields):
     """The draw-relevant part of a LIGH record."""
     flags_text = str(find(fields, "flags", last="flags", under="data") or "")
-    low = flags_text.lower()
     flicker = {
         "period": number(find(fields, "flicker", "period")),
         "intensity": number(find(fields, "flicker", "intensity")),
@@ -153,11 +143,8 @@ def parse_ligh(fields):
         "radius": number(find(fields, "radius", last="radius", under="data")),
         "color": color(fields, "color"),
         "flagsText": flags_text,
-        "flags": sum(bit for name, bit in FLAG_BITS.items() if name in low),
-        "dynamic": "dynamic" in low,
-        "flicker": "flicker" in low,
-        "negative": "negative" in low,
-        "shadow": "shadow" in low,
+        # Older daemons provide names here, not the raw mask. Do not re-encode them.
+        "flags": None,
         "fadeTime": number(find(fields, "time", last="time")),
         "value": number(find(fields, "value", last="value")),
         "weight": number(find(fields, "weight", last="weight")),
@@ -232,7 +219,8 @@ def fetch_cell_references(call, file, form_id, grid=None, max_refs=20000, limit=
         offset += len(page)
         if not page or not result.get("hasMore"):
             break
-    return {"cell": (result if rows else {}).get("cell") or {}, "references": rows}
+    return {"cell": result.get("cell") or {}, "cellLighting": result.get("cellLighting"),
+            "references": rows}
 
 
 def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max_depth=MAX_WALK_DEPTH):
@@ -256,43 +244,29 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
     for ref in select_light_refs(cell_refs):
         base = ref.get("base") or {}
         ligh_id = base.get("formId")
-        if ligh_id not in ligh_cache:
-            ligh_cache[ligh_id] = parse_ligh(fields_of(ligh_id))
-        data = dict(ligh_cache[ligh_id])
-        # Contract 0.37 can also carry the LIGH prototype (`baseLight`: RADIUS / COLOR /
-        # FLAGS / TIME of DATA) on the reference row. When it does, those are the authored
-        # values and the per-light children walk is not needed at all.
         row_base = ref.get("baseLight")
-        if isinstance(row_base, dict):
-            if row_base.get("radius") is not None:
-                data["radius"] = float(row_base["radius"])
-            if row_base.get("flags") is not None:
-                data["flags"] = int(row_base["flags"])
-                data["flagsText"] = _flags_text(int(row_base["flags"]))
-            color = row_base.get("color")
-            if isinstance(color, list) and len(color) == 3:
-                data["color"] = [round(float(v), 6) for v in color]
-            if row_base.get("value") is not None:
-                data["value"] = float(row_base["value"])
-            if row_base.get("weight") is not None:
-                data["weight"] = float(row_base["weight"])
+        if isinstance(row_base, dict) and row_base:
+            # Use the producer's game-specific fields without deriving flag semantics
+            # from the integer (flagsBinary is xEdit's own textual rendering).
             flicker = row_base.get("flicker") or {}
-            if flicker.get("period") is not None:
-                data["flickerPeriod"] = float(flicker["period"])
-            if flicker.get("intensityAmplitude") is not None:
-                data["flickerIntensity"] = float(flicker["intensityAmplitude"])
-            if flicker.get("movementAmplitude") is not None:
-                data["flickerMovement"] = float(flicker["movementAmplitude"])
+            data = {**row_base, "flickerPeriod": flicker.get("period"),
+                    "flickerIntensity": flicker.get("intensityAmplitude"),
+                    "flickerMovement": flicker.get("movementAmplitude")}
+        else:
+            if ligh_id not in ligh_cache:
+                ligh_cache[ligh_id] = parse_ligh(fields_of(ligh_id))
+            data = ligh_cache[ligh_id]
         # Contract 0.35 can put the REFR's XRDS radius on the reference row itself
         # (`cell.references {includeLightRadius:true}`). When it is there the per-light children
         # walk disappears; when it is absent the walk below still yields the same number.
-        radius, radius_source, xrds = data["radius"], "ligh_data", None
+        radius, radius_source, xrds = data.get("radius"), "ligh_data", None
         row_radius = ref.get("lightRadius")
-        if isinstance(row_radius, dict) and row_radius.get("present") and row_radius.get("value") is not None:
-            xrds = float(row_radius["value"])
-            if abs(xrds) > 1.0:
-                radius, radius_source = abs(xrds), "xrds"
-            radius_from_row = abs(xrds) > 1.0
+        radius_from_row = False
+        if isinstance(row_radius, dict):
+            if row_radius.get("present") and row_radius.get("value") is not None:
+                xrds = float(row_radius["value"])
+                if abs(xrds) > 1.0:
+                    radius, radius_source, radius_from_row = abs(xrds), "xrds", True
         else:
             # A light REFR is only read for its XRDS radius override, which is a direct child of
             # the record. Walking the rest of the placement record cost ~4 extra round trips per
@@ -321,25 +295,29 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
             "radiusSource": radius_source,
             "radiusFromRow": radius_from_row,
             "xrdsRaw": xrds,
-            "color": data["color"],
-            "flags": data["flags"],
-            "flagsText": data["flagsText"],
-            "fadeTime": data["fadeTime"],
-            "value": data["value"],
-            "weight": data["weight"],
+            "color": data.get("color"),
+            "flags": data.get("flags"),
+            "flagsBinary": data.get("flagsBinary"),
+            "flagsText": data.get("flagsText"),
+            "fadeTime": data.get("fadeTime"),
+            "value": data.get("value"),
+            "weight": data.get("weight"),
             "flicker": {"period": data["flickerPeriod"], "intensity": data["flickerIntensity"],
                         "movement": data["flickerMovement"]},
             "initiallyDisabled": bool(ref.get("initiallyDisabled")),
             "deleted": bool(ref.get("deleted")),
         })
 
-    cell_fields = fields_of(cell_id)
-    local = parse_xcll(cell_fields)
-    template = {"formId": None, "values": None}
-    match = re.search(r"\[LGTM:([0-9A-Fa-f]{8})\]", str(find(cell_fields, "ltmp") or ""))
-    if match:
-        template = {"formId": match.group(1),
-                    "values": parse_xcll(fields_of(match.group(1)))}
+    cell_lighting = cell_refs.get("cellLighting")
+    if not isinstance(cell_lighting, dict):
+        cell_fields = fields_of(cell_id)
+        local = parse_xcll(cell_fields)
+        template = {"formId": None, "values": None}
+        match = re.search(r"\[LGTM:([0-9A-Fa-f]{8})\]", str(find(cell_fields, "ltmp") or ""))
+        if match:
+            template = {"formId": match.group(1),
+                        "values": parse_xcll(fields_of(match.group(1)))}
+        cell_lighting = {"local": local, "template": template}
     flags = cell_refs.get("cell") or {}
     # The reply spells this either way: an explicit `interior`, or the worldspace marker
     # `exterior: false`. Both mean the cell is an interior.
@@ -351,7 +329,7 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
                   "color": "0..1, authored 0..255 divided by 255"},
         "cell": {"file": cell.get("file") or file, "formId": cell_id,
                  "editorId": cell.get("editorId"), "interior": interior},
-        "cellLighting": {"local": local, "template": template},
+        "cellLighting": cell_lighting,
         "lights": lights,
     }
 
@@ -361,7 +339,10 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
 
 def render_text(document):
     """The exporter's `--light-list` body for one document."""
-    local = ((document.get("cellLighting") or {}).get("local")) or {}
+    lighting = document.get("cellLighting") or {}
+    local = lighting.get("effective")
+    if not isinstance(local, dict):
+        local = lighting.get("local") or {}
     cell = document.get("cell") or {}
     lines = [
         "# %s - %s (%s)." % (LIGHT_ROW_SCHEMA, cell.get("editorId") or "cell", cell.get("formId") or "?"),

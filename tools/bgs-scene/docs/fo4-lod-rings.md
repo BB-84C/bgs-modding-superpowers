@@ -33,9 +33,13 @@ never guesses world placement.
 4. **Shading**: ring tiles are `unshaded` and apply their own lambert term with the authored
    `_msn` normal page (`ambient 0.55`, sun direction as a uniform). Tile meshes carry no vertex
    normals, so letting the engine light them turns the ground dark red/green.
-5. **Near layers**: each LAND quadrant gets its own base page, tiled by world XZ
-   (`tiling_bu`, default 1024). VTXT alpha weights are not applied yet — wire the layer
-   sampler in the same material when the weight fixtures land.
+5. **Near layers**: each LAND quadrant keeps its own BTXT base and up to eight ATXT pages in
+   `terrain.land_layers` order, tiled by world XZ (`tiling_bu`, default 1024). Two linear 17×17
+   RGBAF images carry VTXT slots 0–3 and 4–7. UV2 addresses texel centers at the vertices, then
+   the triangles interpolate the weights, including position 288. The base receives the
+   remaining weight after accounting for all eight slots. The legacy cross-quadrant BTXT
+   ramp is off by default; set `terrain.blend_quadrant_bases: true` in an exterior job to
+   opt in. The exterior receipt reports the selected value.
 
 ## Evidence
 
@@ -46,9 +50,9 @@ keep every triangle.
 
 ## Limits
 
-World-axis tangent frame for the normal map, no VTXT blending, no shadow/AO, and LOD selection
-is footprint-based rather than distance-based. All are recorded as follow-ups in the track
-file.
+Near geometry uses directional shadows; the ring applies its own light term. Near material
+normals still use a world-axis tangent frame, and LOD selection is footprint-based rather
+than distance-based.
 
 
 ## Inputs: 	errain.land_layers JSON and the height convention
@@ -223,6 +227,21 @@ plus `add_near_skirt`:
    edge that has no neighbouring near cell. The near edge is sampled every 128 BU while the ring
    edge is linear over 2048 BU vertex spacing, so the two polylines can still disagree by a few
    BU; the skirt covers that sliver. The receipt reports `terrain.ring.skirt_triangles`.
+
+For a nested `lod_ring.levels` job, every level is cut at the exact inner footprint; the old
+`overlap_bu` setting no longer insets that cut. The clipped edges carry a 1500 BU vertical skirt,
+using the same tile's page and edge UVs. The skirt adds no horizontal terrain coverage and does
+not cast shadows. The receipt separates surface and skirt triangle counts at each level. Optional
+boundary stitching still aligns height profiles where requested. Per-tile pages remain the default;
+when pages are declared but none can be loaded, the worker fails with `lod_ring_no_pages`, whether
+or not `unified_page` is configured. BTR page UVs are tile-local: source `v = 1 − y/4096`
+uses local mesh Y before the tile transform. In world coordinates, L4 spans 16,384 BU, L8
+spans 32,768 BU, and Godot's flipped Z axis accounts for the V flip. At a same-level page
+join, project world X/Z into the neighbour's own bounds, clamp to that page's edge, and fade
+by world distance; the source tile still uses its authored BTR UVs.
+
+The near LAND material receives directional shadows; steep slopes use a smooth up blend and a
+small neutral diffuse fill. The ring keeps its own sun/ambient shading.
 
 ## Cell rosters: `cell.references` instead of the Pascal script
 

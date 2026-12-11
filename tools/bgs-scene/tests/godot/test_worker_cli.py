@@ -15,6 +15,7 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import bgs_scene_worker as worker  # noqa: E402
+from resident_guard import owner_lost  # noqa: E402
 
 
 def png_bytes(width, height):
@@ -86,6 +87,27 @@ class AssetConvergenceTests(unittest.TestCase):
             self.assertEqual(result, good)
 
 
+class ResidentLifecycleTests(unittest.TestCase):
+    def test_owner_exit_and_launcher_handoff(self):
+        self.assertTrue(owner_lost({56}.__contains__, 56, 43, False))
+        self.assertFalse(owner_lost({56}.__contains__, 56, 43, True))
+        self.assertTrue(owner_lost({43}.__contains__, 56, 43, True))
+        self.assertFalse(owner_lost({56}.__contains__, 56, 0, True))
+
+    def test_default_and_configured_owner_and_idle_timeout(self):
+        self.assertEqual(worker.resident_lifecycle(56, env={}),
+                         {"launcher_pid": 56, "owner_pid": 0, "idle_ms": 1800000})
+        self.assertEqual(worker.resident_lifecycle(56, env={"BGS_SCENE_OWNER_PID": "43",
+                                                            "BGS_SCENE_IDLE_TIMEOUT_SECONDS": "0.25"}),
+                         {"launcher_pid": 56, "owner_pid": 43, "idle_ms": 250})
+        self.assertEqual(worker.resident_lifecycle(56, 43, 1.25, {})["idle_ms"], 1250)
+        for value in (0, -1, float("nan"), float("inf"), "not-a-time"):
+            with self.assertRaises(worker.WorkerError):
+                worker.resident_lifecycle(56, idle_seconds=value, env={})
+        with self.assertRaises(worker.WorkerError):
+            worker.resident_lifecycle(56, 56, env={})
+
+
 class CaptureConfigTests(unittest.TestCase):
     def test_software_720p_exact_shape(self):
         value = worker.build_capture_config(
@@ -141,6 +163,32 @@ class CameraTests(unittest.TestCase):
         Args.camera = '{"eye":[1,2,3],"look_at":[0,0,0],"up":[0,0,1],"span":4}'
         with self.assertRaises(worker.WorkerError):
             worker.camera_from_arguments(Args())
+
+
+class Fo4HeightFogTests(unittest.TestCase):
+    def test_maps_effective_z_and_low_high_density_contrast(self):
+        cell = {"file": "Fallout4.esm", "formId": "00001E44", "interior": True}
+        scene = {"game": "fallout4", "cell_lighting": {"cell": cell}}
+        effective = {"nearHeightMid": 100, "farHeightMid": 300,
+                     "nearHeightRange": 50, "farHeightRange": 150,
+                     "highDensityScale": 0.5, "fogNearScale": 1.5,
+                     "fogFarScale": 0.5, "fogHighNearScale": 0.75,
+                     "fogHighFarScale": 1.25}
+        source = {"schema": "bgs-scene-lights/v1", "game": "fallout4", "cell": cell,
+                  "cellLighting": {"effective": effective, "local": {"nearHeightMid": -900}}}
+        mapped = worker.fo4_height_fog(source, scene)
+        self.assertEqual(mapped["height"], 200.0)
+        self.assertAlmostEqual(mapped["density"], 0.005)
+        effective["highDensityScale"] = 1.0
+        self.assertEqual(worker.fo4_height_fog(source, scene)["density"], 0.0)
+        effective["highDensityScale"] = 1.5
+        self.assertAlmostEqual(worker.fo4_height_fog(source, scene)["density"], -0.005)
+        other = dict(scene, cell_lighting={"cell": dict(cell, formId="00012345")})
+        with self.assertRaisesRegex(worker.WorkerError, "cell identity"):
+            worker.fo4_height_fog(source, other)
+        effective["farHeightRange"] = float("nan")
+        with self.assertRaisesRegex(worker.WorkerError, "farHeightRange"):
+            worker.fo4_height_fog(source, scene)
 
 
 class SceneAndStartupTests(unittest.TestCase):
@@ -367,6 +415,19 @@ class _RosterPipe:
 
 
 class CellRosterTests(unittest.TestCase):
+    def test_no_generated_light_list_for_a_cell_without_lights(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with patch.object(worker, "exporter_accepts_light_list", return_value=True), \
+                patch.dict(worker.os.environ, {"BGS_SCENE_LIGHT_LIST": ""}), \
+                patch("cell_lights.collect", return_value={"lights": []}), \
+                patch("cell_lights.render_text", return_value="cell file Fallout4.esm\n") as render:
+            args = SimpleNamespace(work_root=Path("unused"), session_id="cell")
+            self.assertIsNone(worker.resolve_light_list(
+                args, None, "Fallout4.esm", "0000DB41", [{"references": []}], "fallout4", None))
+            render.assert_not_called()
+
     def test_rotation_is_converted_from_degrees_exactly_once_and_disabled_rows_are_skipped(self):
         pages = [{"references": [
             {"formId": "00000001", "base": {"formId": "00000002",
@@ -391,10 +452,13 @@ class CellRosterTests(unittest.TestCase):
                  {"references": [{"formId": "00000002", "base": {"modelLogical": "meshes/b.nif"},
                                     "position": {}, "rotation": {"z": 20.0}}], "hasMore": False}]
         pipe = _RosterPipe(pages)
-        rows, source = worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6")
+        collected = []
+        rows, source = worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6", collected)
         self.assertEqual(len(rows), 2)
         self.assertEqual(source, "cell.references")
+        self.assertEqual(collected, pages)
         self.assertEqual([call[1]["offset"] for call in pipe.calls], [0, 1])
+        self.assertTrue(all(call[1]["includeLightRadius"] for call in pipe.calls))
 
 
 class WorldspaceViewTests(unittest.TestCase):

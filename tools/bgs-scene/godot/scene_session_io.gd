@@ -65,9 +65,15 @@ func load_startup(argv: PackedStringArray) -> bool:
 	startup_pin={"path":flags["--session"],"bytes":int(count.value),"sha256":flags["--session-sha256"]}
 	var entry=_pin(startup_pin,"$session",65536)
 	if not entry.ok: return false
-	if not v.keys(entry.value,["schema","session_id","scene","capture_config","expected_device_name","work_root","output","package_limits","control_limits"],"$session"):
+	var startup_keys := ["schema","session_id","scene","capture_config","expected_device_name","work_root","output","package_limits","control_limits"]
+	if entry.value is Dictionary and entry.value.has("lifecycle"): startup_keys.append("lifecycle")
+	if not v.keys(entry.value,startup_keys,"$session"):
 		error=v.error; return false
 	startup=entry.value
+	if startup.has("lifecycle"):
+		var life = startup.lifecycle
+		if not v.keys(life,["launcher_pid","owner_pid","idle_ms"],"$session/lifecycle") or not v.uint(life.launcher_pid,1,4294967295,"$session/lifecycle/launcher_pid") or not v.uint(life.owner_pid,0,4294967295,"$session/lifecycle/owner_pid") or not v.uint(life.idle_ms,100,604800000,"$session/lifecycle/idle_ms"):
+			error=v.error; return false
 	if startup.schema!="bgs-scene-godot-session/v1" or not v.id(startup.session_id,"$session/session_id") or not v.id(startup.expected_device_name,"$session/expected_device_name"):
 		return fail("$session","schema","Invalid startup schema or identity")
 	if not startup.work_root is String or not startup.output is String or not startup.package_limits is Dictionary or not startup.control_limits is Dictionary:

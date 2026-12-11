@@ -8,10 +8,9 @@ that `scene_session_io.gd` / `scene_control.gd` already own; this module never
 re-implements the wire, the ready/closed schemas or the rejection rules of
 `godot_session.SessionClient`.
 
-The launcher is deliberately thin: it does not claim a Job object, a private
-desktop or a global device qualification, and it never guesses the GPU ordinal
-or adapter name; the caller supplies both and a wrong device is rejected by the
-worker at ready time. Contract: docs/godot-worker-control-contract.md.
+The resident launcher uses an owned Windows Job for parent loss. It does not
+claim a private desktop or global device qualification, and it never guesses
+the GPU ordinal or adapter name. Contract: docs/godot-worker-control-contract.md.
 """
 import argparse
 import ctypes
@@ -419,6 +418,22 @@ def load_scene(scene_path):
     }
 
 
+def resident_lifecycle(launcher_pid, owner_pid=None, idle_seconds=None, env=None):
+    """A one-shot start CLI hands ownership off; a supplied host remains mandatory."""
+    env = os.environ if env is None else env
+    raw_pid = owner_pid if owner_pid is not None else env.get("BGS_SCENE_OWNER_PID", "0")
+    raw_idle = idle_seconds if idle_seconds is not None else env.get("BGS_SCENE_IDLE_TIMEOUT_SECONDS", "1800")
+    try:
+        owner = int(str(raw_pid))
+        idle = float(raw_idle)
+    except (TypeError, ValueError):
+        raise WorkerError("lifecycle", "expected a host PID and a finite idle timeout in seconds") from None
+    require(0 <= owner <= 0xFFFFFFFF and owner != launcher_pid,
+            "lifecycle", "host PID must differ from the one-shot launcher PID")
+    require(0.1 <= idle <= 86400 * 7, "lifecycle", "idle timeout must be 0.1..604800 seconds")
+    return {"launcher_pid": launcher_pid, "owner_pid": owner, "idle_ms": math.ceil(idle * 1000)}
+
+
 def build_startup(layout, scene, capture_pin, device_name, session_id):
     return {
         "schema": SCHEMA_SESSION,
@@ -433,14 +448,53 @@ def build_startup(layout, scene, capture_pin, device_name, session_id):
     }
 
 
-def write_preview_settings(stage, projection, fov, near=None):
-    """Drop the viewer projection next to the staged product; the capture contract stays untouched."""
-    if not projection:
-        return
-    payload = {"projection": projection, "fov": float(fov or 75.0)}
-    if near is not None:
+def fo4_height_fog(source, scene):
+    """Project two authored FO4 height ramps into Godot's one preview fog plane."""
+    code = "fo4_height_fog"
+    require(isinstance(source, dict) and source.get("schema") == "bgs-scene-lights/v1"
+            and source.get("game") == scene.get("game") == "fallout4", code,
+            "a Fallout 4 bgs-scene-lights/v1 sidecar and Fallout 4 package are required")
+    cell = source.get("cell")
+    lighting = scene.get("cell_lighting")
+    package_cell = lighting.get("cell") if isinstance(lighting, dict) else None
+    require(isinstance(cell, dict) and isinstance(package_cell, dict)
+            and cell.get("interior") is package_cell.get("interior") is True
+            and all(isinstance(cell.get(key), str) and cell[key]
+                    and cell[key].casefold() == str(package_cell.get(key, "")).casefold()
+                    for key in ("file", "formId")), code,
+            "sidecar cell identity must match the lit interior package")
+    authored = source.get("cellLighting")
+    effective = authored.get("effective") if isinstance(authored, dict) else None
+    require(isinstance(effective, dict), code, "missing cellLighting.effective")
+
+    def number(key, low, high):
+        value = effective.get(key)
+        require(type(value) in (int, float) and low <= value <= high, code,
+                f"invalid or absent effective {key}")
+        return float(value)
+
+    mids = [number(f"{end}HeightMid", -1e9, 1e9) for end in ("near", "far")]
+    ranges = [number(f"{end}HeightRange", 0.0, 1e9) for end in ("near", "far")]
+    low = sum(number(f"fog{end}Scale", 0.0, 1e4) for end in ("Near", "Far")) * 0.5
+    high = sum(number(f"fogHigh{end}Scale", 0.0, 1e4) for end in ("Near", "Far")) * 0.5
+    high *= number("highDensityScale", 0.0, 1e4)
+    # Source Z maps to Godot Y without a scale or sign change. A positive Godot density
+    # thickens the fog below the plane; equal authored scales add no height dependence.
+    height = sum(mids) * 0.5
+    density = (low - high) / max(sum(ranges) * 0.5, 1.0) if any(ranges) else 0.0
+    return {"mode": "fo4-height-fog-preview/v1", "height": height,
+            "density": max(-0.02, min(0.02, density))}
+
+
+def write_preview_settings(stage, projection, fov, near=None, height_fog=None):
+    """Stage optional viewer settings separately from the admitted package."""
+    payload = {"projection": projection, "fov": float(fov or 75.0)} if projection else {}
+    if near is not None and projection:
         payload["near"] = float(near)
-    (Path(stage) / "preview.json").write_text(json.dumps(payload), encoding="utf-8")
+    if height_fog is not None:
+        payload["height_fog"] = height_fog
+    if payload:
+        (Path(stage) / "preview.json").write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
 
 
 def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin):
@@ -507,6 +561,65 @@ def spawn_worker(argv, cwd, env, stdout_path, stderr_path):
             startupinfo=startupinfo,
         )
     return process
+
+
+class ResidentProcess:
+    def __init__(self, process):
+        self.process = process
+        self.pid = process.pid
+
+    def poll(self):
+        return self.process.exit_code()
+
+    def kill(self):
+        if self.poll() is None:
+            self.process._api.terminate_process(self.process._live_handle(), 73)
+
+    def close(self):
+        self.process.close()
+
+
+def spawn_resident_worker(argv, layout, lifecycle, detachable=True):
+    """Assign the suspended Godot child to an owned Job before it can render."""
+    import godot_win32
+
+    api = godot_win32._api()
+    k = _kernel32()
+    job, port = api.create_job()
+    worker = None
+    handles = []
+    try:
+        with layout["stdout"].open("wb") as stdout, layout["stderr"].open("wb") as stderr:
+            worker = api.create_suspended(argv, cwd=layout["session_dir"], stdin=None,
+                                          stdout=stdout, stderr=stderr, environment=child_environment(layout))
+        api.assign(job, worker._live_handle())
+        job_ref = api._duplicate(job, 0, True, 2)  # DUPLICATE_SAME_ACCESS
+        handles.append(job_ref)
+        launcher = api.duplicate_query(api.k.GetCurrentProcess())
+        handles.append(launcher)
+        owner = None
+        if lifecycle["owner_pid"]:
+            owner = k.OpenProcess(0x101000, 1, lifecycle["owner_pid"])
+            require(bool(owner), "lifecycle", "cannot retain a handle to the resident owner")
+            handles.append(owner)
+        worker_ref = api.duplicate_query(worker._live_handle())
+        handles.append(worker_ref)
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
+        guardian = Path(__file__).with_name("resident_guard.py")
+        subprocess.Popen([sys.executable, "-B", str(guardian), str(layout["session_dir"]),
+                          str(job_ref), str(launcher), str(owner or 0), str(worker_ref), str(int(detachable))],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         startupinfo=startup, close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        worker._resume()
+        return ResidentProcess(worker)
+    except BaseException:
+        if worker is not None:
+            worker._abort_suspended()
+            worker.close()
+        raise
+    finally:
+        for handle in (*handles, job, port):
+            api.close(handle)
 
 
 def hide_process_windows(pid, timeout=5.0):
@@ -731,7 +844,15 @@ def command_start(args):
     require(str(godot) not in ("", ".") and godot.is_file(), "godot", "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
     product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
     loaded = load_scene(args.scene)
+    height_fog = getattr(args, "height_fog", None)
+    if getattr(args, "fo4_height_fog", None) is not None:
+        height_fog = fo4_height_fog(read_json(args.fo4_height_fog, cap=1024 * 1024),
+                                    read_json(args.scene, cap=MAX_SCENE_JSON))
     camera = camera_from_arguments(args)
+    lifecycle = resident_lifecycle(os.getpid(), getattr(args, "owner_pid", None),
+                                   getattr(args, "idle_timeout_seconds", None))
+    if lifecycle["owner_pid"]:
+        require(pid_alive(lifecycle["owner_pid"]), "lifecycle", "resident owner is not running")
     layout["session_dir"].mkdir(parents=True)
     if args.capture_config:
         config_path = Path(godot_session.ordinary_path(args.capture_config))
@@ -745,19 +866,26 @@ def command_start(args):
         expected_size = (config_value["resolution"]["width"], config_value["resolution"]["height"])
     stage_pins = stage_project(product_root, layout["stage"])
     write_preview_settings(layout["stage"], getattr(args, "projection", None),
-                           getattr(args, "fov", None), getattr(args, "near", None))
+                           getattr(args, "fov", None), getattr(args, "near", None), height_fog)
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
+    startup["lifecycle"] = lifecycle
     startup_pin = write_new_json(layout["startup"], startup)
     prepare_profile(layout)
     argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin)
     started = time.time()
-    process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
-    hidden = hide_process_windows(process.pid)
+    process = spawn_resident_worker(argv, layout, lifecycle, getattr(args, "detachable", True))
     try:
+        hidden = hide_process_windows(process.pid)
         ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin, args.ready_timeout)
-    except WorkerError:
+        observed_fog = (ready.get("setup") or {}).get("preview_fog")
+        if height_fog is not None:
+            require(isinstance(observed_fog, dict) and observed_fog.get("mode") == height_fog["mode"],
+                    "fo4_height_fog", "worker did not adopt the FO4 height-fog preview")
+    except BaseException:
         process.kill()
         raise
+    finally:
+        process.close()
     nodes = (ready.get("members") or {}).get("nodes") or {}
     instances = sorted({node.get("instance_id") for node in nodes.values()
                         if isinstance(node, dict) and isinstance(node.get("instance_id"), str) and node.get("instance_id")})
@@ -794,6 +922,7 @@ def command_start(args):
     save_control(layout, control)
     return {
         "ok": True,
+        **({"cell_fog": ready["setup"]["preview_fog"]} if height_fog is not None else {}),
         "session_id": args.session_id,
         "pid": process.pid,
         "session_dir": str(layout["session_dir"]),
@@ -1389,13 +1518,22 @@ def read_cell_references(pipe, file_name, cell_form, grid=None, collect=None):
     """
     rows = []
     offset = 0
+    request_lights = collect is not None and grid is None
     for _page in range(200):
         query = {"file": file_name, "formId": cell_form, "offset": offset,
                  "limit": CELL_REFERENCES_LIMIT, "maxRefs": 100000}
         if grid is not None:
             # A worldspace cell is addressed by WRLD + grid instead of a CELL record.
             query["grid"] = [int(grid[0]), int(grid[1])]
+        if request_lights:
+            query["includeLightRadius"] = True
         reply = pipe.call("cell.references", query)
+        if request_lights and offset == 0 and not reply.get("ok") and (
+                (reply.get("error") or {}).get("code") == "invalid_request"):
+            # Older daemons understand the roster but reject the optional lighting field.
+            request_lights = False
+            del query["includeLightRadius"]
+            reply = pipe.call("cell.references", query)
         if reply.get("ok") is not True:
             code = str((reply.get("error") or {}).get("code") or "")
             if code in {"unknown_command", "invalid_request"}:
@@ -1446,7 +1584,7 @@ def read_cell_rows(pipe, file_name, cell_form, collect=None):
     Contract 0.30 replaced the Pascal roster script: the command pages through the whole
     cell and reports the same facts, so this build requires it.
     """
-    native = read_cell_references(pipe, file_name, cell_form)
+    native = read_cell_references(pipe, file_name, cell_form, collect=collect)
     require(native is not None, "cell_roster",
             "the daemon does not implement cell.references; this build needs contract 0.30 or newer")
     return native, "cell.references"
@@ -1968,7 +2106,7 @@ def resolve_light_list(args, pipe, cell_file, cell_id, pages, game, exporter):
         import cell_lights
     except ImportError:
         return None
-    cell_result = {"cell": (pages[0] or {}).get("cell"),
+    cell_result = {**pages[0],
                    "references": [entry for page in pages
                                   for entry in (page or {}).get("references") or []]}
     output = Path(args.work_root) / (args.session_id + ".light-list.txt")
@@ -1977,6 +2115,9 @@ def resolve_light_list(args, pipe, cell_file, cell_id, pages, game, exporter):
                                        lambda file_name, form_id, path="": cell_children(
                                            pipe, file_name, form_id, path),
                                        cell_file, game=game, cache={})
+        if not document.get("lights"):
+            # The exporter rejects metadata-only lists; keep the unlit package path.
+            return None
         body = cell_lights.render_text(document)
         # The runtime keeps lights constant (flicker is not animated yet) and the 5ff0643 exporter
         # arm accepts 17 columns, so drop the optional flicker triples before handing the file over.
@@ -2734,9 +2875,8 @@ def command_view(args):
     if args.root is not None:
         root = Path(godot_session.ordinary_path(str(args.root)))
         require(root.is_dir(), "view_root", "--root must be the frozen asset root directory")
-    elif args.asset_archive:
-        # Archive-only callers name the game archives directly; the freeze step below turns them
-        # into the root the exporter reads, so no loose root has to exist up front.
+    elif args.asset_archive and args.cell:
+        # A CELL view materializes its dependencies below; this is only a source location.
         root = Path(godot_session.ordinary_path(str(args.asset_archive[0]))).parent
     elif not args.asset_source:
         raise WorkerError("view_root", "give --root, --asset-archive or --asset-source")
@@ -3087,19 +3227,28 @@ def command_view(args):
         if cell_bounds is not None:
             cell_view["bounds"] = cell_bounds
             cell_view["floors"] = floors
+    height_source = getattr(args, "fo4_height_fog", None)
+    height_fog = (fo4_height_fog(read_json(height_source, cap=1024 * 1024), _scene_document)
+                  if height_source is not None else None)
+    if height_fog is not None:
+        require(cell_view is not None, "fo4_height_fog", "--fo4-height-fog requires --cell in view")
+        cell_view["height_fog"] = height_fog
+    worker_key = (_cache_key("worker-height-fog", package_dir.name, height_fog)
+                  if height_fog is not None else package_dir.name)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
-        projection=projection, fov=fov, near=overview_near_value,
+        projection=projection, fov=fov, near=overview_near_value, height_fog=height_fog,
+        detachable=args.keep_session or getattr(args, "reuse_worker", False),
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)
     view_hint = camera_view_hint(camera, instances, cell_bounds)
     if view_hint is not None and cell_view is not None:
         cell_view["view"] = view_hint
     timings["package_ready"] = round(time.time() - clock0, 2)
-    reusable = (live_worker(cache_root, package_dir.name, args.work_root)
+    reusable = (live_worker(cache_root, worker_key, args.work_root)
                 if getattr(args, "reuse_worker", False) else None)
     if reusable is not None:
         reused = reusable["session_id"]
@@ -3132,7 +3281,7 @@ def command_view(args):
     started = command_start(start_args)
     timings["worker_start"] = round(time.time() - clock0, 2)
     if getattr(args, "reuse_worker", False):
-        remember_worker(cache_root, package_dir.name, started)
+        remember_worker(cache_root, worker_key, started)
     shot = None
     closed = None
     try:
@@ -3473,6 +3622,7 @@ def command_status(args):
         "device": control["ready_device"],
         "ready_state_revision": int(status["ready"]["state_revision"]),
         "closed": status["closed"] is not None,
+        "close_reason": (status["closed"] or {}).get("reason"),
         "last": control.get("last"),
         "last_capture": control.get("last_capture"),
         "reconnect": None if reconnect_state is None else {
@@ -3567,6 +3717,9 @@ def _add_launch_arguments(sub):
     sub.add_argument("--msaa", type=int)
     sub.add_argument("--capture-config", type=Path, help="existing capture settings file instead of generating one")
     sub.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
+    sub.add_argument("--owner-pid", type=int, help="long-lived resident owner (else BGS_SCENE_OWNER_PID)")
+    sub.add_argument("--idle-timeout-seconds", type=float,
+                     help="resident inactivity limit (else BGS_SCENE_IDLE_TIMEOUT_SECONDS, default 1800)")
 
 
 def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config_pin):
@@ -3713,6 +3866,8 @@ def build_parser():
     _add_session_arguments(start)
     _add_launch_arguments(start)
     start.add_argument("--camera", help="initial camera as one JSON object")
+    start.add_argument("--fo4-height-fog", type=Path,
+                       help="matching Fallout 4 bgs-scene-lights/v1 JSON for height fog")
     start.add_argument("--projection", choices=("orthogonal", "perspective"),
                        help="preview camera projection; orthogonal is the accepted default")
     start.add_argument("--fov", type=float,
@@ -3881,6 +4036,8 @@ def build_parser():
     view.add_argument("--light-list", type=Path,
                       help="authored light/XCLL text for the exporter (else BGS_SCENE_LIGHT_LIST, "
                            "else generated from the session when that module exists)")
+    view.add_argument("--fo4-height-fog", type=Path,
+                      help="matching Fallout 4 bgs-scene-lights/v1 JSON for height fog")
     view.add_argument("--exporter", required=True, type=Path, help="bgs-scene-export executable")
     view.add_argument("--root-block", type=int,
                       help="explicit NIF footer root; omitted = auto (starfield discovers it with --diagnostic)")

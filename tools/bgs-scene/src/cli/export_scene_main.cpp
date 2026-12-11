@@ -406,6 +406,13 @@ int wmain(int argc,wchar_t** argv) {
                     out.push_back(model.spec.logical_nif+":"+note);
             return out;}())},
             {"scope","CPU-only package publication; Godot adoption/capture not established"}};
+        Json::Array unsupported_features;
+        std::set<const LitAsset*> described;
+        for(const auto& model:scene.scene.models)
+            if(model.asset->export_retention&&described.insert(model.asset.get()).second)
+                for(const auto& note:model.asset->export_retention->unsupported_features)
+                    unsupported_features.push_back(Json::Object{{"logical_nif",model.spec.logical_nif},{"feature",note}});
+        if(!unsupported_features.empty())data["unsupported_features"]=std::move(unsupported_features);
         if(!starfield)data["material_origin"]=Json::Object{{"mode","surface-nif-embedded-lighting"},
             {"expression","single-layer-v1"},{"cdb_source_id","absent: this adapter has no separate material source"},
             {"shading_frames","empty stream: packed BS100 normal/tangent lanes are not decoded yet, so normal output is a flat geometric normal, not authored tangent space"},

@@ -22,7 +22,7 @@ struct Field { std::string name; uint32_t name_ref{}, type_ref{}; uint16_t nativ
 struct Class { std::string name; uint32_t ref{}, version{}; uint16_t flags{}; size_t offset{}; std::vector<Field> fields; };
 struct List { size_t ordinal{}, offset{}, count{}, stride{}; std::string name; };
 struct Object { size_t offset{}, edge_offset{}; uint32_t base{}, raw_base{}, parent{}, first_child{}, next{}; uint8_t stride{}, has_data{}; Identity identity{}, parent_identity{}; };
-struct Event { size_t ordinal{}, component_index{}, row_offset{}, epoch{}; uint32_t db{}, key{}, ref{}; std::string name; bool ignored{}; std::vector<size_t> auxiliary; };
+struct Event { size_t ordinal{}, component_index{}, row_offset{}, epoch{}; uint32_t db{}, key{}, ref{}; std::string name; bool ignored{}; std::vector<size_t> auxiliary; bool operator==(const Event&) const = default; };
 struct Database {
     const FileData& input; std::vector<Chunk> chunks; std::map<uint32_t,std::string> strings;
     std::map<std::string,Class,std::less<>> classes; std::vector<List> lists;
@@ -37,6 +37,14 @@ struct Database {
     void add_bases(uint32_t, std::set<uint32_t>&) const;
     std::vector<uint32_t> subtree(uint32_t) const;
     std::vector<Event> events(const std::set<uint32_t>&);
+    // Reference traversal; also preserves error ordering on structurally invalid event streams.
+    std::vector<Event> scan_events(const std::set<uint32_t>&);
+private:
+    // The file/ordinal/epoch admission bounds fit all wire offsets into 32 bits.
+    struct IndexedEvent { uint32_t ordinal, component_index, row_offset, epoch, db, key, ref, auxiliary; };
+    std::vector<IndexedEvent> event_index;
+    bool index_attempted{}, index_valid{};
+    void build_event_index();
 };
 struct Origin { uint32_t db{}; size_t ordinal{}, offset{}; std::string path; };
 struct Copy { uint32_t db{}, from{}, new_base{}; std::optional<size_t> ordinal; };

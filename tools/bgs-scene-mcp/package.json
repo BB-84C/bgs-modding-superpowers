@@ -11,12 +11,13 @@
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
     "start": "node dist/index.js",
-    "test": "vitest run",
+    "test": "vitest run tests/unit && node --test tests/smoke/release-smoke.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "files": [
     "dist",
     "src",
+    "scripts",
     "README.md",
     "package.json",
     "tsconfig.json"
