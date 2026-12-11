@@ -22,29 +22,38 @@ uniform vec2 uv_scale = vec2(1.0, 1.0);
 uniform vec2 uv_offset = vec2(0.0, 0.0);
 uniform bool alpha_cut = false;
 uniform float alpha_threshold = 0.5;
+uniform bool has_opacity = false;
 uniform bool has_normal = false;
 uniform float normal_strength = 1.0;
 uniform vec3 tint = vec3(1.0);
+varying vec3 world_pos;
+void vertex() {
+	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
 void fragment() {
 	vec2 uv = vec2(UV) * uv_scale + uv_offset;
 	vec4 sampled = texture(diffuse_tex, uv);
 	if (alpha_cut) {
 		// Starfield keeps leaf/branch cut-out in its own `_opacity` page rather than in the
 		// colour page's alpha channel, so the cut reads that map when the package provides one.
-		float coverage = texture(opacity_tex, uv).r;
+		// TES5/FO4 foliage has no separate page: the coverage is the colour page's own alpha.
+		float coverage = has_opacity ? texture(opacity_tex, uv).r : sampled.a;
 		if (coverage < alpha_threshold) {
 			discard;
 		}
 	}
-	// Lit by the scene's sun (DirectionalLight3D). The normal comes from the mesh's authored
-	// frame, perturbed by the package's normal page when one is bound.
-	vec3 n = normalize(NORMAL);
-	vec3 mapped = texture(normal_tex, uv).xyz * 2.0 - 1.0;
+	// Light from the geometric face normal, oriented toward the camera. A package's authored
+	// shading frame is not trustworthy -- stale normals black whole surfaces out -- and with
+	// culling off a foliage card's back face would otherwise receive no light at all.
+	// NORMAL is view space in the fragment stage, so the world-space face is transformed once.
+	vec3 face = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+	if (dot(face, normalize(CAMERA_POSITION_WORLD - world_pos)) < 0.0) {
+		face = -face;
+	}
+	NORMAL = normalize((VIEW_MATRIX * vec4(face, 0.0)).xyz);
 	if (has_normal) {
-		NORMAL_MAP = mix(vec3(0.5, 0.5, 1.0), mapped * 0.5 + 0.5, normal_strength);
+		NORMAL_MAP = mix(vec3(0.5, 0.5, 1.0), texture(normal_tex, uv).xyz, normal_strength);
 		NORMAL_MAP_DEPTH = 1.0;
-	} else {
-		NORMAL = n;
 	}
 	ALBEDO = sampled.rgb * tint;
 	ROUGHNESS = 1.0;
@@ -115,9 +124,6 @@ func _initialize() -> void:
 	_viewport.own_world_3d = true
 	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	root.add_child(_viewport)
-	# Agreed light defaults (starfield-world overrides through LodRingLayer.set_scene_light).
-	LodRingLayer.set_scene_light(Vector3(0.42, 0.79, 0.44), Vector3(1.0, 0.97, 0.90),
-		Vector3(0.34, 0.37, 0.42))
 	_world = Node3D.new()
 	_viewport.add_child(_world)
 	_build_environment()
@@ -141,8 +147,16 @@ func _build_environment() -> void:
 	material.ground_horizon_color = Color(0.64, 0.65, 0.62)
 	sky.sky_material = material
 	env.sky = sky
+	# A pure sky ambient paints every shadowed face blue, which is what the first lit exteriors
+	# looked like. Keep most of the sky's colour but blend it toward a neutral daylight grey.
+	var ambient_rgb: Array = _config.get("ambient_color", [0.68, 0.71, 0.76])
+	var ambient_colour := Color(float(ambient_rgb[0]), float(ambient_rgb[1]),
+		float(ambient_rgb[2]))
+	var ambient_energy := float(_config.get("ambient_energy", 0.55))
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = float(_config.get("ambient_energy", 0.8))
+	env.ambient_light_sky_contribution = float(_config.get("ambient_sky_contribution", 0.6))
+	env.ambient_light_color = ambient_colour
+	env.ambient_light_energy = ambient_energy
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_EXPONENTIAL
@@ -157,23 +171,36 @@ func _build_environment() -> void:
 	var sun := DirectionalLight3D.new()
 	var angles: Array = sun_cfg.get("angles", [-38.0, -128.0, 0.0])
 	sun.rotation_degrees = Vector3(float(angles[0]), float(angles[1]), float(angles[2]))
-	sun.light_energy = float(sun_cfg.get("energy", _config.get("sun_energy", 1.5)))
+	sun.light_energy = float(sun_cfg.get("energy", _config.get("sun_energy", 1.8)))
 	var colour: Array = sun_cfg.get("color", [1.0, 0.96, 0.88])
 	sun.light_color = Color(float(colour[0]), float(colour[1]), float(colour[2]))
 	# Shadow reach follows the near block: beyond it the cascade would only cost fill rate.
+	# TES5/FO4 world units are ~1.4 cm, Starfield's are metres, so one default cannot serve both:
+	# 420 BU would be a 6 m shadow box in Skyrim (nothing casts), and 15000 would be 15 km on
+	# Eleos (every texel a building). The job can always pin `shadow_distance`.
+	var default_shadow_distance := 420.0
+	if str(_config.get("terrain", {}).get("source", "land_layers")) != "btd_surface":
+		default_shadow_distance = 15000.0
 	sun.shadow_enabled = bool(sun_cfg.get("shadows", true))
-	sun.directional_shadow_max_distance = float(sun_cfg.get("shadow_distance", 420.0))
+	sun.directional_shadow_max_distance = float(
+		sun_cfg.get("shadow_distance", default_shadow_distance))
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+	sun.directional_shadow_blend_splits = true
 	_world.add_child(sun)
 	# fo4-world's ring/near shaders are self-lit from one shared tuple; hand them the same sun the
 	# objects use so the three layers cannot drift apart. They own those materials, we only set it.
-	# Dynamic lookup: the setter lives in fo4-world's branch of lod_ring_layer.gd, so this file must
-	# still load against a tree that has not merged it yet.
+	# Contract (fo4-world, 2026-12-10): world-space y-up unit vector pointing AT the sun, sun
+	# colour x energy, and the ambient sky colour -- all three linear RGB, at most ~1.5 each.
+	var to_sun := sun.transform.basis.z.normalized()
+	var sun_linear := Vector3(sun.light_color.r, sun.light_color.g, sun.light_color.b) \
+		* sun.light_energy
+	var ambient_linear := Vector3(ambient_colour.r, ambient_colour.g, ambient_colour.b) \
+		* ambient_energy
+	# Dynamic lookup: the setter lives in fo4-world's branch of lod_ring_layer.gd, so this file
+	# must still load against a tree that has not merged it yet.
 	var setter := Callable(LodRingLayer, "set_scene_light")
 	if setter.is_valid():
-		setter.call(Vector3(-sin(deg_to_rad(float(angles[1]))), -sin(deg_to_rad(float(angles[0]))), -1.0).normalized() * -1.0,
-			sun.light_color * sun.light_energy,
-			Color(float(colour[0]), float(colour[1]), float(colour[2])))
+		setter.call(to_sun, sun_linear, ambient_linear)
 
 
 func _load() -> void:
@@ -995,6 +1022,9 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 	material.set_shader_parameter("diffuse_tex", texture if texture != null else _neutral_page())
 	if opacity != null:
 		material.set_shader_parameter("opacity_tex", opacity)
+	# Whether a cut-out surface owns a separate opacity page decides where the shader reads
+	# coverage from, so it is a shader input and not something the shader can infer.
+	material.set_shader_parameter("has_opacity", opacity != null)
 	material.set_shader_parameter("tint", tint)
 	material.set_shader_parameter("alpha_cut", alpha_cut)
 	material.set_shader_parameter("alpha_threshold", threshold)
