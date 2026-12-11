@@ -2192,6 +2192,10 @@ def command_view(args):
     if args.root is not None:
         root = Path(godot_session.ordinary_path(str(args.root)))
         require(root.is_dir(), "view_root", "--root must be the frozen asset root directory")
+    elif args.asset_archive:
+        # Archive-only callers name the game archives directly; the freeze step below turns them
+        # into the root the exporter reads, so no loose root has to exist up front.
+        root = Path(godot_session.ordinary_path(str(args.asset_archive[0]))).parent
     elif not args.asset_source:
         raise WorkerError("view_root", "give --root, --asset-archive or --asset-source")
     exporter = Path(godot_session.ordinary_path(str(args.exporter)))
