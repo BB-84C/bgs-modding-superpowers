@@ -47,7 +47,7 @@ describe("xedit_read_record tool", () => {
     });
   });
 
-  it.each([true, false])("reports REFR rotation in radians (native details: %s)", async (details) => {
+  it.each([true, false])("reports REFR rotation in degrees (native details: %s)", async (details) => {
     const adapter = makeMockAdapter({
       "records.get": () => ({ object: { signature: "REFR" } }),
       "records.winning_override": () => ({}),
@@ -63,7 +63,7 @@ describe("xedit_read_record tool", () => {
       ({ file: "Patch.esp", formId: "0x012345" });
     expect(env.ok).toBe(true);
     if (!env.ok) throw new Error("expected ok");
-    expect(env.data).toMatchObject({ placement: { unit: { rotation: "radians" }, rotation: { z: Math.PI / 2 } } });
+    expect(env.data).toMatchObject({ placement: { unit: { rotation: "degrees" }, rotation: { z: 90 } } });
   });
 
   it("LOAD001 fires when file not loaded", async () => {
