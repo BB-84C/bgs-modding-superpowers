@@ -355,6 +355,35 @@ def partition_starfield_placements(instances, limit=STARFIELD_PACKAGE_PLACEMENTS
     return batches
 
 
+STARFIELD_PACKAGE_INPUT_BYTES = 512 * 1024 * 1024
+
+
+def plan_starfield_byte_batches(instances, model_assets, sizes, *, cdb_bytes,
+                                byte_limit=STARFIELD_PACKAGE_INPUT_BYTES):
+    """Cut existing spatial batches at actual file-union byte boundaries."""
+    result, estimates = [], []
+    for initial in partition_starfield_placements(instances):
+        groups = {}
+        for row in initial:
+            groups.setdefault(row['logical'], []).append(row)
+        current, seen, used = [], set(), cdb_bytes
+        for logical, rows in groups.items():
+            # Native reads remain authoritative: an unavailable file has no TOC
+            # bytes, and over-limit single models still reach native admission.
+            edges = model_assets[logical]
+            added = sum(sizes.get(path, 0) for path in edges - seen)
+            if current and added + used > byte_limit:
+                result.append(current); estimates.append(used)
+                current, seen, used = [], set(), cdb_bytes
+                added = sum(sizes.get(path, 0) for path in edges)
+            current.extend(rows)
+            seen.update(edges)
+            used += added
+        if current:
+            result.append(current); estimates.append(used)
+    return result, estimates
+
+
 STARFIELD_INPUT_SPILL = "resource_limit:Scene distinct actual input byte budget exceeded"
 
 
@@ -404,7 +433,8 @@ def scan_starfield_dependencies(args, out, root, freeze, models, instances):
 
     def scan():
         nonlocal scan_s, invocation_count
-        missing, skipped = set(), []
+        missing, skipped, inventory = set(), [], {}
+        have_inventory = True
         started = time.monotonic()
         for i, placements in enumerate(lists, start=1):
             invocation_count += 1
@@ -417,8 +447,14 @@ def scan_starfield_dependencies(args, out, root, freeze, models, instances):
             validated = W._checked_missing_report(payload, evidence)['data']
             missing.update(validated['missing_assets'])
             skipped.extend(validated['skipped'])
+            if 'model_assets' in validated:
+                for model, paths in validated['model_assets'].items():
+                    inventory.setdefault(model, set()).update(paths)
+            else:
+                have_inventory = False
         scan_s += time.monotonic() - started
-        return {'ok': True, 'data': {'missing_assets': sorted(missing), 'skipped': skipped}}
+        return {'ok': True, 'data': {'missing_assets': sorted(missing), 'skipped': skipped},
+                'model_assets': inventory if have_inventory else None}
 
     def materialize(paths):
         nonlocal freeze_s
@@ -429,7 +465,7 @@ def scan_starfield_dependencies(args, out, root, freeze, models, instances):
     report, _, files = W.materialize_until_complete(scan, root, materialize)
     return {'scannerInvocations': invocation_count, 'modelLists': len(lists),
             'materializedDependencies': len(files), 'scan_s': round(scan_s, 2),
-            'freeze_s': round(freeze_s, 2), 'convergence': report.get('asset_convergence')}
+            'freeze_s': round(freeze_s, 2), 'convergence': report.get('asset_convergence')}, report.get('model_assets')
 
 
 def export_starfield_chains(batches, export, *, workers):
@@ -609,7 +645,18 @@ def build_starfield(args):
     model_freeze_s = round(time.monotonic() - t, 2)
     t = time.monotonic()
     shared_scan = bool(batches and b"--collect-missing" in args.exporter.read_bytes())
-    discovery = scan_starfield_dependencies(args, out, root, freeze, models, instances) if shared_scan else {}
+    discovery, inventory = scan_starfield_dependencies(args, out, root, freeze, models, instances) if shared_scan else ({}, None)
+    estimates = None
+    if inventory is not None and set(inventory) == set(models):
+        paths = {path for assets in inventory.values() for path in assets}
+        sizes = {}
+        for name in paths:
+            path = root / name
+            if path.is_file():
+                sizes[name] = path.stat().st_size
+        cdb = args.cdb or root / SF.CDB
+        batches, estimates = plan_starfield_byte_batches(instances, inventory, sizes,
+                                                         cdb_bytes=cdb.stat().st_size if cdb.is_file() else 0)
     parallel = max(1, min(3, int(os.environ.get("BGS_SCENE_STARFIELD_EXPORT_WORKERS", "3")))) if shared_scan else 1
 
     def export(batch, label):
@@ -622,6 +669,8 @@ def build_starfield(args):
     package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
     package_info["dependencyClosure"] = discovery
     package_info["exportWorkers"] = min(parallel, len(batches))
+    package_info["bytePlan"] = {"estimatedBytes": estimates, "initialPackages": len(batches),
+                                "nativeSpillPackages": len(parts) - len(batches)}
     export_s = round(time.monotonic() - t, 2)
     # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.
     x0, y0, x1, y1 = grid

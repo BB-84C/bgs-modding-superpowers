@@ -97,6 +97,16 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual(spill, [])
         freeze.assert_not_called()
 
+    def test_byte_plan_counts_shared_sources_and_keeps_models_together(self):
+        def place(ref, model):
+            return {'refr': ref, 'logical': model, 'translation': [0, 0, 0]}
+        rows = [place('1', 'a'), place('2', 'b'), place('3', 'a'), place('4', 'c'), place('5', 'large')]
+        sources = {'a': {'a.nif', 'shared.dds'}, 'b': {'b.nif', 'shared.dds'}, 'c': {'c.nif'}, 'large': {'large.nif'}}
+        sizes = {'a.nif': 7, 'b.nif': 7, 'c.nif': 9, 'shared.dds': 21, 'large.nif': 80}
+        batches, estimates = builder.plan_starfield_byte_batches(rows, sources, sizes, cdb_bytes=5, byte_limit=40)
+        self.assertEqual([[r['refr'] for r in b] for b in batches], [['1', '3', '2'], ['4'], ['5']])
+        self.assertEqual(estimates, [40, 14, 85])
+
     def test_global_scanner_uses_one_row_per_model(self):
         rows = [{'refr': '1', 'logical': 'meshes/a.nif'},
                 {'refr': '2', 'logical': 'meshes/b.nif'},
