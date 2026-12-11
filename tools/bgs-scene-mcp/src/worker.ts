@@ -48,6 +48,7 @@ export interface CommandExtras {
   exporter?: string;
   out?: string;
   inlineReceipt?: boolean;
+  fastCapture?: boolean;
   rootBlock?: number;
   diagnostic?: string;
   keepSession?: boolean;
@@ -112,6 +113,9 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       return argv;
     }
     case "capture":
+      argv.push(...sessionArgs(config));
+      if (extras.fastCapture) argv.push("--fast");
+      return argv;
     case "status":
       argv.push(...sessionArgs(config));
       return argv;

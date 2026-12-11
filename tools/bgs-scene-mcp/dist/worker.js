@@ -55,6 +55,10 @@ export function buildWorkerArgv(config, command, extras = {}) {
             return argv;
         }
         case "capture":
+            argv.push(...sessionArgs(config));
+            if (extras.fastCapture)
+                argv.push("--fast");
+            return argv;
         case "status":
             argv.push(...sessionArgs(config));
             return argv;

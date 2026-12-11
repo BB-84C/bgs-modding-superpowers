@@ -317,11 +317,13 @@ const TOOL_DEFINITIONS = [
     },
     {
         name: "scene_capture",
-        description: "Capture the current frame of a running scene worker and return the PNG inline (image content) plus its pins. Pass out to keep the image in a directory that survives scene_close.",
+        description: "Capture the current frame. The default is a single colour draw. Request diagnostic to audit normals, or delivery:file to return PNG pins and a local path without inline image bytes.",
         inputSchema: {
             type: "object",
             properties: {
                 out: { type: "string", description: "Absolute directory that receives a copy of the PNG. Default: the capture stays in the session work root, which scene_close deletes." },
+                diagnostic: { type: "boolean", description: "Run the additional normals diagnostic draw for a resident package (default false)." },
+                delivery: { type: "string", enum: ["inline", "file"], description: "Inline PNG by default; file returns only the verified host-local PNG path and pins." },
             },
             required: [],
         },
@@ -457,6 +459,19 @@ function imageEnvelope(pngPath, meta) {
             { type: "text", text: JSON.stringify(meta) },
         ],
     };
+}
+function captureEnvelope(pngPath, meta, fileOnly, timing) {
+    const started = performance.now();
+    if (fileOnly)
+        return jsonResult({ ...meta, delivery: { mode: "file", path: pngPath, inline_bytes: 0 }, timing });
+    const raw = readFileSync(pngPath);
+    const read = performance.now();
+    const base64 = raw.toString("base64");
+    return { content: [
+            { type: "image", data: base64, mimeType: "image/png" },
+            { type: "text", text: JSON.stringify({ ...meta, delivery: { mode: "inline", path: pngPath, inline_bytes: base64.length },
+                    timing: { ...timing, png_read_ms: read - started, base64_ms: performance.now() - read } }) },
+        ] };
 }
 async function main() {
     const server = new Server({ name: "bgs-scene-mcp", version: "0.1.0" }, { capabilities: { tools: {} } });
@@ -1169,15 +1184,19 @@ async function main() {
                     return jsonResult({ ok: true, tool: name, sessionId: session.id, data: { ...details, session: session.snapshot() } });
                 }
                 if (name === "scene_capture") {
+                    if (args.diagnostic === true)
+                        return jsonResult({ ok: false, tool: name, code: "diagnostic_unsupported", summary: "The exterior stream does not have the resident package normals audit." }, true);
                     const out = resolveOutDir(args.out) ?? session.outDir;
+                    const start = performance.now();
                     const data = await session.stream.request("capture");
+                    const copied = performance.now();
                     const frame = data.frame;
                     let outFile;
                     if (out) {
                         outFile = join(out, `${session.id}-shot-${String(data.seq)}.png`);
                         copyFileSync(frame.path, outFile);
                     }
-                    return imageEnvelope(frame.path, { ok: true, tool: name, sessionId: session.id, data: { ...data, outFile } });
+                    return captureEnvelope(outFile ?? frame.path, { ok: true, tool: name, sessionId: session.id, data: { ...data, outFile } }, args.delivery === "file", { worker_ms: copied - start, file_copy_ms: performance.now() - copied });
                 }
                 if (name === "scene_close") {
                     const exitCode = await session.stream.close(settings.exitTimeoutSeconds * 1000);
@@ -1294,7 +1313,9 @@ async function main() {
                 return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data });
             }
             case "scene_capture": {
-                const outcome = await runWorker(config, "capture");
+                const started = performance.now();
+                const outcome = await runWorker(config, "capture", { fastCapture: args.diagnostic !== true });
+                const workerDone = performance.now();
                 if (!outcome.ok) {
                     // The worker quits when a frame shows no valid shaded geometry (its own
                     // shader diagnostic). For an interactive session that is a framing problem,
@@ -1332,11 +1353,11 @@ async function main() {
                     outError = error.message;
                 }
                 persist(session);
-                return imageEnvelope(png, {
+                return captureEnvelope(outFile && !outError ? outFile : png, {
                     ok: true, tool: name, sessionId: session.id, data,
-                    ...(outFile ? { outFile } : {}),
+                    ...(outFile && !outError ? { outFile } : {}),
                     ...(outError ? { outError } : {}),
-                });
+                }, args.delivery === "file", { worker_ms: workerDone - started, file_copy_and_persist_ms: performance.now() - workerDone });
             }
             case "scene_apply_records": {
                 const applySelectors = Array.isArray(args.records)

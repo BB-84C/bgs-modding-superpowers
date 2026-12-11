@@ -815,22 +815,81 @@ def png_size(raw):
     return int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
 
 
+def encode_fast_png(rgba, width, height):
+    """Lossless RGBA8 PNG, filter zero and zlib level 1. No color conversion."""
+    import zlib
+    stride = width * 4
+    require(len(rgba) == stride * height, "capture_size", "RGBA8 byte count differs")
+    scanlines = bytearray((stride + 1) * height)
+    for y in range(height):
+        offset = y * (stride + 1) + 1
+        scanlines[offset:offset + stride] = rgba[y * stride:(y + 1) * stride]
+    def chunk(kind, payload):
+        data = kind + payload
+        return struct.pack(">I", len(payload)) + data + struct.pack(">I", zlib.crc32(data))
+    return (PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(scanlines, 1)) + chunk(b"IEND", b""))
+
+
+def fast_capture_png(capture, layout, expected_size):
+    size = capture.get("size")
+    require(isinstance(size, list) and len(size) == 2 and
+            all(godot_session.integer(n, 1, 8192) for n in size) and
+            (expected_size is None or tuple(size) == tuple(expected_size)), "capture_size", "Invalid RGBA dimensions")
+    width, height = map(int, size)
+    pins = capture.get("raw") or {}
+    seq = capture.get("capture_sequence")
+    require(godot_session.integer(seq, 1, 100000), "capture_result", "Missing capture sequence")
+    leaf = f"captures/{int(seq):08d}/colour.rgba8"
+    require(pins.get("path") == leaf and pins.get("bytes") == width * height * 4,
+            "capture_file", "Unexpected RGBA artifact path or size")
+    source = layout["worker"] / leaf
+    start = time.perf_counter_ns()
+    godot_session.guarded(source, "file")
+    rgba = read_bounded(source, width * height * 4)
+    require(len(rgba) == pins["bytes"] and sha256(rgba) == pins.get("sha256"), "capture_file", "RGBA bytes differ from pin")
+    verified = time.perf_counter_ns()
+    png = encode_fast_png(rgba, width, height)
+    encoded = time.perf_counter_ns()
+    budget = capture.get("png_budget_bytes")
+    require(godot_session.integer(budget, 1, 256 * 1024 * 1024) and len(png) <= budget,
+            "capture_output_bound", "Fast PNG exceeds the worker's reservation")
+    path = source.with_suffix(".png")
+    pending = path.with_name(".colour.fast.png.pending")
+    require(not os.path.lexists(path), "capture_file", "PNG publication already exists")
+    with pending.open("xb") as stream:
+        stream.write(png)
+    pending.rename(path)
+    return path, png, {"python_rgba_verify": (verified - start) // 1000,
+                       "python_png_encode": (encoded - verified) // 1000,
+                       "python_png_publish": (time.perf_counter_ns() - encoded) // 1000}
+
+
 def verify_capture(response, layout, expected_size):
     capture = response["result"].get("capture")
     require(isinstance(capture, dict), "capture_result", "capture response has no capture record")
-    png = capture.get("png")
-    require(isinstance(png, dict) and isinstance(png.get("path"), str), "capture_result", "capture response has no PNG pin")
-    path = layout["worker"] / png["path"]
-    require(path.is_file(), "capture_file", "captured PNG is missing")
-    raw = read_bounded(path, 256 * 1024 * 1024)
-    require(len(raw) == png["bytes"] and sha256(raw) == png["sha256"], "capture_file", "captured PNG bytes differ from its pin")
+    phase = dict(capture.get("phase_us") or {})
+    if capture.get("output_mode") == "raw_for_fast_png":
+        path, raw, codec = fast_capture_png(capture, layout, expected_size)
+        phase.update(codec)
+    else:
+        started = time.perf_counter_ns()
+        png = capture.get("png")
+        require(isinstance(png, dict) and isinstance(png.get("path"), str), "capture_result", "capture response has no PNG pin")
+        path = layout["worker"] / png["path"]
+        require(path.is_file(), "capture_file", "captured PNG is missing")
+        raw = read_bounded(path, 256 * 1024 * 1024)
+        require(len(raw) == png["bytes"] and sha256(raw) == png["sha256"], "capture_file", "captured PNG bytes differ from its pin")
+        phase["python_png_verify"] = (time.perf_counter_ns() - started) // 1000
     size = png_size(raw)
     require(size == tuple(capture.get("png_decoded_size", size)), "capture_size", "PNG size differs from decoded size")
     if expected_size is not None:
         require(size == tuple(expected_size), "capture_size", f"capture is {size[0]}x{size[1]}, expected {expected_size[0]}x{expected_size[1]}")
     raw_pin = capture.get("raw") or {}
     shot = {"png": str(path), "bytes": len(raw), "sha256": sha256(raw), "size": list(size),
-            "raw_sha256": raw_pin.get("sha256")}
+            "raw_sha256": raw_pin.get("sha256"), "phase_us": phase,
+            "diagnostic_mode": capture.get("diagnostic_mode", "audit"),
+            "manual_draw_count": capture.get("manual_draw_count", 2)}
     if isinstance(capture.get("render_performance"), dict):
         shot["render_performance"] = {**capture["render_performance"],
                                        "draw_to_capture_us": capture.get("draw_to_capture_us")}
@@ -933,6 +992,7 @@ def command_start(args):
         "capture_config_pin": config_pin,
         "capture_size": list(expected_size) if expected_size else None,
         "compact_interaction_receipts": (ready.get("setup") or {}).get("compact_interaction_receipts") is True,
+        "fast_capture_raw": (ready.get("setup") or {}).get("fast_capture_raw") is True,
         "protected_paths": [str(Path(loaded["pin"]["path"]).parent), str(product_root)],
         "ready_pin": pin(layout["worker"] / "ready.json"),
         "ready_device": ready["device"],
@@ -1119,8 +1179,13 @@ def command_capture(args):
     payload = {"expected_state_revision": int(control["state_revision"])}
     if control.get("compact_interaction_receipts"):
         payload["compact"] = True
+    if getattr(args, "fast", False) and control.get("fast_capture_raw"):
+        payload["fast"] = True
+    started = time.perf_counter_ns()
     response = exchange(control, layout, "capture", payload, args.timeout)
+    exchanged = time.perf_counter_ns()
     shot = verify_capture(response, layout, control.get("capture_size"))
+    shot["phase_us"]["python_request_reply"] = (exchanged - started) // 1000
     control["last_capture"] = shot
     save_control(layout, control)
     return {"ok": True, "status": "completed", "sequence": int(response["sequence"]),
@@ -4113,6 +4178,7 @@ def build_parser():
     camera.add_argument("--span")
 
     capture = commands.add_parser("capture", help="capture one frame of the current worker state")
+    capture.add_argument("--fast", action="store_true", help="single colour draw and lossless level-1 PNG; omit for full diagnostic audit")
     _add_session_arguments(capture)
 
     records = commands.add_parser("apply-records", help="apply one batch of xEdit record updates to the running worker")

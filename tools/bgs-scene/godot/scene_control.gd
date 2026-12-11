@@ -10,7 +10,7 @@ const LIMIT_BOUNDS = {"poll_ms": [1, 1000], "max_requests": [1, 100000],
 	"max_request_bytes": [1, 1048576], "max_response_bytes": [4096, 16777216],
 	"max_captures": [1, 100000], "max_session_output_bytes": [1048576, Validation.MAX_U]}
 const PREPARE_KEYS = ["ok", "error", "action", "sequence", "request_id",
-	"request_sha256", "before_state_revision", "candidate_state", "compact"]
+	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast"]
 const ACTIONS = ["state.get", "state.apply", "capture", "session.close"]
 # Per diagnostic string, including JSON quotes/escaping; leave room at 4096 bytes.
 const MAX_REJECTION_DIAGNOSTIC_BYTES = 256
@@ -95,7 +95,7 @@ func configure(session_id: Variant, scene_identity: Variant, initial_state: Vari
 func prepare(raw: PackedByteArray, expected_sequence: int) -> Dictionary:
 	var p = {"ok": false, "error": {}, "action": null, "sequence": expected_sequence,
 		"request_id": null, "request_sha256": Validation.new().sha(raw),
-		"before_state_revision": _state_revision, "candidate_state": _state.duplicate(true), "compact": false}
+		"before_state_revision": _state_revision, "candidate_state": _state.duplicate(true), "compact": false, "fast": false}
 	if not _configured: return _deny(p, _error("$session", "not_configured", "Configure the model first"))
 	if _closed: return _deny(p, _error("$session", "closed", "Session already closed"))
 	if _next_sequence > _limits.max_requests: return _deny(p, _error("$sequence", "request_limit", "Request quota consumed; worker must terminate"))
@@ -130,6 +130,11 @@ func prepare(raw: PackedByteArray, expected_sequence: int) -> Dictionary:
 			if typeof(payload.compact) != TYPE_BOOL:
 				return _deny(p, _error("$/payload/compact", "record_keys", "Expected boolean receipt preference"))
 			p.compact = payload.compact
+	if p.action == "capture" and payload.has("fast"):
+		keys.append("fast")
+		if typeof(payload.fast) != TYPE_BOOL:
+			return _deny(p, _error("$/payload/fast", "record_keys", "Expected boolean capture preference"))
+		p.fast = payload.fast
 	if p.action == "state.apply":
 		if payload.has("camera"): keys.append("camera")
 		if payload.has("placements"): keys.append("placements")
@@ -167,7 +172,7 @@ func commit(prepared: Dictionary, outcome: Dictionary) -> Dictionary:
 	if _closed: return _commit_error(prepared, _error("$session", "closed", "Session already closed"))
 	if _next_sequence > _limits.max_requests: return _commit_error(prepared, _error("$sequence", "request_limit", "Request quota consumed"))
 	if not v.keys(prepared, PREPARE_KEYS, "$prepared"): return _commit_error(prepared, v.error)
-	if typeof(prepared.ok) != TYPE_BOOL or typeof(prepared.compact) != TYPE_BOOL or not prepared.error is Dictionary:
+	if typeof(prepared.ok) != TYPE_BOOL or typeof(prepared.compact) != TYPE_BOOL or typeof(prepared.fast) != TYPE_BOOL or not prepared.error is Dictionary:
 		return _commit_error(prepared, _error("$prepared", "prepared", "Invalid admission result"))
 	if v.u(prepared.sequence, 1) == null or prepared.sequence != _next_sequence or v.u(prepared.before_state_revision) == null or prepared.before_state_revision != _state_revision:
 		return _commit_error(prepared, _error("$prepared", "stale_commit", "Receipt sequence/revision is no longer current"))

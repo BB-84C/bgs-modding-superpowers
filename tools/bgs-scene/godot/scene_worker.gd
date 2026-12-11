@@ -90,6 +90,7 @@ func _start_session() -> void:
 		pins[name]={"bytes":length,"sha256":FileAccess.get_sha256(path)}
 	var setup=_runtime.setup_receipt()
 	setup["compact_interaction_receipts"] = true
+	setup["fast_capture_raw"] = true
 	var ready={"schema":"bgs-scene-godot-ready/v1","session_id":_io.startup.session_id,"worker_pid":OS.get_process_id(),
 		"engine":Engine.get_version_info(),"scene":_scene,"scene_pin":_v.scene_pin,"dataset_id":_scene.dataset_id,"package_revision":_scene.revision,
 		"state_revision":_revision,"next_sequence":_sequence,"initial_state":_adopted,"members":_runtime.members(),
@@ -175,9 +176,13 @@ func _process(delta: float) -> bool:
 			if _capture_dir.is_empty(): _terminal("capture_output",_io.error,73); return false
 			_capture_revision=_revision
 			_capture_written_before=_io.written_bytes
-			_runtime.set_diagnostic(true)
-			_manual_draw_count+=1
-			if not _runtime.draw(_on_diagnostic): _terminal("runtime_draw",_v.error,79)
+			if _prepared.fast:
+				_manual_draw_count+=1
+				if not _runtime.draw(_on_fast_colour): _terminal("runtime_draw",_v.error,79)
+			else:
+				_runtime.set_diagnostic(true)
+				_manual_draw_count+=1
+				if not _runtime.draw(_on_diagnostic): _terminal("runtime_draw",_v.error,79)
 		"session.close":
 			_complete_read_only(true)
 		_:
@@ -304,17 +309,42 @@ func _draw_colour() -> void:
 	if not _runtime.draw(_on_colour): _terminal("runtime_draw",_v.error,79)
 
 
+func _on_fast_colour(value: Dictionary) -> void:
+	if _finished or not _draw_ok(value): return
+	var started := Time.get_ticks_usec()
+	var raw: PackedByteArray = value.raw
+	if not _io.publish(_capture_dir+"/colour.rgba8",raw):
+		_terminal("capture_publication",_io.error,73); return
+	# The client writes PNG into this capture directory after verifying the raw pin;
+	# charge its full reserved size now so later requests cannot overcommit the session.
+	_io.written_bytes += int(_io.capture_preflight.png_reserve_bytes)
+	var result := _interactive_state(value.members)
+	result["capture"] = {"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,
+		"request_id":_prepared.request_id,"state_revision":_revision,
+		"size":[value.image.get_width(),value.image.get_height()],"scene":_scene,"manual_draw_count":1,
+		"raw":{"path":_capture_dir+"/colour.rgba8","bytes":raw.size(),"sha256":_v.sha(raw)},
+		"render_performance":value.render_performance,"draw_to_capture_us":value.draw_to_capture_us,
+		"phase_us":{"diagnostic":0,"png_encode":0,"png_decode":0,"rgba_publish":Time.get_ticks_usec()-started},
+		"diagnostic_mode":"off","output_mode":"raw_for_fast_png",
+		"png_budget_bytes":int(_io.capture_preflight.png_reserve_bytes)}
+	_complete("completed",{},result)
+
+
 func _on_colour(value: Dictionary) -> void:
 	if _finished or not _draw_ok(value): return
 	if not _same(value.quality_before,_diagnostic_quality) or not _same(value.quality_after,_diagnostic_quality):
 		_terminal("capture_quality",_error("quality_changed","Quality changed between diagnostic and colour draw"),79); return
 	var raw: PackedByteArray = value.raw
+	var phase_started := Time.get_ticks_usec()
 	var png: PackedByteArray = value.image.save_png_to_buffer()
+	var png_encode_us := Time.get_ticks_usec()-phase_started
+	phase_started = Time.get_ticks_usec()
 	var decoded=Image.new()
 	if png.is_empty() or decoded.load_png_from_buffer(png)!=OK or decoded.get_size()!=value.image.get_size():
 		_terminal("png_encode_decode",_error("png_decode","Encoded PNG failed actual dimensions/decode"),74); return
 	decoded.convert(Image.FORMAT_RGBA8)
 	if decoded.get_data()!=raw: _terminal("png_integrity",_error("png_decode","Decoded PNG differs byte-for-byte from actual RGBA8"),74); return
+	var png_decode_us := Time.get_ticks_usec()-phase_started
 	if raw.size()+png.size()>int(_io.capture.max_output_bytes)-int(_io.limits.max_response_bytes):
 		_terminal("capture_output_bound",_error("max_output_bytes","Actual PNG/raw exceeded reserved per-capture bound"),73); return
 	var bound=int(_io.capture_preflight.raw_bytes)+int(_io.capture_preflight.png_reserve_bytes)
@@ -332,6 +362,8 @@ func _on_colour(value: Dictionary) -> void:
 		"size":[value.image.get_width(),value.image.get_height()],"original_format_enum":value.original_format,"stored_format_enum":Image.FORMAT_RGBA8,
 		"quality_before":value.quality_before,"quality_after":value.quality_after,"draw_to_capture_us":value.draw_to_capture_us,
 		"render_performance":value.render_performance,
+		"diagnostic_mode":"audit",
+		"phase_us":{"diagnostic":_diagnostic.draw_to_capture_us,"png_encode":png_encode_us,"png_decode":png_decode_us},
 		"image_domain":"actual viewport converted to RGBA8; not linear HDR",
 		"budget":{"image_actual_bytes":raw.size()+png.size(),"per_capture_limit":_io.capture.max_output_bytes,
 			"per_capture_limit_origin":_io.capture_origins.max_output_bytes,"conservative_preflight":_io.capture_preflight}}

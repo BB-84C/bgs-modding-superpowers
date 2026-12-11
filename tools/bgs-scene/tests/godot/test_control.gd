@@ -5,7 +5,7 @@ const Validation = preload("res://scene_package_validation.gd")
 # Only the pure response formatting/sizing methods are used; never SessionIO.new().
 const SessionIO = preload("res://scene_session_io.gd")
 const PREPARE_KEYS = ["ok", "error", "action", "sequence", "request_id",
-	"request_sha256", "before_state_revision", "candidate_state", "compact"]
+	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast"]
 const COMMIT_KEYS = ["ok", "status", "error", "sequence", "request_id",
 	"request_sha256", "state_revision", "next_sequence"]
 # Frozen standard SHA-256 known-answer value, independent of Validation.sha.
