@@ -31,9 +31,9 @@ Everything is zero-configuration once you pass the xEdit **session id** (`xs_…
 - Anything that must persist. `bgs-scene` never saves plugins. In-memory edits die with the xEdit session.
 - MO2 asset-priority questions — that is `mo2_assets_resolve`.
 
-**Two kinds of session.** Pass the xEdit id `xs_…` to `scene_view` or `scene_start` for a new view from xEdit. `scene_start` also accepts `xeditSession` as an alias for that `xs_…` input. Use the returned scene id `sc_…` for camera, capture, record updates and close. `scene_status({})` lists registered scenes every time; `scene_status({session: "sc_…"})` inspects one scene. Calling `scene_start` with only an existing `sc_…` returns its session snapshot without launching another worker.
+**Two kinds of session.** Pass the xEdit id `xs_…` to `scene_view` or `scene_start` for a new view from xEdit. `scene_start` also accepts `xeditSession` as an alias for that `xs_…` input. Use the returned scene id `sc_…` for camera, capture, record updates and close. `scene_status({})` lists registered scenes every time; `scene_status({session: "sc_…"})` inspects one scene. Status and start calls sweep dead workers and recycled PIDs; `data.reclaimed` names stale sessions and their cleanup result. Saved output outside the workspace is left alone. Calling `scene_start` with only an existing `sc_…` returns its session snapshot without launching another worker.
 
-**Rotation units.** `cell.references` reports rotation in **degrees** (explicit in the reply since contract 0.33); a `bgs-scene-cpu-package` takes **radians**. Convert exactly once — miss it and orientation is ~57× too large, do it twice and the object barely turns. `xedit_read_record` on a REFR already returns radians.
+**Rotation units.** `cell.references` reports rotation in **degrees** (explicit in the reply since contract 0.33); a `bgs-scene-cpu-package` takes **radians**. Convert exactly once — miss it and orientation is ~57× too large, do it twice and the object barely turns. `xedit_read_record` reports REFR rotation in degrees too; raw `elements.get` bit-round-trip text for angle fields is in radians and is not the placement display value.
 
 **Interior lighting is automatic.** A TES5 or FO4 cell view uses the cell's effective lighting (including values inherited from a lighting template) and placed lights. FO4 also uses the cell's authored height fog where present. No light-list file or switch is needed. This is a preview: not every game light or effect is reproduced. `preset: "interior"` is a local rig inside the cell, not a panorama camera; reframe with `scene_camera {orbit: {distance: 340, pitch: -6}}` (sets a 340-unit eye-to-target distance) or an absolute `camera`.
 
@@ -121,7 +121,8 @@ The PNG comes back inline (1280×720 by default). Check `data.cell.lights` for t
 ```json
 xedit_find_record({ "session": "xs_…", "editorId": "WhiterunBanneredMare" })          // gets the CELL
 xedit_find_record({ "session": "xs_…", "editorId": "CommonTableRound01", "signature": "STAT" })  // or a base object
-xedit_find_records_by_pattern({ "session": "xs_…", "signatures": ["REFR"], "file": "Skyrim.esm", "limit": 50 })
+xedit_find_records_by_pattern({ "session": "xs_…", "parentFormId": "000133C6",
+  "signatures": ["REFR"], "baseEditorIdRegex": "[Tt]able", "limit": 50 }) // table placements in this CELL
 ```
 
 A REFR placed in a cell is not the same form id as its base object: `scene_view` wants the **REFR** (`FILE:FORMID` of the placed reference). `xedit_read_record` on a REFR returns the record plus a `placement` block (`position` in game units, `rotation` in radians, `scale`) — use it instead of hand-reading the seven DATA leaves; pass a `cell` when you do not care which individual reference you want.
@@ -178,7 +179,7 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
 - Allow a few minutes for an exterior: the tool reads the roster, resolves terrain and object
   assets, exports the scene, and renders it. The inline frame is the success signal; do not retry
   a call that is still running.
-- **Starfield uses BTD instead of LAND and classic LOD rings.** On a BTD-capable release, try `scene_view({"session":"xs_…","worldspace":"Starfield.esm:0017910E","grid":[0,0,0,0]})` for Eleos Retreat. The worker follows the winning WRLD Surface Block to its authored BTD and reads the live CELL roster. The supported BTDB v6 fixed-world overlay is centered 5×5, with at most seven terrain colour pages and batches of at most 4,096 native placements composited into one exterior. Do not pass a TES5/FO4 `ring`. The host supplies `bgs-scene-btd` beside the exporter or via `BGS_SCENE_BTD`.
+- **Starfield uses BTD instead of LAND and classic LOD rings.** For Eleos Retreat use `scene_view({"session":"xs_…","worldspace":"Starfield.esm:0017910E","grid":[0,0,0,0]})`. The worker follows the winning WRLD Surface Block to its authored BTD, reads the live CELL roster, and resolves base pages through LTEX and the material database. The centered BTDB v6 footprint is read from layout metadata; the exterior preview resolves up to eight active terrain colour pages. Larger rosters are batched into packages of at most 4,096 placements and composited into one exterior. Do not pass a TES5/FO4 `ring`. The host supplies `bgs-scene-btd` beside the exporter or via `BGS_SCENE_BTD`.
 - Failures name the stage: `worldspace_data` (session has no Data directory), `worldspace_grid`
   (bad grid), `worldspace_ring` (bad ring document), `worldspace_build` (the chain failed — the
   message carries the builder's own output, not a one-line summary), `exterior_failed` (the
@@ -194,7 +195,7 @@ scene_camera({ "session": "sc_…", "move": { "right": 40, "forward": 60, "up": 
 scene_camera({ "session": "sc_…", "preset": "interior" })                // the hall camera computed for this session
 ```
 
-Absolute form still works when you need an exact rig: `{ "camera": { "eye": [x,y,z], "look_at": [x,y,z], "up": [0,0,1], "span": 180 } }`, or the flat `eye` / `look_at` (array) / `up` / `span` arguments.
+For an exact rig, use the nested object: `{ "camera": { "eye": [x,y,z], "look_at": [x,y,z], "up": [0,0,1], "span": 180 } }`. The top-level `scene_camera.look_at` is a record selector, not a coordinate array. Resident camera moves do not collide with walls or props; inspect the next frame and reset to `preset: "interior"` if a move takes you inside a mesh.
 
 Notes that save a round trip:
 
@@ -213,7 +214,7 @@ scene_capture({ "session": "sc_…", "out": "D:\\RE\\.dsh\\artifacts\\my-task" }
 
 Returns the PNG inline. Hot captures are fast (about 0.6–1.5 s on this host); a **5 s per-frame budget** is the acceptance bar, so a capture that takes tens of seconds means something is wrong (see Errors).
 
-Pass an absolute `out` directory to keep images. A live-cell `scene_start` writes its first frame as `<sc_id>-view.png` and returns the path in `data.png.path`. Later `scene_capture` copies use `<sc_id>-<timestamp>.png` and return `data.outFile`. One-shot `scene_view` returns `data.png.path` (temporary without `out`). Set `width` and `height` on `scene_view` or `scene_start`, e.g. `640` and `360`; the default is 1280×720.
+Pass an absolute `out` directory to keep images. A live-cell `scene_start` writes its first frame as `<sc_id>-view.png` and returns `data.png.path`. One-shot `scene_view` also returns `data.png.path` (temporary without `out`). Both write a JSON sidecar by default; pass `receipt: "inline"` to save only the PNG while retaining the receipt in the tool response. Later `scene_capture` copies use `<sc_id>-<timestamp>.png` and return `data.outFile`; they already write only PNG to `out`. Set `width` and `height` on `scene_view` or `scene_start`, e.g. `640` and `360`; the default is 1280×720. Measure whole-call time separately from `draw_to_capture_us`, which measures rendering and readback inside the worker.
 
 ### 5. Edit a record, then push only that record
 
@@ -295,7 +296,8 @@ A normal one-shot `scene_view` removes its private `sv_…` work directory after
 | `unknown_session` / `session_dead` on a scene call | The xEdit session was stopped, or its daemon died | `xedit_status({})`; start a new session; the scene session must be restarted too. |
 | First frame takes 20–140 s | Materialization + package export + Godot cold start. Normal | Do not lower timeouts; wait for the receipt. Hot captures afterwards are sub-second to a couple of seconds. If it is slow on every new session, the materialization cache is not being reused (same session + same asset list should hit). |
 | `cell.references` is refused on `stock-read-only`, or a cell view falls back to a script | The installed daemon or Stock launcher is older than the native read-only scene path | Verify the updated installation and run the native read again. Do not grant edit consent just to view a cell. |
-| `unsupported_raster*` / material notes in the receipt | The renderer degraded an unsupported material instead of failing | Keep the frame; report the annotation. Do not reject the whole scene over one material. |
+| `unsupported_raster*` / material notes in the receipt | The renderer downgraded or skipped a material or model | Keep the frame and report the annotation; the preview may differ from the game. |
+| `No strings file for lstring ID …` on a CELL display name | The session could not resolve localized text; this does not determine whether the cell can render | Confirm the CELL's FormID and EditorID, then check the render receipt and image. |
 
 If a frame is entirely black or filled with a single material, first suspect that the eye is inside a wall, floor or another mesh. Reset to `preset: "interior"` or set an absolute eye in clear space and capture again before diagnosing assets or lighting. `look_at: "FILE:FORMID"` does not avoid collisions.
 
@@ -308,7 +310,7 @@ If a frame is entirely black or filled with a single material, first suspect tha
 | TES5 classic (SE 1.5.97) | ✅ | ✅ record and cell verified (cell `000133C6`: **484 placed references**, of which **145 distinct models** enter the package as **390 instances** — markers and model-less refs are not drawn) | ✅ verified (camera moves + edit pushed live) | Reference target; use it to check a suspected tool bug first. |
 | TES5 NG (SE 1.7.x) | ✅ | ✅ cell verified (same cell: 484 references → 145 models / 390 instances) and interactive session + capture verified, 2026-12-10 | ⚠️ `apply_records` not yet exercised on NG | Same engine generation and record set; expects the classic behavior. |
 | FO4 | ✅ | Zero-config `scene_view` for interiors (including lights and height fog) and exterior grids | Camera/capture available for resident scenes; `apply_records` unverified | Use `00001E44` for a lit interior or Commonwealth `[6,6,8,8]` for an exterior. |
-| Starfield | ✅ | Package mode for resident scenes; `scene_view` with a supported BTD exterior grid | ⚠️ package mode: camera/capture work | Fixed BTDB v6 exterior overlay only; no classic LOD ring. |
+| Starfield | ✅ | Interior `scene_view {session,cell}` is not supported in this release. For exteriors use `scene_view {session,worldspace,grid}` with a supported BTD grid. | ⚠️ package mode: camera/capture work | Fixed BTDB v6 exterior overlay only; no classic LOD ring. Supplying a CDB does not make the interior path supported. |
 
 **Read-only sessions can render.** `stock-read-only` is enough for both records and cells in supported games. `data.cell.rosterSource: "cell.references"` confirms the cell was read by the native daemon. Older builds can fall back to `script` or refuse the native read. Use a current daemon and Stock launcher for read-only rendering; do not switch to edit mode as a workaround.
 

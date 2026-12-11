@@ -13,6 +13,7 @@ var _scene_pin: Dictionary = {}
 var _budget_report: Dictionary = {}
 var _textures: Dictionary = {}
 var _uploaded_mips: Dictionary = {}
+var _owned_texture_rids: Array[RID] = []
 # Compressed payload formats the package may carry. Payload bytes are the
 # authored source slices, so the upload hands them to Godot unchanged.
 const _bc_image_formats = {"DXT1":Image.FORMAT_DXT1,"DXT3":Image.FORMAT_DXT3,"DXT5":Image.FORMAT_DXT5,"RGTC_R":Image.FORMAT_RGTC_R,"RGTC_RG":Image.FORMAT_RGTC_RG,"BPTC_RGBA":Image.FORMAT_BPTC_RGBA,"BPTC_RGBFU":Image.FORMAT_BPTC_RGBFU,"RGBA8":Image.FORMAT_RGBA8}
@@ -57,6 +58,10 @@ func _notification(what: int) -> void:
 		# subtree on final reference release; never close the tree/process here.
 		if OS.get_thread_caller_id()==OS.get_main_thread_id(): _viewport.free()
 		else: _viewport.call_deferred("free")
+	if what==NOTIFICATION_PREDELETE and is_instance_valid(_rd):
+		for rid in _owned_texture_rids:
+			if OS.get_thread_caller_id()==OS.get_main_thread_id(): _rd.free_rid(rid)
+			else: _rd.call_deferred("free_rid",rid)
 
 
 func initialize(tree: SceneTree, validation: RefCounted, arguments: Dictionary, effective: Dictionary, origins: Dictionary) -> bool:
@@ -357,7 +362,8 @@ func _upload() -> bool:
 ## uploaded as level 0 alone and the receipt records which case happened.
 func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	var image_format = _bc_image_formats[t.image_format]
-	var rd_name = _bc_rd_formats[t.image_format]
+	var signed_bc5: bool = t.source_format == "BC5_SNORM" and t.image_format == "RGTC_RG"
+	var rd_name = "DATA_FORMAT_BC5_SNORM_BLOCK" if signed_bc5 else _bc_rd_formats[t.image_format]
 	if not ClassDB.class_has_integer_constant("RenderingDevice",rd_name): return _v.fail(t.texture_id,"unsupported_compressed_format",rd_name)
 	var rd_format = ClassDB.class_get_integer_constant("RenderingDevice",rd_name)
 	if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_compressed_format",t.image_format)
@@ -379,12 +385,30 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 		upload = data.slice(0,int(mips[0].bytes))
 		levels = 1
 		mip_source = "level0-only-truncated-source"
-	var image = Image.create_from_data(w,h,levels>1,image_format,upload)
-	if image==null or image.is_empty() or image.get_format()!=image_format or image.get_width()!=w or image.get_height()!=h or image.get_data()!=upload:
-		return _v.fail(t.texture_id,"image_upload","Actual compressed Image bytes/format/dimensions differ")
-	var texture = ImageTexture.create_from_image(image)
-	if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
-	var rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
+	var texture: Texture2D
+	var rid: RID
+	if signed_bc5:
+		# Image.FORMAT_RGTC_RG creates a BC5 UNORM view. Signed endpoints must
+		# reach the tangent-space shader through an SNORM view, not a remap.
+		var fmt := RDTextureFormat.new()
+		fmt.format = rd_format
+		fmt.width = w
+		fmt.height = h
+		fmt.mipmaps = levels
+		fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+		rid = _rd.texture_create(fmt,RDTextureView.new(),[upload])
+		if rid.is_valid():
+			_owned_texture_rids.append(rid)
+			var wrapped := Texture2DRD.new()
+			wrapped.texture_rd_rid = rid
+			texture = wrapped
+	else:
+		var image := Image.create_from_data(w,h,levels>1,image_format,upload)
+		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_width()!=w or image.get_height()!=h or image.get_data()!=upload:
+			return _v.fail(t.texture_id,"image_upload","Actual compressed Image bytes/format/dimensions differ")
+		texture = ImageTexture.create_from_image(image)
+		if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
+		rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
 	if not rid.is_valid() or not _rd.texture_is_valid(rid): return _v.fail(t.texture_id,"image_upload","No actual RD texture")
 	var actual = _rd.texture_get_format(rid)
 	if actual.format!=rd_format or actual.width!=w or actual.height!=h or int(actual.mipmaps)!=levels: return _v.fail(t.texture_id,"image_upload","RD format/dimensions/mips differ; no conversion fallback (expect format=%d mips=%s got format=%d width=%d height=%d mips=%s)" % [rd_format,str(levels>1),actual.format,actual.width,actual.height,str(actual.mipmaps)])

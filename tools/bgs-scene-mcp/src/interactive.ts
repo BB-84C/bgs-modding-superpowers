@@ -111,6 +111,20 @@ export function moveCamera(current: Camera, request: MoveRequest): Camera {
   return { eye: add(current.eye, delta), look_at: add(current.look_at, delta), up: current.up, span: current.span };
 }
 
+/** Deduplicate stable form locators while preserving the order requested by the caller. */
+export function mergeRecordSelectors(requested: string[], previouslyApplied: string[]): string[] {
+  const unique = new Map<string, string>();
+  for (const selector of [...requested, ...previouslyApplied]) {
+    const parts = /^(.+):(?:0x)?([0-9a-f]{1,8})$/i.exec(selector.trim());
+    if (!parts) throw new Error(`Expected FILE:FORMID, got ${selector}`);
+    const file = parts[1].trim();
+    const form = parts[2].toUpperCase().padStart(8, "0");
+    const key = `${file.toLowerCase()}:${form}`;
+    if (!unique.has(key)) unique.set(key, `${file}:${form}`);
+  }
+  return [...unique.values()];
+}
+
 export interface RosterRecord {
   file: string;
   formId: string;

@@ -1094,7 +1094,8 @@ def command_capture(args):
     shot = verify_capture(response, layout, control.get("capture_size"))
     control["last_capture"] = shot
     save_control(layout, control)
-    return {"ok": True, "status": "completed", "sequence": int(response["sequence"]), "state_revision": int(response["state_revision"]), **shot}
+    return {"ok": True, "status": "completed", "sequence": int(response["sequence"]),
+            "state_revision": int(response["state_revision"]), "camera": state_camera(response), **shot}
 
 
 def apply_record_batch(layout, control, batch_value, *, reason, timeout, session=None, generation=None, batch_pin=None, game=None):
@@ -1250,12 +1251,23 @@ def _file_for_form_id(files, form_id):
     raise WorkerError("xedit_base", "no loaded file owns form prefix %s" % prefix)
 
 
-def read_view_record(pipe, files, file_name, form_id, game):
+def read_view_record(pipe, files, file_name, form_id, game, *, winning=False):
     """Read one REFR's seven leaves, its base object and that base model filename through xEdit."""
     text = form_id[2:] if form_id[:2].lower() == "0x" else form_id
     if not (1 <= len(text) <= 8 and all(c in "0123456789abcdefABCDEF" for c in text)):
         raise WorkerError("record_form_id", "record form id must be 1..8 hex digits: %s" % form_id)
     text = text.upper().zfill(8)
+    record_file = file_name
+    if winning:
+        resolved = _xedit_call(pipe, "records.winning_override", {"file": file_name, "formId": text},
+                               "%s:%s winning override" % (file_name, text))
+        winner = resolved.get("object") or {}
+        locator = resolved.get("locator") or {}
+        require(winner.get("signature") in {"REFR", "ACHR"} and not winner.get("isDeleted")
+                and str(locator.get("formId", "")).upper() == text and bool(locator.get("file")),
+                "record_rebind", "Cannot refresh deleted or replaced placement %s:%s" % (file_name, text))
+        file_name = locator["file"]
+        record_file = _file_for_form_id(files, text)
     fields = []
     bit_source = "payload-bits"
     for path in REFR_FIELDS:
@@ -1293,7 +1305,8 @@ def read_view_record(pipe, files, file_name, form_id, game):
     base_file = _file_for_form_id(files, base_id)
     nif = _logical_nif(_xedit_model_path(pipe, base_file, base_id))
     return {
-        "record": {"file": file_name, "formId": text},
+        "record": {"file": record_file, "formId": text},
+        "sourceFile": file_name,
         "bit_source": bit_source,
         "signature": signature,
         "base": {"file": base_file, "formId": base_id, "display": display[:200]},
@@ -1608,7 +1621,7 @@ def read_cell_rows(pipe, file_name, cell_form, collect=None):
     return native, "cell.references"
 
 
-def build_cell_scene(rows, *, full_form_ids=False):
+def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
     """Collapse roster rows into the exporter's model/instance groups, skipping non-content.
 
     One filter for every roster source: a marker NIF, an ambient-FX mesh and a reference with no
@@ -1624,6 +1637,10 @@ def build_cell_scene(rows, *, full_form_ids=False):
         if not row["model"]:
             continue
         logical = _logical_nif(row["model"])
+        if water_deferred is not None and (logical.startswith("meshes/water/")
+                                           or row.get("base_signature") == "WATR"):
+            water_deferred.append({"refr": row["refr"], "base": row.get("base"), "model": logical})
+            continue
         if _is_marker_nif(logical):
             markers += 1
             continue
@@ -2392,8 +2409,10 @@ def command_roster(args):
                 if key in seen:
                     continue
                 seen.append(key)
-                row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game)
+                row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game,
+                                       winning=getattr(args, "winning", False))
                 records.append({"file": row["record"]["file"], "formId": row["record"]["formId"],
+                                "sourceFile": row["sourceFile"],
                                 "signature": row["signature"], "nif": row["nif"],
                                 "instance_id": "refr-" + row["record"]["formId"][-6:],
                                 "fields": [{"path": field["path"], "bits": field["bits"]}
@@ -2913,9 +2932,18 @@ def command_worldspace_view(args):
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),
     }
-    write_new_json(out / (args.session_id + "-worldspace.json"), receipt)
+    write_view_receipt(args, out, receipt, worldspace=True)
     return receipt
 
+
+def write_view_receipt(args, out, receipt, *, worldspace=False):
+    if getattr(args, "inline_receipt", False):
+        return
+    if worldspace:
+        write_new_json(out / (args.session_id + "-worldspace.json"), receipt)
+    else:
+        (out / (args.session_id + "-view.json")).write_text(
+            json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def command_view(args):
@@ -3081,7 +3109,7 @@ def command_view(args):
                   workers=6 if args.game == "starfield" else 1, deadline=freeze_deadline())
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
-    if cell_view is not None and args.asset_source and not args.asset_source.startswith("data:"):
+    if cell_view is not None and args.asset_source and args.root is None and not args.asset_source.startswith("data:"):
         root = layout["work_root"] / (args.session_id + "-assets")
         root.mkdir(parents=True, exist_ok=True)
     if cell_view is not None:
@@ -3112,7 +3140,7 @@ def command_view(args):
             angle_mode = os.environ.get("BGS_SCENE_REFR_LIST_ANGLES", "radians")
             write_cell_refr_list(refr_list, instances, aliases, angle_mode)
             argv.extend(["--refr-list", str(refr_list)])
-        if args.asset_source and not args.asset_source.startswith("data:"):
+        if args.asset_source and args.root is None and not args.asset_source.startswith("data:"):
             roster_digest = _file_digest(refr_list)
             source_key = _cache_key("materialize", args.asset_source, roster_digest)
             materialized = cache_root / "materialized" / source_key
@@ -3136,7 +3164,8 @@ def command_view(args):
             root = materialized
             export_root = root
             argv[argv.index("--root") + 1] = str(export_root)
-            cell_view["asset_source"] = str(root)
+        if args.asset_source:
+            cell_view["asset_source"] = args.asset_source
     for row in read:
         if row["nif"] not in model_ids:
             model_ids[row["nif"]] = _model_id(row["nif"])
@@ -3369,8 +3398,7 @@ def command_view(args):
                        "view_hint": (view_hint or {}).get("view_hint") if view_hint else None,
                        "diagnostic": shot.get("diagnostic"), **convergence,
                        "timings": dict(timings, total=round(time.time() - clock0, 2))}
-            (out_dir / (args.session_id + "-view.json")).write_text(
-                json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            write_view_receipt(args, out_dir, receipt)
             return receipt
     if profile:
         start_args.ready_timeout = min(start_args.ready_timeout, profile["godot_ready"])
@@ -3428,8 +3456,7 @@ def command_view(args):
            if profile else {}),
         "timings": dict(timings, total=round(time.time() - clock0, 2)),
     }
-    (out_dir / (args.session_id + "-view.json")).write_text(
-        json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    write_view_receipt(args, out_dir, receipt)
     if not args.keep_package:
         # The cached package is shared by every later view of this room; only the session-local
         # export directory may be removed here.
@@ -4102,6 +4129,26 @@ def build_parser():
     world.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT, help="whole-job budget (s)")
     world.add_argument("--dry-run", action="store_true", help="validate config/world/stage only; launch nothing")
 
+    stream = commands.add_parser("stream-exterior", help="capture from one resident native exterior with a moving near window")
+    _add_session_arguments(stream)
+    stream.add_argument("--config", type=Path, required=True)
+    stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")
+    stream.add_argument("--game", choices=("fallout4",), default="fallout4")
+    stream.add_argument("--file", default="Fallout4.esm")
+    stream.add_argument("--worldspace", default="0000003C")
+    stream.add_argument("--worldspace-name", default="commonwealth")
+    stream.add_argument("--xedit-pid", type=int, required=True)
+    stream.add_argument("--data-dir", type=Path, required=True)
+    stream.add_argument("--bgs-archive", type=Path, required=True)
+    stream.add_argument("--exporter", type=Path, required=True)
+    stream.add_argument("--terrain", type=Path, required=True)
+    stream.add_argument("--godot", type=Path, required=True)
+    stream.add_argument("--product-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    stream.add_argument("--device-name", required=True)
+    stream.add_argument("--adapter-index", type=int, required=True)
+    stream.add_argument("--width", type=int, default=1280)
+    stream.add_argument("--height", type=int, default=720)
+
     status = commands.add_parser("status", help="read session state without changing it")
     _add_session_arguments(status)
 
@@ -4113,6 +4160,7 @@ def build_parser():
     roster.add_argument("--game", required=True, choices=VIEW_GAMES)
     roster.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
     roster.add_argument("--record", action="append", metavar="FILE:FORMID")
+    roster.add_argument("--winning", action="store_true", help="read placement leaves from winning overrides")
     roster.add_argument("--cell", help="CELL form id; the command reads that cell's own REFR roster")
     view = commands.add_parser("view", help="read xEdit records, export their package and render one frame")
     _add_session_arguments(view)
@@ -4202,6 +4250,7 @@ def build_parser():
     view.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
     view.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
     view.add_argument("--keep-session", action="store_true", help="leave the worker running")
+    view.add_argument("--inline-receipt", action="store_true", help="return the view receipt without writing a JSON sidecar to --out")
     view.add_argument("--keep-package", action="store_true", help="keep the exported package and manifest")
 
     demo = commands.add_parser("demo", help="start, capture two cameras and close in one run")
@@ -4213,7 +4262,16 @@ def build_parser():
     return parser
 
 
+def command_stream_exterior(args):
+    from exterior_stream import run
+    try:
+        return run(args)
+    except (ValueError, RuntimeError) as error:
+        raise WorkerError("exterior_stream", str(error)) from None
+
+
 HANDLERS = {
+    "stream-exterior": command_stream_exterior,
     "start": command_start,
     "camera": command_camera,
     "capture": command_capture,

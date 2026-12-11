@@ -103,6 +103,7 @@ def roster_row(entry):
     return {
         "refr": str(entry.get("formId") or "").upper().zfill(8),
         "base": str(base.get("formId") or "").upper().zfill(8),
+        "base_signature": base.get("signature"),
         "model": base.get("modelLogical") or base.get("model") or "",
         "translation": [float(position.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")],
         # `cell.references` reports degrees; the package dialect takes radians: one conversion.
@@ -279,7 +280,7 @@ def partition_classic_placements(instances):
     return batches
 
 
-def export_package(args, out, work, root, mirror, refr_list, manifest):
+def export_package(args, out, work, root, mirror, refr_list, manifest, timings=None):
     """Export the block, widening the frozen root until the export stops asking for new files.
 
     The first rounds usually end refused: the exporter reports `Every model in the roster was
@@ -300,7 +301,11 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
                 "--refr-list", str(refr_list),
                 "--max-scene-models", "512", "--max-scene-instances", "4096",
                 "--max-scene-draws", "8192"]
+        started = time.perf_counter()
         done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if timings is not None:
+            timings['exporter_ms'] += (time.perf_counter() - started) * 1000
+            timings['exporter_calls'] += 1
         payload = {}
         for line in (done.stdout or "").splitlines():
             line = line.strip()
@@ -327,11 +332,18 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
             raise SystemExit("export failed (%d): %s\n%s\n%s"
                              % (done.returncode, (error.get("message") or "")[:400],
                                 done.stdout[-2500:], done.stderr[-1500:]))
+        started = time.perf_counter()
         created, blocked = freeze_paths(args, FREEZE_INDEX, root, sorted(wanted))
+        if timings is not None:
+            timings['dependency_freeze_ms'] += (time.perf_counter() - started) * 1000
+            timings['dependency_files'] += len(created)
         frozen |= set(created)
         stuck |= set(blocked)
         if created:
+            started = time.perf_counter()
             W.cell_asset_mirror(root, mirror)
+            if timings is not None:
+                timings['mirror_ms'] += (time.perf_counter() - started) * 1000
         print("freeze round %d: +%d files, %d unfreezable, %d still skipped"
               % (attempt + 1, len(created), len(blocked), len(skipped)), flush=True)
         if not created and payload.get("ok") is not True:
@@ -360,26 +372,58 @@ def partition_starfield_placements(instances, limit=STARFIELD_PACKAGE_PLACEMENTS
         raise ValueError("Duplicate REFR in the Starfield package roster")
     if len(rows) <= limit:
         return [rows] if rows else []
-    cells = {}
-    for row in rows:
+    def spatial_key(row):
         x, y = row["translation"][:2]
-        cell = (math.floor(y / SF.BTD.BTD_CELL_UNITS), math.floor(x / SF.BTD.BTD_CELL_UNITS))
-        cells.setdefault(cell, []).append(row)
+        unit = SF.BTD.BTD_CELL_UNITS
+        return math.floor(y / unit), math.floor(x / unit), row["refr"].casefold()
+
+    groups = {}
+    for row in sorted(rows, key=spatial_key):
+        # A model belongs to the first cell in which it occurs, even when its other refs cross cells.
+        groups.setdefault(row["logical"], []).append(row)
     batches, current = [], []
-    for cell in sorted(cells):
-        group = sorted(cells[cell], key=lambda item: item["refr"].casefold())
-        for start in range(0, len(group), limit):
-            part = group[start:start + limit]
-            if len(current) + len(part) > limit:
-                batches.append(current)
-                current = []
-            current.extend(part)
+    for group in groups.values():
+        if len(group) > limit:
+            raise ValueError("Model %s has too many placements for one package (%d > %d)" %
+                             (group[0]["logical"], len(group), limit))
+        if len(current) + len(group) > limit:
+            batches.append(current)
+            current = []
+        current.extend(group)
     if current:
         batches.append(current)
     return batches
 
 
-def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid):
+STARFIELD_INPUT_SPILL = "resource_limit:Scene distinct actual input byte budget exceeded"
+
+
+def route_starfield_spill(batch, ledger, budget):
+    """Requeue only models that exhausted the native package's deduplicated source budget."""
+    if budget is not None:
+        W.require(type(budget.get("limit")) is int and type(budget.get("observed")) is int
+                  and 0 <= budget["observed"] <= budget["limit"] and budget["limit"] > 0,
+                  "exterior_budget", "Invalid exporter unique_input_bytes receipt")
+    overflow, skips = set(), []
+    for line in ledger:
+        logical, _, reason = line.partition(":")
+        if reason == STARFIELD_INPUT_SPILL:
+            overflow.add(logical.casefold())
+        else:
+            skips.append(line)
+    if not overflow:
+        return batch, [], skips
+    W.require(budget is not None, "exterior_budget", "Exporter reported a byte spill without its budget receipt")
+    W.require(overflow <= {row["logical"].casefold() for row in batch}, "exterior_budget",
+              "Exporter byte spill named a model outside this package")
+    owned, carry = [], []
+    for row in batch:
+        (carry if row["logical"].casefold() in overflow else owned).append(row)
+    W.require(bool(owned), "exterior_budget", "No progress while splitting the input-byte budget")
+    return owned, carry, skips
+
+
+def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid, *, scan=True):
     package = out / label
     placements = out / (label + "-placements.txt")
     models = {item["logical"]: models[item["logical"]] for item in batch}
@@ -425,8 +469,10 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
     before = len(unavailable)
     convergence = None
     if b"--collect-missing" in args.exporter.read_bytes():
-        scan, _, dependencies = W.materialize_until_complete(scan_dependencies, root, freeze_dependencies)
-        convergence = scan.get("asset_convergence")
+        dependencies = set()
+        if scan:
+            report, _, dependencies = W.materialize_until_complete(scan_dependencies, root, freeze_dependencies)
+            convergence = report.get("asset_convergence")
         payload = run_export()
         if payload.get("ok") is not True:
             raise W.WorkerError("export", "final Starfield package failed: " +
@@ -435,16 +481,32 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
     else:
         payload, skipped, dependencies = W.materialize_until_complete(run_export, root, freeze_dependencies)
         convergence = payload.get("asset_convergence")
-    info = {"part": label, "placements": len(batch), "models": len(models),
-            "counts": payload.get("data", {}).get("counts"), "skipped": len(skipped),
-            "skippedExamples": skipped[:8], "attempts": attempt,
+    data = payload.get("data") or {}
+    budget = next((item for item in data.get("budgets", []) if item.get("name") == "unique_input_bytes"), None)
+    owned, carry, final_skips = route_starfield_spill(batch, skipped, budget)
+    info = {"part": label, "placements": len(batch), "ownedPlacements": len(owned),
+            "models": len(models), "deferredModels": len({row["logical"] for row in carry}),
+            "deferredPlacements": len(carry), "uniqueInputBytes": budget,
+            "counts": data.get("counts"), "skipped": len(final_skips),
+            "skippedExamples": final_skips[:8], "attempts": attempt,
             "materializedDependencies": len(dependencies), "unavailable": len(unavailable) - before,
             "elapsed_s": round(time.monotonic() - started, 2)}
     if convergence:
         info["asset_convergence"] = convergence
-    # Keep the complete native ledger with its package, not in the inline MCP receipt.
+    features = data.get("unsupported_features") or []
+    if features:
+        by_reason = {}
+        for row in features:
+            feature = row.get("feature", "")
+            if feature.startswith("material_semantics_degraded:"):
+                reason = feature.split(":", 2)[1]
+                by_reason[reason] = by_reason.get(reason, 0) + 1
+        info["unsupportedFeatureCount"] = len(features)
+        info["materialDegradations"] = by_reason
+        (out / (label + "-features.json")).write_text(json.dumps(features, indent=1), encoding="utf-8")
+    # Keep complete native ledgers with the package, not in the inline MCP receipt.
     (out / (label + "-skipped.json")).write_text(json.dumps(skipped, indent=1), encoding="utf-8")
-    return pin(package / "scene.json"), info
+    return pin(package / "scene.json"), info, carry
 
 
 def build_starfield(args):
@@ -503,32 +565,36 @@ def build_starfield(args):
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     # GRID queries may return the same persistent placement in more than one cell.
     rows = list({row["refr"]: row for row in rows if abs(row["translation"][2]) <= 5000}.values())
-    models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True)
+    deferred = []
+    models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True, water_deferred=deferred)
     roster = {"rows": len(rows), "models": len(models), "instances": len(instances),
-              "markers": markers, "effects": effects}
+              "markers": markers, "effects": effects, "water_surface_deferred": len(deferred)}
+    if deferred:
+        (out / "water_surface_deferred.json").write_text(json.dumps(deferred, indent=1), encoding="utf-8")
     batches = partition_starfield_placements(instances)
     t = time.monotonic()
     freeze(models)
     model_freeze_s = round(time.monotonic() - t, 2)
     t = time.monotonic()
     package_pins, parts = [], []
-    for ordinal, batch in enumerate(batches, start=1):
-        label = "package" if len(batches) == 1 else "package-%03d" % ordinal
-        package_pin, info = export_starfield_batch(args, out, root, freeze, unavailable,
-                                                   models, batch, label, grid)
-        package_pins.append(package_pin)
-        parts.append(info)
+    for batch in batches:
+        scan = True
+        while batch:
+            label = "package-%03d" % (len(parts) + 1)
+            package_pin, info, batch = export_starfield_batch(args, out, root, freeze, unavailable,
+                                                               models, batch, label, grid, scan=scan)
+            package_pins.append(package_pin)
+            parts.append(info)
+            # The previous scan covered these same models against the shared frozen root.
+            scan = bool(info.get("asset_convergence"))
     package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
     export_s = round(time.monotonic() - t, 2)
     # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.
     x0, y0, x1, y1 = grid
     cx = (x0 + x1 + 1) * 50.0
     cy = (y0 + y1 + 1) * 50.0
-    import struct
-    raw = Path(terrain["heights"]["path"]).read_bytes()
-    width, height = terrain["grid"]["width"], terrain["grid"]["height"]
-    z = struct.unpack_from("<f", raw, 4 * ((height // 2) * width + width // 2))[0]
-    span = max(width, height) * terrain["grid"]["sampleStep"]
+    z = terrain_receipt["nearCenterHeight"]
+    span = max(x1-x0+1, y1-y0+1) * SF.BTD.BTD_CELL_UNITS
     job = {"schema": "bgs-scene-exterior-view/v1", "terrain": terrain,
            "resolution": {"width": 1280, "height": 720}, "frames_per_pose": 6,
            "ground_objects": True,

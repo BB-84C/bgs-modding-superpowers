@@ -1,5 +1,11 @@
 # Release Notes
 
+## DSH overlay v0.11.0
+
+- Scene and xEdit MCPs reclaim stale session registrations without ending unrelated live processes. Scene captures can return the receipt inline without leaving a JSON sidecar.
+- Stock xEdit sessions allow read-only diffs and on-demand reverse references. The release smoke checks that an unsaved winning override is visible in a second capture from the same camera (xEdit automation 0.39).
+- **Starfield interior limitation:** `scene_view {session,cell}` is not supported in this version, even with an explicit CDB. The separate Starfield exterior path takes `scene_view {session,worldspace,grid}` for supported fixed BTDB v6 grids, not a classic LOD ring.
+
 ## v0.1.0 (unreleased)
 
 Initial release as `bgs-modding-superpowers` — agent plugin for Bethesda Game Studio modpack curation. Installs on OpenCode, Claude Code, and Codex.

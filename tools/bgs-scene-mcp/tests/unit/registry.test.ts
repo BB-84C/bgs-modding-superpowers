@@ -9,6 +9,7 @@ import {
   planAdoption,
   readSceneSessionRecords,
   removeSessionWorkRoot,
+  sweepStaleSceneSessions,
   sceneRegistryDir,
   writeSceneSessionRecord,
   type SceneSessionRecord,
@@ -76,6 +77,23 @@ describe("scene session registry", () => {
     expect(deleteSceneSessionRecord(work, r.id)).toBe(true);
   });
 
+  it("sweeps dead and recycled workers, not live, unverified or finite sessions", () => {
+    const work = mkdtempSync(join(tmpdir(), "scene-registry-"));
+    const a = record({ workerPid: 10, workerStartedMs: 100, workRoot: join(work, "sc_00a1b2c3") });
+    const b = record({ id: "sc_0000000b", workerPid: 11, workerStartedMs: 100 });
+    const c = record({ id: "sc_0000000c", workerPid: 12, workerStartedMs: 100 });
+    const d = record({ id: "sc_0000000d", workerPid: 13, workerStartedMs: 100 });
+    const e = record({ id: "sc_0000000e", workerPid: null, resident: false });
+    mkdirSync(a.workRoot);
+    for (const row of [a, b, c, d, e]) writeSceneSessionRecord(work, row);
+    const result = sweepStaleSceneSessions(work, pid => pid !== 10, new Map([[11, 200], [12, 100]]));
+    expect(result.map(row => [row.id, row.status, row.reason]).sort()).toEqual([
+      [b.id, "stale", "pid_reused"], [a.id, "stale", "process_exited"],
+    ]);
+    expect(existsSync(a.workRoot)).toBe(false);
+    expect(readSceneSessionRecords(work).map(r => r.id).sort()).toEqual([c.id, d.id, e.id]);
+  });
+
   it("only offers adoption to records whose host MCP is gone", () => {
     const alive = record({ id: "sc_00000002", hostPid: 1111 });
     const dead = record({ id: "sc_00000003", hostPid: 2222 });
@@ -83,6 +101,15 @@ describe("scene session registry", () => {
     const plan = planAdoption([alive, dead, mine], 3333, (pid) => pid === 1111);
     expect(plan.adopt.map((row) => row.id)).toEqual(["sc_00000003"]);
     expect(plan.ownedByLiveHost.map((row) => row.id)).toEqual(["sc_00000002"]);
+  });
+
+  it("preserves caller output even if its directory is inside a failed view's work root", () => {
+    const work = mkdtempSync(join(tmpdir(), "scene-registry-"));
+    const out = join(work, "sv_01234567", "caller-out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "frame.png"), "caller png");
+    expect(removeSessionWorkRoot(work, "sv_01234567", out)).toMatchObject({ removed: false });
+    expect(existsSync(join(out, "frame.png"))).toBe(true);
   });
 
   it("removes one session work directory and refuses anything that is not a scene id", () => {

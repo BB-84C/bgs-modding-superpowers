@@ -28,7 +28,7 @@ class StarfieldExteriorJobTests(unittest.TestCase):
 
     def test_spatial_batches_own_every_placement_once(self):
         def instance(ref, x, y):
-            return {'refr': ref, 'translation': [x, y, 12.0]}
+            return {'refr': ref, 'logical': ref, 'translation': [x, y, 12.0]}
 
         rows = [instance('refr-00000005', 1.0, 0.0),
                 instance('refr-00000002', -0.01, 0.0),
@@ -55,13 +55,14 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         models = {'meshes/a.nif': 'a', 'meshes/b.nif': 'b'}
         batch = [{'refr': 'refr-00000001', 'logical': 'meshes/b.nif'}]
         freeze = Mock()
-        export = {'ok': True, 'data': {'counts': {'instances': 1}}}
-        with patch.object(Path, 'write_text'), patch.object(Path, 'exists', return_value=False), \
+        export = {'ok': True, 'data': {'counts': {'instances': 1}, 'unsupported_features': [
+            {'logical_nif': 'meshes/b.nif', 'feature': 'material_semantics_degraded:two_layer->layer0:block 4'}]}}
+        with patch.object(Path, 'write_text', autospec=True) as write_text, patch.object(Path, 'exists', return_value=False), \
                 patch.object(Path, 'read_bytes', return_value=b''), patch.object(Path, 'rename'), \
                 patch.object(builder, 'pin', return_value={'bytes': 1}), \
                 patch.object(worker, 'write_place_matrix_file') as write, \
                 patch.object(worker, '_exporter_payload', return_value=export) as native:
-            package, info = builder.export_starfield_batch(args, Path('output'), Path('root'),
+            package, info, spill = builder.export_starfield_batch(args, Path('output'), Path('root'),
                                                            freeze, set(), models, batch, 'part',
                                                            (0, 0, 0, 0))
         self.assertEqual(write.call_args.args[1:], ({'meshes/b.nif': 'b'}, batch))
@@ -69,8 +70,75 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--max-scene-instances') + 1], '4096')
         self.assertEqual(info['counts'], {'instances': 1})
         self.assertEqual(info['models'], 1)
+        self.assertEqual(info['materialDegradations'], {'two_layer->layer0': 1})
+        self.assertTrue(any(call.args[0].name == 'part-features.json' for call in write_text.call_args_list))
         self.assertEqual(package, {'bytes': 1})
+        self.assertEqual(spill, [])
         freeze.assert_not_called()
+
+    def test_input_budget_spills_whole_models_using_exporter_receipt(self):
+        batch = [{'refr': 'refr-a', 'logical': 'meshes/a.nif'},
+                 {'refr': 'refr-b', 'logical': 'meshes/b.nif'},
+                 {'refr': 'refr-c', 'logical': 'meshes/a.nif'},
+                 {'refr': 'refr-d', 'logical': 'meshes/c.nif'}]
+        ledger = ['meshes/a.nif:resource_limit:Scene distinct actual input byte budget exceeded',
+                  'meshes/c.nif:resource_limit:Texture decode budget exceeded']
+        budget = {'name': 'unique_input_bytes', 'limit': 731, 'observed': 719}
+        owned, carry, skips = builder.route_starfield_spill(batch, ledger, budget)
+        self.assertEqual([r['refr'] for r in owned], ['refr-b', 'refr-d'])
+        self.assertEqual([r['refr'] for r in carry], ['refr-a', 'refr-c'])
+        self.assertEqual(skips, ledger[1:])
+        with self.assertRaises(worker.WorkerError):
+            builder.route_starfield_spill(batch, ledger, None)
+        with self.assertRaises(worker.WorkerError):
+            builder.route_starfield_spill(batch, ledger, {**budget, 'observed': 732})
+
+    def test_placement_partition_does_not_split_model_at_cell_boundary(self):
+        rows = [{'refr': '1', 'logical': 'a', 'translation': [-50, 0, 0]},
+                {'refr': '2', 'logical': 'b', 'translation': [0, 0, 0]},
+                {'refr': '3', 'logical': 'a', 'translation': [150, 0, 0]}]
+        parts = builder.partition_starfield_placements(rows, 2)
+        self.assertEqual([[p['refr'] for p in part] for part in parts], [['1', '3'], ['2']])
+        with self.assertRaisesRegex(ValueError, 'one package'):
+            builder.partition_starfield_placements(rows, 1)
+
+    def test_btd_ring_has_no_cracks_or_overlap(self):
+        import collections
+        import struct
+        n = 13
+        # Irregular and one-sample strips around the seam are included.
+        blob, near, ring = sf.adaptive_btd_mesh([float(i) for i in range(n*n)], n, n,
+                                               (3, 5, 9, 11), origin=(0, 0), step=1)
+        count, triangles = struct.unpack_from('<II', blob)
+        xyz = list(struct.iter_unpack('<3f', blob[8:8+count*12]))
+        faces = list(struct.iter_unpack('<3I', blob[8+count*20:]))
+        self.assertEqual((near, near+ring), (72, triangles))
+        edges = collections.Counter(tuple(sorted((a, b))) for tri in faces for a, b in zip(tri, tri[1:]+tri[:1]))
+        area = 0
+        for i, j, k in faces:
+            a, b, c = xyz[i], xyz[j], xyz[k]
+            twice = (b[0]-a[0])*(c[2]-a[2])-(c[0]-a[0])*(b[2]-a[2])
+            self.assertLess(twice, 0)
+            area -= twice / 2
+        self.assertEqual(area, (n-1)**2)
+        for (i,j), uses in edges.items():
+            if uses == 1:
+                a,b=xyz[i],xyz[j]
+                self.assertTrue(a[0]==b[0] and a[0] in (0,n-1) or a[2]==b[2] and a[2] in (0,1-n))
+            else:
+                self.assertEqual(uses,2)
+
+    def test_only_water_is_deferred_in_starfield_opaque_pass(self):
+        def row(ref, model, sig):
+            return dict(refr=ref, model=model, base=ref, base_signature=sig,
+                        translation=[0,0,0], angles=[0,0,0], scale=1)
+        rows=[row('1','Water/Water50m.nif','ACTI'), row('2','Docks/Other.nif','WATR'),
+              row('3','Docks/Pump.nif','ACTI')]
+        deferred=[]
+        _, instances, _, _ = worker.build_cell_scene(rows, water_deferred=deferred)
+        self.assertEqual([p['logical'] for p in instances], ['meshes/docks/pump.nif'])
+        self.assertEqual([r['refr'] for r in deferred], ['1','2'])
+        self.assertEqual(len(worker.build_cell_scene(rows)[1]), 3)
 
     def test_exterior_package_forms_are_exclusive(self):
         a = {'path': '/input/a/scene.json', 'bytes': 8, 'sha256': '0' * 64}

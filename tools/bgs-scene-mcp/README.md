@@ -52,7 +52,7 @@ node tools/bgs-scene-mcp/scripts/release-smoke.mjs `
 
 The release tree supplies the launcher, both MCP servers, renderer scripts, exporter and terrain CLI; it must have its runtime dependencies installed and the worker's `bgs-archive` prerequisite available. `--python` overrides the Python executable. The smoke runs TES5 `000133C6`, FO4 `00001E44`, TES5 Riverwood and FO4 Commonwealth through `scene_view`. It checks native Stock read-only cell access, PNG scanlines, lights on the interior receipts, and populated near LAND, objects and textured LOD on the exterior receipts.
 
-Pass `--tes5-ng-data <absolute Data path>` to add the NG Riverwood case; it starts a separate Stock session and requires the receipt to identify `skyrim-ng`. Use repeated `--case` flags for a targeted rerun (`--help` lists names). Each invocation creates its own xEdit registry, client scratch and scene work root; it does not reuse production state. The report records PNG hashes even without `--keep-images`. On confirmed shutdown it removes only its own scratch; if close cannot be proved, the command fails and reports the retained path instead of killing unidentified processes. Use `--profile-guard <absolute .py path>` on a host that protects profile-referenced artifacts. Registration in DSH still needs the independent configured-host smoke: this runner tests stdio release payloads, not overlay loading or namespace prefixes.
+Pass `--tes5-ng-data <absolute Data path>` to include NG Riverwood. For the seventh release check, pass `--mo2-data <Classic Data> --mo2-root <MO2 install> --mo2-profile <active profile>`. The caller must have started MO2 with that profile and hold the MO2, Data and render slots. The check uses the real `scene_start` cell route without resource arguments, verifies the first inline PNG, closes the scene and xEdit, and leaves MO2 itself alone. The TES5 owned-edit case starts a separate `stock-owned-edit` session with explicit consent, moves an inn chest by +100 X on a new in-memory patch, and compares two inline renders from the same camera. It requires xEdit contract 0.39 and never saves. `--starfield-data <absolute Data path>` adds the separate Starfield Stock `00000025` check without supplying a CDB or assets to `scene_view`. Use repeated `--case` flags for a targeted rerun (`--help` lists names). Each invocation creates its own xEdit registry, client scratch and scene work root; it does not reuse production state. The report records PNG hashes even without `--keep-images`. On confirmed shutdown it removes only its own scratch; if close cannot be proved, the command fails and reports the retained path instead of killing unidentified processes. Use `--profile-guard <absolute .py path>` on a host that protects profile-referenced artifacts. Registration in DSH still needs the independent configured-host smoke: this runner tests stdio release payloads, not overlay loading or namespace prefixes.
 
 ## Error surface
 
@@ -64,3 +64,12 @@ The server maps the worker CLI onto stable codes instead of guessing:
 
 A failed command returns `{ ok: false, code, summary, exitCode, detail }`; the session stays usable
 unless the worker process itself died (`process_exited`), which the worker reports for its own session.
+
+A failed `scene_start` or `scene_view` reports `cleanup.removed` if it allocated a private work
+root. Export, asset-scan and preflight failures remove that root if doing so is safe, leaving the
+caller-provided `out` and the shared frozen cache alone. If worker exit is uncertain, the error
+reports why the root was retained.
+
+To exercise the failed-export regression, set `BGS_SCENE_TEST_ROOT` to an existing private scratch
+directory and run `npm test` (the fixture uses `python`, or `BGS_SCENE_TEST_PYTHON` if set). It uses
+a temporary MCP fixture and does not launch xEdit or Godot.

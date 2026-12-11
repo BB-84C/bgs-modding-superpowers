@@ -6,8 +6,7 @@
 
 namespace bgs::scene {
 namespace {
-constexpr size_t grid = 5, side = 128, height_bytes = side * side * 2, frame_bytes = height_bytes * 2;
-constexpr size_t parents = 1 + 4 + 9, cells = grid * grid;
+constexpr size_t side = 128, height_bytes = side * side * 2, frame_bytes = height_bytes * 2;
 struct Chunk { uint32_t offset, count; };
 // Reject anything outside the supported centered 5x5 profile rather than extrapolating.
 void require_file_cell(int32_t file_cell, std::string_view field) {
@@ -25,43 +24,54 @@ void require_header_range(double lo, double hi) {
         throw Error("invalid_header_range","BTDB header interval must be finite and increasing");
 }
 // The native world frame of one cell, carried in the cell payload itself.
-Json world_block(int32_t x, int32_t y, double lo, double hi) {
+Json world_block(int32_t x, int32_t y, double lo, double hi, int32_t ox, int32_t oy) {
+    auto frame=starfield_btd_world_frame();
+    if (ox!=starfield_btd_file_cell_origin||oy!=starfield_btd_file_cell_origin) {
+        frame["file_cell_origin"]=nullptr;
+        frame["file_cell_origin_xy"]=Json::Array{ox,oy};
+    }
+    const auto coord=[](int32_t cell,int32_t sample){return starfield_btd_cell_units*cell+starfield_btd_sample_step()*sample;};
     return Json::Object{
         {"schema","bgs-scene-starfield-btd-world/v1"},
         {"cell_xy",Json::Array{x,y}},
-        {"cell_world_origin_xy",Json::Array{starfield_btd_sample_world_x(x,0),
-            starfield_btd_sample_world_y(y,0)}},
+        {"cell_world_origin_xy",Json::Array{coord(x,0),
+            coord(y,0)}},
         {"cell_world_last_xy",Json::Array{
-            starfield_btd_sample_world_x(x,starfield_btd_local_last_sample),
-            starfield_btd_sample_world_y(y,starfield_btd_local_last_sample)}},
+            coord(x,starfield_btd_local_last_sample),
+            coord(y,starfield_btd_local_last_sample)}},
         {"sample_step",starfield_btd_sample_step()},
         {"height_code_span",starfield_btd_height_code_span},
         {"world_z_at_code_0",starfield_btd_height_world_z(lo,hi,0)},
         {"world_z_at_code_max",starfield_btd_height_world_z(lo,hi,
             static_cast<uint16_t>(starfield_btd_height_code_span))},
         {"horizontal_units","native world units of the owning WRLD, not metres"},
-        {"frame",starfield_btd_world_frame()}};
+        {"frame",std::move(frame)}};
 }
 [[noreturn]] void malformed(std::string_view field, size_t offset, std::string message) {
     throw Error("malformed_input", std::move(message), Json::Object{{"field",field},{"source_offset",offset}});
 }
-enum class Plane { Height, Surface };
-Json decode(const FileData& file, int32_t x, int32_t y, Plane plane) {
-    if(file.bytes.size()>starfield_btd_file_cap) throw Error("resource_limit","BTD file exceeds 8 MiB");
-    Reader r(file.bytes,"Starfield BTDB");
+enum class Plane { Height, Surface, Layout };
+Json decode(std::span<const uint8_t> file,int32_t x,int32_t y,Plane plane) {
+    Reader r(file,"Starfield BTDB");
     if(r.string(4)!="BTDB" || r.u32()!=6) throw Error("unsupported_format","Expected Starfield BTDB version 6");
     const auto lo=r.f32(), hi=r.f32();
     if(!std::isfinite(lo)||!std::isfinite(hi)||lo>=hi) malformed("header_range",8,"Invalid BTDB header interval");
-    const auto w=r.u32(), h=r.u32();
-    const auto ox0=r.u32(), oy0=r.u32(), ox1=r.u32(), oy1=r.u32();
-    if(w!=grid*side || h!=grid*side || ox0 || oy0 || ox1 || oy1)
-        throw Error("unsupported_feature","Expected centered fixed 5x5 BTDB with four zero coordinate words");
-    if(x < -2 || x > 2 || y < -2 || y > 2)
-        throw Error("cell_out_of_range","BTDB cell is outside [-2,2] on an axis",Json::Object{{"x",x},{"y",y}});
+    const auto w=r.u32(),h=r.u32();
+    const auto x0=r.u32(),y0=r.u32(),x1=r.u32(),y1=r.u32();
+    if(!w||!h||w%side||h%side||x0||y0||x1||y1)
+        throw Error("unsupported_feature","Expected centered fixed BTDB with 128 samples per cell and zero coordinate words");
+    const size_t gx=w/side,gy=h/side,cells=gx*gy;
+    if(gx>starfield_btd_max_axis_cells||gy>starfield_btd_max_axis_cells)
+        throw Error("resource_limit","BTDB grid exceeds fixed-world cell budget");
+    const auto ox=-static_cast<int32_t>(gx/2),oy=-static_cast<int32_t>(gy/2);
+    if(plane!=Plane::Layout&&(x<ox||x>=ox+static_cast<int32_t>(gx)||y<oy||y>=oy+static_cast<int32_t>(gy)))
+        throw Error("cell_out_of_range","Cell is outside the centered BTDB grid",Json::Object{{"x",x},{"y",y}});
+    const auto band=[&](size_t stride){return ((gx+stride-1)/stride)*((gy+stride-1)/stride);};
+    const auto parents=band(8)+band(4)+band(2);
     const auto n=r.u32();
     if(!n || n>2048) malformed("local_texture_directory",40,"Invalid bounded local texture table count");
     const auto ltex=r.bytes(4*n);const auto ranges=r.offset();
-    const auto u=static_cast<size_t>(x+2), v=static_cast<size_t>(y+2), cell=v*grid+u;
+    const auto u=static_cast<size_t>(x-ox), v=static_cast<size_t>(y-oy), cell=v*gx+u;
     float cell_lo{},cell_hi{};
     for(size_t i=0;i<cells;++i){
         const auto at=r.offset();const auto a=r.f32(),b=r.f32();
@@ -71,7 +81,7 @@ Json decode(const FileData& file, int32_t x, int32_t y, Plane plane) {
     // Quadrant rows are opaque bytes in a 10x10 grid, not cell-major records.
     const auto quadrant_base=r.offset();const auto quadrants=r.bytes(32*cells);
     r.skip(2*128*cells);const auto directory=r.offset();
-    std::array<Chunk,parents+cells> chunks{};
+    std::vector<Chunk> chunks(parents+cells);
     for(auto& c:chunks)c={r.u32(),r.u32()};
     const auto streams=r.offset();const auto available=r.remaining();size_t end=0;
     for(size_t i=0;i<chunks.size();++i){
@@ -81,11 +91,15 @@ Json decode(const FileData& file, int32_t x, int32_t y, Plane plane) {
         end+=c.count;
     }
     if(end!=available) malformed("zlib_directory",streams+end,"BTDB compressed region does not end at EOF");
+    if(plane==Plane::Layout) return Json::Object{{"schema","bgs-scene-starfield-btd-layout/v1"},
+        {"version",6},{"sample_shape",Json::Array{w,h}},{"cell_shape",Json::Array{gx,gy}},
+        {"file_cell_origin_xy",Json::Array{ox,oy}},{"header_range",Json::Array{lo,hi}},
+        {"directory_entries_by_lod",Json::Array{band(8),band(4),band(2),cells}}};
     const size_t index=parents+cell;const auto c=chunks[index];const auto offset=streams+c.offset;
     // Reserve one extra byte to distinguish an overlong decoded stream safely.
     std::array<uint8_t,frame_bytes+1> inflated{};
     auto size=static_cast<uLongf>(inflated.size());auto consumed=static_cast<uLong>(c.count);
-    const auto z=uncompress2(inflated.data(),&size,file.bytes.data()+offset,&consumed);
+    const auto z=uncompress2(inflated.data(),&size,file.data()+offset,&consumed);
     if(z!=Z_OK||size!=frame_bytes||consumed!=c.count)
         malformed("lod0_zlib_stream",offset,"Expected one exhausted zlib stream producing exactly 65536 bytes");
     const bool surface=plane==Plane::Surface;
@@ -98,47 +112,57 @@ Json decode(const FileData& file, int32_t x, int32_t y, Plane plane) {
         std::array<uint8_t,32> selected{};Json::Array rows;rows.reserve(4);
         for(size_t qy=0;qy<2;++qy)for(size_t qx=0;qx<2;++qx){
             const size_t q=2*qy+qx, fx=2*u+qx, fy=2*v+qy;
-            const auto at=(fy*(2*grid)+fx)*8;Json::Array bytes;bytes.reserve(8);
+            const auto at=(fy*(2*gx)+fx)*8;Json::Array bytes;bytes.reserve(8);
             for(size_t k=0;k<8;++k){const auto value=quadrants[at+k];selected[8*q+k]=value;bytes.emplace_back(value);}
             rows.emplace_back(Json::Object{{"cell_quadrant_xy",Json::Array{qx,qy}},{"file_quadrant_xy",Json::Array{fx,fy}},
                 {"source_offset",quadrant_base+at},{"raw_bytes",Json(std::move(bytes))}});
         }
         return Json::Object{{"schema","bgs-scene-starfield-btd-surface-cell/v1"},{"game","starfield"},{"version",6},{"lod",0},
-            {"cell_xy",Json::Array{x,y}},{"file_cell_xy",Json::Array{u,v}},{"file_cell_origin_xy",Json::Array{-2,-2}},
+            {"cell_xy",Json::Array{x,y}},{"file_cell_xy",Json::Array{u,v}},{"file_cell_origin_xy",Json::Array{ox,oy}},
             {"sample_shape",Json::Array{side,side}},{"sample_order","row-major: increasing X in each row, increasing Y between rows"},
             {"location",Json::Object{{"directory_offset",directory},{"directory_entries",chunks.size()},{"chunk_index",index},
                 {"compressed_offset",offset},{"compressed_bytes",c.count},{"inflated_bytes",frame_bytes},
                 {"surface_plane_offset_in_frame",height_bytes},{"surface_plane_bytes",height_bytes},
                 {"quadrant_table_offset",quadrant_base},{"ltex_table_offset",ranges-ltex.size()}}},
-            {"compressed_sha256",sha256(std::span(file.bytes).subspan(offset,c.count))},{"surface_u16le_sha256",sha256(raw)},
+            {"compressed_sha256",sha256(file.subspan(offset,c.count))},{"surface_u16le_sha256",sha256(raw)},
             {"quadrant_u8_sha256",sha256(selected)},{"ltex_u32le_sha256",sha256(ltex)},
             {"surface_codes",Json(std::move(codes))},{"quadrants",Json(std::move(rows))},{"ltex_form_ids",Json(std::move(ltex_ids))},
-            {"world",world_block(x,y,lo,hi)},
+            {"world",world_block(x,y,lo,hi,ox,oy)},
             {"scope","Raw fixed-scene BTD second plane, quadrant rows, LTEX IDs and the native world frame; no weights, slot binding, material or blending"}};
     }
     return Json::Object{{"schema","bgs-scene-starfield-btd-cell/v1"},{"game","starfield"},{"version",6},{"lod",0},
-        {"cell_xy",Json::Array{x,y}},{"file_cell_xy",Json::Array{u,v}},{"file_cell_origin_xy",Json::Array{-2,-2}},
+        {"cell_xy",Json::Array{x,y}},{"file_cell_xy",Json::Array{u,v}},{"file_cell_origin_xy",Json::Array{ox,oy}},
         {"sample_shape",Json::Array{side,side}},{"sample_order","row-major: increasing X in each row, increasing Y between rows"},
         {"header_range",Json::Array{lo,hi}},{"cell_header_range",Json::Array{cell_lo,cell_hi}},
         {"location",Json::Object{{"cell_header_range_offset",ranges+8*cell},{"directory_offset",directory},{"directory_entries",chunks.size()},
             {"chunk_index",index},{"compressed_offset",offset},{"compressed_bytes",c.count},{"inflated_bytes",frame_bytes},
             {"height_plane_offset_in_frame",0},{"height_plane_bytes",height_bytes}}},
-        {"compressed_sha256",sha256(std::span(file.bytes).subspan(offset,c.count))},{"height_u16le_sha256",sha256(raw)},
-        {"height_codes",Json(std::move(codes))},{"world",world_block(x,y,lo,hi)},
+        {"compressed_sha256",sha256(file.subspan(offset,c.count))},{"height_u16le_sha256",sha256(raw)},
+        {"height_codes",Json(std::move(codes))},{"world",world_block(x,y,lo,hi,ox,oy)},
         {"scope","Raw fixed-scene BTD height codes with the native world frame; no placement, collision, material or blending"}};
 }
 Json inspect_cell(ResourceProvider& provider,std::string_view key,int32_t x,int32_t y,Plane plane) {
     const auto logical=normalize_logical_path(key);
     if(!logical.starts_with("terrain/")||!logical.ends_with(".btd"))
         throw Error("unsupported_format","Expected a logical terrain/... .btd key");
-    const auto f=provider.read(logical);
-    if(!f)throw Error("missing_asset","Resource provider returned no BTD",Json::Object{{"logical_path",logical}});
-    auto result=decode(*f,x,y,plane);
-    result["source"]=Json::Object{{"logical_path",f->source.logical_path},{"physical_path",path_to_utf8(f->source.physical_path)},
-        {"size",f->source.size},{"sha256",f->source.sha256}};
+    Json result;
+    auto visit=[&](const SourceFile& source,std::span<const uint8_t> bytes){
+        result=decode(bytes,x,y,plane);
+        result["source"]=Json::Object{{"logical_path",source.logical_path},{"physical_path",path_to_utf8(source.physical_path)},
+             {"size",source.size},{"sha256",source.sha256}};
+    };
+    if(auto* frozen=dynamic_cast<FrozenRootProvider*>(&provider))frozen->with_mapped_resource(logical,visit);
+    else {
+        const auto f=provider.read(logical);
+        if(!f)throw Error("missing_asset","Resource provider returned no BTD",Json::Object{{"logical_path",logical}});
+        visit(f->source,f->bytes);
+    }
     result["provider_scope"]=provider.scope();
     return result;
 }
+}
+Json inspect_starfield_btd_layout(ResourceProvider& p,std::string_view key) {
+    return inspect_cell(p,key,0,0,Plane::Layout);
 }
 Json inspect_starfield_btd_cell(ResourceProvider& p,std::string_view key,int32_t x,int32_t y) {
     return inspect_cell(p,key,x,y,Plane::Height);

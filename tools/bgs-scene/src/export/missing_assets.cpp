@@ -1,5 +1,6 @@
 #include "bgs_scene/missing_assets.hpp"
 #include "bgs_scene/starfield_diagnostic_geometry.hpp"
+#include "../assets/detail.hpp"
 #include <map>
 #include <set>
 #include <tuple>
@@ -20,10 +21,10 @@ std::set<std::string> projected_files(const StarfieldSurfaceProjection& projecti
     }
     return files;
 }
-}
-MissingAssetReport collect_starfield_missing_assets(ResourceProvider& provider,const FileData* cdb,
+MissingAssetReport collect(ResourceProvider& provider,const FileData* cdb,
     std::span<const LitModelSpec> models,const LitObjectLimits& limits,std::optional<uint32_t> member,
-    const std::function<bool(std::string_view)>& contains,std::string_view missing_cdb) {
+    const std::function<bool(std::string_view)>& contains,std::string_view missing_cdb,
+    std::optional<assets::NifDialect> dialect) {
     using Reference=std::tuple<std::string,std::string,std::string>; // NIF, model ID, optional material
     struct Missing {std::string_view type;std::set<Reference> references;};
     std::map<std::string,Missing,std::less<>> missing;
@@ -62,6 +63,37 @@ MissingAssetReport collect_starfield_missing_assets(ResourceProvider& provider,c
         try {
             const auto file=provider.read(nif_path);
             if(!file){record(nif_path,"nif");continue;}
+            if(dialect) {
+                const auto deps=assets::read_nif_texture_dependencies(*file,*dialect);
+                for(const auto& e:deps.skipped)note(e,nif_path);
+                auto texture=[&](std::string_view raw,std::string_view material={}) {
+                    try {probe(assets::texture_path(raw),"texture",material);}
+                    catch(const Error& e){note(e,raw);}
+                };
+                for(const auto& raw:deps.textures)texture(raw);
+                for(const auto& raw:deps.materials) {
+                    try {
+                        const auto path=normalize_authored_material_path(raw);
+                        if(!probe(path,"material"))continue;
+                        auto it=materials.find(path);
+                        if(it==materials.end()) {
+                            MaterialFiles material;
+                            try {
+                                const auto f=provider.read(path);
+                                if(!f){record(path,"material");continue;}
+                                for(auto& slot:assets::read_fo4_material_texture_slots(*f))material.paths.insert(std::move(slot));
+                            } catch(const Error& e) {
+                                if(e.code()=="resource_limit")throw;
+                                if(e.code()=="missing_asset"){record(path,"material");continue;}
+                                material.issue=e.code();note(e,path);
+                            }
+                            it=materials.emplace(path,std::move(material)).first;
+                        } else if(!it->second.issue.empty())note(Error(it->second.issue,"Material dependency scan unavailable"),path);
+                        for(const auto& slot:it->second.paths)texture(slot,path);
+                    } catch(const Error& e){note(e,raw);}
+                }
+                continue;
+            }
             retained=read_starfield_diagnostic_binding(*file,model.root_block);
             if(retained.geometries.size()>limits.max_surfaces)throw Error("resource_limit","Discovery surface limit exceeded");
             // The retained graph determines which external slot-zero meshes
@@ -116,5 +148,19 @@ MissingAssetReport collect_starfield_missing_assets(ResourceProvider& provider,c
     }
     return {missing.empty(),Json::Object{{"schema","bgs-scene-missing-assets/v1"},{"complete",missing.empty()},
         {"missing_assets",std::move(paths)},{"missing_details",std::move(details)},{"skipped",std::move(skipped)}}};
+}
+} // namespace
+MissingAssetReport collect_starfield_missing_assets(ResourceProvider& provider,const FileData* cdb,
+    std::span<const LitModelSpec> models,const LitObjectLimits& limits,std::optional<uint32_t> member,
+    const std::function<bool(std::string_view)>& contains,std::string_view missing_cdb) {
+    return collect(provider,cdb,models,limits,member,contains,missing_cdb,std::nullopt);
+}
+MissingAssetReport collect_classic_missing_assets(ResourceProvider& provider,std::string_view game,
+    std::span<const LitModelSpec> models,const LitObjectLimits& limits,
+    const std::function<bool(std::string_view)>& contains) {
+    if(game!="fallout4"&&game!="skyrim-se-classic"&&game!="skyrim-ng")
+        throw Error("unsupported_arguments","Unknown classic discovery game");
+    const auto dialect=game=="fallout4"?assets::NifDialect::Fo4Bs130:assets::NifDialect::SkyrimSeClassicBs100;
+    return collect(provider,nullptr,models,limits,std::nullopt,contains,{},dialect);
 }
 } // namespace bgs::scene

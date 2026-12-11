@@ -27,6 +27,7 @@ struct StarfieldLitMaterial {
     float normal_strength{1};
     Json evidence;
     LitColorTransform color_transform;
+    std::string degradation_reason; // export-only; strict preview leaves it empty
 };
 
 // Owned reference-expression values, not game-runtime observations. Defaults

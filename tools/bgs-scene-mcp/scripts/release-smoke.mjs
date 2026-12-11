@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Real read-only smoke, against the MCP entrypoints and binaries in one release tree.
+// Release smoke against the real MCP entrypoints. The one owned-edit test never saves.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -17,10 +17,25 @@ const cases = [
   { id: "tes5-ng-riverwood", cli: "tes5-ng-data", mode: "SkyrimSE", renderGame: "skyrim-ng", file: "Skyrim.esm", grid: [4, -12, 6, -10] },
   { id: "fo4-interior", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", cell: "00001E44" },
   { id: "fo4-commonwealth", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 8, 8] },
+  { id: "tes5-owned-edit", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6", edit: true },
+  { id: "mo2-classic-interior", cli: "mo2-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6", mo2: true },
+  { id: "tes5-scene-rebind", cli: "tes5-ng-data", mode: "SkyrimSE", renderGame: "skyrim-ng",
+    file: "Skyrim.esm", cell: "000133C6", edit: true, rebind: true },
+  { id: "fo4-exterior-stream", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 10, 8], stream: true },
+  { id: "starfield-cell", cli: "starfield-data", mode: "Starfield", renderGame: "starfield", file: "Starfield.esm", cell: "00000025", explicit: true },
+  { id: "starfield-eleos", cli: "starfield-data", mode: "Starfield", file: "Starfield.esm", grid: [0, 0, 0, 0],
+    worldspace: "Starfield.esm:0017910E", explicit: true },
 ];
+const editCamera = { eye: [-738, -778, 165], look_at: [-655, -711, 30], up: [0, 0, 1], span: 200 };
 const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence dir>
   --tes5-data <Skyrim Classic Data> --fo4-data <Fallout 4 Data> --xedit <trusted exe>
   [--tes5-ng-data <Skyrim NG Data> (adds the NG exterior case)]
+  [--mo2-data <Classic Data> --mo2-root <MO2 install> --mo2-profile <active profile>]
+  The MO2 case requires that the caller already owns the MO2, Data and render slots
+  and has started the selected profile. It does not switch or close MO2.
+  [--case starfield-eleos|starfield-cell --starfield-data <Starfield Data>]
+  Starfield checks are separate and explicit; starfield-cell requires a release with
+  automatic interior CDB support.
   --godot <Godot exe> --device-name <exact GPU name> [--adapter-index 0]
   [--python python] [--ready-seconds 900] [--case <name> ...]
   [--keep-images] [--profile-guard <profile-guard.py>]
@@ -30,7 +45,7 @@ exclusive access to the selected Data directories and the render slot. By
 default only a small JSON report is kept; --keep-images saves the inline PNGs.`;
 
 function args(argv) {
-  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
+  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "mo2-data", "mo2-root", "mo2-profile", "starfield-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
   const options = Object.fromEntries(strings.map(name => [name, { type: "string" }]));
   return parseArgs({ args: argv, options: { ...options, case: { type: "string", multiple: true }, "keep-images": { type: "boolean" }, help: { type: "boolean" } } }).values;
 }
@@ -75,8 +90,17 @@ export function checkPng(image) {
   return { data, pin: { width, height, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") } };
 }
 
+export function checkEditFrames(before, after, requested) {
+  for (const capture of [before, after]) {
+    const { camera } = capture.data;
+    const compared = Object.fromEntries(Object.keys(requested).map(key => [key, camera?.[key]]));
+    assert.deepEqual(compared, requested, "owned-edit camera drift");
+  }
+  assert.notEqual(before.pin.sha256, after.pin.sha256, "owned edit produced identical frames");
+}
+
 export function checkReceipt(spec, data) {
-  const expectedGame = spec.renderGame ?? (spec.mode === "Fallout4" ? "fallout4" : "skyrim-se-classic");
+  const expectedGame = spec.renderGame ?? ({ Fallout4: "fallout4", Starfield: "starfield" }[spec.mode] ?? "skyrim-se-classic");
   assert.equal(data?.game, expectedGame, "unexpected render game");
   assert.ok(data.camera?.eye?.length === 3 && data.camera.eye.every(Number.isFinite), "missing camera receipt");
   if (spec.cell) {
@@ -85,13 +109,21 @@ export function checkReceipt(spec, data) {
     assert.equal(cell.file?.toLowerCase(), spec.file.toLowerCase(), "wrong interior plugin");
     assert.equal(cell.rosterSource, "cell.references", "expected native read-only cell roster");
     assert.ok(positive(cell.rows), "empty interior roster");
+    if (spec.mode === "Starfield") {
+      assert.ok(positive(cell.instances), "Starfield interior has no placed instances");
+      return { cell: spec.cell, rows: cell.rows, instances: cell.instances, zeroConfig: true };
+    }
     assert.ok(positive(cell.lights), "interior receipt does not report any exported lights (cell.lights)");
     assert.equal(cell.cell_lighting, "package", "interior package has no cell lighting");
     return { cell: spec.cell, rows: cell.rows, lights: cell.lights, cellLighting: cell.cell_lighting };
   }
-  assert.equal(canonicalId(data.worldspace?.formId), "0000003C", "wrong WRLD");
+  assert.equal(canonicalId(data.worldspace?.formId), spec.worldspace?.split(":").at(-1) ?? "0000003C", "wrong WRLD");
   assert.equal(data.worldspace.file?.toLowerCase(), spec.file.toLowerCase(), "wrong worldspace plugin");
   assert.deepEqual(data.worldspace.grid, { min: spec.grid.slice(0, 2), max: spec.grid.slice(2) }, "wrong exterior grid");
+  if (spec.mode === "Starfield") {
+    assert.ok(data.btd && positive(data.objects?.instances), "missing Starfield BTD or placed objects");
+    return { grid: spec.grid, btd: data.btd, objects: data.objects.instances, zeroConfig: true };
+  }
   assert.equal(data.camera.source, "grid-centre-overview", "missing default overview camera");
   assert.equal(data.land?.cells, 9, "missing near LAND cells");
   assert.ok(positive(data.land?.layers) && positive(data.pages?.resolved), "missing near LAND layers/pages");
@@ -110,6 +142,41 @@ export function checkReceipt(spec, data) {
     ...(occluder ? { occluder } : {}) };
 }
 
+async function editCellInMemory(spec, atomic, callScene, diffRecord, dataPath) {
+  // Authored chest in the Sleeping Giant Inn; the fixed rig sees it before and after X+100.
+  const patch = "BgsReleaseSmokeMemoryOnly.esp", refr = "0006014C";
+  const noDiskPatch = () => assert.ok(!existsSync(join(dataPath, patch)), "memory-only patch exists in Data");
+  noDiskPatch();
+  const chest = async (winning) => {
+    const result = await atomic("cell.references", { file: spec.file, formId: spec.cell, winning, limit: 2000 });
+    assert.ok(!result.hasMore, "inn roster did not fit one page");
+    const ref = result.references?.find(row => canonicalId(row.formId) === refr);
+    assert.ok(ref && Number.isFinite(ref.position?.x), "chest not found in the native inn roster");
+    return ref;
+  };
+  const baseline = await chest(true);
+  const before = await callScene({ cell: spec.cell, camera: editCamera });
+  await atomic("files.create", { fileName: patch, initialMasters: [spec.file] });
+  await atomic("records.copy_into", { source: { file: spec.file, formId: refr }, target: { file: patch },
+    mode: "override", deepCopy: true, copyRecordBody: true });
+  const x = baseline.position.x + 100;
+  await atomic("elements.set_value", { file: patch, formId: refr, path: "DATA\\Position\\X", valueType: "f32", value: String(x) });
+  const winning = await chest(true);
+  assert.equal(winning.sourceFile?.toLowerCase(), patch.toLowerCase(), "native roster did not pick the in-memory patch");
+  assert.ok(Math.abs(winning.position.x - x) < 0.001, "winning placement did not move by 100 BU");
+  assert.deepEqual((await chest(false)).position, baseline.position, "base placement changed");
+  const diff = await diffRecord({ file: patch, formId: refr });
+  assert.ok(diff.isOverride && !diff.truncated && diff.diffCount === 1, "in-memory override must have one changed element");
+  const [change] = diff.diffs;
+  assert.ok(change.kind === "changed" && Math.abs(Number(change.new) - Number(change.old) - 100) < 0.001,
+    "in-memory override diff is not X+100");
+  const after = await callScene({ cell: spec.cell, camera: editCamera });
+  noDiskPatch();
+  checkEditFrames(before, after, editCamera);
+  return { before, after, edit: { patch, refr, beforeX: baseline.position.x, afterX: winning.position.x,
+    sourceFile: winning.sourceFile, diffCount: diff.diffCount, camera: editCamera, saved: false } };
+}
+
 function alive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== "ESRCH"; }
@@ -118,7 +185,8 @@ function alive(pid) {
 export async function run(argv) {
   const opt = args(argv);
   if (opt.help) { console.log(usage); return 0; }
-  const selected = cases.filter(c => opt.case ? opt.case.includes(c.id) : c.cli !== "tes5-ng-data" || opt[c.cli]);
+  const selected = cases.filter(c => opt.case ? opt.case.includes(c.id) :
+    !c.explicit && (!["tes5-ng-data", "mo2-data"].includes(c.cli) || opt[c.cli]));
   for (const name of opt.case ?? []) assert.ok(selected.some(c => c.id === name), `unknown --case ${name}`);
   const tree = requirePath(opt.release, "release", "isDirectory");
   const out = requirePath(opt.out, "out");
@@ -129,7 +197,8 @@ export async function run(argv) {
   assert.ok(Number.isSafeInteger(adapter) && adapter >= 0, "--adapter-index must be nonnegative");
   assert.ok(Number.isSafeInteger(ready) && ready > 0 && ready <= 900, "--ready-seconds must be 1–900");
   assert.ok(opt["device-name"]?.trim(), "--device-name must be the exact GPU name");
-  const entries = ["xedit-mcp", "bgs-scene-mcp"].map(name => join(tree, "tools", name, "dist", "index.js"));
+  const entries = ["xedit-mcp", "bgs-scene-mcp"].map(name =>
+    requirePath(join(tree, "tools", name, "dist", "index.js"), `${name} entrypoint`, "isFile"));
   const product = join(tree, "tools", "bgs-scene"), worker = join(product, "scripts", "bgs_scene_worker.py");
   const launcher = join(tree, "tools", "mo2-vfs-launcher", "xedit-client.ps1"), exporter = join(product, "bin", "bgs-scene-export.exe");
   const terrain = join(product, "bin", "bgs-scene-terrain.exe");
@@ -141,6 +210,16 @@ export async function run(argv) {
     assert.ok(existsSync(join(path, c.file)), `missing ${c.file} in ${path}`);
     return [c.cli, path];
   }));
+  let mo2Target;
+  if (selected.some(c => c.mo2)) {
+    const moRoot = requirePath(opt["mo2-root"], "mo2-root", "isDirectory");
+    const moProfile = opt["mo2-profile"];
+    assert.ok(typeof moProfile === "string" && moProfile.trim() && !/[\\/:\x00-\x1f]/.test(moProfile) &&
+      ![".", ".."].includes(moProfile), "--mo2-profile must name an existing profile leaf");
+    requirePath(join(moRoot, "ModOrganizer.exe"), "MO2 executable", "isFile");
+    requirePath(join(moRoot, "profiles", moProfile, "plugins.txt"), "MO2 profile plugins", "isFile");
+    mo2Target = { moRoot, moProfile, launcherPath: xeditExe };
+  }
   const require = createRequire(entries[1]);
   const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
   const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
@@ -158,6 +237,7 @@ export async function run(argv) {
     BGS_XEDIT_ALLOWED_STOCK_ROOTS: JSON.stringify([...new Set(Object.values(paths).map(dirname))]),
     BGS_XEDIT_READY_TIMEOUT_SECONDS: String(ready), BGS_XEDIT_SESSION_REGISTRY: registry,
     XEDIT_CLIENT_SESSION_BASE_PATH: join(temp, "client-sessions"),
+    BGS_XEDIT_CLIENT_SESSION_ROOT: join(temp, "client-sessions"),
     BGS_SCENE_PRODUCT_ROOT: product, BGS_SCENE_SCRIPT: worker, BGS_SCENE_EXPORTER: exporter, BGS_SCENE_TERRAIN: terrain,
     BGS_SCENE_ASSETS_ENGINE_SRC: join(tree, "tools", "mo2-assets-engine", "src"),
     BGS_SCENE_WORK_ROOT: join(work, "scene"), BGS_SCENE_PYTHON: opt.python ?? "python", BGS_SCENE_GODOT: godot,
@@ -181,13 +261,18 @@ export async function run(argv) {
       await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry], cwd: work, env, stderr: "inherit" }), { timeout: 60_000 });
     }
     const [xedit, scene] = clients;
-    for (const target of new Set(selected.map(c => c.cli))) {
+    const groupKey = spec => `${spec.cli}:${spec.edit ? "owned" : "read"}`;
+    for (const target of new Set(selected.map(groupKey))) {
       if (cancelled) break;
-      const group = selected.filter(c => c.cli === target);
-      const mode = group[0].mode;
+      const group = selected.filter(c => groupKey(c) === target);
+      const { mode, edit, mo2 } = group[0];
+      const dataPath = paths[group[0].cli];
       let session;
-      try {
-        const start = textOf(await call(xedit, "xedit_start", { launchMode: "stock-read-only", gameMode: mode, dataPath: paths[group[0].cli] })
+      const startXedit = async () => {
+        const start = textOf(await call(xedit, "xedit_start", {
+          launchMode: mo2 ? "mo2" : edit ? "stock-owned-edit" : "stock-read-only", gameMode: mode, dataPath,
+          ...(mo2 ? mo2Target : {}), ...(edit ? { iKnowWhatImDoing: true } : {}),
+        })
           .catch(error => { unsafe = true; throw error; }));
         session = start?.sessionId;
         assert.ok(/^xs_[a-f0-9]+$/.test(session ?? "") && start.kicked === true, `xedit_start: ${JSON.stringify(start)}`);
@@ -201,23 +286,178 @@ export async function run(argv) {
           await sleep(1000);
         }
         const identity = unwrap(await call(xedit, "xedit_session", { session }), "xedit_session");
-        assert.equal(identity.data?.consentEnabled, false, "probe must remain read-only");
+        assert.equal(identity.data?.consentEnabled, Boolean(edit), "unexpected edit consent");
+        if (mo2) assert.equal(identity.data?.launchMode, "mo2", "xEdit did not use the MO2 route");
+      };
+      try {
+        await startXedit();
+        const callScene = async (parameters) => {
+          const reply = await call(scene, "scene_view", { session, ...parameters }, 1_600_000)
+            .catch(error => { unsafe = true; throw error; });
+          if (textOf(reply)?.code === "worker_timeout") unsafe = true;
+          const data = unwrap(reply, "scene_view").data;
+          if (data?.worker?.start?.pid) pids.add(data.worker.start.pid);
+          const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+          return { data, image, pin };
+        };
+        const atomic = async (command, args) => {
+          const read = unwrap(await call(xedit, "xedit_call", { session, command, args }), command);
+          return read.data?.result ?? read.data;
+        };
         for (const spec of group) {
           if (cancelled) break;
           const t0 = Date.now();
           try {
+            if (spec.stream) {
+              const camera = x => ({ eye: [x, 0, -30200], look_at: [x + 800, -28, -30200], up: [0, 1, 0], fov: 68 });
+              const opened = unwrap(await call(scene, "scene_start", {
+                session, worldspace: "0000003C", grid: spec.grid, stream: true, windowSize: 5, camera: camera(32640),
+              }, 180_000), "scene_start stream");
+              const id = opened.sessionId, pid = opened.data?.pid;
+              assert.match(id ?? "", /^sc_[a-f0-9]+$/, "no streaming scene ID");
+              if (positive(pid)) pids.add(pid);
+              let result;
+              try {
+                assert.ok(positive(pid) && opened.data.session?.streaming, "not a resident stream");
+                const moved = unwrap(await call(scene, "scene_camera", { session: id, camera: camera(32896) }), "scene_camera stream");
+                assert.deepEqual(moved.data?.movement?.center, [8, 7], "camera did not cross the cell boundary");
+                assert.equal(moved.data?.movement?.entered?.length, 5, "no new column requested");
+                const end = Date.now() + 120_000;
+                while (true) {
+                  const state = unwrap(await call(scene, "scene_status", { session: id }), "scene_status stream").data;
+                  assert.equal(state.session?.pid, pid, "stream worker was replaced");
+                  if (state.ready_cells?.some(([x, y]) => x === 8 && y === 7)) break;
+                  assert.ok(Date.now() < end, "stream near cell did not become ready");
+                  await sleep(1000);
+                }
+                const reply = await call(scene, "scene_capture", { session: id });
+                const hot = unwrap(reply, "scene_capture stream");
+                assert.equal(hot.sessionId, id, "capture came from a different scene");
+                assert.ok(hot.data?.camera_cell_near_ready && positive(hot.data.camera_cell_placements), "capture has no near-cell placements");
+                const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+                if (opt["keep-images"]) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
+                result = { id: spec.id, ok: true, elapsedMs: Date.now() - t0, png: pin,
+                  center: [8, 7], nearObjects: hot.data.camera_cell_placements, workerPid: pid };
+              } finally {
+                const close = unwrap(await call(scene, "scene_close", { session: id }), "scene_close stream");
+                assert.equal(close.data?.exitCode, 0, "stream worker did not exit cleanly");
+              }
+              report.cases.push(result);
+              console.log(`PASS ${spec.id} ${JSON.stringify(result)}`);
+              continue;
+            }
+            if (spec.rebind) {
+              const prior = session, patch = "BgsReleaseSmokeRebindA.esp", refr = "0006014C", selector = `${spec.file}:${refr}`;
+              const camera = { ...editCamera, span: 255 };
+              assert.ok(!existsSync(join(dataPath, patch)), "test patch already exists in Data");
+              const result = await atomic("cell.references", { file: spec.file, formId: spec.cell, limit: 2000 });
+              const baseX = result.references?.find(row => canonicalId(row.formId) === refr)?.position?.x;
+              assert.ok(Number.isFinite(baseX), "no initial chest placement");
+              const opened = unwrap(await call(scene, "scene_start", {
+                session, cell: spec.cell, preset: "interior", width: 1280, height: 720, receipt: "inline",
+              }, 1_600_000), "scene_start rebind");
+              const id = opened.sessionId, pid = opened.data?.worker?.start?.pid;
+              assert.match(id ?? "", /^sc_[a-f0-9]+$/, "no resident rebind scene ID");
+              if (positive(pid)) pids.add(pid);
+              let verified;
+              try {
+                assert.ok(positive(pid), "no resident worker PID");
+                unwrap(await call(scene, "scene_camera", { session: id, camera }), "scene_camera rebind");
+                await atomic("files.create", { fileName: patch, initialMasters: [spec.file] });
+                await atomic("records.copy_into", { source: { file: spec.file, formId: refr }, target: { file: patch },
+                  mode: "override", deepCopy: true, copyRecordBody: true });
+                await atomic("elements.set_value", { file: patch, formId: refr, path: "DATA\\Position\\X", value: String(baseX + 100) });
+                const moved = unwrap(await call(scene, "scene_apply_records", { session: id, records: [selector] }), "scene_apply_records A").data;
+                assert.ok(Math.abs(moved.updates?.[0]?.placement?.[3] - baseX - 100) < 0.001, "resident did not apply A's X+100");
+                const capture = async () => {
+                  const reply = await call(scene, "scene_capture", { session: id });
+                  const body = unwrap(reply, "scene_capture rebind");
+                  assert.equal(body.sessionId, id, "capture came from another resident scene");
+                  const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+                  return { data: body.data, image, pin };
+                };
+                const before = await capture();
+                unwrap(await call(xedit, "xedit_stop", { session: prior }), "xedit_stop A");
+                session = undefined;
+                const disconnected = unwrap(await call(scene, "scene_status", { session: id }), "scene_status disconnected").data;
+                assert.equal(disconnected.pid, pid, "resident lost its original worker PID");
+                assert.equal(disconnected.xedit?.status, "disconnected", "scene still reports the closed xEdit connection active");
+                await startXedit();
+                assert.notEqual(session, prior, "replacement reused the closed xEdit session ID");
+                const rebound = unwrap(await call(scene, "scene_apply_records", { session: id, xeditSession: session }), "scene_apply_records B").data;
+                assert.equal(rebound.reboundFrom, prior, "rebind did not name the prior session");
+                assert.equal(rebound.xedit?.session, session, "resident did not bind to B");
+                assert.ok(rebound.refreshedRecords?.includes(selector), "did not automatically refresh A's tracked REFR");
+                assert.ok(Math.abs(rebound.updates?.[0]?.placement?.[3] - baseX) < 0.001, "rebind did not restore B's original X");
+                const after = await capture();
+                checkEditFrames(before, after, camera);
+                const connected = unwrap(await call(scene, "scene_status", { session: id }), "scene_status rebound").data;
+                assert.equal(connected.pid, pid, "rebind launched a replacement Godot worker");
+                assert.ok(!existsSync(join(dataPath, patch)), "memory-only patch was saved");
+                if (opt["keep-images"]) for (const [phase, frame] of [["before", before], ["after", after]]) {
+                  writeFileSync(join(evidence, `${spec.id}-${phase}.png`), frame.image, { flag: "wx" });
+                }
+                verified = { id: spec.id, ok: true, elapsedMs: Date.now() - t0, workerPid: pid, previous: prior, replacement: session,
+                  refreshed: selector, before: before.pin, after: after.pin, saved: false };
+              } finally {
+                const close = unwrap(await call(scene, "scene_close", { session: id }), "scene_close rebind");
+                assert.equal(close.data?.cleanup?.removed, true, "resident rebind work was not removed");
+              }
+              report.cases.push(verified);
+              console.log(`PASS ${spec.id} ${JSON.stringify(verified)}`);
+              continue;
+            }
+            if (spec.mo2) {
+              console.log(`START SCENE ${spec.id}`);
+              const reply = await call(scene, "scene_start", {
+                session, cell: spec.cell, preset: "interior", width: 1280, height: 720, receipt: "inline",
+              }, 1_600_000).catch(error => { unsafe = true; throw error; });
+              if (textOf(reply)?.code === "worker_timeout") unsafe = true;
+              const opened = unwrap(reply, "scene_start");
+              const sceneId = opened.sessionId;
+              assert.match(sceneId ?? "", /^sc_[a-f0-9]+$/, "no resident scene ID");
+              const pid = opened.data?.worker?.start?.pid;
+              if (positive(pid)) pids.add(pid);
+              let verified;
+              try {
+                assert.ok(positive(pid), "no resident worker PID");
+                assert.equal(opened.data?.zeroConfig?.session, session, "scene did not use the selected xEdit session");
+                const facts = checkReceipt(spec, opened.data);
+                const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+                if (opt["keep-images"]) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
+                verified = { id: spec.id, ok: true, elapsedMs: Date.now() - t0, png: pin, ...facts,
+                  mo2Profile: mo2Target.moProfile, launchMode: "mo2", sceneId, workerPid: pid };
+              } finally {
+                try {
+                  const close = unwrap(await call(scene, "scene_close", { session: sceneId }), "scene_close");
+                  assert.equal(close.data?.cleanup?.removed, true, "resident scene work was not removed");
+                } catch (error) { unsafe = true; throw error; }
+              }
+              report.cases.push(verified);
+              console.log(`PASS ${spec.id} ${JSON.stringify(verified)}`);
+              continue;
+            }
+            if (spec.edit) {
+              const diffRecord = async parameters => unwrap(await call(xedit, "xedit_diff_against_master",
+                { session, ...parameters }), "xedit_diff_against_master").data;
+              console.log(`EDIT ${spec.id} (memory only)`);
+              const { before, after, edit } = await editCellInMemory(spec, atomic, callScene, diffRecord, dataPath);
+              checkReceipt(spec, before.data);
+              const facts = checkReceipt(spec, after.data);
+              if (opt["keep-images"]) for (const [phase, capture] of [["before", before], ["after", after]]) {
+                writeFileSync(join(evidence, `${spec.id}-${phase}.png`), capture.image, { flag: "wx" });
+              }
+              report.cases.push({ id: spec.id, ok: true, elapsedMs: Date.now() - t0, before: before.pin, after: after.pin, edit, ...facts });
+              console.log(`PASS ${spec.id} ${JSON.stringify(edit)}`);
+              continue;
+            }
             if (spec.cell) {
-              const read = unwrap(await call(xedit, "xedit_call", { session, command: "cell.references", args: { file: spec.file, formId: spec.cell, limit: 1, includeLightRadius: true } }), "cell.references");
-              const result = read.data?.result ?? read.data;
+              const result = await atomic("cell.references", { file: spec.file, formId: spec.cell, limit: 1, includeLightRadius: true });
               assert.ok(result?.references?.length > 0, "stock-read-only cell.references did not return rows");
             }
             console.log(`VIEW ${spec.id}`);
-            const reply = await call(scene, "scene_view", { session, ...(spec.cell ? { cell: spec.cell } : { worldspace: "0000003C", grid: spec.grid }) }, 1_600_000).catch(error => { unsafe = true; throw error; });
-            const body = textOf(reply);
-            if (body?.code === "worker_timeout") unsafe = true;
-            const data = unwrap(reply, "scene_view").data;
-            if (data?.worker?.start?.pid) pids.add(data.worker.start.pid);
-            const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+            const { data, image, pin } = await callScene(spec.cell ? { cell: spec.cell } :
+              { worldspace: spec.worldspace ?? "0000003C", grid: spec.grid });
             const facts = checkReceipt(spec, data);
             if (opt["keep-images"]) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
             report.cases.push({ id: spec.id, ok: true, elapsedMs: Date.now() - t0, png: pin, ...facts });

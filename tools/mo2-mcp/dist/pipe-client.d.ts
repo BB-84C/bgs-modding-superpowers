@@ -62,5 +62,6 @@ export declare class PipeClient {
      */
     private _rawCall;
     isConnected(): boolean;
+    connectedEndpoint(): string | undefined;
     close(): void;
 }

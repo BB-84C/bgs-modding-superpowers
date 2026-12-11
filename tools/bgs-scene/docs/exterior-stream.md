@@ -1,0 +1,23 @@
+# FO4 exterior stream
+
+`bgs_scene_worker.py stream-exterior` runs an ordered route, or serves an interactive camera session, in one persistent Godot viewport. From MCP, start with `scene_start {session: "xs_…", worldspace: "0000003C", grid: [6,6,10,8], stream: true, windowSize: 5}`. Then drive `scene_camera {session: "sc_…", camera: {eye, look_at, up, fov}}`, `scene_capture`, `scene_status` and `scene_close`. Use the approved, live read-only FO4 Stock xEdit session, and keep it running until scene close. The grid defines the fixed LOD envelope; requests outside the resulting coverage are refused. The MCP owns this streaming controller via stdin (EOF ends the session); it does not adopt streams from a previous MCP process. The CLI caller owns xEdit and the work root.
+
+```json
+{
+  "schema": "bgs-scene-exterior-stream/v1",
+  "window_size": 5,
+  "capture_cold_start": true,
+  "wait_for_camera_cell_s": 0,
+  "verify_return": true,
+  "poses": [{
+    "id": "walk-01",
+    "ground_offset_bu": 180,
+    "camera": {"eye": [31820, 0, -30200], "look_at": [32620, -28, -30200], "up": [0, 1, 0], "fov": 68}
+  }]
+}
+```
+
+- `window_size` is odd, 1–9 (default 5). Godot X/Z converts to native cell X/Y by floor, with native Y = −Godot Z. Only entering cells become eligible for export. At most two background cell builders run, prioritizing the camera cell, then one and two cells in the motion direction. Prefetch can build a cell before it enters the window, but it will not mount before the window reaches it. A completed cell is cached only for this session; reentry does not export it again. Workers share a frozen root and extend its hard-link mirror incrementally; xEdit, extraction and mirror publication are serialized, while native scans and exports can overlap. Exporters advertising the game in `collect_missing_games` use the shared closure convergence with scan-only rounds and final package emission; older binaries use the shared fallback convergence.
+- Build the fixed LOD4/16 set once for the route envelope. The finest LOD exists before any LAND arrives. Its world-space discard covers exactly the resident LAND cells; unready cells are still drawn by LOD. Downward, non-shadow-casting boundary skirts cover height mismatch on the exposed LAND edges. Unmounting removes LAND and its object nodes together and restores the fallback. No depth-test bypass.
+- `wait_for_camera_cell_s` defaults to zero (capture immediately, even while exporting). An acceptance run can wait a bounded time for the cell under the camera; that wait is recorded separately from Godot rendering. `capture_cold_start` forces the first frame to avoid waiting, even when the other poses wait. `verify_return` captures one additional proof at the initial pose after the route. Frame receipts include actual camera, ground, resident keys, pending cells, per-cell failure reasons, PNG pin, Godot time and full request wall time. Transitions list entering, leaving, and reused cells; the export ledger lists durations by cell.
+- Limit: the renderer applies completed cells at the next frame operation, and a fast route can leave cells unready. The CLI route is limited to 16 poses and the cached products are retained until close. This does not claim unbounded disk-cache retention, object LOD outside the desired window, or camera collision against objects.

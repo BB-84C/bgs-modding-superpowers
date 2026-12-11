@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
-import { checkPng, checkReceipt } from "../../scripts/release-smoke.mjs";
+import * as smoke from "../../scripts/release-smoke.mjs";
+const { checkPng, checkReceipt } = smoke;
 
 function chunk(name, data) {
   const header = Buffer.alloc(8);
@@ -25,6 +26,15 @@ test("requires an inline 720p PNG with complete scanlines, not just an image blo
   assert.equal(checkPng(image(rgba)).pin.width, 1280);
   assert.throws(() => checkPng(image(rgba.subarray(0, rgba.length - 2))), /truncated|complete IEND/);
   assert.throws(() => checkPng(image(frame(Buffer.alloc(4)))), /image data length/);
+});
+
+test("an owned-edit comparison requires the same camera and different inline frames", () => {
+  const camera = { eye: [-738, -778, 165], look_at: [-655, -711, 30], up: [0, 0, 1], span: 200 };
+  const before = { data: { camera }, pin: { sha256: "first" } };
+  const after = { data: { camera: { ...camera } }, pin: { sha256: "second" } };
+  assert.doesNotThrow(() => smoke.checkEditFrames(before, after, camera));
+  assert.throws(() => smoke.checkEditFrames(before, before, camera), /identical frames/);
+  assert.throws(() => smoke.checkEditFrames(before, { ...after, data: { camera: { ...camera, span: 199 } } }, camera), /camera drift/);
 });
 
 test("does not pass an unlit or wrong interior even if the MCP reports success", () => {

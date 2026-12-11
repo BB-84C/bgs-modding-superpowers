@@ -265,7 +265,7 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
   },
   moProfile: {
     type: "string" as const,
-    description: "MO2 profile name, e.g. 'Default'. Defaults to $env:BGS_MO2_PROFILE or 'Default'.",
+    description: "MO2 profile name in that instance (for example 'JueLun V3'). A configured host can cold-start MO2 under this profile via its desktop shortcut. The live broker must confirm it before xEdit launches; when the managed MO2 exits its original selection is restored.",
   },
   iKnowWhatImDoing: {
     type: "boolean" as const,
@@ -420,7 +420,8 @@ export class XeditSessionRuntime {
   }
 
   statusFields(): Record<string, unknown> {
-    return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields() };
+    return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields(),
+      ...(this.target ? { launchMode: this.target.launchMode ?? "mo2" } : {}) };
   }
 
   /**
@@ -631,7 +632,7 @@ export class XeditSessionRuntime {
           lease.acquire();
           try {
             const v = await openStockOwned(approved);
-            daemon = { pid:v.owner.pid, adapter:v.adapter, readOnly:true, discardEdits: opts.launchMode === "stock-owned-edit", owner:ownerEvidence(v.owner), waitForExit: async () => false,
+            daemon = { pid:v.owner.pid, createdUtcTicks:v.owner.ticks, adapter:v.adapter, readOnly:true, discardEdits: opts.launchMode === "stock-owned-edit", owner:ownerEvidence(v.owner), waitForExit: async () => false,
               stop: async () => { await v.close(); lease.release(); } };
             lease.update(daemon.owner ?? {});
           } catch (e) {
@@ -667,6 +668,7 @@ export class XeditSessionRuntime {
           recordXeditSession({
             sessionId: this.id,
             daemonPid: daemon.pid,
+            createdUtcTicks: daemon.createdUtcTicks,
             gameMode: opts.gameMode ?? "",
             dataPath: opts.dataPath,
             pluginsFile: opts.pluginsFile,

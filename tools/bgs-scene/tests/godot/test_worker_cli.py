@@ -108,6 +108,23 @@ class ResidentLifecycleTests(unittest.TestCase):
             worker.resident_lifecycle(56, 56, env={})
 
 
+class ViewReceiptTests(unittest.TestCase):
+    def test_inline_keeps_png_without_sidecar_in_both_view_modes(self):
+        from types import SimpleNamespace
+        for worldspace in (False, True):
+            with self.subTest(worldspace=worldspace), tempfile.TemporaryDirectory() as scratch:
+                out = Path(scratch)
+                raster = out / "frame.png"
+                raster.write_bytes(png_bytes(640, 360))
+                receipt = {"ok": True, "png": {"path": str(raster)}}
+                worker.write_view_receipt(SimpleNamespace(session_id="test", inline_receipt=True),
+                                          out, receipt, worldspace=worldspace)
+                self.assertEqual(list(out.iterdir()), [raster])
+                worker.write_view_receipt(SimpleNamespace(session_id="test"), out, receipt, worldspace=worldspace)
+                suffix = "worldspace" if worldspace else "view"
+                self.assertEqual(json.loads((out / f"test-{suffix}.json").read_text()), receipt)
+
+
 class ReleaseRouteTests(unittest.TestCase):
     def test_ng_has_classic_land_inputs_without_requiring_classic_patch_bsa(self):
         import exterior_job_build as builder

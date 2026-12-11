@@ -14,7 +14,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { forgetXeditSession, listXeditSessions, registryRoot } from "./session-registry.js";
+import { forgetXeditSession, listXeditSessions, readXeditSession, registryRoot, type XeditSessionRecord } from "./session-registry.js";
 import { isPidAlive } from "./runtime.js";
 
 /** Tolerated difference between a recorded host start time and the observed one. */
@@ -77,6 +77,35 @@ export function hostStillAlive(record: { hostPid?: number; hostStartedAt?: numbe
   const observed = (deps.observedStartMs ?? observedProcessStartMs)(record.hostPid);
   if (observed === undefined) return true;
   return Math.abs(observed - record.hostStartedAt) <= HOST_START_TOLERANCE_MS;
+}
+
+export function staleDaemonReason(record: Pick<XeditSessionRecord, "daemonPid" | "createdUtcTicks" | "readySince">,
+  alive = isPidAlive, started = observedProcessStartMs): "process_exited" | "pid_reused" | undefined {
+  if (!Number.isSafeInteger(record.daemonPid) || record.daemonPid <= 0) return undefined;
+  if (!alive(record.daemonPid)) return "process_exited";
+  const actual = started(record.daemonPid);
+  if (actual === undefined) return undefined;
+  const ticks = record.createdUtcTicks;
+  // PowerShell returns ISO millisecond precision. Do not round FILETIME/.NET
+  // ticks via a JS number before subtracting the epoch.
+  const mismatch = ticks && /^\d{18}$/.test(ticks)
+    ? Math.abs(actual - Number((BigInt(ticks) - 621355968000000000n) / 10000n)) > 1
+    : actual > record.readySince + 5_000;
+  return mismatch ? "pid_reused" : undefined;
+}
+
+/** Registry-only sweep. In particular, do not touch the process that reused a
+ * PID, the owned client receipt, or any plugin output/pending-save directory. */
+export function sweepStaleXeditSessions(env = process.env, alive = isPidAlive, started = observedProcessStartMs) {
+  return listXeditSessions(env).flatMap(record => {
+    const reason = staleDaemonReason(record, alive, started);
+    if (!reason) return [];
+    const current = readXeditSession(record.sessionId, env);
+    if (!current || JSON.stringify(current) !== JSON.stringify(record)) return [];
+    forgetXeditSession(record.sessionId, env);
+    return [{ id: record.sessionId, status: "stale" as const, pid: record.daemonPid, reason,
+      registryRemoved: !readXeditSession(record.sessionId, env) }];
+  });
 }
 
 export function clientSessionRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -160,7 +189,7 @@ export async function reclaimOrphanedOwnedDaemons(env: NodeJS.ProcessEnv = proce
         reason: `owned by live MCP host ${record.hostPid}` });
       continue;
     }
-    if (!isPidAlive(record.daemonPid)) {
+    if (staleDaemonReason(record, isPidAlive, deps.observedStartMs ?? observedProcessStartMs)) {
       forgetXeditSession(record.sessionId, env);
       outcome.staleRecords.push(record.sessionId);
       continue;
