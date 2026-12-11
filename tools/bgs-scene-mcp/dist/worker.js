@@ -163,7 +163,7 @@ export function buildWorkerArgv(config, command, extras = {}) {
         case "world-capture": {
             if (!extras.config)
                 throw new Error("world-capture requires a job config path");
-            argv.push("--config", extras.config, "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex));
+            argv.push(...sessionArgs(config), "--config", extras.config, "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex));
             if (config.godot)
                 argv.push("--godot", config.godot);
             if (config.productRoot)

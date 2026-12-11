@@ -254,6 +254,31 @@ def freeze_paths(args, index, root, paths):
     return created, stuck
 
 
+CLASSIC_PACKAGE_MODELS = 512
+CLASSIC_PACKAGE_PLACEMENTS = 4096
+
+
+def partition_classic_placements(instances):
+    """Retain complete REFRs in spatial batches fitting both native package limits."""
+    if len(instances) <= CLASSIC_PACKAGE_PLACEMENTS and len({row["logical"] for row in instances}) <= CLASSIC_PACKAGE_MODELS:
+        return [instances]
+    if len({row["refr"].casefold() for row in instances}) != len(instances):
+        raise ValueError("Duplicate REFR in classic exterior roster")
+    rows = sorted(instances, key=lambda row: (math.floor(row["translation"][1] / 4096),
+                                               math.floor(row["translation"][0] / 4096), row["refr"].casefold()))
+    batches, current, models = [], [], set()
+    for row in rows:
+        model = row["logical"]
+        if len(current) == CLASSIC_PACKAGE_PLACEMENTS or (model not in models and len(models) == CLASSIC_PACKAGE_MODELS):
+            batches.append(current)
+            current, models = [], set()
+        current.append(row)
+        models.add(model)
+    if current:
+        batches.append(current)
+    return batches
+
+
 def export_package(args, out, work, root, mirror, refr_list, manifest):
     """Export the block, widening the frozen root until the export stops asking for new files.
 
@@ -584,7 +609,7 @@ def main(argv=None):
             reply = pipe.call("terrain.land_layers", {
                 "file": args.file, "formId": args.worldspace,
                 "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
-                "includeHeight": True})
+                "maxCells": len(block_grids(args.grid_min, args.grid_max)), "includeHeight": True})
             if reply.get("ok") is not True:
                 raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
             land = reply["result"]
@@ -647,13 +672,26 @@ def main(argv=None):
                                "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
                                "rows": len(rows), "rosterSource": "cell.references"}}
     manifest.write_text(json.dumps(manifest_value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    scene_json, skipped = export_package(args, out, work, root, mirror, refr_list, manifest)
-    exported = json.loads(scene_json.read_text(encoding="utf-8"))
-    counts = exported.get("counts") or {}
-    summary["package"] = {"models": counts.get("models"), "instances": counts.get("instances"),
-                          "bytes": scene_json.stat().st_size, "skipped": len(skipped)}
-    print("package: models=%s instances=%s skipped=%d"
-          % (counts.get("models"), counts.get("instances"), len(skipped)), flush=True)
+    batches = partition_classic_placements(instances)
+    scene_pins, skipped = [], []
+    counts = dict(models=0, instances=0, bytes=0, skipped=0, batches=len(batches))
+    for batch_index, batch in enumerate(batches):
+        batch_out = out if len(batches) == 1 else out / f"batch-{batch_index + 1:02}"
+        batch_work = work if len(batches) == 1 else batch_out / "work"
+        batch_work.mkdir(parents=True, exist_ok=True)
+        batch_roster = refr_list if len(batches) == 1 else batch_out / "refr-list.txt"
+        if len(batches) > 1:
+            W.write_cell_refr_list(batch_roster, batch, aliases, "radians")
+        scene_json, batch_skipped = export_package(args, batch_out, batch_work, root, mirror, batch_roster, manifest)
+        native_counts = json.loads(scene_json.read_text(encoding="utf-8"))["counts"]
+        scene_pins.append(pin(scene_json))
+        for key in ("models", "instances"):
+            counts[key] += int(native_counts.get(key, 0))
+        counts["bytes"] += scene_json.stat().st_size
+        skipped.extend(batch_skipped)
+    counts["skipped"] = len(skipped)
+    summary["package"] = counts
+    print("package: %s" % json.dumps(counts), flush=True)
     if skipped:
         print("first skip: %s" % skipped[0][:200], flush=True)
 
@@ -692,7 +730,7 @@ def main(argv=None):
     job = {
         "schema": "bgs-scene-exterior-view/v1",
         "land": pin(out / "land.json"),
-        "package": pin(scene_json),
+        **({"package": scene_pins[0]} if len(scene_pins) == 1 else {"packages": scene_pins}),
         "terrain_pages": pin(page_table),
         "resolution": {"width": 1280, "height": 720},
         "device": {"kind": "hardware"},

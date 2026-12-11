@@ -426,7 +426,7 @@ const TOOL_DEFINITIONS = [
   },  {
     name: "scene_world_capture",
     description:
-      "Run one world-capture job (bgs-scene-world-capture/v1 config) through the worker CLI. Returns frame pins and, when a frame exists, the first frame inline.",
+      "Run one pinned world-capture job (bgs-scene-world-capture/v1 or bgs-scene-exterior-view/v1); load once and capture up to 16 ordered poses. Returns frame pins and the first image inline.",
     inputSchema: {
       type: "object",
       properties: {
@@ -864,7 +864,7 @@ async function main(): Promise<void> {
         godot: settings.godot,
         productRoot: settings.productRoot,
         workRoot: settings.workRoot,
-        sessionId: "world",
+        sessionId: `world_${randomBytes(8).toString("hex")}`,
         timeoutSeconds: settings.timeoutSeconds,
         device: settings.device,
         adapterIndex: settings.adapterIndex,
@@ -879,8 +879,8 @@ async function main(): Promise<void> {
       const outcome = await runWorker(base, "world-capture", { config: configPath, dryRun: args.dryRun === true });
       if (!outcome.ok) return failure(name, outcome);
       const data = outcome.data ?? {};
-      const frames = Array.isArray(data.frames) ? data.frames as { png?: { path?: string } }[] : [];
-      const firstPng = frames[0]?.png?.path;
+      const frames = Array.isArray(data.frames) ? data.frames as { path?: string; png?: { path?: string } }[] : [];
+      const firstPng = frames[0]?.png?.path ?? frames[0]?.path;
       if (typeof firstPng === "string") {
         try {
           return imageEnvelope(firstPng, { ok: true, tool: name, data });

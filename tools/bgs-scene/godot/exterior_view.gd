@@ -74,10 +74,14 @@ var _world: Node3D
 const CameraClearance = preload("res://exterior_camera_clearance.gd")
 var _camera: Camera3D
 var _occluder_bounds: Array = []
-var _pose_camera: Dictionary = {}
 var _pose_index: int = 0
 var _wait: int = 0
 var _frames: Array = []
+var _pose_started_us: int = 0
+var _ready_ms: float = 0.0
+var _applied_camera: Dictionary = {}
+var _pose_ground: Dictionary = {}
+var _ground_meshes: Array[MeshInstance3D] = []
 var _terrain: Dictionary = {}
 var _terrain_source: String = "land_layers"
 var _object_shader: Shader
@@ -1247,19 +1251,66 @@ func _basis(matrix: Array) -> Transform3D:
 	return Transform3D(basis, Vector3(float(matrix[3]), float(matrix[7]), float(matrix[11])))
 
 
+## Ray test the actual LAND/LOD surface under an authored route point, including clipped or
+## stitched triangles. Never treat vertical seam skirts or objects as the walkable ground.
+func _route_ground(x: float, z: float) -> Dictionary:
+	if _ground_meshes.is_empty():
+		for node in _world.get_children():
+			if node is MeshInstance3D and (str(node.name).begins_with("NEAR_") or str(node.name).begins_with("LOD")):
+				_ground_meshes.append(node)
+	var ground: Dictionary = {}
+	var origin := Vector3(x, 100000.0, z)
+	for node in _ground_meshes:
+		if node.mesh == null or node.mesh.get_surface_count() == 0:
+			continue
+		var box := node.get_aabb()
+		if x < box.position.x or x > box.end.x or z < box.position.z or z > box.end.z:
+			continue
+		var arrays := node.mesh.surface_get_arrays(0)
+		var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+		for i in range(0, indices.size(), 3):
+			var hit: Variant = Geometry3D.ray_intersects_triangle(origin, Vector3.DOWN,
+				points[indices[i]], points[indices[i + 1]], points[indices[i + 2]])
+			if hit != null and (ground.is_empty() or hit.y > float(ground.height_bu)):
+				ground = {"height_bu": hit.y, "surface": str(node.name)}
+	return ground
+
+
 func _begin_pose() -> void:
 	if _pose_index >= _poses.size():
 		_finish()
 		return
+	_pose_started_us = Time.get_ticks_usec()
+	if _pose_index == 0:
+		_ready_ms = (_pose_started_us - _started) / 1000.0
 	var pose: Dictionary = _poses[_pose_index]
+	var eye := _vec(pose.camera.eye)
+	var look := _vec(pose.camera.look_at)
+	var up := _vec(pose.camera.up)
+	_pose_ground = {}
+	if pose.has("ground_offset_bu"):
+		_pose_ground = _route_ground(eye.x, eye.z)
+		if _pose_ground.is_empty():
+			_fail_detail = {"pose": pose.id, "x": eye.x, "z": eye.z}
+			_fail("route_ground_missing", 65)
+			return
+		var delta_y := float(_pose_ground.height_bu) + float(pose.ground_offset_bu) - eye.y
+		eye.y += delta_y
+		look.y += delta_y
 	_camera.projection = Camera3D.PROJECTION_PERSPECTIVE
 	_camera.current = true
-	_pose_camera = pose.camera
-	if _config.has("overview_clearance"):
+	# A terrain-relative route pose already has an authored eye/aim offset. Auto clearance
+	# only selects between default overview cameras, not explicit route poses.
+	_applied_camera = pose.camera.duplicate(true)
+	if pose.has("ground_offset_bu"):
+		_applied_camera["eye"] = [eye.x, eye.y, eye.z]
+		_applied_camera["look_at"] = [look.x, look.y, look.z]
+	elif _config.has("overview_clearance"):
 		var aspect := float(_viewport.size.x) / float(_viewport.size.y)
-		_pose_camera = CameraClearance.choose(pose.camera, _config.overview_clearance.get("alternate", {}), _occluder_bounds, aspect)
-	_camera.fov = float(_pose_camera.fov)
-	_camera.look_at_from_position(_vec(_pose_camera.eye), _vec(_pose_camera.look_at), _vec(_pose_camera.up))
+		_applied_camera = CameraClearance.choose(_applied_camera, _config.overview_clearance.get("alternate", {}), _occluder_bounds, aspect)
+	_camera.fov = float(_applied_camera.fov)
+	_camera.look_at_from_position(_vec(_applied_camera.eye), _vec(_applied_camera.look_at), _vec(_applied_camera.up))
 	_wait = int(_config.get("frames_per_pose", 4))
 
 
@@ -1275,6 +1326,8 @@ func _process(_delta: float) -> bool:
 	if _pose_index >= _poses.size():
 		return false
 	_shoot()
+	if _fail_code != 0:
+		return false
 	_pose_index += 1
 	_begin_pose()
 	return false
@@ -1298,9 +1351,11 @@ func _shoot() -> void:
 		return
 	file.store_buffer(png)
 	file.close()
+	var digest := _sha(png)
 	_frames.append({"id": str(pose.id), "path": path, "bytes": png.size(),
-		"sha256": _sha(png), "width": image.get_width(), "height": image.get_height(),
-		"camera": _pose_camera})
+		"sha256": digest, "width": image.get_width(), "height": image.get_height(),
+		"camera": _applied_camera, "ground": _pose_ground,
+		"elapsed_ms": (Time.get_ticks_usec() - _pose_started_us) / 1000.0})
 
 
 ## ---- Starfield BTD terrain source -------------------------------------------
@@ -1549,7 +1604,9 @@ func _finish() -> void:
 		"device": {"name": RenderingServer.get_video_adapter_name(),
 			"driver": RenderingServer.get_current_rendering_driver_name(),
 			"method": RenderingServer.get_current_rendering_method()},
-		"viewport": {"width": int(_config.resolution.width), "height": int(_config.resolution.height)},
+		"worker_pid": OS.get_process_id(), "ready_ms": _ready_ms,
+		"viewport": {"width": int(_config.resolution.width), "height": int(_config.resolution.height),
+			"instance_id": _viewport.get_instance_id(), "camera_instance_id": _camera.get_instance_id()},
 		"terrain": _terrain, "objects": _objects, "frames": _frames,
 		"color_space": "sRGB as read back; no second encoding",
 		"scope": "near terrain from the configured source (terrain.land_layers or the Starfield BTD grid) plus scene-package objects, one frame per pose"}
