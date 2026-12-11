@@ -747,7 +747,10 @@ def build_starfield(args):
         extra = [row for row in persistent if x0 <= math.floor(row['translation'][0]/100) <= x1
                  and y0 <= math.floor(row['translation'][1]/100) <= y1 and abs(row['translation'][2])<=5000]
         candidates = list({row['refr']:row for row in (*candidates,*extra)}.values())
-        water, water_refs = starfield_water_sources(pipe, args.file, args.worldspace, grid, candidates,
+        # The finite view already meshes the entire authored BTD. Keep water visible in
+        # that same footprint without expanding the expensive placed-object roster.
+        water, water_refs = starfield_water_sources(pipe, args.file, args.worldspace,
+                                                   terrain_receipt['authoredCellGrid'], candidates,
                                                    lambda form: W._file_for_form_id(files, form))
     from exterior_water import starfield_water_meshes
     starfield_water_meshes(water, water_refs, freeze, diagnostic, root)

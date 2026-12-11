@@ -167,5 +167,6 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
                      'nearTriangles': near_tris, 'ringTriangles': ring_tris,
                      'nearCenterHeight': full_heights[cy*width+cx], 'far_field': 'procedural_backdrop',
                      'pages': len(textures), 'surfaceProjection': 'quadrant-five-alpha-preview',
-                      'materialFormIds': ['%08X' % f for f in order], 'authoredCellShape': [nx,ny], 'outOfTableSamples': unresolved,
+                      'materialFormIds': ['%08X' % f for f in order], 'authoredCellShape': [nx,ny],
+                      'authoredCellGrid': [tx0,ty0,tx1,ty1], 'outOfTableSamples': unresolved,
                      'elapsed_s': round(time.monotonic() - started, 2)}
