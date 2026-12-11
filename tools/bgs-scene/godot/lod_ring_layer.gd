@@ -75,6 +75,11 @@ void fragment() {
 const RING_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D page_left : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D page_right : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D page_down : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D page_up : source_color, filter_linear_mipmap, repeat_enable;
+uniform float page_fade = 1.0;
 uniform vec4 debug_color = vec4(0.0);
 uniform bool flat_normal = false;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
@@ -83,7 +88,9 @@ uniform vec3 scene_sun_direction = vec3(0.42, 0.79, 0.44);
 uniform vec3 scene_sun_color = vec3(1.0, 0.97, 0.90);
 uniform vec3 scene_ambient_light = vec3(0.34, 0.37, 0.42);
 varying vec3 vertex_normal;
+varying vec4 edge_weights;
 void vertex() {
+	edge_weights = COLOR * page_fade;
 	// Smooth area-weighted vertex normals from the tile loader; the LOD mesh is decimated, so a
 	// derivative-based normal would facet the mountains.
 	vertex_normal = flat_normal ? vec3(0.0, 1.0, 0.0) \
@@ -91,6 +98,20 @@ void vertex() {
 }
 void fragment() {
 	vec3 albedo = texture(diffuse_tex, UV).rgb;
+	// Cross-fade to the neighbouring tile's page inside a narrow strip at tile borders (COLOR
+	// carries the four per-edge weights); this softens page changes without losing per-tile detail.
+	if (edge_weights.r > 0.001) {
+		albedo = mix(albedo, texture(page_left, UV).rgb, edge_weights.r);
+	}
+	if (edge_weights.g > 0.001) {
+		albedo = mix(albedo, texture(page_right, UV).rgb, edge_weights.g);
+	}
+	if (edge_weights.b > 0.001) {
+		albedo = mix(albedo, texture(page_down, UV).rgb, edge_weights.b);
+	}
+	if (edge_weights.a > 0.001) {
+		albedo = mix(albedo, texture(page_up, UV).rgb, edge_weights.a);
+	}
 	// Agreed light interface: ambient + sun colour weighted by the (up-facing) vertex normal.
 	vec3 n = normalize(vertex_normal);
 	if (n.y < 0.0) {
@@ -106,22 +127,20 @@ void fragment() {
 """
 
 const NEAR_SHADER := """shader_type spatial;
-render_mode cull_disabled, unshaded;
+render_mode cull_disabled;
 uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
-uniform vec4 debug_color = vec4(0.0);
 uniform sampler2D base2_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D base3_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_normal = false;
-uniform vec3 scene_sun_direction = vec3(0.42, 0.79, 0.44);
-uniform vec3 scene_sun_color = vec3(1.0, 0.97, 0.90);
-uniform vec3 scene_ambient_light = vec3(0.34, 0.37, 0.42);
+uniform float normal_strength = 0.75;
 uniform sampler2D layer0_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer1_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer2_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer3_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_layers = true;
 uniform float tiling_bu = 1024.0;
+uniform vec4 debug_color = vec4(0.0);
 varying vec3 world_pos;
 varying vec4 layer_weights;
 varying float base2_weight;
@@ -130,15 +149,14 @@ varying vec3 vertex_normal;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	layer_weights = COLOR;
-	// UV is unused by LAND; it carries the neighbour-quadrant base blend.
+	// UV.x/y carry the two neighbour-quadrant base blends; ground pages are sampled by world
+	// position, not by this UV.
 	base2_weight = UV.x;
 	base3_weight = UV.y;
-	vertex_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	vertex_normal = (MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz;
 }
 void fragment() {
 	vec2 uv = world_pos.xz / tiling_bu;
-	// A cell's quadrants carry different BTXT base pages; blending the neighbour base over the
-	// last 512 BU stops the switch from reading as a hard block.
 	vec3 base = texture(base_tex, uv).rgb;
 	if (base2_weight > 0.001) {
 		base = mix(base, texture(base2_tex, uv).rgb, clamp(base2_weight, 0.0, 1.0));
@@ -155,18 +173,23 @@ void fragment() {
 		col += texture(layer2_tex, uv).rgb * layer_weights.z;
 		col += texture(layer3_tex, uv).rgb * layer_weights.w;
 	}
-	// Same agreed global light as the LOD ring; smooth vertex normals come from the mesh builder.
-	vec3 n = normalize(vertex_normal);
-	if (n.y < 0.0) {
-		n = -n;
-	}
-	vec3 light = scene_ambient_light + scene_sun_color * max(dot(n,
-		normalize(scene_sun_direction)), 0.0);
-	col *= light;
 	if (debug_color.a > 0.5) {
 		col = debug_color.rgb;
 	}
 	ALBEDO = col;
+	// Lit material: DirectionalLight3D supplies diffuse light and the shadow map, so object shadows
+	// land on the near ground. Macro relief comes from the heightfield vertex normal; an authored
+	// page normal map adds micro detail in the horizontal plane (LAND meshes carry no tangents),
+	// and pages without one simply keep the vertex normal.
+	vec3 n = normalize(vertex_normal);
+	if (n.y < 0.0) {
+		n = -n;
+	}
+	if (use_normal) {
+		vec3 sampled = texture(normal_tex, uv).rgb * 2.0 - 1.0;
+		n = normalize(n + vec3(sampled.x, 0.0, sampled.z) * normal_strength);
+	}
+	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
 }
 """
 
@@ -613,10 +636,53 @@ static func _emit_triangle(out_vertices: PackedVector3Array, out_uvs: PackedVect
 		out_uvs.append(source_uvs[int(index)])
 
 
+## World xz bounds [min_x, max_x, min_z, max_z] for every tile, cached on the tile dict.
+static func _attach_tile_bounds(tiles: Dictionary) -> void:
+	for name in tiles.keys():
+		var positions: Array = tiles[name].get("positions", [])
+		if positions.is_empty():
+			continue
+		var min_x := INF
+		var max_x := -INF
+		var min_z := INF
+		var max_z := -INF
+		for entry in positions:
+			min_x = minf(min_x, float(entry[0]))
+			max_x = maxf(max_x, float(entry[0]))
+			min_z = minf(min_z, float(entry[2]))
+			max_z = maxf(max_z, float(entry[2]))
+		tiles[name]["bounds"] = [min_x, max_x, min_z, max_z]
+
+
+## Pages of the directly adjacent tiles, keyed by direction. Only a neighbour with a different
+## page is reported, so same-page borders do not fade.
+static func _neighbour_pages(tiles: Dictionary, bounds: Array) -> Dictionary:
+	if bounds.size() != 4:
+		return {}
+	var out: Dictionary = {}
+	for name in tiles.keys():
+		var other: Array = tiles[name].get("bounds", [])
+		if other.size() != 4 or other == bounds:
+			continue
+		var page := str(tiles[name].get("diffuse", ""))
+		if page.is_empty():
+			continue
+		if absf(float(other[1]) - float(bounds[0])) < 1.0 and absf(float(other[2]) - float(bounds[2])) < 1.0:
+			out["left"] = page
+		elif absf(float(other[0]) - float(bounds[1])) < 1.0 and absf(float(other[2]) - float(bounds[2])) < 1.0:
+			out["right"] = page
+		elif absf(float(other[3]) - float(bounds[2])) < 1.0 and absf(float(other[0]) - float(bounds[0])) < 1.0:
+			out["down"] = page
+		elif absf(float(other[2]) - float(bounds[3])) < 1.0 and absf(float(other[0]) - float(bounds[0])) < 1.0:
+			out["up"] = page
+	return out
+
+
 ## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
 ## the near heights (bilinear sample of the 33x33 grids).
 static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {},
-		stitch_profiles: Array = [], feather_bu: float = 0.0) -> ArrayMesh:
+		stitch_profiles: Array = [], feather_bu: float = 0.0,
+		neighbour_pages: Dictionary = {}, fade_bu: float = 256.0) -> ArrayMesh:
 	var positions: Array = tile.get("positions", [])
 	var tile_uvs: Array = tile.get("uvs", [])
 	var indices: Array = tile.get("indices", [])
@@ -715,16 +781,40 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			# from the slope and shades a dark rim. Force the rim to the up-facing normal: the
 			# discriminator showed a flat rim removes the dashed line entirely.
 			normals[i] = Vector3.UP
-	return _mesh_from(vertices, kept, uvs, normals)
+	var colors := PackedColorArray()
+	if not neighbour_pages.is_empty():
+		colors.resize(vertices.size())
+		for i in vertices.size():
+			var point := vertices[i]
+			var weights := Color(0.0, 0.0, 0.0, 0.0)
+			if neighbour_pages.has("left"):
+				weights.r = clampf(1.0 - (point.x - float(tile["bounds"][0])) / fade_bu, 0.0, 0.5)
+			if neighbour_pages.has("right"):
+				weights.g = clampf(1.0 - (float(tile["bounds"][1]) - point.x) / fade_bu, 0.0, 0.5)
+			if neighbour_pages.has("down"):
+				weights.b = clampf(1.0 - (point.z - float(tile["bounds"][2])) / fade_bu, 0.0, 0.5)
+			if neighbour_pages.has("up"):
+				weights.a = clampf(1.0 - (float(tile["bounds"][3]) - point.z) / fade_bu, 0.0, 0.5)
+			colors[i] = weights
+	return _mesh_from(vertices, kept, uvs, normals, colors)
 
 
 static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		textures: Dictionary, near_heights: Dictionary = {}, use_normals: bool = true,
-		stitch_profiles: Array = [], feather_bu: float = 0.0) -> Array:
+		stitch_profiles: Array = [], feather_bu: float = 0.0,
+		fade_bu: float = 256.0) -> Array:
 	var report: Array = []
+	if fade_bu > 0.0:
+		_attach_tile_bounds(tiles)
 	for name in tiles.keys():
 		var tile: Dictionary = tiles[name]
-		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu)
+		var neighbour_pages := _neighbour_pages(tiles, tile.get("bounds", [])) if fade_bu > 0.0 else {}
+		tile["page_left"] = str(neighbour_pages.get("left", ""))
+		tile["page_right"] = str(neighbour_pages.get("right", ""))
+		tile["page_down"] = str(neighbour_pages.get("down", ""))
+		tile["page_up"] = str(neighbour_pages.get("up", ""))
+		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu,
+			neighbour_pages, fade_bu)
 		if mesh == null:
 			continue
 		var node := MeshInstance3D.new()
@@ -734,6 +824,14 @@ static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		var diffuse: Texture2D = textures.get(str(tile.get("diffuse", "")), null)
 		var normal: Texture2D = textures.get(str(tile.get("normal", "")), null)
 		material.set_shader_parameter("diffuse_tex", diffuse)
+		material.set_shader_parameter("page_left",
+			textures.get(str(tile.get("page_left", "")), diffuse))
+		material.set_shader_parameter("page_right",
+			textures.get(str(tile.get("page_right", "")), diffuse))
+		material.set_shader_parameter("page_down",
+			textures.get(str(tile.get("page_down", "")), diffuse))
+		material.set_shader_parameter("page_up",
+			textures.get(str(tile.get("page_up", "")), diffuse))
 		material.set_shader_parameter("normal_tex", normal if normal != null else diffuse)
 		material.set_shader_parameter("use_normal", false)
 		node.material_override = material
@@ -1006,7 +1104,8 @@ static func smooth_normals(vertices: PackedVector3Array, indices: PackedInt32Arr
 
 static func _mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
 		uvs: PackedVector2Array = PackedVector2Array(),
-		normals: PackedVector3Array = PackedVector3Array()) -> ArrayMesh:
+		normals: PackedVector3Array = PackedVector3Array(),
+		colors: PackedColorArray = PackedColorArray()) -> ArrayMesh:
 	var arrays: Array = []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = vertices
@@ -1016,6 +1115,8 @@ static func _mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
 		normals = smooth_normals(vertices, indices)
 	if normals.size() == vertices.size():
 		arrays[Mesh.ARRAY_NORMAL] = normals
+	if colors.size() == vertices.size():
+		arrays[Mesh.ARRAY_COLOR] = colors
 	arrays[Mesh.ARRAY_INDEX] = indices
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
