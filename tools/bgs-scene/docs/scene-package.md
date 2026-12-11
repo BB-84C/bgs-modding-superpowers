@@ -22,7 +22,12 @@ is an explicit physical frozen root plus an explicit CDB, not current MO2 VFS
 or winner resolution. The Starfield exporter reuses one parsed CDB and a bounded
 per-database-object event index across model loads in a single export request.
 Events replay in original chunk order; the selection, replay policy and output
-payload format are unchanged. The consumer never reopens source NIF/mesh/CDB/DDS
+payload format are unchanged. Starfield export preserves valid authored frames;
+for a zero or collinear tangent it reconstructs an orthogonal tangent from the
+vertex normal and an incident triangle's UV gradient, or skips that surface if
+no gradient qualifies. The export receipt names either decision in
+`unsupported_features` as `degenerate_tangent_frame`. A model with no drawable
+surfaces remains in the scene's `skipped` ledger. The consumer never reopens source NIF/mesh/CDB/DDS
 paths from provenance. FO4/TES5 Godot, full CELL/world assembly, hardware performance
 and complete game PBR remain unqualified. See the [development route](development-route.md)
 for recorded CPU and actual Godot evidence and the remaining G2 stages.
@@ -249,6 +254,16 @@ values, channel switches, vertex-mask selection, normal mode and detail enable.
 Any owner selecting UV2 requires the real complete UV2 stream, even when that
 owner/channel is inactive. A vertex mask requires actual RGBA. Missing authored
 color is not replaced with a default texture. Constants remain uniforms.
+
+TES5 Classic/NG single-layer materials may carry `tes5_specular`: authored f32
+`glossiness`, `specularStrength`, and `specularColor` (RGB). `source.kind` is
+`BSLightingShaderProperty`, `source.block` is the zero-based shader block, and
+`source.offset` is the NIF byte offset of the consecutive 20-byte glossiness,
+RGB, strength span. The NIF identity is the surface's existing `mesh_source_id`.
+The reader validates the optional record without applying it to shading. Values
+are not rescaled, clamped to PBR ranges, or supplied for synthesized materials;
+Starfield and FO4 do not emit this field. Ship the updated admission with the
+producer: older strict v1 admission rejects unknown material fields.
 
 | Qualified role | Supported source decoder formats | Export / Godot Image |
 |---|---|---|

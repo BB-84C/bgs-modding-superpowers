@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { isPidAlive } from "./zero-config.js";
@@ -33,6 +33,23 @@ export interface SceneSessionRecord {
   outDir?: string;
   /** False for a finite exterior job (no resident worker to adopt). */
   resident?: boolean;
+  closeReason?: "idle_timeout" | "parent_exited";
+}
+
+/** Reconcile only a matching terminal receipt, and only after the worker is gone. */
+export function observeSceneSessionClose(record: SceneSessionRecord, alive = isPidAlive): SceneSessionRecord {
+  if (record.closeReason || record.resident === false || record.workerPid === null || alive(record.workerPid)) return record;
+  try {
+    const path = join(record.sessionDir, "worker", "closed.json");
+    const info = statSync(path);
+    if (!info.isFile() || info.size > 65536) return record;
+    const receipt = JSON.parse(readFileSync(path, "utf8"));
+    if (receipt.schema === "bgs-scene-godot-closed/v1" && receipt.session_id === record.id && receipt.ok === true
+        && (receipt.reason === "idle_timeout" || receipt.reason === "parent_exited")) {
+      return { ...record, closeReason: receipt.reason };
+    }
+  } catch { /* Worker may still be publishing or an old record may have no receipt. */ }
+  return record;
 }
 
 export const sceneRegistryDir = (workRoot: string): string => join(workRoot, "sessions");
@@ -83,6 +100,7 @@ function parseRecord(value: unknown): SceneSessionRecord | undefined {
     xeditPid: typeof row.xeditPid === "number" ? row.xeditPid : undefined,
     outDir: typeof row.outDir === "string" ? row.outDir : undefined,
     resident: typeof row.resident === "boolean" ? row.resident : undefined,
+    ...(row.closeReason === "idle_timeout" || row.closeReason === "parent_exited" ? { closeReason: row.closeReason } : {}),
   };
 }
 
@@ -123,7 +141,7 @@ export function planAdoption(records: SceneSessionRecord[], selfPid = process.pi
   const adopt: SceneSessionRecord[] = [];
   const ownedByLiveHost: SceneSessionRecord[] = [];
   for (const record of records) {
-    if (record.hostPid === selfPid) continue;
+    if (record.hostPid === selfPid || record.closeReason) continue;
     if (alive(record.hostPid)) ownedByLiveHost.push(record);
     else adopt.push(record);
   }

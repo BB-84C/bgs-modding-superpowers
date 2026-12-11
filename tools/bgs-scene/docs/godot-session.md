@@ -144,8 +144,21 @@ GPU 到 DXGI ordinal 的新鲜映射、精确设备名、格式/MSAA 能力、�
 
 **执行租期属于调用方/父控配置，不是启动 JSON 的第十字段，也不属于 `control_limits`。**
 当前 canary 分别采用 session child 20 分钟、finite child 4 分钟的显式执行预算；这是
-一次实验的配置，不是产品硬上限、空闲超时或常驻服务寿命。worker 没有 idle auto-close。
-等待到期、停止读文件和进程已经退出也不是同一件事。
+一次实验的配置，不是产品硬上限或常驻服务寿命。等待到期、停止读文件和进程已经退出也不是同一件事。
+
+### 常驻会话的父进程与空闲退出
+
+`bgs_scene_worker.py start` 启动的 Godot 在独立 Windows Job 内。守护进程持有原始进程 HANDLE，
+不重新按 PID 寻找进程：若 MCP 主机退出，或启动脚本尚未发布 `control.json` 就退出，守护进程
+请求 `parent_exited`，给 Godot 约 1.7 秒写终结回执，然后关闭 Job。成功启动后，一次性 `start`
+命令正常返回不等于 MCP 主机退出。普通不保留会话的 `view` 在命令期间持续依附启动脚本。
+独立 CLI 可用 `--owner-pid PID` 指定长寿命宿主。
+
+空闲超时默认 1,800 秒；可用 `start --idle-timeout-seconds N` 或环境变量
+`BGS_SCENE_IDLE_TIMEOUT_SECONDS` 配置，MCP 会将环境变量传给 worker。时钟从 ready 开始，执行
+中的命令不会被空闲计时中断，命令完成后重新计时；只读登记状态不保活。到时发布 `closed.json`
+（`reason: "idle_timeout"`）并正常退出。MCP 确认进程已退出后在登记中保存 `closeReason`，
+不再把它当作可操作会话；可用显式 `scene_close` 清理会话目录。终结回执本身仍不是 OS 退出证明。
 
 ## 3. ready、请求与状态身份
 

@@ -14,8 +14,13 @@ Provider mixed_fixture() {
     g.name="second-single";g.serialized_transform.m[3]=4;retained.geometries.push_back(g);
     auto b=selected.at(4);b.geometry_block=7;b.shader_block=8;b.name=g.name;b.nif_root_transform=g.serialized_transform;
     b.logical_material="materials/second-single.mat";selected[7]=b;
+    // A budget-rejected asset is not entered in the scene cache. The alias may
+    // attempt the load again; prove cache reuse inside each attempt, not globally.
+    per_object_projection_proof=true;
     surface_batch_fixture=[](const FileData& cdb,std::span<const StarfieldLitMaterialRequest> requests) {
-        ++batches;check(mesh_decodes==1&&requests.size()==2,"shared wire mesh parsed once before full batch");
+        ++batches;
+        check(mesh_decodes-object_proof.mesh_begin==1&&requests.size()==2,
+              "shared wire mesh parsed once per full object batch");
         StarfieldLitMaterial single;single.base.source=cdb.source;
         single.bindings[0]={LitBindingKind::authored_constant,"",{.3f,.2f,.1f,1},Json{}};
         return std::vector<StarfieldSurfaceProjection>{projected_two(cdb),single};
@@ -133,10 +138,46 @@ void budget_and_absent_controls() {
     p=mixed_fixture();surface_stream_fixture=[](auto& s){s.mesh.vertices.resize(6);s.frames.resize(6);s.mesh.uv1_count=6;};
     bool count_rejected=false;
     try {(void)export_load(p,*cdb);}
-    catch(const Error& e){check(e.code()=="geometry_count_mismatch","assembler must use actual-count admission against NIF");count_rejected=true;}
+    catch(const Error& e){
+        check(e.code()=="unsupported_feature"&&e.context().dump().find("meshes/object.nif:geometry_count_mismatch:")!=std::string::npos,
+            "the all-skipped export retains the individual actual-count mismatch");
+        count_rejected=true;
+    }
     check(count_rejected&&batches==0,"count admission must precede material projection");
     p=mixed_fixture();auto huge=std::make_shared<FileData>(*p.files.at("geometries/part0.mesh"));huge->bytes.resize(1025);huge->source.size=1025;huge->source.sha256=sha256(huge->bytes);p.files["geometries/part0.mesh"]=huge;
     rejected([&]{export_load(p,*cdb);},"provider returned oversized file accepted");check(mesh_decodes==0,"file cap checked before mesh decode");
+}
+void degraded_tangent_controls() {
+    const auto cdb=file("materials/export.cdb");
+    for(bool usable_uv:{true,false}) {
+        auto p=reset();retained.geometries.resize(2);expected_mesh_decodes=2;
+        surface_batch_fixture=[](const FileData& db,std::span<const StarfieldLitMaterialRequest> requests){
+            ++batches;std::vector<StarfieldSurfaceProjection> out;
+            for(const auto& request:requests) {
+                auto m=materials.at(request.logical_material=="materials/part0.mat"?0:1);
+                m.base.source=db.source;out.emplace_back(std::move(m));
+            }
+            return out;
+        };
+        auto& broken=meshes.at("geometries/part0.mesh");
+        broken.frames[0].tangent=broken.frames[0].normal;
+        broken.frames[1].tangent={0,0,0};
+        if(!usable_uv)for(auto& vertex:broken.mesh.vertices)vertex.uv={0,0};
+        auto out=export_load(p,*cdb);
+        auto view=make_lit_export_view(out);
+        const auto& a=*out.scene.models.front().asset;
+        check(a.base.surfaces.size()==(usable_uv?2:1),"only unrepairable tangent surface is skipped");
+        check(a.base.surfaces.back().block_index==7,"healthy sibling remains drawable");
+        if(usable_uv) {
+            const auto& frames=a.inputs.front().frames;
+            check(frames[0].tangent.x==1&&frames[0].tangent.z==0&&frames[1].tangent.x==1,
+                  "collinear and zero tangents rebuilt from authored UV gradient");
+            check(frames[2].tangent.x==1&&frames[2].handedness==1,"untouched frame stays authored");
+        }
+        auto evidence=a.evidence;
+        check(evidence["unsupported_features"].dump().find("degenerate_tangent_frame")!=std::string::npos,
+              "repair/skip is auditable without weakening writer admission");
+    }
 }
 void shared_single_controls() {
     const auto cdb=file("materials/export.cdb");auto p=mixed_fixture();
@@ -153,7 +194,13 @@ void shared_single_controls() {
     rejected([&]{make_lit_export_view(bad);},"shared vector pointer used to underreport output payload");
 }
 }
-int main() {
-    try {retention_controls();budget_and_absent_controls();shared_single_controls();std::cout<<"PASS "<<checks<<" export retention controls\n";return 0;}
+int main(int argc,char** argv) {
+    try {
+        degraded_tangent_controls();
+        if(argc!=2||std::string_view(argv[1])!="--tangent-only") {
+            retention_controls();budget_and_absent_controls();shared_single_controls();
+        }
+        std::cout<<"PASS "<<checks<<" export retention controls\n";return 0;
+    }
     catch(const std::exception& e){std::cerr<<"FAIL export retention: "<<e.what()<<'\n';return 1;}
 }

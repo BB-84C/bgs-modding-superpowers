@@ -8,10 +8,9 @@ that `scene_session_io.gd` / `scene_control.gd` already own; this module never
 re-implements the wire, the ready/closed schemas or the rejection rules of
 `godot_session.SessionClient`.
 
-The launcher is deliberately thin: it does not claim a Job object, a private
-desktop or a global device qualification, and it never guesses the GPU ordinal
-or adapter name; the caller supplies both and a wrong device is rejected by the
-worker at ready time. Contract: docs/godot-worker-control-contract.md.
+The resident launcher uses an owned Windows Job for parent loss. It does not
+claim a private desktop or global device qualification, and it never guesses
+the GPU ordinal or adapter name. Contract: docs/godot-worker-control-contract.md.
 """
 import argparse
 import ctypes
@@ -419,6 +418,22 @@ def load_scene(scene_path):
     }
 
 
+def resident_lifecycle(launcher_pid, owner_pid=None, idle_seconds=None, env=None):
+    """A one-shot start CLI hands ownership off; a supplied host remains mandatory."""
+    env = os.environ if env is None else env
+    raw_pid = owner_pid if owner_pid is not None else env.get("BGS_SCENE_OWNER_PID", "0")
+    raw_idle = idle_seconds if idle_seconds is not None else env.get("BGS_SCENE_IDLE_TIMEOUT_SECONDS", "1800")
+    try:
+        owner = int(str(raw_pid))
+        idle = float(raw_idle)
+    except (TypeError, ValueError):
+        raise WorkerError("lifecycle", "expected a host PID and a finite idle timeout in seconds") from None
+    require(0 <= owner <= 0xFFFFFFFF and owner != launcher_pid,
+            "lifecycle", "host PID must differ from the one-shot launcher PID")
+    require(0.1 <= idle <= 86400 * 7, "lifecycle", "idle timeout must be 0.1..604800 seconds")
+    return {"launcher_pid": launcher_pid, "owner_pid": owner, "idle_ms": math.ceil(idle * 1000)}
+
+
 def build_startup(layout, scene, capture_pin, device_name, session_id):
     return {
         "schema": SCHEMA_SESSION,
@@ -546,6 +561,65 @@ def spawn_worker(argv, cwd, env, stdout_path, stderr_path):
             startupinfo=startupinfo,
         )
     return process
+
+
+class ResidentProcess:
+    def __init__(self, process):
+        self.process = process
+        self.pid = process.pid
+
+    def poll(self):
+        return self.process.exit_code()
+
+    def kill(self):
+        if self.poll() is None:
+            self.process._api.terminate_process(self.process._live_handle(), 73)
+
+    def close(self):
+        self.process.close()
+
+
+def spawn_resident_worker(argv, layout, lifecycle, detachable=True):
+    """Assign the suspended Godot child to an owned Job before it can render."""
+    import godot_win32
+
+    api = godot_win32._api()
+    k = _kernel32()
+    job, port = api.create_job()
+    worker = None
+    handles = []
+    try:
+        with layout["stdout"].open("wb") as stdout, layout["stderr"].open("wb") as stderr:
+            worker = api.create_suspended(argv, cwd=layout["session_dir"], stdin=None,
+                                          stdout=stdout, stderr=stderr, environment=child_environment(layout))
+        api.assign(job, worker._live_handle())
+        job_ref = api._duplicate(job, 0, True, 2)  # DUPLICATE_SAME_ACCESS
+        handles.append(job_ref)
+        launcher = api.duplicate_query(api.k.GetCurrentProcess())
+        handles.append(launcher)
+        owner = None
+        if lifecycle["owner_pid"]:
+            owner = k.OpenProcess(0x101000, 1, lifecycle["owner_pid"])
+            require(bool(owner), "lifecycle", "cannot retain a handle to the resident owner")
+            handles.append(owner)
+        worker_ref = api.duplicate_query(worker._live_handle())
+        handles.append(worker_ref)
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
+        guardian = Path(__file__).with_name("resident_guard.py")
+        subprocess.Popen([sys.executable, "-B", str(guardian), str(layout["session_dir"]),
+                          str(job_ref), str(launcher), str(owner or 0), str(worker_ref), str(int(detachable))],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         startupinfo=startup, close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        worker._resume()
+        return ResidentProcess(worker)
+    except BaseException:
+        if worker is not None:
+            worker._abort_suspended()
+            worker.close()
+        raise
+    finally:
+        for handle in (*handles, job, port):
+            api.close(handle)
 
 
 def hide_process_windows(pid, timeout=5.0):
@@ -775,6 +849,10 @@ def command_start(args):
         height_fog = fo4_height_fog(read_json(args.fo4_height_fog, cap=1024 * 1024),
                                     read_json(args.scene, cap=MAX_SCENE_JSON))
     camera = camera_from_arguments(args)
+    lifecycle = resident_lifecycle(os.getpid(), getattr(args, "owner_pid", None),
+                                   getattr(args, "idle_timeout_seconds", None))
+    if lifecycle["owner_pid"]:
+        require(pid_alive(lifecycle["owner_pid"]), "lifecycle", "resident owner is not running")
     layout["session_dir"].mkdir(parents=True)
     if args.capture_config:
         config_path = Path(godot_session.ordinary_path(args.capture_config))
@@ -790,21 +868,24 @@ def command_start(args):
     write_preview_settings(layout["stage"], getattr(args, "projection", None),
                            getattr(args, "fov", None), getattr(args, "near", None), height_fog)
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
+    startup["lifecycle"] = lifecycle
     startup_pin = write_new_json(layout["startup"], startup)
     prepare_profile(layout)
     argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin)
     started = time.time()
-    process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
-    hidden = hide_process_windows(process.pid)
+    process = spawn_resident_worker(argv, layout, lifecycle, getattr(args, "detachable", True))
     try:
+        hidden = hide_process_windows(process.pid)
         ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin, args.ready_timeout)
         observed_fog = (ready.get("setup") or {}).get("preview_fog")
         if height_fog is not None:
             require(isinstance(observed_fog, dict) and observed_fog.get("mode") == height_fog["mode"],
                     "fo4_height_fog", "worker did not adopt the FO4 height-fog preview")
-    except WorkerError:
+    except BaseException:
         process.kill()
         raise
+    finally:
+        process.close()
     nodes = (ready.get("members") or {}).get("nodes") or {}
     instances = sorted({node.get("instance_id") for node in nodes.values()
                         if isinstance(node, dict) and isinstance(node.get("instance_id"), str) and node.get("instance_id")})
@@ -1639,29 +1720,34 @@ def materialize_mo2_assets(source, refr_list, destination):
     return destination
 
 
-def materialize_mo2_paths(source, paths, destination):
+def asset_resolver_source_args(source):
+    if source.startswith("data:"):
+        data, _, plugins = source[len("data:"):].partition("|")
+        return ["--data-dir", data] + (["--plugins", plugins] if plugins else [])
+    require(source.startswith("mo2:"), "asset_source", "expected a data: or mo2: asset source")
+    raw = source[len("mo2:"):]
+    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
+    return ["--root", root or raw, "--profile", profile or "Default"]
+
+
+def materialize_mo2_paths(source, paths, destination, *, cache_dir=None):
     """Materialize explicit virtual paths through MO2 priority into an existing virtual Data root.
 
     Same resolver as `materialize_mo2_assets`, but driven by an explicit path list: this is how a
     missing dependency the exporter named (Starfield's external `geometries/<h>/<h>.mesh`, a texture
     a NIF names) is lifted into the root without re-listing the whole roster.
     """
-    raw = source[len("mo2:"):]
-    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
-    if not root:
-        root, profile = raw, "Default"
     engine = Path(os.environ.get("BGS_MO2_ASSETS_ENGINE", str(MO2_ASSETS_ENGINE)))
     installed = shutil.which("mo2-assets")
+    require(engine.is_dir() or installed is not None, "asset_source", "asset resolver not found")
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     paths_file = destination.parent / (destination.name + ".extra-paths.txt")
     paths_file.write_text("\n".join(sorted(paths)) + "\n", encoding="utf-8")
-    launcher = [installed] if installed else [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"]
-    argv = launcher + ["resolve-assets",
-                       "--root", root, "--profile", profile or "Default",
-                       "--paths-file", str(paths_file),
-                       "--materialize", str(destination)]
-    cache_dir = os.environ.get("BGS_MO2_ASSETS_CACHE")
+    launcher = [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"] if engine.is_dir() else [installed]
+    argv = launcher + ["resolve-assets", *asset_resolver_source_args(source),
+                       "--paths-file", str(paths_file), "--materialize", str(destination)]
+    cache_dir = cache_dir or os.environ.get("BGS_MO2_ASSETS_CACHE")
     if cache_dir:
         argv.extend(["--cache-dir", str(cache_dir)])
     resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
@@ -2850,7 +2936,7 @@ def command_view(args):
         freezer.ensure(assets_root, needed)
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
-    if cell_view is not None and args.asset_source:
+    if cell_view is not None and args.asset_source and not args.asset_source.startswith("data:"):
         root = layout["work_root"] / (args.session_id + "-assets")
         root.mkdir(parents=True, exist_ok=True)
     if cell_view is not None:
@@ -2881,7 +2967,7 @@ def command_view(args):
             angle_mode = os.environ.get("BGS_SCENE_REFR_LIST_ANGLES", "radians")
             write_cell_refr_list(refr_list, instances, aliases, angle_mode)
             argv.extend(["--refr-list", str(refr_list)])
-        if getattr(args, "asset_source", None):
+        if args.asset_source and not args.asset_source.startswith("data:"):
             roster_digest = _file_digest(refr_list)
             source_key = _cache_key("materialize", args.asset_source, roster_digest)
             materialized = cache_root / "materialized" / source_key
@@ -2952,7 +3038,8 @@ def command_view(args):
                 if freezer is not None:
                     freezer.ensure(export_root, paths)
                 elif args.asset_source:
-                    materialize_mo2_paths(args.asset_source, paths, export_root)
+                    # Use the call-owned cache, never the resolver's game-root default.
+                    materialize_mo2_paths(args.asset_source, paths, export_root, cache_dir=cache_root / "dependency-index")
                 else:
                     raise WorkerError("export",
                                       "the cell needs %s but no --asset-archive/--asset-source was "
@@ -3043,6 +3130,7 @@ def command_view(args):
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
         projection=projection, fov=fov, near=overview_near_value, height_fog=height_fog,
+        detachable=args.keep_session or getattr(args, "reuse_worker", False),
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)
     view_hint = camera_view_hint(camera, instances, cell_bounds)
@@ -3422,6 +3510,7 @@ def command_status(args):
         "device": control["ready_device"],
         "ready_state_revision": int(status["ready"]["state_revision"]),
         "closed": status["closed"] is not None,
+        "close_reason": (status["closed"] or {}).get("reason"),
         "last": control.get("last"),
         "last_capture": control.get("last_capture"),
         "reconnect": None if reconnect_state is None else {
@@ -3516,6 +3605,9 @@ def _add_launch_arguments(sub):
     sub.add_argument("--msaa", type=int)
     sub.add_argument("--capture-config", type=Path, help="existing capture settings file instead of generating one")
     sub.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
+    sub.add_argument("--owner-pid", type=int, help="long-lived resident owner (else BGS_SCENE_OWNER_PID)")
+    sub.add_argument("--idle-timeout-seconds", type=float,
+                     help="resident inactivity limit (else BGS_SCENE_IDLE_TIMEOUT_SECONDS, default 1800)")
 
 
 def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config_pin):
@@ -3529,8 +3621,31 @@ def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config
     ]
 
 
+def exterior_package_pins(job):
+    """Normalize legacy single-package and ordered multi-package configs without ambiguity."""
+    require(not ("package" in job and "packages" in job), "exterior_package",
+            "Use package or packages, not both")
+    if "packages" in job:
+        pins = job["packages"]
+        require(isinstance(pins, list) and bool(pins), "exterior_package",
+                "packages must be a nonempty array of package pins")
+    else:
+        pins = [job["package"]] if "package" in job else []
+    seen = set()
+    for item in pins:
+        require(isinstance(item, dict) and isinstance(item.get("path"), str)
+                and bool(item["path"]) and type(item.get("bytes")) is int and item["bytes"] > 0
+                and isinstance(item.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]),
+                "exterior_package", "Every package needs a path, byte count, and SHA-256")
+        path = os.path.normcase(os.path.normpath(item["path"]))
+        require(path not in seen, "exterior_package", "Duplicate package path: " + item["path"])
+        seen.add(path)
+    return pins
+
+
 def run_exterior_job(args, job, layout, godot, product_root):
     """Stage, launch and verify one exterior job; shared by `exterior-view` and `view --worldspace`."""
+    exterior_package_pins(job)
     # A worldspace view creates its session directory (and its chain output) before the job
     # reaches this point, so this must not insist on creating it fresh.
     layout["session_dir"].mkdir(parents=True, exist_ok=True)
@@ -3606,10 +3721,12 @@ def command_exterior_view(args):
         require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
                 "exterior_pin", f"{label} pin does not match the file bytes")
 
-    for key in ("land", "package", "terrain_page", "terrain_pages"):
+    for key in ("land", "terrain_page", "terrain_pages"):
         pin = job.get(key)
         if pin is not None:
             check_pin(key, pin)
+    for index, package_pin in enumerate(exterior_package_pins(job)):
+        check_pin(f"packages[{index}]", package_pin)
     # Far LOD ring -- one band per level, or the flat single-band shape older jobs use. Every
     # tile envelope and every page is pinned like the near block.
     for entry in exterior_ring_pins(job.get("lod_ring")):

@@ -15,12 +15,48 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import bgs_scene_worker as worker  # noqa: E402
+from resident_guard import owner_lost  # noqa: E402
 
 
 def png_bytes(width, height):
     header = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
     body = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])
     return header + body + b"\x00\x00\x00\x00"
+
+
+class ResidentLifecycleTests(unittest.TestCase):
+    def test_owner_exit_and_launcher_handoff(self):
+        self.assertTrue(owner_lost({56}.__contains__, 56, 43, False))
+        self.assertFalse(owner_lost({56}.__contains__, 56, 43, True))
+        self.assertTrue(owner_lost({43}.__contains__, 56, 43, True))
+        self.assertFalse(owner_lost({56}.__contains__, 56, 0, True))
+
+    def test_default_and_configured_owner_and_idle_timeout(self):
+        self.assertEqual(worker.resident_lifecycle(56, env={}),
+                         {"launcher_pid": 56, "owner_pid": 0, "idle_ms": 1800000})
+        self.assertEqual(worker.resident_lifecycle(56, env={"BGS_SCENE_OWNER_PID": "43",
+                                                            "BGS_SCENE_IDLE_TIMEOUT_SECONDS": "0.25"}),
+                         {"launcher_pid": 56, "owner_pid": 43, "idle_ms": 250})
+        self.assertEqual(worker.resident_lifecycle(56, 43, 1.25, {})["idle_ms"], 1250)
+        for value in (0, -1, float("nan"), float("inf"), "not-a-time"):
+            with self.assertRaises(worker.WorkerError):
+                worker.resident_lifecycle(56, idle_seconds=value, env={})
+        with self.assertRaises(worker.WorkerError):
+            worker.resident_lifecycle(56, 56, env={})
+
+
+class ReleaseRouteTests(unittest.TestCase):
+    def test_ng_has_classic_land_inputs_without_requiring_classic_patch_bsa(self):
+        import exterior_job_build as builder
+        classic, ng = builder.GAMES["skyrim-se-classic"], builder.GAMES["skyrim-ng"]
+        self.assertEqual(ng["worldspace"], "tamriel")
+        self.assertEqual(ng["textures"], classic["textures"])
+        self.assertIn("Skyrim - Meshes0.bsa", ng["meshes"])
+        self.assertNotIn("Skyrim - Patch.bsa", ng["meshes"])
+
+    def test_stock_data_source_uses_roster_and_no_mo2_root(self):
+        self.assertEqual(worker.asset_resolver_source_args("data:X:/Game/Data|X:/Probe/plugins.txt"),
+                         ["--data-dir", "X:/Game/Data", "--plugins", "X:/Probe/plugins.txt"])
 
 
 class CaptureConfigTests(unittest.TestCase):

@@ -1,0 +1,276 @@
+#!/usr/bin/env node
+// Real read-only smoke, against the MCP entrypoints and binaries in one release tree.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseArgs, promisify } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
+import { inflateSync } from "node:zlib";
+
+const cases = [
+  { id: "tes5-interior", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6" },
+  { id: "tes5-riverwood", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", grid: [4, -12, 6, -10] },
+  { id: "tes5-ng-riverwood", cli: "tes5-ng-data", mode: "SkyrimSE", renderGame: "skyrim-ng", file: "Skyrim.esm", grid: [4, -12, 6, -10] },
+  { id: "fo4-interior", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", cell: "00001E44" },
+  { id: "fo4-commonwealth", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 8, 8] },
+];
+const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence dir>
+  --tes5-data <Skyrim Classic Data> --fo4-data <Fallout 4 Data> --xedit <trusted exe>
+  [--tes5-ng-data <Skyrim NG Data> (adds the NG exterior case)]
+  --godot <Godot exe> --device-name <exact GPU name> [--adapter-index 0]
+  [--python python] [--ready-seconds 900] [--case <name> ...]
+  [--keep-images] [--profile-guard <profile-guard.py>]
+Cases: ${cases.map(x => x.id).join(", ")}
+Uses a new private registry, launcher scratch and work root per run. Run with
+exclusive access to the selected Data directories and the render slot. By
+default only a small JSON report is kept; --keep-images saves the inline PNGs.`;
+
+function args(argv) {
+  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
+  const options = Object.fromEntries(strings.map(name => [name, { type: "string" }]));
+  return parseArgs({ args: argv, options: { ...options, case: { type: "string", multiple: true }, "keep-images": { type: "boolean" }, help: { type: "boolean" } } }).values;
+}
+
+function requirePath(value, name, kind) {
+  assert.ok(typeof value === "string" && isAbsolute(value), `--${name} must be an absolute path`);
+  if (kind) assert.ok(existsSync(value) && statSync(value)[kind](), `--${name} is not an existing ${kind === "isFile" ? "file" : "directory"}: ${value}`);
+  return kind ? realpathSync(value) : resolve(value);
+}
+
+const textOf = result => JSON.parse(result.content?.find(row => row.type === "text")?.text ?? "null");
+function unwrap(result, label) {
+  const value = textOf(result);
+  assert.ok(!result.isError && value?.ok === true, `${label}: ${JSON.stringify(value).slice(0, 1600)}`);
+  return value;
+}
+const canonicalId = value => String(value ?? "").replace(/^0x/i, "").toUpperCase().padStart(8, "0");
+const positive = value => Number.isFinite(value) && value > 0;
+
+export function checkPng(image) {
+  const data = Buffer.from(image?.data ?? "", "base64");
+  assert.ok(image?.mimeType === "image/png" && data.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")), "missing inline PNG signature");
+  assert.ok(data.length >= 45 && data.readUInt32BE(8) === 13 && data.toString("ascii", 12, 16) === "IHDR", "invalid PNG header");
+  const width = data.readUInt32BE(16), height = data.readUInt32BE(20);
+  assert.deepEqual([width, height], [1280, 720], "unexpected capture resolution");
+  const format = data[25];
+  assert.ok(data[24] === 8 && (format === 2 || format === 6) && data[28] === 0, "expected a non-interlaced RGB/RGBA8 capture");
+  const chunks = [];
+  let complete = false;
+  for (let offset = 8; offset + 12 <= data.length;) {
+    const size = data.readUInt32BE(offset), type = data.toString("ascii", offset + 4, offset + 8);
+    assert.ok(offset + size + 12 <= data.length, "truncated PNG chunk");
+    if (type === "IDAT" && size > 0) chunks.push(data.subarray(offset + 8, offset + 8 + size));
+    offset += size + 12;
+    if (type === "IEND") { complete = size === 0 && offset === data.length; break; }
+  }
+  assert.ok(chunks.length && complete, "PNG has no image data or complete IEND");
+  const stride = width * (format === 2 ? 3 : 4) + 1;
+  const pixels = inflateSync(Buffer.concat(chunks), { maxOutputLength: stride * height });
+  assert.equal(pixels.length, stride * height, "invalid PNG image data length");
+  for (let row = 0; row < height; row++) assert.ok(pixels[row * stride] <= 4, "invalid PNG row filter");
+  return { data, pin: { width, height, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") } };
+}
+
+export function checkReceipt(spec, data) {
+  const expectedGame = spec.renderGame ?? (spec.mode === "Fallout4" ? "fallout4" : "skyrim-se-classic");
+  assert.equal(data?.game, expectedGame, "unexpected render game");
+  assert.ok(data.camera?.eye?.length === 3 && data.camera.eye.every(Number.isFinite), "missing camera receipt");
+  if (spec.cell) {
+    const { cell } = data;
+    assert.equal(canonicalId(cell?.formId), spec.cell, "wrong interior CELL");
+    assert.equal(cell.file?.toLowerCase(), spec.file.toLowerCase(), "wrong interior plugin");
+    assert.equal(cell.rosterSource, "cell.references", "expected native read-only cell roster");
+    assert.ok(positive(cell.rows), "empty interior roster");
+    assert.ok(positive(cell.lights), "interior receipt does not report any exported lights (cell.lights)");
+    assert.equal(cell.cell_lighting, "package", "interior package has no cell lighting");
+    return { cell: spec.cell, rows: cell.rows, lights: cell.lights, cellLighting: cell.cell_lighting };
+  }
+  assert.equal(canonicalId(data.worldspace?.formId), "0000003C", "wrong WRLD");
+  assert.equal(data.worldspace.file?.toLowerCase(), spec.file.toLowerCase(), "wrong worldspace plugin");
+  assert.deepEqual(data.worldspace.grid, { min: spec.grid.slice(0, 2), max: spec.grid.slice(2) }, "wrong exterior grid");
+  assert.equal(data.camera.source, "grid-centre-overview", "missing default overview camera");
+  assert.equal(data.land?.cells, 9, "missing near LAND cells");
+  assert.ok(positive(data.land?.layers) && positive(data.pages?.resolved), "missing near LAND layers/pages");
+  assert.ok(positive(data.roster?.instances) && positive(data.package?.instances) && positive(data.objects?.instances), "no placed objects in exterior");
+  const ring = data.terrain?.ring;
+  assert.ok(positive(ring?.textures), "outer terrain has no bound textures");
+  assert.equal(ring.triangles_inside, 0, "LOD triangles intrude into the near block");
+  for (const level of [4, 16]) assert.ok(ring.levels?.some(band => band.level === level && positive(band.triangles_drawn)), `no visible LOD${level} band`);
+  return { grid: spec.grid, cells: data.land.cells, layers: data.land.layers, pages: data.pages.resolved,
+    objects: data.objects.instances, ringTextures: ring.textures, ringSkipped: ring.skipped?.length, ringTriangles: ring.triangles_drawn };
+}
+
+function alive(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== "ESRCH"; }
+}
+
+export async function run(argv) {
+  const opt = args(argv);
+  if (opt.help) { console.log(usage); return 0; }
+  const selected = cases.filter(c => opt.case ? opt.case.includes(c.id) : c.cli !== "tes5-ng-data" || opt[c.cli]);
+  for (const name of opt.case ?? []) assert.ok(selected.some(c => c.id === name), `unknown --case ${name}`);
+  const tree = requirePath(opt.release, "release", "isDirectory");
+  const out = requirePath(opt.out, "out");
+  assert.ok(out !== win32.parse(out).root, "--out must not be a drive root");
+  const xeditExe = requirePath(opt.xedit, "xedit", "isFile"), godot = requirePath(opt.godot, "godot", "isFile");
+  const profileGuard = opt["profile-guard"] && requirePath(opt["profile-guard"], "profile-guard", "isFile");
+  const adapter = Number(opt["adapter-index"] ?? 0), ready = Number(opt["ready-seconds"] ?? 900);
+  assert.ok(Number.isSafeInteger(adapter) && adapter >= 0, "--adapter-index must be nonnegative");
+  assert.ok(Number.isSafeInteger(ready) && ready > 0 && ready <= 900, "--ready-seconds must be 1–900");
+  assert.ok(opt["device-name"]?.trim(), "--device-name must be the exact GPU name");
+  const entries = ["xedit-mcp", "bgs-scene-mcp"].map(name => join(tree, "tools", name, "dist", "index.js"));
+  const product = join(tree, "tools", "bgs-scene"), worker = join(product, "scripts", "bgs_scene_worker.py");
+  const launcher = join(tree, "tools", "mo2-vfs-launcher", "xedit-client.ps1"), exporter = join(product, "bin", "bgs-scene-export.exe");
+  const terrain = join(product, "bin", "bgs-scene-terrain.exe");
+  for (const file of [...entries, worker, launcher, exporter, ...(selected.some(c => c.grid) ? [terrain] : [])]) {
+    assert.ok(existsSync(file) && statSync(file).isFile(), `release file missing: ${file}`);
+  }
+  const paths = Object.fromEntries(selected.map(c => {
+    const path = requirePath(opt[c.cli], c.cli, "isDirectory");
+    assert.ok(existsSync(join(path, c.file)), `missing ${c.file} in ${path}`);
+    return [c.cli, path];
+  }));
+  const require = createRequire(entries[1]);
+  const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+  mkdirSync(out, { recursive: true });
+  const evidence = mkdtempSync(join(realpathSync(out), "scene-release-"));
+  // Do not reuse recursive mkdir's return value: on Windows it can be a
+  // namespaced \\?\ path which the Stock launcher refuses.
+  const work = join(evidence, "scratch");
+  mkdirSync(work);
+  assert.ok(lstatSync(work).isDirectory(), "did not create private scratch");
+  const temp = join(work, "tmp"), registry = join(work, "registry"), stock = join(work, "stock");
+  for (const dir of [temp, registry, stock]) mkdirSync(dir);
+  const env = { ...process.env, TEMP: temp, TMP: temp, TMPDIR: temp, PYTHONUTF8: "1",
+    BGS_XEDIT_CLIENT_SCRIPT: launcher, BGS_XEDIT_STOCK_EXECUTABLE: xeditExe, BGS_XEDIT_STOCK_STATE_DIR: stock,
+    BGS_XEDIT_ALLOWED_STOCK_ROOTS: JSON.stringify([...new Set(Object.values(paths).map(dirname))]),
+    BGS_XEDIT_READY_TIMEOUT_SECONDS: String(ready), BGS_XEDIT_SESSION_REGISTRY: registry,
+    XEDIT_CLIENT_SESSION_BASE_PATH: join(temp, "client-sessions"),
+    BGS_SCENE_PRODUCT_ROOT: product, BGS_SCENE_SCRIPT: worker, BGS_SCENE_EXPORTER: exporter, BGS_SCENE_TERRAIN: terrain,
+    BGS_SCENE_ASSETS_ENGINE_SRC: join(tree, "tools", "mo2-assets-engine", "src"),
+    BGS_SCENE_WORK_ROOT: join(work, "scene"), BGS_SCENE_PYTHON: opt.python ?? "python", BGS_SCENE_GODOT: godot,
+    BGS_SCENE_DEVICE: "hardware", BGS_SCENE_ADAPTER_INDEX: String(adapter), BGS_SCENE_DEVICE_NAME: opt["device-name"],
+    BGS_SCENE_WIDTH: "1280", BGS_SCENE_HEIGHT: "720", BGS_SCENE_MSAA: "0", BGS_SCENE_JOB_TIMEOUT_SECONDS: "1200" };
+  // Inherited mutable roots can cross-contaminate a standalone release probe.
+  delete env.BGS_SCENE_VIEW_CACHE;
+  delete env.BGS_MO2_ASSETS_CACHE;
+  const report = { schema: "bgs-scene-release-smoke/v1", release: tree, cases: [], cleanupErrors: [] };
+  const clients = [];
+  const call = (client, name, parameters = {}, timeout = 120_000) => client.callTool({ name, arguments: parameters }, undefined, { timeout });
+  const pids = new Set();
+  let cancelled = false, unsafe = false;
+  const cancel = () => { cancelled = true; };
+  process.on("SIGINT", cancel);
+  process.on("SIGTERM", cancel);
+  try {
+    for (const entry of entries) {
+      const client = new Client({name: "bgs-scene-release-smoke", version: "1.0.0"});
+      clients.push(client);
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry], cwd: work, env, stderr: "inherit" }), { timeout: 60_000 });
+    }
+    const [xedit, scene] = clients;
+    for (const target of new Set(selected.map(c => c.cli))) {
+      if (cancelled) break;
+      const group = selected.filter(c => c.cli === target);
+      const mode = group[0].mode;
+      let session;
+      try {
+        const start = textOf(await call(xedit, "xedit_start", { launchMode: "stock-read-only", gameMode: mode, dataPath: paths[group[0].cli] })
+          .catch(error => { unsafe = true; throw error; }));
+        session = start?.sessionId;
+        assert.ok(/^xs_[a-f0-9]+$/.test(session ?? "") && start.kicked === true, `xedit_start: ${JSON.stringify(start)}`);
+        console.log(`START ${mode}: ${session}`);
+        const deadline = Date.now() + (ready + 45) * 1000;
+        while (true) {
+          const status = unwrap(await call(xedit, "xedit_status", { session }, 20_000), "xedit_status").data;
+          if (status.status === "ready") { assert.ok(status.pid > 0, "ready session did not name its pid"); pids.add(status.pid); break; }
+          assert.equal(status.status, "starting", `xEdit failed: ${JSON.stringify(status)}`);
+          if (Date.now() >= deadline) { unsafe = true; throw new Error("xEdit readiness deadline exceeded"); }
+          await sleep(1000);
+        }
+        const identity = unwrap(await call(xedit, "xedit_session", { session }), "xedit_session");
+        assert.equal(identity.data?.consentEnabled, false, "probe must remain read-only");
+        for (const spec of group) {
+          if (cancelled) break;
+          const t0 = Date.now();
+          try {
+            if (spec.cell) {
+              const read = unwrap(await call(xedit, "xedit_call", { session, command: "cell.references", args: { file: spec.file, formId: spec.cell, limit: 1, includeLightRadius: true } }), "cell.references");
+              const result = read.data?.result ?? read.data;
+              assert.ok(result?.references?.length > 0, "stock-read-only cell.references did not return rows");
+            }
+            console.log(`VIEW ${spec.id}`);
+            const reply = await call(scene, "scene_view", { session, ...(spec.cell ? { cell: spec.cell } : { worldspace: "0000003C", grid: spec.grid }) }, 1_600_000).catch(error => { unsafe = true; throw error; });
+            const body = textOf(reply);
+            if (body?.code === "worker_timeout") unsafe = true;
+            const data = unwrap(reply, "scene_view").data;
+            if (data?.worker?.start?.pid) pids.add(data.worker.start.pid);
+            const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+            const facts = checkReceipt(spec, data);
+            if (opt["keep-images"]) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
+            report.cases.push({ id: spec.id, ok: true, elapsedMs: Date.now() - t0, png: pin, ...facts });
+            console.log(`PASS ${spec.id} ${JSON.stringify(facts)}`);
+          } catch (error) {
+            report.cases.push({ id: spec.id, ok: false, elapsedMs: Date.now() - t0, error: error.message });
+            console.error(`FAIL ${spec.id}: ${error.message}`);
+            if (unsafe) break;
+          }
+        }
+      } catch (error) {
+        for (const spec of group) if (!report.cases.some(c => c.id === spec.id)) report.cases.push({ id: spec.id, ok: false, error: error.message });
+        console.error(`FAIL ${mode}: ${error.message}`);
+      } finally {
+        // Both servers only know sessions created under this probe's private roots.
+        try {
+          const status = unwrap(await call(scene, "scene_status"), "scene_status");
+          const sceneIds = status.sessionId ? [status.sessionId] : (status.data?.sessions ?? []).map(s => s.id ?? s.sessionId);
+          for (const id of sceneIds) if (/^sc_[a-f0-9]+$/.test(id)) unwrap(await call(scene, "scene_close", { session: id }), "scene_close");
+          if (sceneIds.length) report.cleanupErrors.push(`expected no resident sessions after one-shot views; closed ${sceneIds.join(", ")}`);
+        } catch (error) { unsafe = true; report.cleanupErrors.push(error.message); }
+        if (session) {
+          try {
+            const stop = await call(xedit, "xedit_stop", { session });
+            const body = textOf(stop);
+            if (body?.code !== "unknown_session" && body?.code !== "session_required") unwrap(stop, "xedit_stop");
+          } catch (error) { unsafe = true; report.cleanupErrors.push(error.message); }
+        }
+      }
+      if (unsafe) break;
+    }
+  } catch (error) {
+    report.error = error.message;
+  } finally {
+    process.off("SIGINT", cancel); process.off("SIGTERM", cancel);
+    for (const client of clients.reverse()) {
+      try { await client.close(); } catch (error) { unsafe = true; report.cleanupErrors.push(error.message); }
+    }
+    const residual = [...pids].filter(alive);
+    if (residual.length) { unsafe = true; report.cleanupErrors.push(`recorded PIDs still alive: ${residual.join(", ")}`); }
+    const records = readdirSync(registry).filter(name => name.endsWith(".json"));
+    if (records.length) { unsafe = true; report.cleanupErrors.push(`xEdit registry still populated: ${records.join(", ")}`); }
+    if (!unsafe) {
+      try {
+        if (profileGuard) await promisify(execFile)(env.BGS_SCENE_PYTHON, ["-B", profileGuard, "check", work], { windowsHide: true, timeout: 90_000 });
+        assert.ok(lstatSync(work).isDirectory(), "refused cleanup of a non-directory scratch root");
+        assert.equal(dirname(realpathSync(work)), realpathSync(evidence), "refused cleanup outside this run");
+        rmSync(work, { recursive: true, maxRetries: 3, retryDelay: 200 });
+      } catch (error) { report.cleanupErrors.push(error.message); }
+    }
+    report.scratchRetained = existsSync(work) ? work : null;
+    report.ok = !cancelled && !report.error && !report.cleanupErrors.length && !report.scratchRetained && report.cases.length === selected.length && report.cases.every(c => c.ok);
+    const reportFile = join(evidence, "report.json");
+    writeFileSync(reportFile, JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
+    console.log(`${report.ok ? "PASS" : "FAIL"} ${report.cases.filter(c => c.ok).length}/${selected.length}: ${reportFile}`);
+  }
+  return report.ok ? 0 : 1;
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  run(process.argv.slice(2)).then(code => { process.exitCode = code; }, error => { console.error(error.message); process.exitCode = 2; });
+}

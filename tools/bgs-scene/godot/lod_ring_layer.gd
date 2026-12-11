@@ -4,8 +4,8 @@ extends RefCounted
 ## Everything the research renderer proved lives here so the scene worker and the tests use
 ## one implementation:
 ##   * VHGT height decode from `terrain.land_layers` style input (see docs/fo4-lod-rings.md);
-##   * near LAND surfaces with per-quadrant base page + up to four VTXT alpha layers mixed by
-##     per-vertex weights;
+##   * near LAND surfaces with per-quadrant base page + up to eight ATXT layers mixed by
+##     per-vertex VTXT weights;
 ##   * LOD4 ring meshes clipped exactly against the near footprint (Sutherland-Hodgman per
 ##     rectangle edge), border vertices stitched onto the near heights, near-vertical skirt
 ##     strips dropped;
@@ -20,7 +20,10 @@ extends RefCounted
 ##   textures : {logical page name -> Texture2D}
 
 const SCHEMA := "bgs-scene-fo4-lod-rings/v3"
-const MAX_ALPHA_LAYERS := 4
+const MAX_ALPHA_LAYERS := 8
+const NEAR_WEIGHT_SIDE := 17
+# LCWDefault01Grass01 and Grass02 refer to the same LandscapeCommonWealthDefault01 TXST.
+const FO4_DEFAULT_LAND_LTEX := "000AB07D"
 const LOD4_GRID_STEP_BU := 384.0
 const SKIRT_NORMAL_Y := 0.25
 ## The ring boundary is sunk this far below the near heights so the near surface wins the depth
@@ -146,17 +149,27 @@ uniform sampler2D layer0_tex : source_color, filter_linear_mipmap, repeat_enable
 uniform sampler2D layer1_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer2_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer3_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer4_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer5_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer6_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer7_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D weights_0_3 : filter_nearest, repeat_disable;
+uniform sampler2D weights_4_7 : filter_nearest, repeat_disable;
 uniform bool use_layers = true;
 uniform float tiling_bu = 1024.0;
 uniform vec4 debug_color = vec4(0.0);
 varying vec3 world_pos;
-varying vec4 layer_weights;
+varying vec4 layer_weights_0_3;
+varying vec4 layer_weights_4_7;
 varying float base2_weight;
 varying float base3_weight;
 varying vec3 vertex_normal;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	layer_weights = COLOR;
+	// UV2 points at the authored sample's texel center. Fetch at the vertex so the same
+	// triangle interpolates both sets, including the shared edge samples at row/col 16.
+	layer_weights_0_3 = textureLod(weights_0_3, UV2, 0.0);
+	layer_weights_4_7 = textureLod(weights_4_7, UV2, 0.0);
 	// UV.x/y carry the two neighbour-quadrant base blends; ground pages are sampled by world
 	// position, not by this UV.
 	base2_weight = UV.x;
@@ -174,12 +187,18 @@ void fragment() {
 	}
 	vec3 col = base;
 	if (use_layers) {
-		float total = clamp(layer_weights.x + layer_weights.y + layer_weights.z + layer_weights.w, 0.0, 1.0);
+		vec4 low = layer_weights_0_3;
+		vec4 high = layer_weights_4_7;
+		float total = clamp(dot(low + high, vec4(1.0)), 0.0, 1.0);
 		col *= (1.0 - total);
-		col += texture(layer0_tex, uv).rgb * layer_weights.x;
-		col += texture(layer1_tex, uv).rgb * layer_weights.y;
-		col += texture(layer2_tex, uv).rgb * layer_weights.z;
-		col += texture(layer3_tex, uv).rgb * layer_weights.w;
+		col += texture(layer0_tex, uv).rgb * low.x;
+		col += texture(layer1_tex, uv).rgb * low.y;
+		col += texture(layer2_tex, uv).rgb * low.z;
+		col += texture(layer3_tex, uv).rgb * low.w;
+		col += texture(layer4_tex, uv).rgb * high.x;
+		col += texture(layer5_tex, uv).rgb * high.y;
+		col += texture(layer6_tex, uv).rgb * high.z;
+		col += texture(layer7_tex, uv).rgb * high.w;
 	}
 	if (debug_color.a > 0.5) {
 		col = debug_color.rgb;
@@ -226,11 +245,13 @@ static func decode_vhgt(rows: Array, offset: float) -> Array:
 
 
 ## Build near-cell dictionaries from a `terrain.land_layers` document.
-## `ltex_pages` maps LTEX formId -> diffuse page name already resolved by the caller; a
-## quadrant without an authored base falls back to the cell's first base (7,7 lacks Bottom Right).
+## `ltex_pages` maps LTEX formId -> resolved diffuse page name. FO4 quadrants without
+## BTXT use the Commonwealth default LTEX, never a different quadrant's authored base.
 static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
-		ltex_normals: Dictionary = {}) -> Dictionary:
+		ltex_normals: Dictionary = {}, blend_quadrant_bases: bool = false) -> Dictionary:
 	var cells: Dictionary = {}
+	var world: Dictionary = doc.get("worldspace", {})
+	var fo4 := str(world.get("file", "")).to_lower() == "fallout4.esm"
 	for cell in doc.get("cells", []):
 		var grid: Array = cell.grid
 		var gx := int(grid[0])
@@ -256,13 +277,24 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 				if position >= 0 and position < 289:
 					grid_values[position] = float(item.opacity)
 			dense[int(entry.layerIndex)] = grid_values
-		var fallback: Variant = base_by_quadrant[base_by_quadrant.keys()[0]]
+		var fallback_id := FO4_DEFAULT_LAND_LTEX if fo4 else ""
+		if not fo4 and not base_by_quadrant.is_empty():
+			fallback_id = str(base_by_quadrant[base_by_quadrant.keys()[0]].texture.formId)
+		var base_ids: Array[String] = []
+		for quadrant in 4:
+			var base: Dictionary = base_by_quadrant.get(quadrant, {})
+			base_ids.append(str(base.get("texture", {}).get("formId", fallback_id)))
+		# A single authored normal source across the cell, or one consistent geometric
+		# fallback. Per-quadrant normal on/off (or different maps) causes hard lighting cuts.
+		var cell_normal := str(ltex_normals.get(base_ids[0], ""))
+		for base_id in base_ids:
+			if str(ltex_normals.get(base_id, "")) != cell_normal:
+				cell_normal = ""
+				break
+		var fallback_page := str(ltex_pages.get(fallback_id, "exterior_neutral_ground"))
 		var surfaces: Array = []
 		for quadrant in 4:
-			if not base_by_quadrant.has(quadrant):
-				base_by_quadrant[quadrant] = fallback
-			var base_page := str(ltex_pages.get(str(base_by_quadrant[quadrant].texture.formId),
-				"commonwealthdefault01_d.dds"))
+			var base_page := str(ltex_pages.get(base_ids[quadrant], fallback_page))
 			var alpha_layers: Array = alpha_by_quadrant.get(quadrant, [])
 			var layer_pages: Array = []
 			for index in MAX_ALPHA_LAYERS:
@@ -273,17 +305,14 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 					layer_pages.append(base_page)
 			var span := _quadrant_span(quadrant)
 			var neighbour_pages: Array = []
-			for other in [quadrant ^ 1, quadrant ^ 2]:
-				if not base_by_quadrant.has(other):
-					continue
-				var other_page := str(ltex_pages.get(
-					str(base_by_quadrant[other].texture.formId), base_page))
-				if other_page == base_page:
-					continue
-				neighbour_pages.append({"quadrant": other, "page": other_page})
+			if blend_quadrant_bases:
+				for other in [quadrant ^ 1, quadrant ^ 2]:
+					var other_page := str(ltex_pages.get(base_ids[other], fallback_page))
+					if other_page == base_page:
+						continue
+					neighbour_pages.append({"quadrant": other, "page": other_page})
 			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
-				alpha_layers, dense, str(ltex_normals.get(
-					str(base_by_quadrant[quadrant].texture.formId), "")), neighbour_pages))
+				alpha_layers, dense, cell_normal, neighbour_pages))
 		cells["%d,%d" % [gx, gy]] = {"grid": [gx, gy], "heights": heights, "surfaces": surfaces}
 	return cells
 
@@ -354,46 +383,71 @@ static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Arra
 		"positions": positions, "indices": indices, "weights": weights}
 
 
-## Near LAND block: one mesh per cell quadrant, weights as vertex colours.
+## Preserve the authored floats in two linear RGBA maps, laid out like the VTXT index grid.
+static func _near_weight_images(weights: Array) -> Array[Image]:
+	var low := Image.create_empty(NEAR_WEIGHT_SIDE, NEAR_WEIGHT_SIDE, false, Image.FORMAT_RGBAF)
+	var high := Image.create_empty(NEAR_WEIGHT_SIDE, NEAR_WEIGHT_SIDE, false, Image.FORMAT_RGBAF)
+	for y in NEAR_WEIGHT_SIDE:
+		for x in NEAR_WEIGHT_SIDE:
+			var i := y * NEAR_WEIGHT_SIDE + x
+			var w: Array = weights[i] if i < weights.size() else []
+			low.set_pixel(x, y, Color(w[0] if w.size() > 0 else 0.0, w[1] if w.size() > 1 else 0.0,
+				w[2] if w.size() > 2 else 0.0, w[3] if w.size() > 3 else 0.0))
+			high.set_pixel(x, y, Color(w[4] if w.size() > 4 else 0.0, w[5] if w.size() > 5 else 0.0,
+				w[6] if w.size() > 6 else 0.0, w[7] if w.size() > 7 else 0.0))
+	return [low, high]
+
+
+## Near LAND block: one mesh per cell quadrant, UV2 addresses the weight maps.
 static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 		tiling_bu: float = 1024.0, use_layers: bool = true, normals: Dictionary = {},
 		block_rect: Array = []) -> Array:
 	var report: Array = []
 	for key in cells.keys():
 		var cell: Dictionary = cells[key]
+		# Compute area-weighted geometric normals on the whole cell, not independently
+		# per material draw. Coincident vertices receive both sides' incident faces;
+		# positions, UVs, materials and cell-to-cell boundaries stay separate.
+		var cell_vertices := PackedVector3Array()
+		var cell_indices := PackedInt32Array()
+		var draws: Array = []
 		for surface in cell.get("surfaces", []):
 			var positions: Array = surface.get("positions", [])
 			var indices: Array = surface.get("indices", [])
-			var weights: Array = surface.get("weights", [])
 			if positions.is_empty() or indices.is_empty():
 				continue
-			var vertices := PackedVector3Array()
-			vertices.resize(positions.size())
-			for i in positions.size():
-				var p: Array = positions[i]
-				vertices[i] = Vector3(float(p[0]), float(p[1]), float(p[2]))
-			var colors := PackedColorArray()
-			colors.resize(positions.size())
-			for i in positions.size():
-				var w: Array = weights[i] if i < weights.size() else [0.0, 0.0, 0.0, 0.0]
-				colors[i] = Color(float(w[0]), float(w[1]), float(w[2]), float(w[3]))
-			var index_array := PackedInt32Array()
-			index_array.resize(indices.size())
-			for i in indices.size():
-				index_array[i] = int(indices[i])
+			var start := cell_vertices.size()
+			for p in positions:
+				cell_vertices.append(Vector3(float(p[0]), float(p[1]), float(p[2])))
+			var index_array := PackedInt32Array(indices)
+			for index in index_array:
+				cell_indices.append(start + index)
+			draws.append([surface, start, cell_vertices.size(), index_array])
+		var cell_normals := smooth_normals(cell_vertices, cell_indices, true, true)
+		for draw in draws:
+			var surface: Dictionary = draw[0]
+			var vertices := cell_vertices.slice(draw[1], draw[2])
+			var index_array: PackedInt32Array = draw[3]
+			var weights: Array = surface.get("weights", [])
+			var weight_uv := PackedVector2Array()
+			weight_uv.resize(vertices.size())
+			for i in vertices.size():
+				@warning_ignore("integer_division")
+				var row := i / NEAR_WEIGHT_SIDE
+				weight_uv[i] = (Vector2(i % NEAR_WEIGHT_SIDE, row) + Vector2(0.5, 0.5)) / NEAR_WEIGHT_SIDE
 			var arrays: Array = []
 			arrays.resize(Mesh.ARRAY_MAX)
 			var ramp: Array = surface.get("base2_weights", [])
 			var ramp_second: Array = surface.get("base3_weights", [])
 			var base2_uv := PackedVector2Array()
-			base2_uv.resize(positions.size())
-			for i in positions.size():
+			base2_uv.resize(vertices.size())
+			for i in vertices.size():
 				base2_uv[i] = Vector2(float(ramp[i]) if i < ramp.size() else 0.0,
 					float(ramp_second[i]) if i < ramp_second.size() else 0.0)
 			arrays[Mesh.ARRAY_VERTEX] = vertices
-			arrays[Mesh.ARRAY_COLOR] = colors
 			arrays[Mesh.ARRAY_TEX_UV] = base2_uv
-			var near_normals := smooth_normals(vertices, index_array, true)
+			arrays[Mesh.ARRAY_TEX_UV2] = weight_uv
+			var near_normals := cell_normals.slice(draw[1], draw[2])
 			if not block_rect.is_empty() and near_normals.size() == vertices.size():
 				# The rim of the near block only has triangles on the inside, so its averaged
 				# normal tilts away from the slope exactly like the ring rim's did. Pull both rims
@@ -435,6 +489,9 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			for slot in MAX_ALPHA_LAYERS:
 				var page := str(layer_pages[slot]) if slot < layer_pages.size() else base_page
 				material.set_shader_parameter("layer%d_tex" % slot, textures.get(page, null))
+			var weight_images := _near_weight_images(weights)
+			material.set_shader_parameter("weights_0_3", ImageTexture.create_from_image(weight_images[0]))
+			material.set_shader_parameter("weights_4_7", ImageTexture.create_from_image(weight_images[1]))
 			material.set_shader_parameter("use_layers", use_layers and not layer_pages.is_empty())
 			material.set_shader_parameter("tiling_bu", tiling_bu)
 			node.material_override = material

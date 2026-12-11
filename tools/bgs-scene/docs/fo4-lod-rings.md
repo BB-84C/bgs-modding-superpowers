@@ -33,9 +33,19 @@ never guesses world placement.
 4. **Shading**: ring tiles are `unshaded` and apply their own lambert term with the authored
    `_msn` normal page (`ambient 0.55`, sun direction as a uniform). Tile meshes carry no vertex
    normals, so letting the engine light them turns the ground dark red/green.
-5. **Near layers**: each LAND quadrant gets its own base page, tiled by world XZ
-   (`tiling_bu`, default 1024). VTXT alpha weights are not applied yet — wire the layer
-   sampler in the same material when the weight fixtures land.
+5. **Near layers**: each LAND quadrant keeps its own BTXT base and up to eight ATXT pages in
+   `terrain.land_layers` order, tiled by world XZ (`tiling_bu`, default 1024). Two linear 17×17
+   RGBAF images carry VTXT slots 0–3 and 4–7. UV2 addresses texel centers at the vertices, then
+   the triangles interpolate the weights, including position 288. The base receives the
+   remaining weight after accounting for all eight slots. The legacy cross-quadrant BTXT
+   ramp is off by default; set `terrain.blend_quadrant_bases: true` in an exterior job to
+   opt in. The exterior receipt reports the selected value. Material draws remain separate,
+   but coincident vertices within a LAND cell share one area-weighted geometric normal from
+   the faces in all incident quadrants. If a Fallout 4 quadrant has no authored BTXT, use
+   the resolved `LandscapeCommonWealthDefault01` material rather than borrowing another
+   quadrant's authored BTXT. All four draws use the same resolved normal map only when they
+   agree on its identity; otherwise the cell uses its shared geometric normals. The receipt
+   reports `normal_mapped_cells` separately from normal pages loaded.
 
 ## Evidence
 
@@ -46,9 +56,9 @@ keep every triangle.
 
 ## Limits
 
-World-axis tangent frame for the normal map, no VTXT blending, no shadow/AO, and LOD selection
-is footprint-based rather than distance-based. All are recorded as follow-ups in the track
-file.
+Near geometry uses directional shadows; the ring applies its own light term. Near material
+normals still use a world-axis tangent frame, and LOD selection is footprint-based rather
+than distance-based.
 
 
 ## Inputs: 	errain.land_layers JSON and the height convention

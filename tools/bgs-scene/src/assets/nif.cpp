@@ -667,12 +667,18 @@ struct Parser {
         // Classic shader clamp enum: S wrap is bit 1, T wrap is bit 0.
         // Derived from the shader enum, not from the external BGSM format.
         m.wrap_u=(clamp&2)!=0;m.wrap_v=(clamp&1)!=0;
-        m.alpha=floats("alpha",1)[0];const float refraction=floats("refractionStrength",1)[0];floats("glossiness",1);
+        m.alpha=floats("alpha",1)[0];const float refraction=floats("refractionStrength",1)[0];
+        const auto specular_at=b.offset+r.offset();
+        const auto glossiness=floats("glossiness",1)[0];
         // TES5 BSLightingShaderProperty flags1: Refraction / Fire_Refraction.
         // The authored nonzero strength also identifies a refraction layer.
         constexpr uint32_t refraction_mask=(1u<<15)|(1u<<16);
         out.refraction_shaders[index]=(f1&refraction_mask)!=0||refraction!=0.f;
-        floats("specularColor",3);floats("specularStrength",1);floats("softlighting",1);floats("rimlightPower",1);
+        const auto specular_color=floats("specularColor",3);
+        const auto specular_strength=floats("specularStrength",1)[0];
+        m.tes5_specular=Tes5Specular{index,specular_at,glossiness,
+            {specular_color[0],specular_color[1],specular_color[2]},specular_strength};
+        floats("softlighting",1);floats("rimlightPower",1);
         // Fixed Skyrim flags (Shaders.hpp:49-117). Lighting-only values remain
         // raw/unconsumed; only source-defined draw state is projected here.
         m.two_sided=(f2&(1u<<4))!=0;m.z_test=(f1&(1u<<31))!=0;m.z_write=(f2&1)!=0;

@@ -383,9 +383,20 @@ public:
             for(size_t r=0;r<5;++r)bindings.push_back(binding(p.bindings[r],i.textures[r],r));
             require(source(p.base.source)==source(m.source),"Legacy material/source mismatch","invalid_lit_binding");
             uv_math(s,PbrUvSet::first,p.base.uv_scale,p.base.uv_offset);
-            return Json::Object{{"kind","single-layer-v1"},{"raster",raster},{"bindings",bindings},{"normal_strength",p.normal_strength},
+            Json result=Json::Object{{"kind","single-layer-v1"},{"raster",raster},{"bindings",bindings},{"normal_strength",p.normal_strength},
                 {"color_transform",transform(p.color_transform)},{"vertex_color_affects_material",false},
                 {"uv",Json::Object{{"coordinates",0},{"scale",vec(p.base.uv_scale)},{"offset",vec(p.base.uv_offset)},{"wrap_u",p.base.wrap_u},{"wrap_v",p.base.wrap_v}}}};
+            if(const auto& h=m.tes5_specular) {
+                require(context.game=="skyrim-se-classic"||context.game=="skyrim-ng",
+                        "TES5 specular source on non-TES5 material","invalid_lit_binding");
+                require(h->shader_block!=UINT32_MAX&&m.source.size>=20&&h->source_offset<=m.source.size-20,
+                        "TES5 specular source span outside NIF","invalid_lit_binding");
+                for(float value:{h->glossiness,h->strength,h->color.x,h->color.y,h->color.z})finite(value);
+                result["tes5_specular"]=Json::Object{{"glossiness",h->glossiness},{"specularStrength",h->strength},
+                    {"specularColor",Json::Array{h->color.x,h->color.y,h->color.z}},
+                    {"source",Json::Object{{"kind","BSLightingShaderProperty"},{"block",h->shader_block},{"offset",h->source_offset}}}};
+            }
+            return result;
         }
         const auto& p=*i.two_layer;auto layers=Json::array();
         for(const auto& layer:p.layers){const auto& l=layer.projection;unit(l.normal_strength);auto bindings=Json::array();

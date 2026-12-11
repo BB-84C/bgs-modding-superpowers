@@ -38,6 +38,22 @@ defaults when exactly one session exists, and otherwise refuses with `session_re
 | `BGS_SCENE_EXIT_TIMEOUT_SECONDS` | Close budget (default 60). |
 | `BGS_SCENE_JOB_TIMEOUT_SECONDS` | Whole world-capture job budget (default 3600). |
 
+## Release smoke (Windows)
+
+Run the same MCP entrypoints the release ships, without installing it or changing the active DSH profile. Use read-only Stock Data directories with no competing editor/game process. For a shared build host, reserve the render slot and the selected Data directories before running.
+
+```powershell
+node tools/bgs-scene-mcp/scripts/release-smoke.mjs `
+  --release C:\bgs\releases\candidate --out C:\bgs\smoke-evidence `
+  --tes5-data 'C:\Games\Skyrim Special Edition\Data' --fo4-data 'C:\Games\Fallout 4\Data' `
+  --xedit C:\bgs\tools\xEdit.exe --godot C:\bgs\tools\Godot.exe `
+  --device-name 'NVIDIA GeForce RTX 4090' --adapter-index 0
+```
+
+The release tree supplies the launcher, both MCP servers, renderer scripts, exporter and terrain CLI; it must have its runtime dependencies installed and the worker's `bgs-archive` prerequisite available. `--python` overrides the Python executable. The smoke runs TES5 `000133C6`, FO4 `00001E44`, TES5 Riverwood and FO4 Commonwealth through `scene_view`. It checks native Stock read-only cell access, PNG scanlines, lights on the interior receipts, and populated near LAND, objects and textured LOD on the exterior receipts.
+
+Pass `--tes5-ng-data <absolute Data path>` to add the NG Riverwood case; it starts a separate Stock session and requires the receipt to identify `skyrim-ng`. Use repeated `--case` flags for a targeted rerun (`--help` lists names). Each invocation creates its own xEdit registry, client scratch and scene work root; it does not reuse production state. The report records PNG hashes even without `--keep-images`. On confirmed shutdown it removes only its own scratch; if close cannot be proved, the command fails and reports the retained path instead of killing unidentified processes. Use `--profile-guard <absolute .py path>` on a host that protects profile-referenced artifacts. Registration in DSH still needs the independent configured-host smoke: this runner tests stdio release payloads, not overlay loading or namespace prefixes.
+
 ## Error surface
 
 The server maps the worker CLI onto stable codes instead of guessing:
