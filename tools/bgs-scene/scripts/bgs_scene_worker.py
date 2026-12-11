@@ -486,7 +486,7 @@ def fo4_height_fog(source, scene):
             "density": max(-0.02, min(0.02, density))}
 
 
-def write_preview_settings(stage, projection, fov, near=None, height_fog=None, starfield_lights=None):
+def write_preview_settings(stage, projection, fov, near=None, height_fog=None, starfield_lights=None, native_shadow_roles=None):
     """Stage optional viewer settings separately from the admitted package."""
     payload = {"projection": projection, "fov": float(fov or 75.0)} if projection else {}
     if near is not None and projection:
@@ -495,6 +495,8 @@ def write_preview_settings(stage, projection, fov, near=None, height_fog=None, s
         payload["height_fog"] = height_fog
     if starfield_lights is not None:
         payload["starfield_lights"] = starfield_lights
+    if native_shadow_roles:
+        payload["native_shadow_roles"] = native_shadow_roles
     if payload:
         (Path(stage) / "preview.json").write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
 
@@ -874,7 +876,7 @@ def command_start(args):
     stage_pins = stage_project(product_root, layout["stage"])
     write_preview_settings(layout["stage"], getattr(args, "projection", None),
                            getattr(args, "fov", None), getattr(args, "near", None), height_fog,
-                           getattr(args, "starfield_lights", None))
+                           getattr(args, "starfield_lights", None), getattr(args, "native_shadow_roles", None))
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
     startup["lifecycle"] = lifecycle
     startup_pin = write_new_json(layout["startup"], startup)
@@ -3035,6 +3037,7 @@ def command_view(args):
         timings[name] = round(time.time() - clock0, 2)
     cell_view = None
     starfield_lights = None
+    native_shadow_roles = {}
     models = {}
     instances = []
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
@@ -3061,8 +3064,9 @@ def command_view(args):
             require(bool(models), "cell_roster", "every REFR under the cell is a marker or an effect")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
+            import cell_lights
+            native_shadow_roles = cell_lights.native_interior_shadow_roles(roster_pages, args.game)
             if args.game == "starfield" and roster_pages and roster_pages[0].get("cell", {}).get("exterior") is False:
-                import cell_lights
                 starfield_lights = cell_lights.collect_starfield_preview(
                     {"references": [ref for page in roster_pages for ref in page.get("references", [])]},
                     lambda file, form, path: cell_children(pipe, file, form, path))
@@ -3409,13 +3413,15 @@ def command_view(args):
     if starfield_lights is not None:
         cell_view["starfield_lighting"] = starfield_lights
         worker_key = _cache_key("worker-starfield-lights", worker_key, starfield_lights)
+    if native_shadow_roles:
+        worker_key = _cache_key("worker-native-shadows", worker_key, native_shadow_roles)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
         projection=projection, fov=fov, near=overview_near_value, height_fog=height_fog,
-        starfield_lights=starfield_lights,
+        starfield_lights=starfield_lights, native_shadow_roles=native_shadow_roles,
         detachable=args.keep_session or getattr(args, "reuse_worker", False),
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)

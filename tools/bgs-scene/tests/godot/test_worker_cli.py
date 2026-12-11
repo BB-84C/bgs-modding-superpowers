@@ -232,6 +232,22 @@ class StarfieldCellBudgetTests(unittest.TestCase):
 
 
 class StarfieldAuthoredLightTests(unittest.TestCase):
+    def test_native_shadow_eligibility_uses_only_inline_binary_flags(self):
+        from cell_lights import native_interior_shadow_roles
+        def row(form, binary=None, **extra):
+            return dict(formId=form, base={"signature":"LIGH"},
+                        baseLight={"flagsBinary":binary,"flags":4096}, **extra)
+        rows = [row("shadow_omni", "1001000000001"), row("shadow_fo4_omni", "10000000000011"),
+                row("shadow_spot", "00000000001"), row("shadow_hemisphere", "000000000001"), row("flicker", "1001"),
+                row("no_inline_bits"), row("not_binary", "Shadow Omnidirectional"),
+                row("disabled", "1001000000001", initiallyDisabled=True)]
+        page = {"cell":{"exterior":False},"references":rows}
+        for game in ("skyrim-ng", "skyrim-se-classic", "fallout4"):
+            self.assertEqual(native_interior_shadow_roles([page], game),
+                             {"shadow_omni":"omni","shadow_fo4_omni":"omni","shadow_spot":"spot","shadow_hemisphere":"hemisphere"})
+        self.assertEqual(native_interior_shadow_roles([page], "starfield"), {})
+        self.assertEqual(native_interior_shadow_roles([{**page,"cell":{"exterior":True}}], "fallout4"), {})
+
     def test_only_starfield_with_authored_lights_requests_forward_plus(self):
         doc = {"lights": [{} for _ in range(16)]}
         for game, lights, expected in [("starfield", doc, "forward_plus"),
