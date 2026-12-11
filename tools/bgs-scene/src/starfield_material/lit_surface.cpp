@@ -423,6 +423,8 @@ OpaqueTwoLayerProjection project_two_layer(Database& db,const StarfieldLitMateri
             {"logical_material",request.logical_material},{"cause_code",error.code()},{"cause",error.context()}});}
     }
     const auto blend=blender(p,selection.blender);out.blender=blend.projection;
+    p.need(!out.blender.use_vertex_mask||request.context.color_count==request.context.vertex_count,
+        "two-layer vertex mask needs a complete authored RGBA stream",p.root);
     out.blender_mask=scalar_mask(p,blend.mask,blend.uv_id,ScalarMaskPurpose::blender);
     out.detail_mask=scalar_mask(p,flags.detail,flags.detail_uv,ScalarMaskPurpose::global_detail);
     out.detail_enabled=flags.detail_flag&&flags.detail_settings_enabled;
@@ -555,16 +557,18 @@ std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& d
             flat.evidence=Json::Object{{"projection",flat.degradation_reason},{"authority","preview-neutral; no authored CDB binding"}};
             results.emplace_back(std::move(flat));continue;
         }
+        bool selected_two=false;
         try {
             const auto selection=sfmat::lit_surface::select(db,request);
+            selected_two=selection.route==sfmat::lit_surface::Route::opaque_two_layer;
             if(selection.route==sfmat::lit_surface::Route::legacy_single)results.emplace_back(sfmat::lit_surface::project_legacy_object_request(db,request));
-            else if(export_degrade)results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,"two_layer->layer0",true));
-            else if(selection.route==sfmat::lit_surface::Route::opaque_two_layer)results.emplace_back(sfmat::lit_surface::project_two_layer(db,request,selection));
+            else if(selected_two)results.emplace_back(sfmat::lit_surface::project_two_layer(db,request,selection));
             else throw Error("unsupported_starfield_two_layer_material","unknown typed surface route");
         } catch(const Error& error) {
             if(export_degrade&&error.code()!="resource_limit"&&error.code()!="cdb_budget"&&error.code()!="invalid_arguments") {
-                results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,error.code(),
-                    error.code()=="unsupported_starfield_two_layer_material"));
+                results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,
+                    selected_two?std::string_view("two_layer->layer0"):std::string_view(error.code()),
+                    selected_two||error.code()=="unsupported_starfield_two_layer_material"));
             } else throw Error(error.code(),error.what(),Json::Object{{"request_ordinal",i},{"logical_material",request.logical_material},{"cause_code",error.code()},{"cause",error.context()}});
         }
     }
