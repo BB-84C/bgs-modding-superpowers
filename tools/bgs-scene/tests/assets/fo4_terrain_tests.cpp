@@ -174,7 +174,9 @@ void tests() {
     refuses("malformed_input",[&]{load_fo4_terrain_water(bad_water_index,bad_water_index.f->source.logical_path);});
     refuses("unsupported_format",[&]{load_skyrim_terrain_land(p,"skyrim-se-classic",p.f->source.logical_path);});
     refuses("unsupported_format",[&]{load_fo4_asset(p,p.f->source.logical_path);});
-    refuses("unsupported_feature",[&]{load_fo4_asset(p,"meshes/terrain/synthetic/a.nif");});
+    // With a .nif selector the ordinary model path attempts the stored WATER
+    // geometry; unlike land-only projection, its nonfinite lanes are rejected.
+    refuses("malformed_input",[&]{load_fo4_asset(p,"meshes/terrain/synthetic/a.nif");});
 }
 }
-int main(){try{tests();std::cout<<"BS130 terrain admitted; old renderer and cross-game refused\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{tests();std::cout<<"BS130 terrain admitted; old renderer and cross-game refused\n";return 0;}catch(const Error& e){std::cerr<<e.code()<<": "<<e.what()<<" "<<e.context().dump()<<'\n';return 1;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

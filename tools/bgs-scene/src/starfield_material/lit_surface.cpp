@@ -1,4 +1,5 @@
 #include "lit_surface_internal.hpp"
+#include "../export/export_profile.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -566,7 +567,10 @@ std::vector<StarfieldSurfaceProjection> project_starfield_object_surface_materia
 std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface_materials_cached(
     const FileData& file,std::span<const StarfieldLitMaterialRequest> requests,std::shared_ptr<sfmat::Database>& db) {
     admit_batch(requests);
-    if(!db)db=std::make_shared<sfmat::Database>(file);
+    if(!db) {
+        export_profile::Scope phase(export_profile::Phase::cdb);
+        db=std::make_shared<sfmat::Database>(file);
+    }
     sfmat::check(&db->input==&file,"invalid_arguments","CDB cache is bound to a different source");
     return project_surface_batch(*db,requests,true);
 }

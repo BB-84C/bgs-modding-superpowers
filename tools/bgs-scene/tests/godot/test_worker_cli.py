@@ -16,6 +16,21 @@ sys.path.insert(0, str(SCRIPTS))
 
 import bgs_scene_worker as worker  # noqa: E402
 from resident_guard import owner_lost  # noqa: E402
+from unittest.mock import patch
+
+
+class ArchiveExecutableTests(unittest.TestCase):
+    def test_archive_resolution_uses_config_then_path_and_explains_failure(self):
+        from scene_asset_freeze import resolve_archive_executable
+        with patch.dict('os.environ', {'BGS_ARCHIVE_EXE': 'configured-bgs-archive'}, clear=True):
+            with patch('shutil.which', return_value='resolved-archive') as which:
+                self.assertEqual(resolve_archive_executable(), 'resolved-archive')
+                which.assert_called_once_with('configured-bgs-archive')
+        with patch.dict('os.environ', {}, clear=True):
+            with patch('shutil.which', return_value=None) as which:
+                with self.assertRaisesRegex(ValueError, 'BGS_ARCHIVE_EXE.*PATH'):
+                    resolve_archive_executable()
+                which.assert_called_once_with('bgs-archive')
 
 
 def png_bytes(width, height):
@@ -200,6 +215,75 @@ class AssetConvergenceTests(unittest.TestCase):
             result, _, _ = worker.materialize_until_complete(lambda: next(run), folder, frozen.append)
             self.assertEqual(frozen, [sorted(paths)])
             self.assertEqual(result, good)
+
+
+class StarfieldCellBudgetTests(unittest.TestCase):
+    def test_starfield_cell_camera_uses_walkable_storey_and_faces_objects(self):
+        room = [{"logical": "meshes/items/chair.nif", "translation": [0, y, 2.1]} for y in (1, 2, 3)]
+        room.append({"logical": "meshes/floor.nif", "translation": [0, -20, 7]})
+        anchors = [{"model": "meshes/markers/navmeshseedmarker01.nif", "translation": xyz}
+                   for xyz in [(-1, -1, 2), (1, 1, 2), (0, 0, 2.1), (9, 9, 20)]]
+        pose = worker.starfield_cell_camera(room, anchors)
+        self.assertAlmostEqual(pose["eye"][2], 3.65)
+        self.assertTrue(-1 <= pose["eye"][1] <= 1)
+        self.assertGreater(pose["look_at"][1], pose["eye"][1])
+        self.assertLess(pose["span"], 20.0)
+
+    def test_starfield_single_seed_is_kept_inside_walk_area(self):
+        room = [{"logical": "meshes/furniture/chair01.nif", "translation": [9, 5, 10.4]}]
+        seed = [{"model": "meshes/markers/navmeshseedmarker01.nif", "translation": [6, 6, 10.4]}]
+        self.assertEqual(worker.starfield_cell_camera(room, seed)["eye"], [6, 6, 12.05])
+
+    def test_timeout_names_phase_and_measured_overrun(self):
+        error = worker.view_stage_timeout("export", 110.0, 135.0, clock=lambda: 247.25)
+        self.assertEqual(error.code, "export_budget")
+        self.assertIn("elapsed 137.25s, budget 135.00s, over by 2.25s", str(error))
+
+    def test_stage_allocations_fit_the_mcp_envelope(self):
+        phases = worker.STARFIELD_CELL_BUDGET
+        self.assertEqual(phases["freeze"], 60)
+        self.assertEqual(phases["godot_ready"], 120)
+        self.assertEqual(sum(phases.values()), 445)
+        self.assertLess(sum(phases.values()) - phases["preflight"], 510)
+        self.assertLessEqual(phases["preflight"] + 510, 600)
+
+
+class XeditFileSlotTests(unittest.TestCase):
+    def test_full_light_and_medium_file_ids(self):
+        files = [{"loadOrderFileId": "00", "fileName": "Base.esm"},
+                 {"loadOrderFileId": "FE 0F5", "fileName": "Light.esp"},
+                 {"loadOrderFileId": "FE:0F6", "fileName": "Other.esl"},
+                 {"loadOrderFileId": "FD 23", "fileName": "Medium.esm"}]
+        self.assertEqual(worker._file_for_form_id(files, "000133C6"), "Base.esm")
+        self.assertEqual(worker._file_for_form_id(files, "FE0F50A8"), "Light.esp")
+        self.assertEqual(worker._file_for_form_id(files, "0xfe0f60a8"), "Other.esl")
+        self.assertEqual(worker._file_for_form_id(files, "FD2300A8", "starfield"), "Medium.esm")
+        self.assertEqual(worker._file_for_form_id([{"loadOrderFileId":"FD","fileName":"Full.esp"}],
+                                                  "FD2300A8", "fallout4"), "Full.esp")
+        with self.assertRaisesRegex(worker.WorkerError, "FE0F7"):
+            worker._file_for_form_id(files, "FE0F70A8")
+
+    def test_light_and_medium_instance_ids_retain_the_namespace(self):
+        self.assertEqual(worker._resident_instance_id("FE023ABC"), "refr-FE023ABC")
+        self.assertEqual(worker._resident_instance_id("FD023ABC"), "refr-FD023ABC")
+        self.assertEqual(worker._resident_instance_id("000133C6"), "refr-0133C6")
+
+
+class CellLightingRoutingTests(unittest.TestCase):
+    def test_starfield_never_calls_tes5_fo4_auto_lighting_collector(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        pages = [{"cell": {"file": "Starfield.esm", "formId": "00000025"}, "references": []}]
+        with patch.object(worker, "exporter_accepts_light_list", return_value=True), \
+                patch.dict(worker.os.environ, {"BGS_SCENE_LIGHT_LIST": ""}), \
+                patch("cell_lights.collect", side_effect=AssertionError("Wrong lighting adapter")) as collect:
+            self.assertIsNone(worker.resolve_light_list(Namespace(work_root=Path.cwd(), session_id="unused"), None, "Starfield.esm", "00000025",
+                                                         pages, "starfield", "unused"))
+            collect.assert_not_called()
+            self.assertEqual(worker.resolve_light_list(Namespace(light_list="explicit.txt"), None,
+                                                        "Starfield.esm", "00000025", pages,
+                                                        "starfield", "unused"), Path("explicit.txt"))
 
 
 class CaptureConfigTests(unittest.TestCase):

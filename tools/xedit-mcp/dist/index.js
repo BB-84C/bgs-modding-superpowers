@@ -112,10 +112,14 @@ export const TOOL_DEFINITIONS = [
     },
     {
         name: "xedit_stop",
-        description: "Refreshes authoritative dirty/pending state when ready, then stops the xEdit daemon and clears MCP state. Refuses unsaved or pending state unless force=true, which explicitly abandons it and emits an auditable risk field.",
+        description: "Refreshes authoritative dirty/pending state, then stops xEdit. Use discard:true to abandon only verified new unsaved plugins in the named MO2 session; existing dirty files and pending saves still block this. force:true explicitly accepts broader loss risk.",
         inputSchema: {
             type: "object",
             properties: {
+                discard: {
+                    type: "boolean",
+                    description: "Discard only new unsaved plugins created through this MO2 session. Requires an explicit session ID, no pending saves, and cannot be combined with force:true.",
+                },
                 force: {
                     type: "boolean",
                     description: "If true, stop even when xEdit has unsaved changes or pending-shutdown saves. This explicitly abandons the state and returns an auditable risk field. Default false.",

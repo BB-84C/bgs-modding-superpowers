@@ -9,6 +9,7 @@ extends SceneTree
 
 const JsonAdmission = preload("res://scene_json_admission.gd")
 const LodRingLayer = preload("res://lod_ring_layer.gd")
+const WaterLayer = preload("res://exterior_water_layer.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
@@ -228,6 +229,25 @@ func _build_environment() -> void:
 		setter.call(to_sun, sun_linear, ambient_linear)
 
 
+func _load_water() -> void:
+	var spec: Dictionary = _config.get("water_planes", {})
+	if spec.is_empty():
+		return
+	var raw := _pinned(spec, "water_planes")
+	if _fail_code != 0:
+		return
+	var admitted := JsonAdmission.new().admit(raw, 268435456)
+	if not admitted.ok:
+		_fail("water_planes_json", 65)
+		return
+	var report := WaterLayer.attach(_world, admitted.value)
+	if not report.ok:
+		_fail_detail = report
+		_fail("water_planes_schema", 65)
+		return
+	_terrain["water_planes"] = report
+
+
 func _load() -> void:
 	if not _stream_directory.is_empty():
 		_stream_load()
@@ -236,6 +256,9 @@ func _load() -> void:
 	_terrain_source = str(terrain_cfg.get("source", "land_layers"))
 	if _terrain_source == "btd_surface":
 		_terrain = _load_btd_terrain(terrain_cfg)
+		if _fail_code != 0:
+			return
+		_load_water()
 		if _fail_code != 0:
 			return
 		_objects = _load_object_packages()
@@ -286,6 +309,9 @@ func _load() -> void:
 	if not ring.is_empty():
 		_terrain["ring"] = ring
 	_apply_debug_colors()
+	_load_water()
+	if _fail_code != 0:
+		return
 
 	_objects = _load_object_packages()
 	if _fail_code != 0:
@@ -428,6 +454,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var profiles: Array = []
 	var previous_rect: Array = []
 	var previous_native: Array = []
+	var occupied: Array = []
 	var drawn := 0
 	var triangles_in := 0
 	var inside := 0
@@ -455,6 +482,9 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 					"near_block_rect": expected}
 				_fail("footprint_degenerate", 65)
 				return {}
+			else:
+				# Finite LAND occupies Godot XZ; the native expected rectangle has the opposite Z sign.
+				occupied.append(ring_rect)
 		elif not previous_native.is_empty() and not _rect_matches(ring_rect, previous_native):
 			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint,
 				"previous_world_rect": previous_native}
@@ -472,7 +502,8 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
 			near_heights if (index == 0 and stitch_here) else {}, false,
 			profiles if stitch_here else [], feather_bu if stitch_here else 0.0,
-			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU)
+			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU if index == 0 else 0.0, occupied if index > 0 else [])
+		occupied.append_array(LodRingLayer.tile_rectangles(tiles))
 		var level_drawn := 0
 		var level_in := 0
 		var level_inside := 0
@@ -509,7 +540,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
 		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
 		"triangles_inside": inside, "skirt_triangles": skirt_triangles, "footprint": first_footprint,
-		"skipped": skipped, "stitch": "exact-cut-with-inner-skirts"}
+		"skipped": skipped, "stitch": "exact-cut-with-coarse-fallback"}
 
 
 func _peek_ring_tile_count(levels: Array) -> int:
@@ -1610,6 +1641,60 @@ void fragment() {
 }
 """
 
+# Linear-alpha preview: interpolate per-page contributions, never discrete texture IDs.
+const BTD_WEIGHT_SHADER := """shader_type spatial;
+render_mode cull_disabled;
+uniform vec2 grid_size;
+uniform vec2 world_origin;
+uniform float sample_step = 0.78125;
+uniform float tiling = 10.0;
+uniform int page_count;
+uniform sampler2D w0 : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D w1 : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D w2 : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D tex0 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex1 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex2 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex3 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex4 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex5 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex6 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex7 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex8 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex9 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex10 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex11 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+varying vec3 wp;
+void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+void fragment() {
+	vec2 native = vec2(wp.x, -wp.z);
+	vec2 uv = ( (native - world_origin) / sample_step + vec2(0.5) ) / grid_size;
+	vec2 tile = native / tiling;
+	vec4 a = texture(w0, uv);
+	vec4 b = texture(w1, uv);
+	vec4 c = texture(w2, uv);
+	vec3 colour = vec3(0.0);
+	if (page_count > 0) { colour += texture(tex0, tile).rgb * a.r; }
+	if (page_count > 1) { colour += texture(tex1, tile).rgb * a.g; }
+	if (page_count > 2) { colour += texture(tex2, tile).rgb * a.b; }
+	if (page_count > 3) { colour += texture(tex3, tile).rgb * a.a; }
+	if (page_count > 4) { colour += texture(tex4, tile).rgb * b.r; }
+	if (page_count > 5) { colour += texture(tex5, tile).rgb * b.g; }
+	if (page_count > 6) { colour += texture(tex6, tile).rgb * b.b; }
+	if (page_count > 7) { colour += texture(tex7, tile).rgb * b.a; }
+	if (page_count > 8) { colour += texture(tex8, tile).rgb * c.r; }
+	if (page_count > 9) { colour += texture(tex9, tile).rgb * c.g; }
+	if (page_count > 10) { colour += texture(tex10, tile).rgb * c.b; }
+	if (page_count > 11) { colour += texture(tex11, tile).rgb * c.a; }
+	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
+	if (dot(n, CAMERA_POSITION_WORLD - wp) < 0.0) { n = -n; }
+	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
+	ALBEDO = colour;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
+}
+"""
+
 var _btd_heights: PackedFloat32Array = PackedFloat32Array()
 var _btd_grid: Dictionary = {}
 
@@ -1622,18 +1707,18 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	var mesh_raw := _pinned(mesh_pin, "btd_mesh")
 	if mesh_raw.is_empty():
 		return {}
-	var index_raw := _pinned(index_pin, "btd_index")
-	if index_raw.is_empty():
-		return {}
-	var weight_raw := _pinned(cfg.get("weight", {}), "btd_weight")
-	if weight_raw.is_empty():
-		return {}
+	var layered := cfg.has("weight_pages")
+	var weights: Array = cfg.get("weight_pages", [])
+	var index_raw := PackedByteArray()
+	var weight_raw := PackedByteArray()
+	if not layered:
+		index_raw = _pinned(index_pin, "btd_index")
+		weight_raw = _pinned(cfg.get("weight", {}), "btd_weight")
 	var heights_raw := _pinned(heights_pin, "btd_heights")
-	if heights_raw.is_empty():
-		return {}
 	var width := int(grid.get("width", 640))
 	var height := int(grid.get("height", 640))
-	if index_raw.size() != width * height * 4 or heights_raw.size() != width * height * 4:
+	if width < 1 or height < 1 or heights_raw.size() != width * height * 4 \
+			or (not layered and index_raw.size() != width * height * 4):
 		_fail("btd_grid_size", 65)
 		return {}
 	# Vertex stream: <u32 vcount><u32 tcount><f32 xyz...><f32 uv...><u32 idx...>, already in
@@ -1694,24 +1779,36 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	var material := ShaderMaterial.new()
 	var shader := Shader.new()
-	shader.code = BTD_TERRAIN_SHADER
+	shader.code = BTD_WEIGHT_SHADER if layered else BTD_TERRAIN_SHADER
 	material.shader = shader
-	var image := Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, index_raw)
-	if image == null or image.is_empty():
-		_fail("btd_index_image", 65)
-		return {}
-	material.set_shader_parameter("index_tex", ImageTexture.create_from_image(image))
-	if weight_raw.size() != width * height:
-		_fail("btd_weight_size", 65)
-		return {}
-	var weight_image := Image.create_from_data(width, height, false, Image.FORMAT_R8, weight_raw)
-	if weight_image == null or weight_image.is_empty():
-		_fail("btd_weight_image", 65)
-		return {}
-	material.set_shader_parameter("weight_tex",
-		ImageTexture.create_from_image(weight_image))
 	var pages: Array = cfg.get("materials", [])
-	for slot in mini(pages.size(), 8):
+	if layered:
+		if pages.is_empty() or pages.size() > 12 or weights.size() != ceili(pages.size() / 4.0):
+			_fail("btd_weight_pages", 65)
+			return {}
+		material.set_shader_parameter("page_count", pages.size())
+		for index in weights.size():
+			var raw := _pinned(weights[index], "btd_weights")
+			if raw.size() != width * height * 4:
+				_fail("btd_weight_size", 65)
+				return {}
+			var page_image := Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, raw)
+			if page_image == null or page_image.is_empty():
+				_fail("btd_weight_image", 65)
+				return {}
+			material.set_shader_parameter("w%d" % index, ImageTexture.create_from_image(page_image))
+	else:
+		var image := Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, index_raw)
+		if image == null or image.is_empty() or weight_raw.size() != width * height:
+			_fail("btd_index_or_weight_image", 65)
+			return {}
+		var weight_image := Image.create_from_data(width, height, false, Image.FORMAT_R8, weight_raw)
+		if weight_image == null or weight_image.is_empty():
+			_fail("btd_weight_image", 65)
+			return {}
+		material.set_shader_parameter("index_tex", ImageTexture.create_from_image(image))
+		material.set_shader_parameter("weight_tex", ImageTexture.create_from_image(weight_image))
+	for slot in mini(pages.size(), 12 if layered else 8):
 		var page_raw := _pinned(pages[slot], "btd_material")
 		if page_raw.is_empty():
 			return {}
@@ -1838,4 +1935,3 @@ func _sha(bytes: PackedByteArray) -> String:
 
 func _unhex(text: String) -> PackedByteArray:
 	return text.hex_decode() if text.length() % 2 == 0 else PackedByteArray()
-

@@ -29,6 +29,7 @@ defaults when exactly one session exists, and otherwise refuses with `session_re
 | `BGS_SCENE_SCRIPT` | Explicit worker script path (defaults to `<product>\scripts\bgs_scene_worker.py`). |
 | `BGS_SCENE_PYTHON` | Python executable used for the worker CLI. |
 | `BGS_SCENE_GODOT` | Qualified Godot GUI executable. |
+| `BGS_ARCHIVE_EXE` | Path to `bgs-archive` for archive-backed scenes; otherwise `bgs-archive` must be on `PATH`. `BGS_SCENE_BGS_ARCHIVE` can override this for the scene server only. |
 | `BGS_SCENE_WORK_ROOT` | Stable writable directory for per-session work roots. |
 | `BGS_SCENE_ADAPTER_INDEX` / `BGS_SCENE_DEVICE_NAME` | Qualified GPU adapter ordinal and exact adapter name. |
 | `BGS_SCENE_DEVICE` | `hardware` (default) or `software-regression`. |

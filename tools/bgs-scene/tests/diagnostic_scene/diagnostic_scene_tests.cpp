@@ -283,13 +283,15 @@ void admission_and_budgets() {
         no_io(valid_m,ps);
     }
     m.clear(); ps.clear();
-    for (int i=0;i<65;++i) { auto id=std::to_string(i); m.push_back({id,"meshes/a.nif",0}); ps.push_back(place(id,id)); }
+    for (size_t i=0;i<=controlled_instance_budget;++i) { auto id=std::to_string(i); m.push_back({id,"meshes/a.nif",0}); ps.push_back(place(id,"a")); }
     no_io(m,ps); no_io(valid_m,ps);
 
-    m=valid_m; ps.clear(); for (int i=0;i<64;++i) ps.push_back(place(std::to_string(i),"a"));
+    m=valid_m; ps.clear();
+    // The diagnostic adapter retains its own 4096 flattened draw ceiling.
+    for (int i=0;i<64;++i) ps.push_back(place(std::to_string(i),"a"));
     MemoryProvider draw_budget; draw_budget.add("meshes/a.nif",nif(std::vector<GeometrySpec>(65)));
     rejects("resource_limit",[&]{(void)load_starfield_diagnostic_scene(draw_budget,m,ps);});
-    check(draw_budget.calls.size()==1,"4096 draw budget before any mesh decode or surface copy");
+    check(draw_budget.calls.size()==1,"draw budget before any mesh decode or surface copy");
     MemoryProvider bytes; auto huge=GeometrySpec{}; huge.vertices=4'000'000; huge.indices=12'000'000;
     bytes.add("meshes/a.nif",nif({huge}));
     rejects("resource_limit",[&]{(void)load_starfield_diagnostic_scene(bytes,m,ps);});

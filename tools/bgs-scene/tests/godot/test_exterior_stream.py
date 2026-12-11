@@ -3,9 +3,11 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-from exterior_stream import CellCache, camera_cell, window
+from exterior_stream import CellCache, StockBuilder, camera_cell, window
 
 
 class WindowTests(unittest.TestCase):
@@ -71,6 +73,23 @@ class WindowTests(unittest.TestCase):
             self.assertTrue(cache.wait_for((8, 7), 5))
             self.assertNotIn((8, 7), cache.snapshot()['ready'])
             self.assertEqual(cache.move((8, 7), 1, direction=(1, 0))['cache_hits'], [(8, 7)])
+
+    def test_mo2_freeze_never_reads_stock_for_missing_virtual_asset(self):
+        path = Mock()
+        path.is_file.return_value = False
+        builder = object.__new__(StockBuilder)
+        builder.root = MagicMock()
+        builder.root.__truediv__.return_value = path
+        builder.args = SimpleNamespace(asset_source='mo2:fixture:Profile')
+        builder.classic = Mock()
+        builder.worker = Mock()
+        builder.asset_cache = Mock()
+        builder.unavailable = set()
+        self.assertEqual(builder.freeze(['textures/sea.dds']), ([], ['textures/sea.dds']))
+        self.assertEqual(builder.freeze(['textures/sea.dds']), ([], []))
+        builder.worker.materialize_mo2_paths.assert_called_once_with(
+            'mo2:fixture:Profile', ['textures/sea.dds'], builder.root, cache_dir=builder.asset_cache)
+        builder.classic.freeze_paths.assert_not_called()
 
     def test_failed_cell_is_missing_without_requeue_loop(self):
         def export(_):

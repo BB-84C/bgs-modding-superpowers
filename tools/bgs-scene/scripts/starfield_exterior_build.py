@@ -6,7 +6,7 @@ Inputs (all explicit; nothing about a particular machine is baked in):
   --bases    JSON {"bases": {formID: {sig, edid, modl}}}                 static base records
   --data     absolute path to the game's Data directory (BSA/BA2 live here)
   --cli      absolute path to bgs-scene.exe            (default: $BGS_SCENE_BIN)
-  --archive  absolute path to bgs-archive.exe          (default: $BGS_ARCHIVE_BIN or PATH)
+  --archive  path to bgs-archive                      (default: BGS_ARCHIVE_EXE, BGS_ARCHIVE_BIN, or PATH)
   --work     working directory for the extraction cache and the emitted scene
              (default: $BGS_EXTERIOR_WORK or ./exterior-work)
 
@@ -60,7 +60,7 @@ ARCHIVES = ["Starfield - MeshesPatch.ba2", "Starfield - Meshes01.ba2", "Starfiel
             "Starfield - Materials.ba2"]
 CDB = "materials/materialsbeta.cdb"
 # Textures live in BTDX v3 / DX10 archives, which only the repository tool reads.
-BGS_ARCHIVE = Path(os.environ.get("BGS_ARCHIVE_BIN", "bgs-archive"))
+BGS_ARCHIVE = Path(os.environ.get("BGS_ARCHIVE_EXE") or os.environ.get("BGS_ARCHIVE_BIN") or "bgs-archive")
 TEXTURE_ARCHIVES = [
     "Starfield - Textures01.ba2", "Starfield - Textures02.ba2", "Starfield - Textures03.ba2",
     "Starfield - Textures04.ba2", "Starfield - Textures05.ba2", "Starfield - Textures06.ba2",
@@ -85,6 +85,8 @@ _TEXTURE_INDEX_FILE = WORK / "texture_index.json"
 _STAGING = WORK / "tmp" / ("stage%d" % os.getpid())
 
 sys.path.insert(0, str(HERE))
+from scene_asset_freeze import resolve_archive_executable  # noqa: E402
+
 # The mesh/material archives are read through bgs-archive like every other archive in this repo;
 # no second BA2 reader is vendored beside this script.
 
@@ -96,8 +98,7 @@ def configure(args) -> None:
         DATA = Path(args.data)
     if args.cli:
         CLI = Path(args.cli)
-    if args.archive:
-        BGS_ARCHIVE = Path(args.archive)
+    BGS_ARCHIVE = Path(resolve_archive_executable(args.archive or BGS_ARCHIVE))
     if args.work:
         WORK = Path(args.work).resolve()
         FROZEN = WORK / "frozen"

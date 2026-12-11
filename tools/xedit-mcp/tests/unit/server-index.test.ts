@@ -95,11 +95,12 @@ describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
     expect((schema.properties.buildRefs as { type: string }).type).toBe("boolean");
   });
 
-  test("xedit_stop accepts a force boolean", () => {
+  test("xedit_stop advertises separate discard and force booleans", () => {
     const tool = TOOL_DEFINITIONS.find((t) => t.name === "xedit_stop")!;
-    const schema = tool.inputSchema as { properties: Record<string, unknown> };
-    expect(Object.keys(schema.properties)).toEqual(["force"]);
-    expect((schema.properties.force as { type: string }).type).toBe("boolean");
+    const schema = tool.inputSchema as { properties: Record<string, { type: string }> };
+    expect(Object.keys(schema.properties)).toEqual(["discard", "force"]);
+    expect(schema.properties.discard.type).toBe("boolean");
+    expect(schema.properties.force.type).toBe("boolean");
   });
 
   test("xedit_flush accepts only an optional force boolean", () => {
