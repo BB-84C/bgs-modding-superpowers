@@ -32,6 +32,7 @@ std::string material_name(std::string_view nif_logical) {
 }
 void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
     auto& m=surface.material;
+    if(m.preview_alpha_blend)return; // source-over explicitly does not write depth
     // Alpha, alpha-test and two-sided state project through the opaque arm with the
     // authored cutout mask (the same alpha-test approximation the NiAlphaProperty
     // note records). A source that switches depth testing off is authored as a decal

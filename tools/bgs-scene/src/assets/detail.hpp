@@ -52,6 +52,12 @@ inline std::string texture_path(std::string_view input) {
     if(!result.ends_with(".dds"))throw Error("unsupported_format","Diffuse requires a DDS logical path",Json::Object{{"logical_path",result}});
     return result;
 }
+inline bool project_authored_alpha(LocalMaterial& m,bool blend,bool cutout) {
+    // Do not reinterpret opaque-alpha decals or tested foliage as glass.
+    if(!blend||cutout||!std::isfinite(m.alpha)||m.alpha<0||m.alpha>=1)return false;
+    m.alpha_blend=true;m.alpha_test=false;m.z_test=true;m.z_write=false;m.preview_alpha_blend=true;
+    return true;
+}
 LocalMaterial read_material(const FileData&,std::vector<std::string>& unsupported,std::vector<std::string>& unconsumed);
 std::shared_ptr<const DdsTexture> read_dds(std::shared_ptr<const FileData>);
 Json sample_probe(const DdsTexture&,Vec2 source_uv,const LocalMaterial&);

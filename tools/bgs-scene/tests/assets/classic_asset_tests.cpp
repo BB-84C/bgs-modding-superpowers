@@ -173,6 +173,16 @@ void decal_projection() {
             "the rejection counts the skipped decal");
     }
 }
+void glass_projection() {
+    Fixture f;f.blocks[2].patch(f.blocks[2].at["alpha"],std::bit_cast<uint32_t>(.25f));f.add_alpha(1);
+    for(bool ng:{false,true}) {
+        Memory p(f);
+        const auto a=ng?load_skyrim_ng_asset(p,"meshes/classic.nif"):load_skyrim_se_classic_asset(p,"meshes/classic.nif");
+        const auto& m=a.surfaces.at(0).material;
+        check(m.preview_alpha_blend&&m.alpha_blend&&!m.alpha_test&&m.z_test&&!m.z_write&&m.alpha==.25f,
+              "NiAlpha blend plus BSLighting fractional alpha survives for TES5 glass");
+    }
+}
 void refraction_projection() {
     // One drawable surface and one refraction plane in the same asset. The
     // first variant matches the fireplace, then isolate the two bits and the
@@ -202,6 +212,7 @@ void refraction_projection() {
 }
 void tests() {
     decal_projection();
+    glass_projection();
     refraction_projection();
     particle_bounds();
     Fixture f;Memory p(f);auto a=load_skyrim_se_classic_asset(p,"MESHES\\CLASSIC.NIF");
