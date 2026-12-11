@@ -1,0 +1,179 @@
+extends RefCounted
+## Native BTOs use a distinct, sparse object footprint: rejected or absent finer
+## BTOs never suppress coarser objects. Terrain has its own independent coverage.
+const FO4 = preload("res://fo4_object_lod_import.gd")
+const TES5 = preload("res://skyrim_object_lod_import.gd")
+const Admit = preload("res://scene_json_admission.gd")
+const SCHEMA := "bgs-scene-object-lod-layer/v1"
+const SHADER := """shader_type spatial;
+render_mode cull_disabled;
+uniform sampler2D color_image : source_color, filter_linear_mipmap, repeat_disable;
+uniform sampler2D owner_image : filter_nearest, repeat_disable;
+uniform ivec2 min_cell;
+uniform int object_level;
+uniform bool use_color_image = true;
+uniform bool alpha_capable = false;
+uniform bool clip_enabled = false;
+uniform int alpha_compare = 4;
+uniform float alpha_threshold = 0.0;
+varying vec2 world_xz;
+void vertex() { world_xz = (MODEL_MATRIX * vec4(VERTEX,1.0)).xz; }
+bool alpha_pass(float a) {
+	if (alpha_compare == 0) return true;
+	if (alpha_compare == 1) return a < alpha_threshold;
+	if (alpha_compare == 2) return abs(a-alpha_threshold) < 0.001;
+	if (alpha_compare == 3) return a <= alpha_threshold;
+	if (alpha_compare == 4) return a > alpha_threshold;
+	if (alpha_compare == 5) return abs(a-alpha_threshold) >= 0.001;
+	if (alpha_compare == 6) return a >= alpha_threshold;
+	return false;
+}
+void fragment() {
+	ivec2 cell = ivec2(floor(vec2(world_xz.x, -world_xz.y) / 4096.0)) - min_cell;
+	ivec2 extent = textureSize(owner_image,0);
+	if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,extent))) discard;
+	if (int(round(texelFetch(owner_image,cell,0).r*255.0)) != object_level) discard;
+	vec4 texel = use_color_image ? texture(color_image,UV) : vec4(0.34,0.34,0.30,1.0);
+	if (alpha_capable && clip_enabled && !alpha_pass(texel.a)) discard;
+	ALBEDO = texel.rgb;
+	vec3 n = normalize(cross(dFdx(VERTEX), dFdy(VERTEX)));
+	NORMAL = dot(n, VIEW) < 0.0 ? -n : n;
+	ROUGHNESS = 0.9;
+}
+"""
+
+
+static func _inside(x: int, y: int, r: Array) -> bool:
+	return x >= int(r[0]) and y >= int(r[1]) and x <= int(r[2]) and y <= int(r[3])
+
+
+static func ownership(bounds: Array, near: Array, tiles: Array) -> Image:
+	var origin := Vector2i(int(bounds[0]), int(bounds[1]))
+	var extent := Vector2i(int(bounds[2])+1, int(bounds[3])+1)-origin
+	var image := Image.create_empty(extent.x,extent.y,false,Image.FORMAT_R8)
+	for row in tiles:
+		var level := int(row.level)
+		for y in range(int(row.y),int(row.y)+level):
+			for x in range(int(row.x),int(row.x)+level):
+				if _inside(x,y,bounds) and not _inside(x,y,near):
+					var local := Vector2i(x,y)-origin
+					var old := image.get_pixel(local.x,local.y).r
+					if old == 0.0 or int(round(old*255.0)) > level:
+						image.set_pixel(local.x,local.y,Color(float(level)/255.0,0,0))
+	return image
+
+
+static func _pin(row: Variant, cap: int) -> PackedByteArray:
+	if not row is Dictionary or not row.get("path") is String or not row.get("sha256") is String:
+		return PackedByteArray()
+	var file := FileAccess.open(row.path,FileAccess.READ)
+	if file == null or file.get_length() != int(row.get("bytes",0)) or file.get_length() > cap:
+		return PackedByteArray()
+	var data := file.get_buffer(file.get_length())
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	ctx.update(data)
+	return data if ctx.finish().hex_encode() == row.sha256 else PackedByteArray()
+
+
+static func attach(root: Node3D, bytes: PackedByteArray) -> Dictionary:
+	var parsed := Admit.new().admit(bytes,2097152)
+	if not parsed.ok or not parsed.value is Dictionary or parsed.value.get("schema") != SCHEMA:
+		return {"ok":false,"code":"object_lod_manifest"}
+	var layer: Dictionary = parsed.value
+	var bounds: Array = layer.bounds
+	var near: Array = layer.near
+	if bounds.size()!=4 or near.size()!=4 or int(bounds[2])-int(bounds[0]) not in range(0,256) or int(bounds[3])-int(bounds[1]) not in range(0,256):
+		return {"ok":false,"code":"object_lod_extent"}
+	var shader := Shader.new()
+	shader.code = SHADER
+	var gray := Image.create_empty(1,1,false,Image.FORMAT_RGBA8)
+	gray.fill(Color(0.55,0.55,0.51,1.0))
+	var fallback := ImageTexture.create_from_image(gray)
+	var textures := {}
+	var texture_gaps := {}
+	for key in layer.textures:
+		var row: Dictionary = layer.textures[key]
+		var data := _pin(row,33554432)
+		var image := Image.new()
+		var rc := image.load_png_from_buffer(data) if row.path.ends_with(".png") else image.load_dds_from_buffer(data)
+		if rc == OK and image.get_width() <= 8192 and image.get_height() <= 8192:
+			textures[key] = ImageTexture.create_from_image(image)
+		else:
+			texture_gaps[key] = true
+	var accepted := []
+	var nodes := []
+	var skipped: Array = layer.skipped.duplicate()
+	var stats := {}
+	var triangles := 0
+	var authored_parts := 0
+	for row in layer.tiles:
+		var level := int(row.level)
+		if level not in [4,8,16,32] or int(row.x)%level != 0 or int(row.y)%level != 0:
+			return {"ok":false,"code":"object_lod_tile_grid"}
+		var packet := _pin(row.packet,16777216)
+		var result: Dictionary
+		if layer.game == "fallout4":
+			var palette := {}
+			for key in row.atlas:
+				palette[key] = textures.get(key,fallback)
+				if not textures.has(key): texture_gaps[key] = true
+			# FO4's accepted stock tile matrices already include the world-grid translation.
+			if row.command == "inspect-objects-partial":
+				result = FO4.import_partial_objects(packet,layer.game,Vector3.ZERO,Vector3.ZERO,1.0,palette,shader)
+			else:
+				result = FO4.import_objects(packet,layer.game,Vector3.ZERO,Vector3.ZERO,1.0,palette,shader)
+		else:
+			result = TES5.import_objects(packet,layer.game,Vector3.ZERO,1.0)
+		if not result.ok:
+			skipped.append({"tile":row.tile,"reason":"import_refused","error":result.error})
+			continue
+		if result.parts.is_empty():
+			continue
+		accepted.append(row)
+		var tier := str(level)
+		if not stats.has(tier): stats[tier] = {"tiles":0,"parts":0,"triangles":0,"texture_gaps":[]}
+		stats[tier].tiles += 1
+		for part in result.parts:
+			var material: ShaderMaterial
+			var key: String
+			if layer.game == "fallout4":
+				material = part.material
+				key = part.texture_key
+			else:
+				material = ShaderMaterial.new()
+				material.shader = shader
+				key = ""
+				for atlas in result.get("texture_sets",[result.get("atlas",{})]):
+					if int(atlas.get("texture_set_block",-1)) == int(part.texture_set_block): key = str(atlas.texture_keys[0])
+				material.set_shader_parameter("color_image",textures.get(key,fallback))
+				material.set_shader_parameter("alpha_capable",textures.has(key))
+				material.set_shader_parameter("clip_enabled",textures.has(key))
+				material.set_shader_parameter("alpha_threshold",0.45)
+			if not textures.has(key):
+				texture_gaps[key] = true
+				if not stats[tier].texture_gaps.has(key): stats[tier].texture_gaps.append(key)
+			else: authored_parts += 1
+			var mesh: ArrayMesh = part.mesh
+			var count := 0
+			for surface in mesh.get_surface_count(): count += mesh.surface_get_array_index_len(surface)/3
+			stats[tier].parts += 1
+			stats[tier].triangles += count
+			triangles += count
+			nodes.append([mesh,material,level])
+	var mask := ImageTexture.create_from_image(ownership(bounds,near,accepted))
+	var container := Node3D.new()
+	container.name = "OBJECT_LOD"
+	for item in nodes:
+		var node := MeshInstance3D.new()
+		node.mesh = item[0]
+		node.material_override = item[1]
+		item[1].set_shader_parameter("owner_image",mask)
+		item[1].set_shader_parameter("min_cell",Vector2i(int(bounds[0]),int(bounds[1])))
+		item[1].set_shader_parameter("object_level",item[2])
+		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		container.add_child(node)
+	root.add_child(container)
+	return {"ok":true,"tiles":accepted.size(),"levels":stats,"triangles":triangles,"parts":nodes.size(),
+		"authored_atlas_parts":authored_parts,"texture_gaps":texture_gaps.keys(),"skipped":skipped,
+		"omissions":accepted.reduce(func(t,row): return t+int(row.omitted),0)}

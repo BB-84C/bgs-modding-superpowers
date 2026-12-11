@@ -11,6 +11,7 @@ const JsonAdmission = preload("res://scene_json_admission.gd")
 const LodRingLayer = preload("res://lod_ring_layer.gd")
 const WaterLayer = preload("res://exterior_water_layer.gd")
 const OverviewColor = preload("res://exterior_overview_color.gd")
+const ObjectLOD = preload("res://exterior_object_lod.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
@@ -294,6 +295,15 @@ func _load() -> void:
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
+	if _config.has("object_lod"):
+		var object_lod := _pinned(_config.object_lod,"object_lod")
+		if _fail_code != 0:
+			return
+		_terrain["object_lod"] = ObjectLOD.attach(_world,object_lod)
+		if not _terrain["object_lod"].ok:
+			_fail_detail = _terrain["object_lod"]
+			_fail("object_lod",65)
+			return
 	_apply_debug_colors()
 	_load_water()
 	if _fail_code != 0:
