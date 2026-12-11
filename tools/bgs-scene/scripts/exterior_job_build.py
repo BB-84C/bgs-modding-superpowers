@@ -630,7 +630,8 @@ def main(argv=None):
     work.mkdir(exist_ok=True)
     summary = {}
 
-    # 1. Ground document and roster.
+    # 1. Ground document, water and roster.
+    water_pin = None
     if args.land_json and args.roster_json:
         land = json.loads(args.land_json.read_text(encoding="utf-8"))
         rows = json.loads(args.roster_json.read_text(encoding="utf-8"))
@@ -649,13 +650,24 @@ def main(argv=None):
                     raise SystemExit("daemon %s never answered: %s" % (args.xedit_pid, error))
                 _time.sleep(2.0)
         with pipe:
-            reply = pipe.call("terrain.land_layers", {
-                "file": args.file, "formId": args.worldspace,
+            import exterior_water
+            capabilities = W._xedit_call(pipe, "system.capabilities", {}, "exterior water capabilities")
+            query = {"file": args.file, "formId": args.worldspace,
                 "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
-                "maxCells": len(block_grids(args.grid_min, args.grid_max)), "includeHeight": True})
+                "maxCells": len(block_grids(args.grid_min, args.grid_max)), "includeHeight": True}
+            if (capabilities.get("supports") or {}).get("cellWaterMetadata"):
+                query["includeWater"] = True
+            reply = pipe.call("terrain.land_layers", query)
             if reply.get("ok") is not True:
                 raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
             land = reply["result"]
+            water = exterior_water.collect_water(pipe, land, args.grid_min, args.grid_max, bool(args.ring_levels))
+            water_path = out / "water-planes.json"
+            W.write_new_json(water_path, water)
+            water_pin = pin(water_path)
+            summary["water"] = {"planes": len(water["planes"]), "lod_planes": sum(p["scope"] == "lod" for p in water["planes"])}
+            land["cells"] = [cell for cell in land["cells"] if cell.get("landPresent", True)]
+            land["cellCount"] = len(land["cells"])
             rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
     else:
         raise SystemExit("give --xedit-pid, or --land-json together with --roster-json")
@@ -788,6 +800,8 @@ def main(argv=None):
     }
     if bands:
         job["lod_ring"] = {"levels": bands}
+    if water_pin is not None:
+        job["water_planes"] = water_pin
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
