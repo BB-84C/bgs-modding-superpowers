@@ -839,13 +839,27 @@ def main(argv=None):
                       args.grid_min[1] * 4096.0, (args.grid_max[1] + 1) * 4096.0]
     bands, outer_rect, ring_summary = [], near_footprint, []
     tile_plan = plan_overview(args.grid_min,args.grid_max,map_bounds) if map_bounds else {}
+    overview_manifests = {}
+    if map_bounds:
+        unmatched = set(block_grids(map_bounds[:2], map_bounds[2:])) - {tuple(c['grid']) for c in land['cells']}
+        for level in reversed(args.ring_levels):
+            requested = set(tile_plan[level]) | {(x//level*level,y//level*level) for x,y in unmatched}
+            manifest = build_lod_level(args,out,root,FREEZE_INDEX,level,1,coords=sorted(requested))
+            have = {tuple(map(int,row['tile'].split('.')[-2:])) for row in manifest.get('tiles',[])}
+            unmatched = {(x,y) for x,y in unmatched if (x//level*level,y//level*level) not in have}
+            overview_manifests[level] = manifest
+            print('overview LOD%d: %d/%d BTR admitted, %d uncovered cells remain' % (level,len(have),len(requested),len(unmatched)),flush=True)
     cover_levels = []
     for band_index, level in enumerate(args.ring_levels):
         # Every band keeps a one-tile margin: its tiles must extend past the footprint they are
         # cut outside of, or a band whose tiles exactly fill their own footprint clips away
         # entirely and draws nothing.
-        manifest = build_lod_level(args, out, root, FREEZE_INDEX, level, 1, coords=tile_plan.get(level))
+        manifest = overview_manifests.get(level) or build_lod_level(args, out, root, FREEZE_INDEX, level, 1)
         rectangle = manifest.get("world_rect") or []
+        if map_bounds:
+            coords = tile_plan[level]
+            rectangle = [min(x for x,y in coords)*4096.,(max(x for x,y in coords)+level)*4096.,
+                         min(y for x,y in coords)*4096.,(max(y for x,y in coords)+level)*4096.]
         if not rect_contains(rectangle, outer_rect):
             raise SystemExit("level %d covers %r, which does not contain the band footprint %r"
                              % (level, rectangle, outer_rect))
