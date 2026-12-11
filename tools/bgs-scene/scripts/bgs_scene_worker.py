@@ -1397,7 +1397,7 @@ def read_cell_references(pipe, file_name, cell_form, grid=None, collect=None):
     return rows
 
 
-def read_cell_rows(pipe, file_name, cell_form):
+def read_cell_rows(pipe, file_name, cell_form, collect=None):
     """Read one CELL's roster through the native `cell.references` command.
 
     Contract 0.30 replaced the Pascal roster script: the command pages through the whole
