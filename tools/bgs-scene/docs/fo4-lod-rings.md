@@ -224,6 +224,17 @@ plus `add_near_skirt`:
    edge is linear over 2048 BU vertex spacing, so the two polylines can still disagree by a few
    BU; the skirt covers that sliver. The receipt reports `terrain.ring.skirt_triangles`.
 
+For a nested `lod_ring.levels` job, every level is cut at the exact inner footprint; the old
+`overlap_bu` setting no longer insets that cut. The clipped edges carry a 1500 BU vertical skirt,
+using the same tile's page and edge UVs. The skirt adds no horizontal terrain coverage and does
+not cast shadows. The receipt separates surface and skirt triangle counts at each level. Optional
+boundary stitching still aligns height profiles where requested. Per-tile pages remain the default;
+when pages are declared but none can be loaded, the worker fails with `lod_ring_no_pages`, whether
+or not `unified_page` is configured.
+
+The near LAND material receives directional shadows; steep slopes use a smooth up blend and a
+small neutral diffuse fill. The ring keeps its own sun/ambient shading.
+
 ## Cell rosters: `cell.references` instead of the Pascal script
 
 `view --cell` reads placements through the read-only `cell.references` command (contract 0.33)

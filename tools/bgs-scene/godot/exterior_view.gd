@@ -370,11 +370,11 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var pages_seen: Dictionary = {}
 	for level_cfg in levels:
 		for page in level_cfg.get("textures", []):
-			var name := str(page.get("page", ""))
+			var name := str(page.get("name", page.get("page", "")))
 			if pages_seen.has(name):
 				continue
-			pages_seen[name] = true
 			if _load_ring_page(page):
+				pages_seen[name] = true
 				loaded_textures += 1
 	if _images.has("exterior_neutral_ground"):
 		pass
@@ -390,6 +390,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var drawn := 0
 	var triangles_in := 0
 	var inside := 0
+	var skirt_triangles := 0
 	for index in levels.size():
 		var level_cfg: Dictionary = levels[index]
 		var footprint: Array = level_cfg.get("footprint", [])
@@ -420,34 +421,31 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 			continue
 		var stitch_enabled: bool = bool(ring_cfg.get("stitch_boundary", true))
 		var feather_bu: float = float(ring_cfg.get("feather_bu", 1024.0))
-		var overlap_bu: float = float(ring_cfg.get("overlap_bu", 0.0))
-		if index > 0 and overlap_bu > 0.0:
-			# Keep the coarse level a little inside the finer level's rect: the two surfaces overlap
-			# for `overlap_bu` and the depth buffer decides, so the cut line never shows.
-			ring_rect = [float(ring_rect[0]) + overlap_bu, float(ring_rect[1]) - overlap_bu,
-				float(ring_rect[2]) + overlap_bu, float(ring_rect[3]) - overlap_bu]
-		# The near->finest-level seam is its own switch (stitch_near, default on); the
-		# level-to-level boundaries use `stitch_boundary` or switch to overlap.
+		# Never inset this cut: overlapping heightfields can cross even with depth testing.
+		# Cover the vertical gap at coarser joins without expanding their horizontal coverage.
 		var stitch_near: bool = bool(ring_cfg.get("stitch_near", true))
-		var stitch_here: bool = stitch_near if index == 0 \
-			else (stitch_enabled and overlap_bu <= 0.0)
+		var stitch_here: bool = stitch_near if index == 0 else stitch_enabled
 		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
 			near_heights if (index == 0 and stitch_here) else {}, false,
-			profiles if stitch_here else [], feather_bu if stitch_here else 0.0)
+			profiles if stitch_here else [], feather_bu if stitch_here else 0.0,
+			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU)
 		var level_drawn := 0
 		var level_in := 0
 		var level_inside := 0
+		var level_skirts := 0
 		for row in report:
 			level_drawn += int(row.get("triangles_drawn", 0))
 			level_in += int(row.get("triangles_in", 0))
 			level_inside += int(row.get("triangles_inside", 0))
+			level_skirts += int(row.get("skirt_triangles", 0))
+		skirt_triangles += level_skirts
 		drawn += level_drawn
 		triangles_in += level_in
 		inside += level_inside
 		level_reports.append({"level": int(level_cfg.get("level", 0)),
 			"tiles": tiles.size(), "triangles_in": level_in,
 			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
-			"unified_page": str(level_cfg.get("unified_page", "")),
+			"skirt_triangles": level_skirts, "unified_page": str(level_cfg.get("unified_page", "")),
 			"footprint": footprint})
 		var world_rect: Array = level_cfg.get("world_rect", [])
 		if world_rect.size() == 4:
@@ -466,8 +464,8 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	return {"levels": level_reports, "level_count": level_reports.size(),
 		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
 		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
-		"triangles_inside": inside, "skirt_triangles": 0, "footprint": first_footprint,
-		"skipped": skipped, "stitch": "level-edges"}
+		"triangles_inside": inside, "skirt_triangles": skirt_triangles, "footprint": first_footprint,
+		"skipped": skipped, "stitch": "exact-cut-with-inner-skirts"}
 
 
 func _peek_ring_tile_count(levels: Array) -> int:
@@ -492,7 +490,8 @@ func _load_ring_page(page: Dictionary) -> bool:
 		ok = image.load_png_from_buffer(raw_page) == OK and image.get_width() > 0
 	if not ok:
 		return false
-	image.generate_mipmaps()
+	if not image.is_compressed() and not image.has_mipmaps():
+		image.generate_mipmaps()
 	_images[name] = ImageTexture.create_from_image(image)
 	return true
 
@@ -555,6 +554,18 @@ func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
 	# water), and a per-level "most common page" wipes those materials out. A job may still pin
 	# unified_page explicitly; the tile borders are cross-faded in add_ring instead.
 	level_cfg["unified_page"] = unified_page
+	if tiles.is_empty():
+		_fail_detail = {"level": int(level_cfg.get("level", 0)), "skipped": skipped,
+			"footprint": level_cfg.get("footprint", [])}
+		_fail("lod_ring_no_tiles", 65)
+		return {}
+	var pages_declared: Array = level_cfg.get("textures", [])
+	if not pages_declared.is_empty() and not pages_declared.any(func(page):
+			return _images.has(str(page.get("name", page.get("page", ""))))):
+		_fail_detail = {"level": int(level_cfg.get("level", 0)), "pages": pages_declared.size(),
+			"skipped": skipped}
+		_fail("lod_ring_no_pages", 65)
+		return {}
 	return tiles
 
 

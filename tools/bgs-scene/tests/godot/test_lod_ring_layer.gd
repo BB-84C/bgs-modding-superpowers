@@ -1,0 +1,51 @@
+extends SceneTree
+
+const Ring = preload("res://lod_ring_layer.gd")
+
+
+func _initialize() -> void:
+	var tile := {"positions": [[-4, 8, -8], [-4, 8, 8], [4, 8, -8], [4, 8, 8]],
+		"uvs": [[0, 0], [0, 1], [1, 0], [1, 1]], "indices": [0, 1, 2, 2, 1, 3]}
+	var rect := [0.0, 5.0, -2.0, 2.0]
+	var surface := Ring.ring_mesh(tile, rect)
+	if surface == null or Ring.triangles_inside(surface, rect) != 0:
+		_fail("surface must be cut at the exact inner rectangle")
+		return
+	var skirt := Ring.inner_skirt_mesh(surface, rect, 1500.0)
+	if skirt == null or Ring.triangles(skirt) < 6:
+		_fail("cut crosses three sides and should have a skirt along each")
+		return
+	var arrays := skirt.surface_get_arrays(0)
+	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+	var span := 0.0
+	for i in range(0, vertices.size(), 4):
+		var a := vertices[i]
+		var b := vertices[i + 1]
+		span += a.distance_to(b)
+		if a.x < 0 or a.x > 5 or a.z < -2 or a.z > 2 or b.x < 0 or b.x > 5 or b.z < -2 or b.z > 2:
+			_fail("skirt must stop at footprint corners, not follow the whole cut plane")
+			return
+		if vertices[i + 2] != b + Vector3.DOWN * 1500.0 or vertices[i + 3] != a + Vector3.DOWN * 1500.0:
+			_fail("skirt must extrude only downward without changing footprint")
+			return
+		if uvs[i] != uvs[i + 3] or uvs[i + 1] != uvs[i + 2]:
+			_fail("skirt must use the parent tile's edge UVs")
+			return
+	if not is_equal_approx(span, 12.0):
+		_fail("expected 12 BU of unique cut edge, got %f" % span)
+		return
+	# On a winding-correct sloped tile, both left and lower edges change height with distance.
+	tile.positions = [[-4, 0, -8], [-4, 16, 8], [4, 8, -8], [4, 24, 8]]
+	var profiles := Ring.edge_profiles({"slope": tile}, [-4.0, 4.0, -8.0, 8.0])
+	if Ring.profile_height(profiles, 0, Vector3(-4, 0, 0)) != 8.0 \
+			or Ring.profile_height(profiles, 2, Vector3(0, 0, -8)) != 4.0:
+		_fail("boundary profile must interpolate along the edge and include both corners")
+		return
+	print("PASS exact cut, textured inner skirt and sloped boundary profiles")
+	quit()
+
+
+func _fail(message: String) -> void:
+	printerr(message)
+	quit(1)
