@@ -142,9 +142,9 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
     std::map<std::string_view,std::vector<const LitInstanceSpec*>,std::less<>> model_instances;
     for(const auto& instance:instances)model_instances[instance.model_id].push_back(&instance);
     auto validate_placements=[&](const LitAsset& asset,const LitModelSpec& spec) {
-        if(budget&&budget->admit_surface)
-            for(const auto* instance:model_instances.at(spec.id))
-                validate_export_placed_asset(asset,instance->transform);
+        if(!budget||!budget->admit_surface)return;
+        export_profile::Scope phase(export_profile::Phase::placement_validation);
+        validate_export_placed_asset(asset,model_instances.at(spec.id));
     };
     result.models.reserve(models.size());
     uint64_t draw_count=0;
@@ -201,9 +201,7 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
     // worlds and borrows arrays. Views are temporary, never stored across moves.
     // source_surface.world already contains the serialized root exactly once.
     export_profile::Scope phase(export_profile::Phase::scene_views);
-    const auto views=lit_scene_draw_views(result);
-    for(const auto& view:views)for(const auto& vertex:view.surface->vertices)
-        expand_bounds(result.preview_bounds,transform_point(view.world,vertex.position));
+    compute_lit_scene_preview_bounds(result);
     return result;
 }
 LitScene load_starfield_lit_scene(ResourceProvider& provider,const FileData& cdb,

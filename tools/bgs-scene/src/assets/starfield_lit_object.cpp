@@ -354,6 +354,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         "Reference material interpretation, not Starfield game lighting or full CE2 shader semantics",
         "NIF-root coordinates include the serialized root once, not REFR placement or validated game-world units",
         "Reference-viewer-unconsumed curvature constants remain in material evidence; no game curvature semantics are claimed"};
+    export_profile::Scope evidence_phase(export_profile::Phase::object_evidence);
     result.evidence=Json::Object{{"mode","reference-studio-ggx-v1"},{"authority","reference-not-game"},
         {"scene_scope","normal-membership-retained-object"},{"root_block",root_block},
         {"surface_count",base.surfaces.size()},{"draw_sources",std::move(sources)},
