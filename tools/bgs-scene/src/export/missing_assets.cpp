@@ -11,7 +11,9 @@ std::set<std::string> projected_files(const StarfieldSurfaceProjection& projecti
     auto layer=[&](const std::array<LitBinding,5>& bindings) {
         for(const auto& b:bindings)if(b.kind==LitBindingKind::texture)files.insert(b.logical_path);
     };
-    if(const auto* flat=std::get_if<StarfieldLitMaterial>(&projection))layer(flat->bindings);
+    if(const auto* flat=std::get_if<StarfieldLitMaterial>(&projection)) {
+        if(!flat->occluder_only)layer(flat->bindings);
+    }
     else {
         const auto& two=std::get<OpaqueTwoLayerProjection>(projection);
         for(const auto& l:two.layers)layer(l.bindings);

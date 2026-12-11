@@ -28,6 +28,7 @@ struct StarfieldLitMaterial {
     Json evidence;
     LitColorTransform color_transform;
     std::string degradation_reason; // export-only; strict preview leaves it empty
+    bool occluder_only{}; // export-only, proved by the selected CDB ShaderModel, never by the NIF name
 };
 
 // Owned reference-expression values, not game-runtime observations. Defaults

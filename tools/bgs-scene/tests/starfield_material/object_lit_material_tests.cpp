@@ -281,6 +281,21 @@ void curvature_and_strict_policy() {
     LitTiny skin;skin.shader_value("Skin5Layer");rejects([&]{object_project(skin);});
     LitTiny controller;controller.add(103,controller.controller,{});rejects([&]{object_project(controller);},"unsupported_empty_controller");
 }
+void occlusion_export_is_not_a_white_surface() {
+    LitTiny t;constexpr auto shell="materials/tests/shell.mat";add_alias(t,shell,200);
+    t.shader_value("Occlusion");
+    auto file=t.build();
+    const std::vector<StarfieldLitMaterialRequest> requests{{std::string(query),context()},{shell,context()}};
+    std::shared_ptr<sfmat::Database> cache;
+    const auto out=detail::project_starfield_object_surface_materials_cached(file,requests,cache);
+    require(out.size()==2,"occluder suppression preserves per-surface batch correspondence");
+    const auto& hidden=std::get<StarfieldLitMaterial>(out[0]);
+    const auto& visible=std::get<StarfieldLitMaterial>(out[1]);
+    require(hidden.occluder_only&&hidden.degradation_reason=="occluder_not_drawn"&&
+            hidden.evidence.dump().find("\"shader_model\":\"Occlusion\"")!=std::string::npos,"authored Occlusion shader must never acquire drawable fallback");
+    require(!visible.occluder_only&&visible.bindings[0].kind==LitBindingKind::texture,
+            "visible sibling retains actual sampled color");
+}
 void batch_and_legacy() {
     LitTiny t;constexpr auto alias="materials/tests/second.mat";add_alias(t,alias,200);auto file=t.build();
     const std::vector<StarfieldLitMaterialRequest> reqs{{alias,context()},{std::string(query),context()},{alias,context()}};
@@ -504,4 +519,4 @@ void empty_diff_rejection_history_and_batch_atomicity() {
     require(!returned,"missing-basis second DIFF leaked partial material results");
 }
 }
-int main() {try {modes_and_precision();constants_and_file_priority();constant_color_surface();inherited_nulls_and_order();curvature_and_strict_policy();batch_and_legacy();empty_controller_object_profile_and_strict_boundaries();empty_controller_copy_audit_preserves_source();empty_controller_profile_failures_and_batch_atomicity();empty_diff_known_basis_and_v1_strict_boundaries();empty_diff_fresh_basis_and_late_source_snapshots();empty_diff_rejection_history_and_batch_atomicity();std::cout<<"PASS "<<checks<<" object material controls\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL object material: "<<e.what()<<'\n';return 1;}}
+int main() {try {modes_and_precision();constants_and_file_priority();constant_color_surface();inherited_nulls_and_order();curvature_and_strict_policy();occlusion_export_is_not_a_white_surface();batch_and_legacy();empty_controller_object_profile_and_strict_boundaries();empty_controller_copy_audit_preserves_source();empty_controller_profile_failures_and_batch_atomicity();empty_diff_known_basis_and_v1_strict_boundaries();empty_diff_fresh_basis_and_late_source_snapshots();empty_diff_rejection_history_and_batch_atomicity();std::cout<<"PASS "<<checks<<" object material controls\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL object material: "<<e.what()<<'\n';return 1;}}

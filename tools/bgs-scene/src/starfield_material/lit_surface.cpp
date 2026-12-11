@@ -464,6 +464,19 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
                 ReplayProfile::export_color_fallback);
             return typed.states.at(id);
         };
+        // A companion occluder can share a NIF with the visible shell. Resolve
+        // the exact authored shader through CDB inheritance; never give it the
+        // fallback's opaque material just because it is a BSGeometry.
+        const auto shader_root=get(p.root,{"BSMaterial::ShaderModelComponent"});
+        std::string shader;
+        for(const auto& c:shader_root.components)if(c.name=="BSMaterial::ShaderModelComponent"&&c.slot==0)
+            shader=p.text(child(c.value,0),shader,"fallback.shader_model");
+        if(shader=="Occlusion") {
+            out.occluder_only=true;out.degradation_reason="occluder_not_drawn";
+            out.evidence=Json::Object{{"logical_material",logical},{"shader_model",shader},
+                {"target_db_id",p.root},{"projection","occluder_not_drawn"}};
+            return out;
+        }
         const auto root=get(p.root,{"BSMaterial::LayerID"});
         std::map<unsigned,uint32_t> layer_ids;
         for(const auto& c:root.components)if(c.name=="BSMaterial::LayerID")
@@ -550,8 +563,10 @@ std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& d
             else throw Error("unsupported_starfield_two_layer_material","unknown typed surface route");
         } catch(const Error& error) {
             if(export_degrade&&error.code()!="resource_limit"&&error.code()!="cdb_budget"&&error.code()!="invalid_arguments") {
-                results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,error.code(),
-                    error.code()=="unsupported_starfield_two_layer_material"));
+                const bool directory=error.code()=="unsupported_directory_metadata";
+                results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,
+                    directory?error.code()+":"+error.what():error.code(),
+                    directory||error.code()=="unsupported_starfield_two_layer_material"));
             } else throw Error(error.code(),error.what(),Json::Object{{"request_ordinal",i},{"logical_material",request.logical_material},{"cause_code",error.code()},{"cause",error.context()}});
         }
     }

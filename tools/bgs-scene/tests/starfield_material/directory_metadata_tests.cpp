@@ -1,4 +1,5 @@
 #include "directory_metadata_fixture.hpp"
+#include "bgs_scene/lit_asset.hpp"
 #include <iostream>
 
 using namespace directory_fixture;
@@ -13,6 +14,19 @@ void reject_profile(DirectoryFixture& f) {
     auto raw=f.build();
     rejects([&]{inspect_starfield_material(raw,query);},"unsupported_directory_metadata");
     rejects([&]{project_starfield_base_map(raw,query,context());},"unsupported_directory_metadata");
+}
+void export_without_unqualified_map_payload() {
+    DirectoryFixture f;replace_word(f.map,4,0xffffff02U);f.add();
+    const auto raw=f.build();
+    rejects([&]{inspect_starfield_material(raw,query);},"unsupported_directory_metadata");
+    const StarfieldLitMaterialRequest req{std::string(query),context()};
+    std::shared_ptr<Database> cache;
+    const auto values=detail::project_starfield_object_surface_materials_cached(raw,std::span(&req,1),cache);
+    const auto& out=std::get<StarfieldLitMaterial>(values.at(0));
+    require(!out.occluder_only&&out.bindings[0].kind==LitBindingKind::texture&&
+        out.bindings[0].logical_path=="textures/tests/diffuse.dds","unqualified MAPC preserves authored Layer0 DDS");
+    require(out.degradation_reason=="unsupported_directory_metadata:MAPC headers must be String/<ref>",
+        "include exact omitted MAPC validation in degraded receipt");
 }
 void rejection_context() {
     DirectoryFixture f;f.user_tag="USRD";f.add();auto raw=f.build();
@@ -160,4 +174,4 @@ void old_guards_and_unclassified() {
     require(s.find("directory_metadata_events")==std::string::npos&&s.find("directory_opaque_event_count")==std::string::npos,"unaffected inspection has no new empty fields");
 }
 }
-int main() {try {accepted_profile();malformed_profiles();rejection_context();structural_order_and_inheritance();old_guards_and_unclassified();std::cout<<"PASS "<<controls<<" directory metadata controls\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL directory metadata after "<<controls<<": "<<e.what()<<'\n';return 1;}}
+int main() {try {accepted_profile();malformed_profiles();export_without_unqualified_map_payload();rejection_context();structural_order_and_inheritance();old_guards_and_unclassified();std::cout<<"PASS "<<controls<<" directory metadata controls\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL directory metadata after "<<controls<<": "<<e.what()<<'\n';return 1;}}
