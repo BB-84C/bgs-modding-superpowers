@@ -76,6 +76,53 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual(spill, [])
         freeze.assert_not_called()
 
+    def test_global_scanner_uses_one_row_per_model(self):
+        rows = [{'refr': '1', 'logical': 'meshes/a.nif'},
+                {'refr': '2', 'logical': 'meshes/b.nif'},
+                {'refr': '3', 'logical': 'meshes/a.nif'},
+                {'refr': '4', 'logical': 'meshes/c.nif'}]
+        groups = builder.starfield_scan_rows(rows, limit=2)
+        self.assertEqual([[item['refr'] for item in group] for group in groups], [['1', '2'], ['4']])
+
+    def test_parallel_batch_output_order_matches_sequential_with_spills(self):
+        from threading import Barrier
+        batches = [[{'refr': 'a'}, {'refr': 'b'}], [{'refr': 'c'}]]
+        barrier = Barrier(2, timeout=5)
+
+        def export(batch, label):
+            refs = [i['refr'] for i in batch]
+            if refs in (['a', 'b'], ['c']):
+                barrier.wait()
+            return refs[0], {'label': label}, batch[1:]
+
+        pins, parts = builder.export_starfield_chains(batches, export, workers=2)
+        self.assertEqual(pins, ['a', 'b', 'c'])
+        self.assertEqual(len({p['label'] for p in parts}), 3)
+
+    def test_grouped_extraction_only_reads_winning_archive_members(self):
+        import json
+        import tempfile
+        from subprocess import CompletedProcess
+
+        index = builder.FREEZE.ArchiveIndex('archive-cli', [])
+        index.found = {'a/file.nif': 'early', 'a/next.nif': 'early', 'b/a.nif': 'late'}
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            requests = []
+
+            def extract(argv):
+                pattern = argv[argv.index('--filter') + 1]
+                paths = pattern[1:-1].split(',') if pattern.startswith('{') else [pattern]
+                requests.append((argv[3], paths))
+                for path in paths:
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_bytes(b'data')
+                return CompletedProcess(argv, 0, json.dumps({'ok': True, 'data': {'paths': paths}}), '')
+
+            with patch.object(builder.FREEZE, '_run', side_effect=extract):
+                index.ensure_grouped(root, list(index.found) + ['a/file.nif'], workers=1)
+        self.assertEqual(requests, [('early', ['a/file.nif', 'a/next.nif']), ('late', ['b/a.nif'])])
+
     def test_input_budget_spills_whole_models_using_exporter_receipt(self):
         batch = [{'refr': 'refr-a', 'logical': 'meshes/a.nif'},
                  {'refr': 'refr-b', 'logical': 'meshes/b.nif'},
