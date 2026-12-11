@@ -4428,7 +4428,35 @@ HANDLERS = {
 }
 
 
+def serve_interaction():
+    """Private stdio channel, launched by the MCP, not a plugin or network listener."""
+    parser = build_parser()
+    while raw := sys.stdin.buffer.readline(65537):
+        if len(raw) > 65536 or not raw.endswith(b"\n"):
+            return EXIT_USAGE  # framing lost: never continue from a partial message
+        try:
+            request = godot_session.strict_json(raw)
+            require(isinstance(request, dict) and set(request) == {"id", "argv"} and
+                    godot_session.integer(request["id"], 1), "worker_protocol", "Invalid interaction request")
+            argv = request["argv"]
+            require(isinstance(argv, list) and 1 <= len(argv) <= 20 and all(isinstance(x, str) for x in argv)
+                    and argv[0] in {"camera", "capture"}, "worker_protocol", "Unsupported interaction operation")
+            args = parser.parse_args(argv)
+        except (SystemExit, WorkerError, godot_session.SessionError, ValueError):
+            return EXIT_USAGE  # malformed framing is a transport failure, not a retry
+        try:
+            reply = {"ok": True, "data": {**HANDLERS[args.command](args), "python_client_pid": os.getpid()}}
+        except WorkerError as error:
+            reply = {"ok": False, "code": error.code, "message": str(error), "exitCode": error.exit_code}
+        except godot_session.SessionError as error:
+            reply = {"ok": False, "code": "session", "message": f"session: {error}", "exitCode": EXIT_USAGE}
+        print(json.dumps({"id": request["id"], **reply}, ensure_ascii=True, allow_nan=False), flush=True)
+    return EXIT_OK
+
+
 def main(argv=None):
+    if (sys.argv[1:] if argv is None else argv) == ["--interactive-stdio"]:
+        return serve_interaction()
     args = build_parser().parse_args(argv)
     try:
         result = HANDLERS[args.command](args)

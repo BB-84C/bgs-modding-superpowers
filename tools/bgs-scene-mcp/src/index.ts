@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ExteriorStream, streamCamera } from "./exterior-stream.js";
+import { WarmWorker } from "./warm-worker.js";
 
 import {
   buildWorkerArgv,
@@ -249,7 +250,41 @@ interface RunOutcome {
   detail?: unknown;
 }
 
+const warmWorkers = new Map<string, WarmWorker>();
+const residentQueue = new Map<string, Promise<unknown>>();
+
 function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Parameters<typeof buildWorkerArgv>[2] = {}): Promise<RunOutcome> {
+  if (!["camera", "capture", "status", "apply-records", "reconnect", "close"].includes(command)) {
+    return runWorkerOnce(config, command, extras);
+  }
+  const key = JSON.stringify([config.workRoot, config.sessionId]);
+  const next = (residentQueue.get(key) ?? Promise.resolve()).then(async (): Promise<RunOutcome> => {
+    if (command === "close") {
+      warmWorkers.get(key)?.close();
+      warmWorkers.delete(key);
+    }
+    if (command !== "camera" && command !== "capture") return runWorkerOnce(config, command, extras);
+    let argv: string[];
+    try { argv = buildWorkerArgv(config, command, extras).slice(2); }
+    catch (error) { return { ok: false, code: "invalid_request", message: String(error) }; }
+    let client = warmWorkers.get(key);
+    if (!client?.alive) {
+      const temp = join(dirname(config.workRoot), "tmp", `${config.sessionId}-interaction`);
+      mkdirSync(temp, { recursive: true });
+      client = new WarmWorker(config.python, config.script, config.productRoot, {
+        ...process.env, TEMP: temp, TMP: temp, TMPDIR: temp, BGS_SCENE_OWNER_PID: String(process.pid),
+      });
+      warmWorkers.set(key, client);
+    }
+    return client.request(argv, config.timeoutSeconds + 30);
+  });
+  residentQueue.set(key, next);
+  const settled = () => { if (residentQueue.get(key) === next) residentQueue.delete(key); };
+  void next.then(settled, settled);
+  return next;
+}
+
+function runWorkerOnce(config: WorkerConfig, command: WorkerCommand, extras: Parameters<typeof buildWorkerArgv>[2] = {}): Promise<RunOutcome> {
   let argv: string[];
   try {
     argv = buildWorkerArgv(config, command, extras);
@@ -1551,6 +1586,10 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
+  process.stdin.once("end", () => {
+    for (const client of warmWorkers.values()) client.close();
+    warmWorkers.clear();
+  });
 
   await server.connect(new StdioServerTransport());
 }
