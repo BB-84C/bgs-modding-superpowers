@@ -412,6 +412,8 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
             "elapsed_s": round(time.monotonic() - started, 2)}
     if convergence:
         info["asset_convergence"] = convergence
+    # Keep the complete native ledger with its package, not in the inline MCP receipt.
+    (out / (label + "-skipped.json")).write_text(json.dumps(skipped, indent=1), encoding="utf-8")
     return pin(package / "scene.json"), info
 
 

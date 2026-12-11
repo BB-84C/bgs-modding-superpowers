@@ -15,6 +15,8 @@ const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
 # Ground contact is a small preview correction, not a replacement for authored Z.
 # The observed FO4 LAND vs LOD seam error reaches 68 BU; allow one 8-BU step past it.
 const FO4_LAND_CONTACT_TOLERANCE_BU := 72.0
+# About one BTD LOD0 sample spacing (0.78125 m); retain larger authored separations.
+const STARFIELD_BTD_CONTACT_TOLERANCE_M := 0.75
 
 const OBJECT_SHADER := """shader_type spatial;
 render_mode cull_disabled;
@@ -943,13 +945,17 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 			# Two terrain sources, one shape: the land document samples its own near cells,
 			# the BTD source samples its material/height grid. Neither changes the other.
 			var ground := 0.0
+			var tolerance := NAN
 			if _terrain_source == "btd_surface":
-				ground = _btd_ground_offset(float(values[1]), -float(values[2]))
+				ground = _btd_ground_height(float(values[1]), -float(values[2]))
+				tolerance = STARFIELD_BTD_CONTACT_TOLERANCE_M
 			else:
 				ground = LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
-			var offset := float(values[0]) - ground
 			if _terrain_source == "land_layers" and str(scene.get("game", "")) == "fallout4":
-				offset = _fo4_land_contact_offset(float(values[0]), ground)
+				tolerance = FO4_LAND_CONTACT_TOLERANCE_BU
+			var offset := float(values[0]) - ground
+			if is_finite(tolerance):
+				offset = _ground_contact_offset(float(values[0]), ground, tolerance)
 				if not is_finite(offset):
 					continue
 			offsets[instance] = offset
@@ -993,9 +999,9 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 
 ## Snap only plausible terrain contacts; hanging meshes and raised structures
 ## keep their record placement. This offset is added to world translation Z.
-static func _fo4_land_contact_offset(lowest_z: float, terrain_z: float) -> float:
+static func _ground_contact_offset(lowest_z: float, terrain_z: float, tolerance: float) -> float:
 	var delta := terrain_z - lowest_z
-	return delta if is_finite(delta) and absf(delta) <= FO4_LAND_CONTACT_TOLERANCE_BU else NAN
+	return delta if is_finite(delta) and absf(delta) <= tolerance else NAN
 
 
 func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Dictionary) -> ArrayMesh:
@@ -1483,9 +1489,9 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 ## Ground offset for one instance: the BTD surface is a regular grid of native (x, y) samples
 ## with the height in native z, sampled bilinearly at the same (x, -y) convention the land path
 ## uses so the object grounding code stays one branch.
-func _btd_ground_offset(x: float, y: float) -> float:
+func _btd_ground_height(x: float, y: float) -> float:
 	if _btd_heights.is_empty() or _btd_grid.is_empty():
-		return 0.0
+		return NAN
 	var width := int(_btd_grid.width)
 	var height := int(_btd_grid.height)
 	var origin: Vector2 = _btd_grid.origin
@@ -1493,7 +1499,7 @@ func _btd_ground_offset(x: float, y: float) -> float:
 	var gx := (x - origin.x) / step
 	var gy := (-y - origin.y) / step
 	if gx < 0.0 or gy < 0.0 or gx > float(width - 1) or gy > float(height - 1):
-		return 0.0
+		return NAN
 	var x0 := int(floor(gx))
 	var y0 := int(floor(gy))
 	var x1 := mini(x0 + 1, width - 1)
