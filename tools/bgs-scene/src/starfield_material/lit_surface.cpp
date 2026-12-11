@@ -570,6 +570,7 @@ std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface
     if(!db) {
         export_profile::Scope phase(export_profile::Phase::cdb);
         db=std::make_shared<sfmat::Database>(file);
+        db->index_material_identities();
     }
     sfmat::check(&db->input==&file,"invalid_arguments","CDB cache is bound to a different source");
     return project_surface_batch(*db,requests,true);

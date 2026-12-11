@@ -39,7 +39,11 @@ struct Database {
     std::vector<Event> events(const std::set<uint32_t>&);
     // Reference traversal; also preserves error ordering on structurally invalid event streams.
     std::vector<Event> scan_events(const std::set<uint32_t>&);
+    // Enable only for repeated material queries against this immutable CDB.
+    void index_material_identities();
+    uint32_t material_identity_target(const Identity&) const;
 private:
+    std::optional<std::vector<uint32_t>> material_identities;
     // The file/ordinal/epoch admission bounds fit all wire offsets into 32 bits.
     struct IndexedEvent { uint32_t ordinal, component_index, row_offset, epoch, db, key, ref, auxiliary; };
     std::vector<IndexedEvent> event_index;
