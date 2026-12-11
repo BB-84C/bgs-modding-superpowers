@@ -30,8 +30,11 @@ Lengths are native game units, angles degrees, colours 0..1 (authored 0..255 div
 255, no colour-space transform).
 """
 import json
+import math
 import os
 import re
+
+from starfield_ref_math import package_placement_matrix
 
 SCHEMA = "bgs-scene-lights/v1"
 LIGHT_ROW_SCHEMA = "bgs-scene-light-list/v1"
@@ -332,6 +335,94 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
         "cellLighting": cell_lighting,
         "lights": lights,
     }
+
+
+def collect_starfield_preview(cell_refs, children):
+    """Project actual Starfield lamps without synthesizing TES5/FO4 fog or using XRDS."""
+    rows, skipped, bases = [], [], {}
+
+    def number(value, default):
+        try:
+            value = float(value)
+            return value if math.isfinite(value) else default
+        except (ValueError, TypeError):
+            return default
+
+    def vec(row):
+        return [number(row.get(k), 0.0) for k in "xyz"]
+
+    for ref in cell_refs.get("references", []):
+        base = ref.get("base") or {}
+        if base.get("signature") != "LIGH" or ref.get("deleted") or ref.get("initiallyDisabled"):
+            continue
+        dat2 = ref.get("baseLight") or {}
+        xlig = ref.get("lightData") or {}
+        xald = ref.get("areaLight") or {}
+        form = ref.get("formId")
+        radius = number(dat2.get("radius"), 0.0)
+        power = number(dat2.get("luminousPower"), 0.0)
+        scale = number(xlig.get("luminousScale"), 1.0)
+        if radius <= 0 or power <= 0 or scale <= 0 or not (ref.get("position") or {}).get("present"):
+            skipped.append({"formId": form, "reason": "no_positive_DAT2_range_or_flux_or_no_position"})
+            continue
+        key = (base.get("file"), base.get("formId"))
+        if key not in bases:
+            typed = {}
+            if all(key):
+                try:
+                    typed = {entry["object"]["name"]: entry["object"] for entry in children(*key, "DAT2")
+                             if isinstance(entry.get("object"), dict) and "name" in entry["object"]}
+                except (ValueError, OSError):
+                    pass
+            bases[key] = typed
+        typed = bases[key]
+        flags = int(number(typed.get("Flags", {}).get("editValue"), 0.0))
+        if flags & 0x10:
+            skipped.append({"formId": form, "reason": "DAT2_off_by_default"})
+            continue
+        label = typed.get("Light Type", {}).get("value")
+        kind = {"Omnidirectional": "omni", "Shadow Spotlight": "spot", "NonShadow Spotlight": "spot"}.get(label)
+        notes = []
+        if kind is None:
+            notes.append("DAT2_type_unavailable_to_omni")
+            kind = "omni"
+        color = re.fullmatch(r"RGB\((\d+),\s*(\d+),\s*(\d+)\)", typed.get("Color", {}).get("summary", ""))
+        rgb = [min(255, int(x)) / 255.0 for x in color.groups()] if color else [1.0, 1.0, 1.0]
+        if not color:
+            notes.append("DAT2_RGB_unavailable_to_white")
+        if flags & 0x100:
+            notes.append("PBR_temperature_not_simulated")
+        if label == "Shadow Spotlight":
+            notes.append("spot_shadows_not_simulated")
+        if number(xlig.get("fovOffAxis"), 0.0):
+            notes.append("off_axis_cone_to_symmetric")
+        if number(xlig.get("innerFov"), 0.0) or number(typed.get("Inner FOV", {}).get("value"), 0.0):
+            notes.append("inner_cone_to_preview_attenuation")
+        width = max(0.0, number(xald.get("width"), 0.0))
+        height = max(0.0, number(xald.get("height"), 0.0))
+        emitter_radius = max(0.0, number(xald.get("radius"), 0.0))
+        range_m = radius * max(0.01, number(ref.get("scale"), 1.0))
+        end_cap = number(xlig.get("endDistanceCap"), 0.0)
+        if end_cap > 0:
+            range_m = min(end_cap, range_m)
+        if max(width, height, emitter_radius) > 0:
+            notes.append("area_to_enlarged_omni")
+            kind = "omni"
+            range_m += max(emitter_radius, math.hypot(width, height) * 0.5)
+        m = package_placement_matrix([0, 0, 0], [math.radians(a) for a in vec(ref.get("rotation") or {})], 1)
+        if kind == "spot":
+            notes.append("preview_beam_axis_local_minus_x")
+        rows.append({"formId": form, "base": key[1], "kind": kind,
+                     "position": vec(ref["position"]), "direction": [-m[0], -m[4], -m[8]],
+                     "radius": min(250.0, max(0.05, range_m)), "dat2Radius": radius,
+                     "color": rgb, "luminousPowerLm": power, "luminousScale": scale,
+                     "energy": min(8.0, power * scale / 2000.0),
+                     "falloff": min(4.0, max(0.5, number(dat2.get("falloffExponent"), 1.0))),
+                     "halfAngleDegrees": min(89.0, max(1.0, number(dat2.get("fov"), 90.0) * 0.5)),
+                     "area": {"width": width, "height": height, "radius": emitter_radius},
+                     "notes": notes})
+    return {"schema": "bgs-scene-starfield-light-preview/v1", "lights": rows, "skipped": skipped,
+            "localLightLimit": 8, "rangePolicy": "DAT2 in preview world metres; XRDS ignored"}
 
 
 # --------------------------------------------------------------------------- text rendering

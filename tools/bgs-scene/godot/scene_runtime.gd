@@ -42,6 +42,7 @@ var _lights_root: Node3D = null
 var _light_entries: Array = []
 var _light_limit: int = 8
 var _omni_lights: Array = []
+var _starfield_lamps: Array = []
 var _attempted = false
 var _assembled = false
 var _ready = false
@@ -116,6 +117,14 @@ func setup_receipt() -> Dictionary:
 	if not _preview_fog.is_empty(): receipt["preview_fog"] = _preview_fog.duplicate()
 	if not _preview_synthetic_lights.is_empty():
 		receipt["preview_synthetic_lights"] = _preview_synthetic_lights.duplicate()
+	if not _starfield_lamps.is_empty():
+		var adopted: Array = []
+		for lamp in _starfield_lamps:
+			if lamp.visible:
+				adopted.append({"name": str(lamp.name), "kind": lamp.get_class(), "energy": lamp.light_energy,
+					"range": lamp.spot_range if lamp is SpotLight3D else lamp.omni_range,
+					"position": [lamp.position.x,lamp.position.y,lamp.position.z]})
+		receipt["starfield_lights"] = {"available":_starfield_lamps.size(),"active":adopted}
 	return receipt
 
 
@@ -615,6 +624,14 @@ func _assemble() -> bool:
 	# Authored cell lighting (XCLL) and the light set travel in optional package tables. A package
 	# without them keeps the lighting above byte-identical; one with them is lit by its own cell.
 	var preview := _preview_settings()
+	if not native_dialect and _args.get("starfield_resident_winding",false):
+		var sf: Variant = preview.get("starfield_lights")
+		if sf is Dictionary and sf.get("schema") == "bgs-scene-starfield-light-preview/v1" and sf.get("lights") is Array:
+			_add_starfield_lamps(sf.lights)
+			if not _starfield_lamps.is_empty():
+				env.ambient_light_energy = 0.14
+				light.light_energy = 0.075
+				light.light_specular = 0.0
 	_light_entries = _scene.get("lights", []) if _scene.get("lights") is Array else []
 	_light_limit = int(preview.get("light_limit", 8))
 	_lights_root = Node3D.new(); _lights_root.name = "Lights"; _world.add_child(_lights_root)
@@ -708,7 +725,46 @@ func _light_preview_range(radius: float) -> float:
 	# radius while keeping the authored order of magnitude, and the receipt states the scale.
 	return clampf(radius * 10.0, 320.0, 1100.0)
 
+func _add_starfield_lamps(rows: Array) -> void:
+	for row in rows:
+		if not row is Dictionary or not row.get("kind") in ["omni", "spot"]:
+			continue
+		var lamp: Light3D
+		if row.kind == "spot":
+			var spot := SpotLight3D.new()
+			spot.spot_range = row.radius
+			spot.spot_angle = row.halfAngleDegrees
+			spot.spot_attenuation = row.falloff
+			lamp = spot
+		else:
+			var omni := OmniLight3D.new()
+			omni.omni_range = row.radius
+			omni.omni_attenuation = row.falloff
+			lamp = omni
+		lamp.name = "StarfieldLight_" + str(row.formId)
+		lamp.position = P * _vec(row.position)
+		lamp.light_color = Color(row.color[0], row.color[1], row.color[2])
+		lamp.light_energy = row.energy
+		lamp.light_specular = 0.20
+		lamp.shadow_enabled = false
+		lamp.visible = false
+		_world.add_child(lamp)
+		if lamp is SpotLight3D:
+			var aim: Vector3 = (P * _vec(row.direction)).normalized()
+			lamp.look_at(lamp.position + aim, Vector3.RIGHT if absf(aim.dot(Vector3.UP)) > 0.99 else Vector3.UP)
+		_starfield_lamps.append(lamp)
+
+
 func _place_cell_lights(eye: Vector3) -> void:
+	if not _starfield_lamps.is_empty():
+		# Mobile supports at most eight local lights per mesh. Prioritize the
+		# camera and the surface immediately ahead of it, not distant fixtures.
+		var pivot: Vector3 = eye - _camera.basis.z * 2.0
+		var order := _starfield_lamps.duplicate()
+		order.sort_custom(func(a: Light3D, b: Light3D):
+			return pivot.distance_squared_to(a.position) < pivot.distance_squared_to(b.position))
+		for i in range(order.size()):
+			order[i].visible = i < 8
 	# Only the nearest lights are switched on: an interior can carry dozens of candles and every
 	# extra omni costs a forward pass. Distances are measured in the same converted frame.
 	if _omni_lights.is_empty():

@@ -486,13 +486,15 @@ def fo4_height_fog(source, scene):
             "density": max(-0.02, min(0.02, density))}
 
 
-def write_preview_settings(stage, projection, fov, near=None, height_fog=None):
+def write_preview_settings(stage, projection, fov, near=None, height_fog=None, starfield_lights=None):
     """Stage optional viewer settings separately from the admitted package."""
     payload = {"projection": projection, "fov": float(fov or 75.0)} if projection else {}
     if near is not None and projection:
         payload["near"] = float(near)
     if height_fog is not None:
         payload["height_fog"] = height_fog
+    if starfield_lights is not None:
+        payload["starfield_lights"] = starfield_lights
     if payload:
         (Path(stage) / "preview.json").write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
 
@@ -866,7 +868,8 @@ def command_start(args):
         expected_size = (config_value["resolution"]["width"], config_value["resolution"]["height"])
     stage_pins = stage_project(product_root, layout["stage"])
     write_preview_settings(layout["stage"], getattr(args, "projection", None),
-                           getattr(args, "fov", None), getattr(args, "near", None), height_fog)
+                           getattr(args, "fov", None), getattr(args, "near", None), height_fog,
+                           getattr(args, "starfield_lights", None))
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
     startup["lifecycle"] = lifecycle
     startup_pin = write_new_json(layout["startup"], startup)
@@ -3017,6 +3020,7 @@ def command_view(args):
     def timed(name):
         timings[name] = round(time.time() - clock0, 2)
     cell_view = None
+    starfield_lights = None
     models = {}
     instances = []
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
@@ -3043,6 +3047,11 @@ def command_view(args):
             require(bool(models), "cell_roster", "every REFR under the cell is a marker or an effect")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
+            if args.game == "starfield" and roster_pages and roster_pages[0].get("cell", {}).get("exterior") is False:
+                import cell_lights
+                starfield_lights = cell_lights.collect_starfield_preview(
+                    {"references": [ref for page in roster_pages for ref in page.get("references", [])]},
+                    lambda file, form, path: cell_children(pipe, file, form, path))
             cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
                          "rosterSource": roster_source,
                          "markers": markers, "models": len(models), "instances": len(instances),
@@ -3383,12 +3392,16 @@ def command_view(args):
         cell_view["height_fog"] = height_fog
     worker_key = (_cache_key("worker-height-fog", package_dir.name, height_fog)
                   if height_fog is not None else package_dir.name)
+    if starfield_lights is not None:
+        cell_view["starfield_lighting"] = starfield_lights
+        worker_key = _cache_key("worker-starfield-lights", worker_key, starfield_lights)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
         projection=projection, fov=fov, near=overview_near_value, height_fog=height_fog,
+        starfield_lights=starfield_lights,
         detachable=args.keep_session or getattr(args, "reuse_worker", False),
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)

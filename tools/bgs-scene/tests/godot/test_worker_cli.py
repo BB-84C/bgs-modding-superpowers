@@ -231,6 +231,36 @@ class StarfieldCellBudgetTests(unittest.TestCase):
         self.assertLessEqual(phases["preflight"] + 510, 600)
 
 
+class StarfieldAuthoredLightTests(unittest.TestCase):
+    def test_actual_dat2_defines_extent_and_type_xrds_does_not(self):
+        from cell_lights import collect_starfield_preview
+        from copy import deepcopy
+
+        light = {"formId": "001D915F", "base": {"file": "Starfield.esm", "formId": "0007930C", "signature": "LIGH"},
+                 "position": {"x": 1, "y": 2, "z": 3, "present": True}, "rotation": {"y": 270},
+                 "baseLight": {"radius": 5, "luminousPower": 5000, "fov": 90},
+                 "lightData": {"luminousScale": 0.4, "endDistanceCap": 4}, "lightRadius": {"value": -10000}}
+        area = deepcopy(light)
+        area["formId"] = "001D9164"
+        area["areaLight"] = {"width": 2, "height": 2}
+        lookups = []
+
+        def typed(*args):
+            lookups.append(args)
+            return [{"object": {"name": "Light Type", "value": "Shadow Spotlight"}},
+                    {"object": {"name": "Color", "summary": "RGB(255, 128, 0)"}}]
+
+        result = collect_starfield_preview({"references": [light, area]}, typed)
+        spot, omni = result["lights"]
+        self.assertEqual(lookups, [("Starfield.esm", "0007930C", "DAT2")])
+        self.assertEqual((spot["kind"], spot["radius"], spot["halfAngleDegrees"], spot["energy"]), ("spot", 4, 45, 1))
+        self.assertAlmostEqual(spot["direction"][2], -1.0)
+        self.assertEqual(spot["color"], [1, 128 / 255, 0])
+        self.assertEqual(omni["kind"], "omni")
+        self.assertGreater(omni["radius"], spot["radius"])
+        self.assertIn("area_to_enlarged_omni", omni["notes"])
+
+
 class CellLightingRoutingTests(unittest.TestCase):
     def test_starfield_never_calls_tes5_fo4_auto_lighting_collector(self):
         from argparse import Namespace
