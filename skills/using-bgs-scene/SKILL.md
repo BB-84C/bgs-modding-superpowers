@@ -272,7 +272,7 @@ xedit_stop({ "session": "xs_…" })
 
 A normal one-shot `scene_view` removes its private `sv_…` work directory after returning the PNG inline. Pass `out` to keep the PNG and receipt on disk; receipt paths under the private work directory are not durable. `keepSession` / `keepPackage` explicitly retain work files. The frozen asset cache keeps at most 2 GiB at rest by evicting least recently used idle entries; entries last observed without a live xEdit session for an hour are removed even below the cap. A render actively using an entry is never evicted.
 
-`xedit_stop` closes the daemon. It **refuses while the session has unsaved or pending-shutdown state** (`xedit_dirty` shows it) — `force: true` abandons that state and is never proof of durability. Under `stock-owned-edit` there is no pending save at all: the edits are in-memory and stop discards them (no save dialog, nothing written). If the same Data directory is shared with other agents, stop promptly — a live daemon blocks the next editor on that Data.
+After closing your scene, call `xedit_stop({ session: "xs_…", discard: true })` to end a MO2 preview and discard only new, unsaved test plugins created in that session. Check `data.discardedFiles`. It refuses pending saves, dirty existing plugins, or changes of uncertain origin. `force: true` is not a workaround; it can abandon other state. Under `stock-owned-edit`, plain `xedit_stop` already discards the in-memory edits. A live daemon blocks another editor on the same Data directory, so close your session when you finish.
 
 ## Common Errors
 
