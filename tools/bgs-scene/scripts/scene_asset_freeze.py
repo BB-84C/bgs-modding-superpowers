@@ -18,9 +18,11 @@ Usage from the command line:
         --path meshes/...nif [--path ...]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -87,16 +89,24 @@ class ArchiveIndex:
             raise RuntimeError("extract reported success but " + str(target) + " is missing")
         return target
 
-    def ensure(self, root, logical_paths):
-        """Extract every missing logical path; returns the list that was extracted."""
-        created = []
+    def ensure(self, root, logical_paths, *, workers=1, deadline=None):
+        """Extract distinct outputs; use parallel reads only with an already populated index."""
+        missing = {}
+        root = Path(root)
         for logical in logical_paths:
-            target = Path(root) / logical.replace("\\", "/")
-            if target.is_file():
-                continue
-            self.extract(root, logical)
-            created.append(logical)
-        return created
+            logical = logical.replace("\\", "/")
+            if not (root / logical).is_file():
+                missing.setdefault(logical.lower(), logical)
+        def pull(path):
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            self.extract(root, path)
+            return path
+
+        if workers > 1 and len(missing) > 1 and all(path in self.found for path in missing):
+            with ThreadPoolExecutor(max_workers=min(workers, len(missing))) as pool:
+                return [path for path in pool.map(pull, missing.values()) if path is not None]
+        return [created for path in missing.values() if (created := pull(path)) is not None]
 
 
     def prefill(self):

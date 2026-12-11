@@ -105,6 +105,21 @@ up. cell.degraded in the receipt is that ledger, and cell.frozen_dependencies li
 freezer added.
 
 
+## Bound the interior asset search
+
+For Starfield, an exporter that supports `--collect-missing REPORT.json` is queried in scan-only
+mode until its `bgs-scene-missing-assets/v1` report has no new paths. A successful scan does
+not write a package: the worker reserves time for one ordinary export after discovery. Older
+exporters still use the skip ledger, including logical paths containing spaces, and preserve the
+last usable package while trying a new round.
+
+`view --cell` defaults to 24 rounds and a 240 s asset-stage budget. For diagnostics, override
+with `--asset-max-rounds` and `--asset-time-budget` (seconds). If the search reaches a cap and a
+usable package can be produced, it still renders and the view receipt carries
+`degraded: "asset_convergence_cap"` and `assets.unresolved[]` (the known outstanding paths,
+not a claim that all missing assets have been discovered). A capped package is never published
+as a complete package-cache hit. No usable package is still an error, not an empty render.
+
 ## Persistent session and warm path
 
 iew --keep-session is the stable interactive interface: the worker stays alive after the first
