@@ -88,7 +88,79 @@ def _plane_height(metadata):
     return None, 'height_unavailable'
 
 
-def collect_water(pipe, land, extent_min, extent_max, lod):
+
+def watr_material(game, colors, physical, record):
+    fields = {x['name']: x for x in (*record, *physical, *colors) if 'name' in x}
+
+    def rgb(name):
+        match = re.fullmatch(r'RGB\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)', fields.get(name, {}).get('summary', ''))
+        if match:
+            values = list(map(int, match.groups()))
+            if all(v <= 255 for v in values):
+                return values
+        return None
+
+    def number(name):
+        try:
+            v = float(fields.get(name, {}).get('value', 'nan'))
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) else None
+
+    def bounded(name, top=1):
+        value = number(name)
+        return value/top if value is not None and 0 <= value <= top else None
+
+    shallow, deep = rgb('Shallow Color'), rgb('Deep Color')
+    if shallow is None and deep is None:
+        return None
+    material = dict(shallow_rgb=shallow or deep, deep_rgb=deep or shallow, reflection_rgb=rgb('Reflection Color'))
+    if game == 'fallout4':
+        material.update(shallow_alpha=bounded('Shallow Alpha'), deep_alpha=bounded('Deep Alpha'),
+                        depth_bu=number('Depth Amount'), reflectivity=bounded('Reflectivity Amount'),
+                        fresnel=bounded('Fresnel Amount'), fog_amount=bounded('Underwater Fog Amount'))
+    else:
+        opacity = bounded('ANAM - Opacity', 100)
+        material.update(shallow_alpha=opacity, deep_alpha=opacity,
+                        depth_bu=number('Fog Properties - Above Water - Fog Distance - Far Plane'),
+                        reflectivity=bounded('Water Properties - Reflectivity Amount'),
+                        fresnel=bounded('Water Properties - Fresnel Amount'),
+                        fog_amount=bounded('Fog Properties - Above Water - Fog Amount'))
+    return {key: value for key, value in material.items() if value is not None}
+
+
+def _ref_id(value, signature):
+    match = re.search(r'\[' + signature + r':([A-Fa-f0-9]{8})\]', str(value))
+    return match.group(1).upper() if match else None
+
+
+def _read_watr(pipe, game, form_id, files):
+    # xEdit supplies load-order FormIDs in waterType and linked-element labels.
+    if not re.fullmatch('[A-Fa-f0-9]{8}', form_id):
+        return None
+    prefix = form_id[:5] if form_id.startswith('FE') else form_id[:2]
+    plugin = files.get(prefix)
+    if not plugin:
+        return None
+    reply = _get(pipe, 'records.winning_override', dict(file=plugin, formId=form_id), optional=True)
+    obj = reply.get('object') or {}
+    if obj.get('signature') != 'WATR' or obj.get('isDeleted'):
+        return None
+    locator = reply['locator']
+    def children(path):
+        result = _get(pipe, 'elements.children', {**locator, 'path':path, 'limit':64}, optional=True)
+        return [row['object'] for row in result.get('children', []) if 'object' in row]
+    if game == 'fallout4':
+        physical = children('DNAM\\Physical Properties')
+        colors = children('DNAM\\Fog Properties') + physical
+    else:
+        physical = children('DNAM')
+        colors = children('DNAM\\Color Properties')
+    material = watr_material(game, colors, physical, _record_fields(pipe, locator))
+    return None if material is None else dict(material, record=locator, editor_id=obj.get('editorId'))
+
+
+def collect_water(pipe, land, extent_min, extent_max, lod, game):
     world = land['worldspace']
     locator = {k:world[k] for k in ('file','formId')}
     wrld = _winner(pipe, locator)
@@ -117,6 +189,11 @@ def collect_water(pipe, land, extent_min, extent_max, lod):
                            **({'includeWater': True} if modern else {})))
                 halo.update({tuple(c['grid']):c for c in ext['cells'] if c.get('cell')})
     planes, observations = [], []
+    world_type = _ref_id(_field(fields, 'NAM2').get('value'), 'WATR')
+    files = {str(f.get('loadOrderFileId', '')).replace(':', '').upper():f['fileName']
+             for f in _get(pipe, 'files.list', {}).get('files', []) if 'fileName' in f}
+    materials = {}
+
     for scope, mapping in (('near',near), ('lod',halo)):
         for (x,y), row in sorted(mapping.items()):
             cell = row['cell']
@@ -127,6 +204,7 @@ def collect_water(pipe, land, extent_min, extent_max, lod):
                 if scope == 'lod' and metadata.get('noLodWater') is True:
                     height, reason = None, 'no_lod_water'
                 state = (metadata.get('height') or {}).get('state')
+                cell_type = metadata.get('waterType')
             else:
                 source = _winner(pipe, {k:cell[k] for k in ('file','formId')})
                 data = _record_fields(pipe, source)
@@ -138,10 +216,20 @@ def collect_water(pipe, land, extent_min, extent_max, lod):
                 if scope == 'lod' and words and 'No LOD Water' in words.split(', '):
                     height, reason = None, 'no_lod_water'
                 state = read_height(raw)[1]
+                cell_type = _ref_id(_field(data, 'XCWT').get('value'), 'WATR')
             observations.append(dict(cell=[x,y], scope=scope, record=source, height_bu=height,
                                      state=reason, xclw_state=state, land_present=row.get('landPresent', True)))
             if height is not None:
+                selected = None
+                for water_id in filter(None,(cell_type, world_type)):
+                    if water_id not in materials:
+                        materials[water_id] = _read_watr(pipe, game, water_id, files)
+                    if materials[water_id] is not None:
+                        selected = water_id
+                        break
+                observations[-1].update(water_type=selected, water_type_source=('CELL.XCWT' if selected and selected==cell_type else 'WRLD.NAM2' if selected else 'default'))
                 planes.append(dict(cell=[x,y], bounds_bu=[x*CELL_BU,(x+1)*CELL_BU,y*CELL_BU,(y+1)*CELL_BU],
-                                   height_bu=height, scope=scope, source=reason))
+                                   height_bu=height, scope=scope, source=reason, material=selected))
     return dict(schema=SCHEMA, planes=planes, worldspace=wrld, default_water_bu=default,
-                recorded_lod_water_bu=far_default, observations=observations)
+                recorded_lod_water_bu=far_default, observations=observations,
+                materials={key:value for key,value in materials.items() if value is not None})

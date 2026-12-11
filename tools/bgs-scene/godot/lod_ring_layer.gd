@@ -754,10 +754,46 @@ static func page_uv_transform(bounds: Array) -> Vector4:
 		1.0 / (float(bounds[1]) - float(bounds[0])), 1.0 / (float(bounds[3]) - float(bounds[2])))
 
 
+# Native BTR skirts are vertical at the tile perimeter, including faces with
+# normal.y == 0 that the downward-underside check alone cannot catch.
+static func native_tile_skirt(a: Vector3, b: Vector3, c: Vector3, rect: Array) -> bool:
+	if rect.size() != 4:
+		return false
+	for axis in [0, 2]:
+		for side in 2:
+			var limit := float(rect[axis + side])
+			if absf(a[axis] - limit) < 0.01 and absf(b[axis] - limit) < 0.01 and absf(c[axis] - limit) < 0.01:
+				return true
+	return false
+
+
+static func tile_rectangles(tiles: Dictionary) -> Array:
+	_attach_tile_bounds(tiles)
+	var rectangles := []
+	for tile in tiles.values():
+		var bounds: Array = tile.get("bounds", [])
+		if bounds.size() == 4:
+			rectangles.append(bounds)
+	return rectangles
+
+
+static func _subtract_rect(poly: Array, rect: Array) -> Array:
+	var result := []
+	var inside := poly
+	for plane in 4:
+		var outside := _clip_polygon(inside, plane, rect, true)
+		if outside.size() >= 3:
+			result.append(outside)
+		inside = _clip_polygon(inside, plane, rect, false)
+		if inside.size() < 3:
+			break
+	return result
+
+
 ## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
 ## the near heights (bilinear sample of the 33x33 grids).
 static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {},
-		stitch_profiles: Array = [], feather_bu: float = 0.0) -> ArrayMesh:
+		stitch_profiles: Array = [], feather_bu: float = 0.0, occupied: Array = []) -> ArrayMesh:
 	var positions: Array = tile.get("positions", [])
 	var tile_uvs: Array = tile.get("uvs", [])
 	var indices: Array = tile.get("indices", [])
@@ -775,21 +811,22 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			poly.append({"pos": Vector3(float(p[0]), float(p[1]), float(p[2])),
 				"uv": Vector2(float(u[0]), float(u[1]))})
 		var normal: Vector3 = (poly[1].pos - poly[0].pos).cross(poly[2].pos - poly[0].pos)
-		# Only downward faces are BTR undersides/skirts; vertical triangles are real cliffs.
-		if normal.length() > 0.0 and normal.normalized().y < -SKIRT_NORMAL_Y:
+		if native_tile_skirt(poly[0].pos, poly[1].pos, poly[2].pos, tile.get("bounds", [])) \
+				or (normal.length() > 0.0 and normal.normalized().y < -SKIRT_NORMAL_Y):
 			continue
-		if footprint.is_empty():
-			_fan(poly, vertices, uvs, kept)
-			continue
-		for plane in 4:
-			var piece: Array = poly
-			for earlier in plane:
-				piece = _clip_polygon(piece, earlier, footprint, false)
-				if piece.is_empty():
+		var parts := [poly]
+		# For coarse fallback subtract the actual finer tiles, not their bounding box.
+		if not occupied.is_empty():
+			for rect in occupied:
+				var next := []
+				for piece in parts:
+					next.append_array(_subtract_rect(piece, rect))
+				parts = next
+				if parts.is_empty():
 					break
-			if piece.is_empty():
-				continue
-			piece = _clip_polygon(piece, plane, footprint, true)
+		elif not footprint.is_empty():
+			parts = _subtract_rect(poly, footprint)
+		for piece in parts:
 			_fan(piece, vertices, uvs, kept)
 	if kept.is_empty():
 		return null
@@ -933,15 +970,14 @@ static func inner_skirt_mesh(mesh: ArrayMesh, rect: Array, depth: float) -> Arra
 static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		textures: Dictionary, near_heights: Dictionary = {}, use_normals: bool = true,
 		stitch_profiles: Array = [], feather_bu: float = 0.0,
-		fade_bu: float = 256.0, skirt_depth: float = 0.0) -> Array:
+		fade_bu: float = 256.0, skirt_depth: float = 0.0, occupied: Array = []) -> Array:
 	var report: Array = []
-	if fade_bu > 0.0:
-		_attach_tile_bounds(tiles)
+	_attach_tile_bounds(tiles)
 	for name in tiles.keys():
 		var tile: Dictionary = tiles[name]
 		var bounds: Array = tile.get("bounds", [])
 		var neighbour_pages := _neighbour_pages(tiles, bounds) if fade_bu > 0.0 else {}
-		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu)
+		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu, occupied)
 		if mesh == null:
 			continue
 		var node := MeshInstance3D.new()
@@ -973,8 +1009,11 @@ static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 			wall.material_override = material
 			wall.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			node.add_child(wall)
+		var overlap := 0
+		for rect in ([footprint] if occupied.is_empty() else occupied):
+			overlap += triangles_inside(mesh, rect)
 		report.append({"name": str(name), "triangles_in": int(tile.get("triangle_count", 0)),
-			"triangles_drawn": triangles(mesh), "triangles_inside": triangles_inside(mesh, footprint),
+			"triangles_drawn": triangles(mesh), "triangles_inside": overlap,
 			"skirt_triangles": triangles(skirt), "normal": normal != null})
 	return report
 
