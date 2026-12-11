@@ -1590,7 +1590,7 @@ def read_cell_rows(pipe, file_name, cell_form, collect=None):
     return native, "cell.references"
 
 
-def build_cell_scene(rows, *, full_form_ids=False):
+def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
     """Collapse roster rows into the exporter's model/instance groups, skipping non-content.
 
     One filter for every roster source: a marker NIF, an ambient-FX mesh and a reference with no
@@ -1606,6 +1606,10 @@ def build_cell_scene(rows, *, full_form_ids=False):
         if not row["model"]:
             continue
         logical = _logical_nif(row["model"])
+        if water_deferred is not None and (logical.startswith("meshes/water/")
+                                           or row.get("base_signature") == "WATR"):
+            water_deferred.append({"refr": row["refr"], "base": row.get("base"), "model": logical})
+            continue
         if _is_marker_nif(logical):
             markers += 1
             continue

@@ -98,6 +98,7 @@ def roster_row(entry):
     return {
         "refr": str(entry.get("formId") or "").upper().zfill(8),
         "base": str(base.get("formId") or "").upper().zfill(8),
+        "base_signature": base.get("signature"),
         "model": base.get("modelLogical") or base.get("model") or "",
         "translation": [float(position.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")],
         # `cell.references` reports degrees; the package dialect takes radians: one conversion.
@@ -451,7 +452,18 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
             "elapsed_s": round(time.monotonic() - started, 2)}
     if convergence:
         info["asset_convergence"] = convergence
-    # Keep the complete native ledger with its package, not in the inline MCP receipt.
+    features = data.get("unsupported_features") or []
+    if features:
+        by_reason = {}
+        for row in features:
+            feature = row.get("feature", "")
+            if feature.startswith("material_semantics_degraded:"):
+                reason = feature.split(":", 2)[1]
+                by_reason[reason] = by_reason.get(reason, 0) + 1
+        info["unsupportedFeatureCount"] = len(features)
+        info["materialDegradations"] = by_reason
+        (out / (label + "-features.json")).write_text(json.dumps(features, indent=1), encoding="utf-8")
+    # Keep complete native ledgers with the package, not in the inline MCP receipt.
     (out / (label + "-skipped.json")).write_text(json.dumps(skipped, indent=1), encoding="utf-8")
     return pin(package / "scene.json"), info, carry
 
@@ -512,9 +524,12 @@ def build_starfield(args):
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     # GRID queries may return the same persistent placement in more than one cell.
     rows = list({row["refr"]: row for row in rows if abs(row["translation"][2]) <= 5000}.values())
-    models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True)
+    deferred = []
+    models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True, water_deferred=deferred)
     roster = {"rows": len(rows), "models": len(models), "instances": len(instances),
-              "markers": markers, "effects": effects}
+              "markers": markers, "effects": effects, "water_surface_deferred": len(deferred)}
+    if deferred:
+        (out / "water_surface_deferred.json").write_text(json.dumps(deferred, indent=1), encoding="utf-8")
     batches = partition_starfield_placements(instances)
     t = time.monotonic()
     freeze(models)
@@ -537,11 +552,8 @@ def build_starfield(args):
     x0, y0, x1, y1 = grid
     cx = (x0 + x1 + 1) * 50.0
     cy = (y0 + y1 + 1) * 50.0
-    import struct
-    raw = Path(terrain["heights"]["path"]).read_bytes()
-    width, height = terrain["grid"]["width"], terrain["grid"]["height"]
-    z = struct.unpack_from("<f", raw, 4 * ((height // 2) * width + width // 2))[0]
-    span = max(width, height) * terrain["grid"]["sampleStep"]
+    z = terrain_receipt["nearCenterHeight"]
+    span = max(x1-x0+1, y1-y0+1) * SF.BTD.BTD_CELL_UNITS
     job = {"schema": "bgs-scene-exterior-view/v1", "terrain": terrain,
            "resolution": {"width": 1280, "height": 720}, "frames_per_pose": 6,
            "ground_objects": True,

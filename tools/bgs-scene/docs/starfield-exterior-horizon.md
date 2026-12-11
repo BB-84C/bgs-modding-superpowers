@@ -1,0 +1,9 @@
+# Starfield exterior coverage and horizon
+
+The live Starfield exterior job draws terrain at two geometric rates from the same fixed BTDB v6 height plane. The requested near rectangle is full-resolution; the remaining portion of the admitted 5×5 overlay is sampled every four height samples, and keeps every near-edge vertex along the seam. Both regions share one mesh, one terrain material, the full texture-index grid, and the same sun. A full 5×5 request remains full-resolution and has no internal low-resolution ring. The object roster and camera are still determined by the requested grid, not expanded to the terrain ring.
+
+Beyond the authored overlay the preview uses `far_field: "procedural_backdrop"`: the lower hemisphere of the procedural sky is coloured like distant ground and blends into the sky at the horizon. This is background, not a heightfield or an assertion about the game's actual land beyond the overlay. The receipt reports the backdrop and the count of triangles in the authored downsampled ring.
+
+The `LODMeshesPatch` member `settleeleosext_lod_-3_-3_lod_2_cell0.nif` was decoded and rendered in the diagnostic viewer. Its external mesh is a compound of structure silhouettes (platforms/walls/posts), not a continuous terrain sheet. Its decoded bounds in the diagnostic placement are about 134×145×60 units. That sampled asset is object LOD; the renderer does not use it as height or terrain coverage. Other distant terrain sources remain unverified.
+
+The Starfield opaque pass defers `meshes/water/…` or WATR-base objects to a future water pass. The shared roster filter records `water_surface_deferred` and preserves ACTI objects that are not water. In Eleos this includes REFR `003E67F1`, ACTI `Water50mMudBrownSmooth`, which was shown as a gray opaque rectangle by the material fallback. This is not a marker or an occluder. The nearby high platform and machinery keep their recorded positions.

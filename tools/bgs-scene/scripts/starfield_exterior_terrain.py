@@ -1,6 +1,7 @@
 """Resolve a live Starfield WRLD's authored overlay and build pinned BTD terrain inputs."""
 import json
 import re
+import struct
 import subprocess
 import time
 
@@ -90,11 +91,12 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
     logical = overlay_path(pipe, file, form, file_for_id)
     freeze([logical, CDB])
     samples = BTD.BTD_SAMPLES
-    width, height = samples * (x1 - x0 + 1), samples * (y1 - y0 + 1)
+    tx0, ty0, tx1, ty1 = BTD.BTD_FULL_GRID
+    width, height = samples * (tx1 - tx0 + 1), samples * (ty1 - ty0 + 1)
     docs = {}
     ids = set()
-    for y in range(y0, y1 + 1):
-        for x in range(x0, x1 + 1):
+    for y in range(ty0, ty1 + 1):
+        for x in range(tx0, tx1 + 1):
             data = inspect(btd_exe, 'inspect-btd-surface-cell', '--root', root, '--input',
                            logical, '--x', x, '--y', y)
             docs[x, y] = data
@@ -114,11 +116,18 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
         tile, missing = BTD.surface_texels(data['ltex_form_ids'], data['surface_codes'], slots)
         unresolved += missing
         for row in range(samples):
-            dst = ((y - y0) * samples + row) * width * 4 + (x - x0) * samples * 4
+            dst = ((y - ty0) * samples + row) * width * 4 + (x - tx0) * samples * 4
             start = row * samples * 4
             index[dst:dst + samples * 4] = tile[start:start + samples * 4]
     mesh, heights = out / 'terrain_mesh.bin', out / 'terrain_heights.bin'
-    blob, _, triangles = BTD.terrain_mesh(btd_exe, root, logical, heights, grid=grid)
+    full_heights, _, _ = BTD.terrain_height_samples(btd_exe, root, logical)
+    heights.write_bytes(struct.pack("<%df" % len(full_heights), *full_heights))
+    near = ((x0-tx0)*samples, (y0-ty0)*samples,
+            min(width-1,(x1-tx0+1)*samples), min(height-1,(y1-ty0+1)*samples))
+    origin = (tx0 * BTD.BTD_CELL_UNITS, ty0 * BTD.BTD_CELL_UNITS)
+    step = BTD.BTD_CELL_UNITS / samples
+    blob, near_tris, ring_tris = BTD.adaptive_btd_mesh(full_heights, width, height, near,
+                                                       origin=origin, step=step)
     mesh.write_bytes(blob)
     index_path, weight = out / 'terrain_index.bin', out / 'terrain_weight.bin'
     index_path.write_bytes(index)
@@ -127,9 +136,15 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
     terrain = {'source': 'btd_surface', 'mesh': pin(mesh), 'heights': pin(heights),
                'index': pin(index_path), 'weight': pin(weight),
                'materials': [pin(root / texture) for texture in textures],
+               'far_field': 'procedural_backdrop',
                'grid': {'width': width, 'height': height, 'cells': len(docs),
-                        'originX': x0 * BTD.BTD_CELL_UNITS, 'originY': y0 * BTD.BTD_CELL_UNITS,
-                        'sampleStep': BTD.BTD_CELL_UNITS / samples, 'tiling': 10.0}}
-    return terrain, {'logical': logical, 'cells': len(docs), 'triangles': triangles,
+                        'originX': origin[0], 'originY': origin[1],
+                        'sampleStep': step, 'tiling': 10.0},
+               'ring_triangles': ring_tris}
+    cx = min(width-1, (near[0]+near[2])//2)
+    cy = min(height-1, (near[1]+near[3])//2)
+    return terrain, {'logical': logical, 'cells': len(docs), 'triangles': near_tris+ring_tris,
+                     'nearTriangles': near_tris, 'ringTriangles': ring_tris,
+                     'nearCenterHeight': full_heights[cy*width+cx], 'far_field': 'procedural_backdrop',
                      'pages': len(textures), 'outOfTableSamples': unresolved,
                      'elapsed_s': round(time.monotonic() - started, 2)}
