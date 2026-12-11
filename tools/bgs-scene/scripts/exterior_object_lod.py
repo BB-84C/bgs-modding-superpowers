@@ -49,6 +49,8 @@ def build(args, out, root, index, plan, map_bounds, *, local=False, materialize=
     if materialize is not None:
         materialize([object_key(args.worldspace_name, level, x, y) for level,coords in plan.items() for x,y in coords])
     for level, coords in plan.items():
+        level_triangles = 0
+        tier_budget = (160_000 if level == 4 else 80_000) if local else TRIANGLES
         for x,y in coords:
             logical = object_key(args.worldspace_name,level,x,y)
             available = (root/logical).is_file() if materialize is not None else logical in index.found or (args.data_dir/logical).is_file()
@@ -80,7 +82,7 @@ def build(args, out, root, index, plan, map_bounds, *, local=False, materialize=
                     continue
                 data = reply['data']
                 count = sum(part['triangle_count'] for part in data['parts'])
-                if not count or triangles+count > (240_000 if local else TRIANGLES) or total_bytes+len(proc.stdout) > (48*1024**2 if local else TOTAL_BYTES):
+                if not count or level_triangles+count > tier_budget or triangles+count > (240_000 if local else TRIANGLES) or total_bytes+len(proc.stdout) > (48*1024**2 if local else TOTAL_BYTES):
                     skipped.append(dict(tile=logical,reason='budget_or_no_visible_parts',triangles=count))
                     continue
                 keys = atlas_keys(data)
@@ -113,6 +115,7 @@ def build(args, out, root, index, plan, map_bounds, *, local=False, materialize=
                 admitted.append(dict(tile=logical,level=level,x=x,y=y,packet=W.pin(packet),atlas=keys,alpha_atlas=alpha_keys,
                                      triangles=count,command=op,omitted=len(data.get('omitted_parts',[]))))
                 triangles += count
+                level_triangles += count
                 total_bytes += len(proc.stdout)
             except (ValueError,RuntimeError,OSError) as error:
                 skipped.append(dict(tile=logical,reason='freeze_or_inspect',detail=str(error)[:400]))

@@ -164,7 +164,11 @@ func _initialize() -> void:
 func _build_environment() -> void:
 	var world_env := WorldEnvironment.new()
 	var env := Environment.new()
-	env.background_mode = Environment.BG_SKY
+	if _config.has("world_overview"):
+		env.background_mode = Environment.BG_COLOR
+		env.background_color = Color(0.10,0.16,0.24)
+	else:
+		env.background_mode = Environment.BG_SKY
 	var sky := Sky.new()
 	var material := ProceduralSkyMaterial.new()
 	material.sky_top_color = Color(0.29, 0.47, 0.74)

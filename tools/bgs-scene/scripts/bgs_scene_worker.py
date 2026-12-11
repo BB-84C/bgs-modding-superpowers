@@ -2996,7 +2996,7 @@ def command_worldspace_view(args):
         if overview and override is None:
             camera = dict(job["poses"][-1]["camera"],source="worldspace-overview")
             if args.width and args.height:
-                bounds = job["world_overview"]["cell_bounds"]
+                bounds = job["world_overview"]["render_cell_bounds"]
                 camera["span"] = 1.08*WORLDSPACE_CELL_UNITS*max(bounds[3]-bounds[1]+1,
                     (bounds[2]-bounds[0]+1)*args.height/args.width)
         if override is None and camera.get("bearing_candidates") and all(getattr(args, key, None) is None

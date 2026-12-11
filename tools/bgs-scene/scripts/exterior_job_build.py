@@ -185,6 +185,18 @@ def overview_coverage(rect, levels, land):
     return dict(covered_cells=sum(hits.values()),total_cells=(x1-x0+1)*(y1-y0+1),missing_cells=missing,owners=dict(hits))
 
 
+
+def overview_render_bounds(cover_levels, near):
+    """Actual admitted tile envelopes can extend past the authored MNAM map edges."""
+    rectangles = [(x,y,x,y) for x,y in near]
+    for row in cover_levels:
+        level = row['level']
+        rectangles.extend((x,y,x+level-1,y+level-1) for x,y in row['coords'])
+    if not rectangles:
+        raise ValueError('no admitted near or distant terrain to frame')
+    return [min(r[0] for r in rectangles),min(r[1] for r in rectangles),
+            max(r[2] for r in rectangles),max(r[3] for r in rectangles)]
+
 def overview_cameras(map_rect, grid_min, grid_max):
     x = (grid_min[0]+grid_max[0]+1)*2048.0
     z = -(grid_min[1]+grid_max[1]+1)*2048.0
@@ -1010,9 +1022,10 @@ def main(argv=None):
         job["water_planes"] = water_pin
     if map_bounds:
         coverage = overview_coverage(map_bounds,cover_levels,{tuple(c['grid']) for c in land['cells']})
-        job['world_overview'] = dict(cell_bounds=map_bounds, asset_envelope=coverage)
+        render_bounds = overview_render_bounds(cover_levels,{tuple(c['grid']) for c in land['cells']})
+        job['world_overview'] = dict(cell_bounds=map_bounds, render_cell_bounds=render_bounds, asset_envelope=coverage)
         summary['world_overview'] = job['world_overview']
-        job['poses'] = overview_cameras(map_bounds,args.grid_min,args.grid_max)
+        job['poses'] = overview_cameras(render_bounds,args.grid_min,args.grid_max)
     if args.object_lod and bands:
         import exterior_object_lod as BTO
         if map_bounds:

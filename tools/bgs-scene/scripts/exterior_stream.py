@@ -560,7 +560,8 @@ def serve(W, live, initial, result, bounds):
 
     live.camera(initial)
     live.sync(force=True)
-    publish(ok=True, ready=True, pid=result['pid'], size=live.size, coverage=bounds)
+    publish(ok=True, ready=True, pid=result['pid'], size=live.size, coverage=bounds,
+            object_lod=live.renderer.object_lod)
     x0,x1,y0,y1 = bounds
     requests = queue.Queue()
 
