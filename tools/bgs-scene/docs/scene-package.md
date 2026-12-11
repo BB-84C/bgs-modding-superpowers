@@ -22,7 +22,12 @@ is an explicit physical frozen root plus an explicit CDB, not current MO2 VFS
 or winner resolution. The Starfield exporter reuses one parsed CDB and a bounded
 per-database-object event index across model loads in a single export request.
 Events replay in original chunk order; the selection, replay policy and output
-payload format are unchanged. The consumer never reopens source NIF/mesh/CDB/DDS
+payload format are unchanged. Starfield export preserves valid authored frames;
+for a zero or collinear tangent it reconstructs an orthogonal tangent from the
+vertex normal and an incident triangle's UV gradient, or skips that surface if
+no gradient qualifies. The export receipt names either decision in
+`unsupported_features` as `degenerate_tangent_frame`. A model with no drawable
+surfaces remains in the scene's `skipped` ledger. The consumer never reopens source NIF/mesh/CDB/DDS
 paths from provenance. FO4/TES5 Godot, full CELL/world assembly, hardware performance
 and complete game PBR remain unqualified. See the [development route](development-route.md)
 for recorded CPU and actual Godot evidence and the remaining G2 stages.
