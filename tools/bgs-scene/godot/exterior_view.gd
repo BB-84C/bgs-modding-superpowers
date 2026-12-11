@@ -69,7 +69,10 @@ var _poses: Array = []
 var _started: int = 0
 var _viewport: SubViewport
 var _world: Node3D
+const CameraClearance = preload("res://exterior_camera_clearance.gd")
 var _camera: Camera3D
+var _occluder_bounds: Array = []
+var _pose_camera: Dictionary = {}
 var _pose_index: int = 0
 var _wait: int = 0
 var _frames: Array = []
@@ -991,6 +994,8 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 		node.material_override = _object_material(material_row)
 		node.transform = _basis(positioned)
 		root.add_child(node)
+		if _config.has("overview_clearance"):
+			_occluder_bounds.append({"instance": instance, "bounds": node.global_transform * mesh.get_aabb()})
 		drawn += 1
 		if bool(material_row.raster.get("alpha_test", false)):
 			alpha_cut += 1
@@ -1243,8 +1248,12 @@ func _begin_pose() -> void:
 	var pose: Dictionary = _poses[_pose_index]
 	_camera.projection = Camera3D.PROJECTION_PERSPECTIVE
 	_camera.current = true
-	_camera.fov = float(pose.camera.fov)
-	_camera.look_at_from_position(_vec(pose.camera.eye), _vec(pose.camera.look_at), _vec(pose.camera.up))
+	_pose_camera = pose.camera
+	if _config.has("overview_clearance"):
+		var aspect := float(_viewport.size.x) / float(_viewport.size.y)
+		_pose_camera = CameraClearance.choose(pose.camera, _config.overview_clearance.get("alternate", {}), _occluder_bounds, aspect)
+	_camera.fov = float(_pose_camera.fov)
+	_camera.look_at_from_position(_vec(_pose_camera.eye), _vec(_pose_camera.look_at), _vec(_pose_camera.up))
 	_wait = int(_config.get("frames_per_pose", 4))
 
 
@@ -1284,7 +1293,8 @@ func _shoot() -> void:
 	file.store_buffer(png)
 	file.close()
 	_frames.append({"id": str(pose.id), "path": path, "bytes": png.size(),
-		"sha256": _sha(png), "width": image.get_width(), "height": image.get_height()})
+		"sha256": _sha(png), "width": image.get_width(), "height": image.get_height(),
+		"camera": _pose_camera})
 
 
 ## ---- Starfield BTD terrain source -------------------------------------------

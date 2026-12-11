@@ -101,7 +101,8 @@ export function checkReceipt(spec, data) {
   assert.equal(ring.triangles_inside, 0, "LOD triangles intrude into the near block");
   for (const level of [4, 16]) assert.ok(ring.levels?.some(band => band.level === level && positive(band.triangles_drawn)), `no visible LOD${level} band`);
   return { grid: spec.grid, cells: data.land.cells, layers: data.land.layers, pages: data.pages.resolved,
-    objects: data.objects.instances, ringTextures: ring.textures, ringSkipped: ring.skipped?.length, ringTriangles: ring.triangles_drawn };
+    objects: data.objects.instances, ringTextures: ring.textures, ringSkipped: ring.skipped?.length, ringTriangles: ring.triangles_drawn,
+    ...(data.camera.occluder ? { occluder: data.camera.occluder } : {}) };
 }
 
 function alive(pid) {
