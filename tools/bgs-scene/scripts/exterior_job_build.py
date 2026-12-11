@@ -361,19 +361,31 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
                                     "part": label, "placements": len(batch)}), encoding="utf-8")
     attempt = 0
     started = time.monotonic()
+    argv = ["export-scene-package", "--game", "starfield", "--root", str(root),
+            "--cdb", str(args.cdb or root / SF.CDB), "--work-root", str(out),
+            "--dataset-id", "wrld-" + args.worldspace + "-" + label, "--revision", "1", "--json",
+            "--source-manifest", str(manifest), "--place-matrix-file", str(placements),
+            "--max-scene-models", str(STARFIELD_PACKAGE_PLACEMENTS),
+            "--max-scene-instances", str(STARFIELD_PACKAGE_PLACEMENTS), "--max-scene-draws", "65536"]
 
     def run_export():
         nonlocal attempt
         attempt += 1
-        if package.exists():
-            shutil.rmtree(package)
-        return W._exporter_payload(args.exporter, [
-            "export-scene-package", "--game", "starfield", "--root", str(root),
-            "--cdb", str(args.cdb or root / SF.CDB), "--out", str(package), "--work-root", str(out),
-            "--dataset-id", "wrld-" + args.worldspace + "-" + label, "--revision", "1", "--json",
-            "--source-manifest", str(manifest), "--place-matrix-file", str(placements),
-            "--max-scene-models", str(STARFIELD_PACKAGE_PLACEMENTS),
-            "--max-scene-instances", str(STARFIELD_PACKAGE_PLACEMENTS), "--max-scene-draws", "65536"])
+        # Keep the last usable output until native publication of its replacement.
+        candidate = out / (label + "-candidate")
+        payload = W._exporter_payload(args.exporter, argv + ["--out", str(candidate)])
+        if payload.get("ok") is True:
+            if package.exists():
+                shutil.rmtree(package)
+            candidate.rename(package)
+        return payload
+
+    def scan_dependencies():
+        nonlocal attempt
+        attempt += 1
+        report = out / ("%s-missing-%03d.json" % (label, attempt))
+        reply = W._exporter_payload(args.exporter, argv + ["--collect-missing", str(report)])
+        return W._checked_missing_report(reply, W.read_json(report) if report.is_file() else None)
 
     def freeze_dependencies(paths):
         print("Starfield %s round %d: freezing %d named dependencies" % (label, attempt, len(paths)),
@@ -381,12 +393,25 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
         freeze(paths)
 
     before = len(unavailable)
-    payload, skipped, dependencies = W.materialize_until_complete(run_export, root, freeze_dependencies)
+    convergence = None
+    if b"--collect-missing" in args.exporter.read_bytes():
+        scan, _, dependencies = W.materialize_until_complete(scan_dependencies, root, freeze_dependencies)
+        convergence = scan.get("asset_convergence")
+        payload = run_export()
+        if payload.get("ok") is not True:
+            raise W.WorkerError("export", "final Starfield package failed: " +
+                                json.dumps(payload.get("error"))[:1000])
+        skipped = W._skipped_ledger(payload)
+    else:
+        payload, skipped, dependencies = W.materialize_until_complete(run_export, root, freeze_dependencies)
+        convergence = payload.get("asset_convergence")
     info = {"part": label, "placements": len(batch), "models": len(models),
             "counts": payload.get("data", {}).get("counts"), "skipped": len(skipped),
             "skippedExamples": skipped[:8], "attempts": attempt,
-            "requestedDependencies": len(dependencies), "unavailable": len(unavailable) - before,
+            "materializedDependencies": len(dependencies), "unavailable": len(unavailable) - before,
             "elapsed_s": round(time.monotonic() - started, 2)}
+    if convergence:
+        info["asset_convergence"] = convergence
     return pin(package / "scene.json"), info
 
 
@@ -428,7 +453,8 @@ def build_starfield(args):
                 archived.append(path)
             else:
                 unavailable.add(path)
-        index.ensure(root, sorted(set(archived)))
+        index.ensure(root, sorted(set(archived)),
+                     workers=max(1, min(16, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "12")))))
         if required and any(not (root / path).is_file() for path in paths):
             raise ValueError("Required Starfield terrain assets are missing: %s" %
                              [path for path in paths if not (root / path).is_file()])

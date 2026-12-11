@@ -57,6 +57,7 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         freeze = Mock()
         export = {'ok': True, 'data': {'counts': {'instances': 1}}}
         with patch.object(Path, 'write_text'), patch.object(Path, 'exists', return_value=False), \
+                patch.object(Path, 'read_bytes', return_value=b''), patch.object(Path, 'rename'), \
                 patch.object(builder, 'pin', return_value={'bytes': 1}), \
                 patch.object(worker, 'write_place_matrix_file') as write, \
                 patch.object(worker, '_exporter_payload', return_value=export) as native:
