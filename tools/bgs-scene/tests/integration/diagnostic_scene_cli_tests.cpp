@@ -189,8 +189,12 @@ int main() {
             {"--width","1.5"},{"--yaw-deg","nan"},{"--pitch-deg","inf"},{"--span","0"},{"--target-x","0"}}) {
             auto args=valid("render-diagnostic-scene");args.insert(args.end(),{"--out","memory-output",pair.first,pair.second});reject(args);
         }
-        auto models=valid();for(unsigned i=1;i<=64;++i)models.insert(models.end(),{"--model","m"+std::to_string(i),"meshes/a.nif","0"});reject(models);
-        auto placements=valid();for(unsigned i=1;i<=64;++i)placements.insert(placements.end(),{"--place","p"+std::to_string(i),"A","0","0","0","0","0","0","1"});reject(placements);
+        auto models=valid();for(size_t i=1;i<=controlled_instance_budget;++i) {
+            const auto id="m"+std::to_string(i);
+            models.insert(models.end(),{"--model",id,"meshes/a.nif","0","--place","p"+std::to_string(i),id,"0","0","0","0","0","0","1"});
+        }
+        reject(models);
+        auto placements=valid();for(size_t i=1;i<=controlled_instance_budget;++i)placements.insert(placements.end(),{"--place","p"+std::to_string(i),"A","0","0","0","0","0","0","1"});reject(placements);
 
         // Single/multi-source success crosses real wmain, but the loaded scene
         // and serializer are explicit typed doubles, not algorithm acceptance.
