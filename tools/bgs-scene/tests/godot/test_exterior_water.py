@@ -22,6 +22,20 @@ class WaterTests(unittest.TestCase):
         self.assertEqual(water.effective_height('Has Water', {'valueDetails':{'bitsHex':'FF7FFFFF'}}, 450), (None, 'height_unavailable'))
         self.assertEqual(water.effective_height('Has Water', {}, 450), (450, 'WRLD.DNAM'))
 
+    def test_authored_material_preserves_game_specific_alpha_and_zero(self):
+        def fields(**rows):
+            return [dict(name=name.replace('_',' '), value=value, summary=value) for name, value in rows.items()]
+        colors = fields(Shallow_Color='RGB(45, 62, 62)', Deep_Color='RGB(46, 61, 57)', Reflection_Color='RGB(0, 0, 0)')
+        fo4 = water.watr_material('fallout4', colors + fields(Shallow_Alpha='0', Deep_Alpha='1', Depth_Amount='3007'), [], [])
+        self.assertEqual(fo4['shallow_rgb'], [45, 62, 62])
+        self.assertEqual(fo4['shallow_alpha'], 0)
+        self.assertEqual(fo4['deep_alpha'], 1)
+        self.assertEqual(fo4['depth_bu'], 3007)
+        tes5 = water.watr_material('skyrim-se-classic', colors, [], [dict(name='ANAM - Opacity', value='75')])
+        self.assertEqual(tes5['shallow_alpha'], .75)
+        self.assertEqual(tes5['deep_alpha'], .75)
+        self.assertEqual(tes5['reflection_rgb'], [0, 0, 0])
+
     def test_lod_border_around_block_has_no_duplicate_or_near_cell(self):
         near = {(x,y) for x in range(4,7) for y in range(-12,-9)}
         spill = water.border_cells((4,-12),(6,-10))

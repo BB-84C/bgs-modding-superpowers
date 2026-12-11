@@ -454,6 +454,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var profiles: Array = []
 	var previous_rect: Array = []
 	var previous_native: Array = []
+	var occupied: Array = [expected]
 	var drawn := 0
 	var triangles_in := 0
 	var inside := 0
@@ -498,7 +499,8 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
 			near_heights if (index == 0 and stitch_here) else {}, false,
 			profiles if stitch_here else [], feather_bu if stitch_here else 0.0,
-			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU)
+			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU if index == 0 else 0.0, occupied if index > 0 else [])
+		occupied.append_array(LodRingLayer.tile_rectangles(tiles))
 		var level_drawn := 0
 		var level_in := 0
 		var level_inside := 0
@@ -535,7 +537,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
 		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
 		"triangles_inside": inside, "skirt_triangles": skirt_triangles, "footprint": first_footprint,
-		"skipped": skipped, "stitch": "exact-cut-with-inner-skirts"}
+		"skipped": skipped, "stitch": "exact-cut-with-coarse-fallback"}
 
 
 func _peek_ring_tile_count(levels: Array) -> int:

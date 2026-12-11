@@ -766,7 +766,7 @@ def main(argv=None):
             if reply.get("ok") is not True:
                 raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
             land = reply["result"]
-            water = exterior_water.collect_water(pipe, land, args.grid_min, args.grid_max, bool(args.ring_levels))
+            water = exterior_water.collect_water(pipe, land, args.grid_min, args.grid_max, bool(args.ring_levels), args.game)
             water_path = out / "water-planes.json"
             W.write_new_json(water_path, water)
             water_pin = pin(water_path)

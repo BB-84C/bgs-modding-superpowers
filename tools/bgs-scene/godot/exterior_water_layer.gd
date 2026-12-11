@@ -5,6 +5,14 @@ const SCHEMA := "bgs-scene-water-planes/v1"
 const SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded, blend_mix, depth_draw_never, shadows_disabled;
 varying vec3 world_pos;
+uniform sampler2D scene_depth : hint_depth_texture, repeat_disable, filter_nearest;
+uniform vec4 shallow : source_color = vec4(0.196, 0.375, 0.400, 0.72);
+uniform vec4 deep : source_color = vec4(0.196, 0.375, 0.400, 0.91);
+uniform vec4 reflection : source_color = vec4(0.635, 0.750, 0.849, 1.0);
+uniform float depth_bu = 512.0;
+uniform float reflectivity = 0.70;
+uniform float fresnel_base = 0.17;
+uniform float fog_amount = 1.0;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
@@ -14,18 +22,63 @@ void fragment() {
 	vec2 ripple = vec2(sin(dot(p, vec2(0.028, 0.049))), cos(dot(p, vec2(0.043, -0.023))));
 	vec3 n = normalize(vec3(0.028 * ripple.x, 1.0, 0.028 * ripple.y));
 	float reflectance = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 3.0);
-	vec3 body = vec3(0.032, 0.116, 0.133);
-	vec3 sky = vec3(0.36, 0.54, 0.69);
-	float shimmer = 0.011 * (ripple.x + ripple.y);
-	ALBEDO = mix(body + shimmer, sky + shimmer, 0.17 + 0.59 * reflectance);
-	ALPHA = mix(0.72, 0.91, reflectance);
+	float depth = texture(scene_depth, SCREEN_UV).r;
+	vec4 solid = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, depth, 1.0);
+	float distance_bu = depth <= 0.0 ? depth_bu : max(0.0, -solid.z / solid.w + VERTEX.z);
+	// Optical path is a viewport preview approximation, not the game water shader.
+	float absorption = 1.0 - exp(-distance_bu * max(0.2, fog_amount) * 4.0 / depth_bu);
+	vec4 body = mix(shallow, deep, absorption);
+	float mirrored = clamp(reflectivity * mix(fresnel_base, 1.0, reflectance), 0.0, 1.0);
+	float shimmer = 0.002 * (ripple.x + ripple.y);
+	ALBEDO = mix(body.rgb, reflection.rgb, mirrored) + shimmer;
+	ALPHA = body.a + (1.0 - body.a) * mirrored;
 }
 """
+
+
+static func _color(rgb: Array, alpha: float) -> Color:
+	return Color(float(rgb[0])/255.0, float(rgb[1])/255.0, float(rgb[2])/255.0, alpha)
+
+
+static func _material(shader: Shader, row: Dictionary) -> ShaderMaterial:
+	var material := ShaderMaterial.new()
+	material.shader = shader
+	if not row.is_empty():
+		material.set_shader_parameter("shallow", _color(row["shallow_rgb"], float(row.get("shallow_alpha", 0.65))))
+		material.set_shader_parameter("deep", _color(row["deep_rgb"], float(row.get("deep_alpha", 0.86))))
+		if row.has("reflection_rgb"):
+			material.set_shader_parameter("reflection", _color(row["reflection_rgb"], 1.0))
+		material.set_shader_parameter("depth_bu", maxf(128.0, float(row.get("depth_bu", 512.0))))
+		material.set_shader_parameter("reflectivity", float(row.get("reflectivity", 0.3)))
+		material.set_shader_parameter("fresnel_base", float(row.get("fresnel", 0.02)))
+		material.set_shader_parameter("fog_amount", float(row.get("fog_amount", 1.0)))
+	return material
 
 
 static func attach(parent: Node3D, layer: Dictionary) -> Dictionary:
 	if layer.get("schema") != SCHEMA or not layer.get("planes") is Array:
 		return {"ok": false, "code": "schema"}
+	var palette: Variant = layer.get("materials", {})
+	if not palette is Dictionary:
+		return {"ok": false, "code": "water_materials"}
+	for row in palette.values():
+		if not row is Dictionary:
+			return {"ok": false, "code": "water_material"}
+		for field in ["shallow_rgb", "deep_rgb", "reflection_rgb"]:
+			if field == "reflection_rgb" and not row.has(field):
+				continue
+			var color: Variant = row.get(field)
+			if not color is Array or color.size() != 3:
+				return {"ok": false, "code": "water_rgb"}
+			for rgb in color:
+				if (typeof(rgb) != TYPE_INT and typeof(rgb) != TYPE_FLOAT) or not is_finite(float(rgb)) or float(rgb) < 0.0 or float(rgb) > 255.0:
+					return {"ok": false, "code": "water_rgb"}
+		for scalar in ["shallow_alpha", "deep_alpha", "reflectivity", "fresnel", "fog_amount", "depth_bu"]:
+			if not row.has(scalar):
+				continue
+			var v: Variant = row[scalar]
+			if (typeof(v) != TYPE_INT and typeof(v) != TYPE_FLOAT) or not is_finite(float(v)) or (scalar != "depth_bu" and (v < 0.0 or v > 1.0)):
+				return {"ok": false, "code": "water_material_scalar"}
 	var seen := {}
 	for plane in layer.planes:
 		if not plane is Dictionary or not plane.get("bounds_bu") is Array or plane.bounds_bu.size() != 4:
@@ -41,13 +94,14 @@ static func attach(parent: Node3D, layer: Dictionary) -> Dictionary:
 		if seen.has(key):
 			return {"ok": false, "code": "duplicate_plane"}
 		seen[key] = true
+		if plane.get("material") != null and not palette.has(plane.material):
+			return {"ok": false, "code": "water_material_reference"}
 	var node := Node3D.new()
 	node.name = "water_planes"
 	var shader := Shader.new()
 	shader.code = SHADER
-	var material := ShaderMaterial.new()
-	material.shader = shader
-	var counts := {"ok": true, "near": 0, "lod": 0, "heights_bu": []}
+	var materials := {null: _material(shader, {})}
+	var counts := {"ok": true, "near": 0, "lod": 0, "heights_bu": [], "authored_planes": 0}
 	for plane in layer.planes:
 		var b: Array = plane.bounds_bu
 		var mesh := PlaneMesh.new()
@@ -57,7 +111,12 @@ static func attach(parent: Node3D, layer: Dictionary) -> Dictionary:
 		instance.position = Vector3((float(b[0]) + float(b[1])) * 0.5,
 			float(plane.height_bu), -(float(b[2]) + float(b[3])) * 0.5)
 		instance.mesh = mesh
-		instance.material_override = material
+		var key: Variant = plane.get("material")
+		if not materials.has(key):
+			materials[key] = _material(shader, palette[key])
+		if key != null:
+			counts.authored_planes += 1
+		instance.material_override = materials[key]
 		instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		node.add_child(instance)
 		counts[plane.scope] += 1
