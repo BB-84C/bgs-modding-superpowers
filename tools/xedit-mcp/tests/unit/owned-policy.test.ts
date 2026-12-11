@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { ownedCommandAllowed } from "../../src/owned.js";
@@ -8,6 +9,10 @@ describe("owned Stock command policy", () => {
   it.each(["cell.references", "terrain.land_layers"])("%s is admitted on both routes", (command) => {
     expect(ownedCommandAllowed(command, false)).toBe(true);
     expect(ownedCommandAllowed(command, true)).toBe(true);
+    // The launcher independently checks the same read before opening the pipe.
+    const script = readFileSync(new URL("../../../mo2-vfs-launcher/lib/xedit-client.owned.ps1", import.meta.url), "utf8");
+    const readList = /^\s*\$allowed\s*=\s*@\(([^)]*)\)/m.exec(script)?.[1];
+    expect(readList?.split(",").map((name) => name.trim())).toContain(`'${command}'`);
   });
 
   it("admits the long-standing read commands on the read-only route", () => {

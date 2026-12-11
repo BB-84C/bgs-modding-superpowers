@@ -419,7 +419,7 @@ export class XeditSessionRuntime {
     };
   }
 
-  statusFields() {
+  statusFields(): Record<string, unknown> {
     return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields() };
   }
 
