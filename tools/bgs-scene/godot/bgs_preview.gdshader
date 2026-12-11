@@ -46,6 +46,10 @@ uniform bool detail_is_texture = false;
 uniform vec2 mask_constants;
 uniform bool diagnostic_normals = false;
 uniform bool two_sided_normals = false;
+uniform vec3 emissive_factor = vec3(0.0);
+uniform sampler2D emissive_tex : filter_nearest, repeat_disable;
+uniform int emissive_mips = 1;
+uniform bool emissive_has_texture = false;
 
 bool enabled(int bits, int i) { return (bits & (1 << i)) != 0; }
 int address_index(int x, int size, bool wrap_axis) {
@@ -176,5 +180,13 @@ void fragment() {
     if (diagnostic_normals) {
         ALBEDO = vec3(0.0);
         EMISSION = valid ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0);
+    } else if (any(greaterThan(emissive_factor, vec3(0.0)))) {
+        vec3 glow = vec3(1.0);
+        if (emissive_has_texture) {
+            vec3 rgb = sample_float(emissive_tex, emissive_mips, u0, uv_modes[0].yz).rgb;
+            // Package color block upload is UNORM. Decode its RGB exactly once.
+            glow = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(rgb, vec3(0.04045)));
+        }
+        EMISSION = emissive_factor * glow;
     }
 }

@@ -541,6 +541,16 @@ func _material(s: Dictionary) -> ShaderMaterial:
 		mat.shader = _blend_shaders[double_sided]
 		mat.set_shader_parameter("authored_opacity", float(src.raster.opacity))
 		mat.set_shader_parameter("two_sided_normals",double_sided)
+	if src.has("emissive"):
+		var e: Dictionary = src.emissive
+		# Same numeric exposure reference as the Starfield placed-light preview;
+		# CDB surface emittance and LIGH flux are not physically interchangeable.
+		var divisor := 2000.0 if _scene.game == "starfield" else 1.0
+		mat.set_shader_parameter("emissive_factor", _vec(e.color) * minf(float(e.multiplier) / divisor, 8.0))
+		if e.has("texture"):
+			mat.set_shader_parameter("emissive_tex", _textures[e.texture])
+			mat.set_shader_parameter("emissive_mips", int(_uploaded_mips.get(e.texture,_tables.textures[e.texture].mip_count)))
+			mat.set_shader_parameter("emissive_has_texture", true)
 	var constants = PackedVector4Array(); constants.resize(10)
 	var transforms = PackedVector4Array([Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0)])
 	var modes = PackedVector4Array([Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0)])
