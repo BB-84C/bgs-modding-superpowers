@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 
 // A bounded Starfield adapter, not a second CDB parser/material graph. Every
 // value comes from the existing typed replay; JSON is owned output evidence.
@@ -484,6 +485,30 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
         try {shader=p.text(child(root_component("BSMaterial::ShaderModelComponent"),0),{},"fallback.shader_model");}
         catch(const Error& e){if(e.code()=="resource_limit"||e.code()=="cdb_budget")throw;}
         const bool glass_shader=named(shader,{"1LayerEffectGlass","1LayerEffectGlassNoFrost","TranslucentThin1Layer","TranslucentTwoSided1Layer"});
+        // A supported emission projection is limited to the first authored
+        // layer, with no secondary masks or adaptive exposure evaluation.
+        try {
+            auto component=root_component("BSMaterial::EmissiveSettingsComponent");
+            bool layered=false;
+            auto enabled=field(component,"Enabled");
+            auto active=[](const Node& n){return n&&std::get_if<bool>(&n->scalar)&&std::get<bool>(n->scalar);};
+            const bool single_enabled=active(enabled);
+            if(!single_enabled) {component=root_component("BSMaterial::LayeredEmissivityComponent");layered=true;}
+            if(active(field(component,"Enabled"))) {
+                const auto settings=layered?component:field(component,"Settings");
+                const auto slot=field(settings,layered?"FirstLayerIndex":"EmissiveSourceLayer");
+                const auto light=field(settings,"LuminousEmittance");
+                if((!slot||slot->c_string=="MATERIAL_LAYER_0")&&light&&light->ref==0xffffff11U&&light->nonfinite.empty()) {
+                    const auto* value=std::get_if<double>(&light->scalar);
+                    if(value&&std::isfinite(*value)&&*value>=0&&*value<=std::numeric_limits<float>::max()) {
+                        std::array<float,4> rgba{1,1,1,1};
+                        const auto tint=field(settings,layered?"FirstLayerTint":"EmissiveTint");
+                        if(tint)color_vector(p,tint,rgba,"emissive.tint");
+                        out.base.emissive=LocalEmission{{linear_color(rgba[0]),linear_color(rgba[1]),linear_color(rgba[2])},float(*value),{}};
+                    }
+                }
+            }
+        } catch(const Error& e) {if(e.code()=="resource_limit"||e.code()=="cdb_budget")throw;}
         Node effect;
         if(glass_shader||glass_directory||(!shader.empty()&&shader.find("Effect")!=std::string::npos)) {
             try {effect=root_component("BSMaterial::EffectSettingsComponent");}
@@ -586,6 +611,7 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
             if(!color.empty()) {
                 out.base.diffuse_logical=color;out.bindings[0].logical_path=color;
                 out.bindings[0].kind=LitBindingKind::texture;color_source="resolved_color_page";
+                if(slot==0&&out.base.emissive)out.base.emissive->logical_texture=color;
             }
             if(two_layer) {
                 for(const auto& [role,channel]:std::array<std::pair<unsigned,unsigned>,2>{{{1,1},{2,3}}}) {
@@ -615,6 +641,11 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
         return out;
     }
     out.degradation_reason=reason;
+    if(out.base.emissive&&out.base.diffuse_logical.empty()) {
+        const auto& rgba=out.bindings[0].constant;
+        auto& color=out.base.emissive->color;
+        color={color.x*rgba[0],color.y*rgba[1],color.z*rgba[2]};
+    }
     out.evidence=Json::Object{{"authority","export-preview-not-game"},{"logical_material",logical},
         {"material_semantics_degraded",std::string(reason)},{"projection",two_layer?"two_layer->layer0":"first_color_or_tint"},
         {"fallback_error",fallback_error},{"color_source",color_source}};

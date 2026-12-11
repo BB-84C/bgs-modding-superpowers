@@ -92,6 +92,15 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
         // normal/tangent pair, which the export path then refuses.
         surface.frames=shape.frames;
         surface.material=material;
+        if(material.emissive&&!material.emissive->logical_texture.empty()) {
+            const auto& key=material.emissive->logical_texture;
+            if(!textures.contains(key)) {
+                auto file=provider.read(key);
+                if(!file)throw Error("missing_asset","Resource provider returned no glow DDS",Json::Object{{"required_dependency",key}});
+                textures.emplace(key,read_dds(file));result.required_files.push_back(file->source);
+            }
+            surface.emissive_texture=textures.at(key);
+        }
         if(!material.diffuse_logical.empty())surface.diffuse=textures.at(material.diffuse_logical);
         auto probes=Json::array();
         for(const auto& v:surface.vertices) {
