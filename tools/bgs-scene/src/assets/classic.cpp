@@ -19,7 +19,7 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     // so it keeps a neutral authored-grey surface: the material source stays this
     // NIF (the export contract requires every surface to originate in its own NIF)
     // and the degradation is recorded per block.
-    uint32_t effect_shader_skipped=0;
+    uint32_t effect_shader_skipped=0,decal_skipped=0;
     for(const auto& instance:nif.instances) {
         const auto& shape=nif.shapes.at(instance.shape);
         if(shape.effect_shader) {
@@ -47,6 +47,21 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
             // authored cutout mask, so the test is projected instead of refused.
             material.alpha_test=true;
             feature(result.unsupported_features,"alpha_test_projected_from_nif:block "+std::to_string(shape.block));
+        }
+        if(shape.alpha_blend&&!shape.alpha_test) {
+            // Blended decals (road ribbons, stains) carry no cutout mask in the record.
+            // Drawn opaque their soft fringe paints a dark sheet over the ground, so the
+            // blend is projected as a 0.5 cutout: dense decal pixels survive, the soft
+            // fringe is dropped. A blended surface with no authored texture at all has
+            // nothing to cut against and is left out.
+            if(material.diffuse_logical.empty()) {
+                feature(result.unsupported_features,"decal_material_not_drawn:block "+std::to_string(shape.block));
+                ++decal_skipped;
+                continue;
+            }
+            material.alpha_test=true;
+            material.alpha_blend=false;
+            feature(result.unsupported_features,"alpha_blend->alpha_test:block "+std::to_string(shape.block));
         }
         if(!material.diffuse_logical.empty()&&!textures.contains(material.diffuse_logical)) {
             try {
@@ -81,7 +96,8 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     if(result.surfaces.empty())throw Error("unsupported_feature",
         "No supported reachable BS100 draw surfaces: instances="+std::to_string(nif.instances.size())+
         " shapes="+std::to_string(nif.shapes.size())+
-        " effect_shader_skipped="+std::to_string(effect_shader_skipped));
+        " effect_shader_skipped="+std::to_string(effect_shader_skipped)+
+        " decal_skipped="+std::to_string(decal_skipped));
     result.metadata=Json::Object{{"mode","base-color-local-v1"},{"provider_scope",provider.scope()},{"nif",std::move(nif.metadata)},
         {"material_kind","embedded_nif_lighting"},{"required_resource_policy","NIF and each embedded slot0 DDS only; no external BGSM or unused lighting texture loads"},
         {"color_policy","explicit diffuse-role sRGB sampling and sRGB output; legacy DDS does not encode sRGB"},
