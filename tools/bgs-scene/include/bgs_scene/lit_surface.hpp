@@ -14,6 +14,8 @@ struct LitBinding {
     // Shader-domain values: linear RGB, signed tangent normal XYZ, or linear R.
     std::array<float,4> constant{0,0,0,1};
     Json evidence;
+    // Source-qualified standalone RGB for an export-only failed texture role.
+    std::optional<std::array<float,3>> preview_base_color;
 };
 enum class LitColorOperation : uint32_t { identity=0, multiply=1, lerp=2 };
 struct LitColorTransform {

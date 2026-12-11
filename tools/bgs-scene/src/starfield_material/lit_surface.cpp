@@ -480,6 +480,8 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
                 else if(c.name=="BSMaterial::Color"&&child(c.value,0)) {
                     std::array<float,4> raw{1,1,1,1};color_vector(p,c.value,raw,"fallback.tint");
                     out.bindings[0].constant={linear_color(raw[0]),linear_color(raw[1]),linear_color(raw[2]),1};
+                    if(raw[3]>0||raw[0]!=1||raw[1]!=1||raw[2]!=1)
+                        out.bindings[0].preview_base_color=std::array{out.bindings[0].constant[0],out.bindings[0].constant[1],out.bindings[0].constant[2]};
                     color_source="material_tint";
                 }
             }
@@ -494,6 +496,7 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
             if(textures[0].enabled) {
                 const auto packed=textures[0].packed;
                 for(unsigned i=0;i<3;++i)out.bindings[0].constant[i]=linear_color(float((packed>>(8*i))&255)*packed_byte_reciprocal);
+                out.bindings[0].preview_base_color=std::array{out.bindings[0].constant[0],out.bindings[0].constant[1],out.bindings[0].constant[2]};
                 color_source="texture_replacement";
             }
             auto color=textures[0].path;
@@ -549,7 +552,7 @@ std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& d
             StarfieldLitMaterial flat;
             flat.base.root_template="reference-studio-ggx-v1";
             flat.bindings[0].kind=LitBindingKind::authored_constant;
-            flat.bindings[0].constant={.25f,.25f,.25f,1};
+            flat.bindings[0].constant={.7f,.7f,.7f,1};
             flat.bindings[1].constant={0,0,1,1};flat.bindings[4].constant={1,0,0,1};
             flat.degradation_reason="missing_material_name_projected_neutral";
             flat.evidence=Json::Object{{"projection",flat.degradation_reason},{"authority","preview-neutral; no authored CDB binding"}};
