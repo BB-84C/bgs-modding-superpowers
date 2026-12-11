@@ -280,6 +280,11 @@ void append_surface(LitAsset& result,Resources& resources,const StarfieldGeometr
     Surface surface;surface.block_index=binding.geometry_block;surface.name=binding.name;surface.world=binding.nif_root_transform;
     surface.vertices=std::move(mesh.vertices);surface.indices=std::move(mesh.indices);
     surface.material=projection.base;surface.diffuse=inputs.textures[0];
+    if(surface.material.emissive&&!surface.material.emissive->logical_texture.empty()) {
+        if(!surface.diffuse||surface.material.emissive->logical_texture!=color.logical_path)
+            throw Error("invalid_lit_binding","Emission source is not the retained Layer0 color");
+        surface.emissive_texture=surface.diffuse;
+    }
     surface.metadata=Json::Object{{"mode","reference-studio-ggx-v1"},{"authority","reference-not-game"},
         {"geometry_block",binding.geometry_block},{"mesh_slot",mesh_slot},{"binding",starfield_geometry_binding_to_json(binding)},
         {"external_mesh",std::move(mesh.metadata)},{"shading_frame",std::move(shading.evidence)},

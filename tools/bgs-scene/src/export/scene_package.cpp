@@ -408,8 +408,13 @@ public:
         // The v1 draw arm is opaque with an authored cutout mask: alpha and two-sided
         // state are projected instead of refused (the asset evidence names the
         // degradation). A surface that cannot be depth-composited at all stays fatal.
-        require(m.z_test&&m.z_write,"Raster outside opaque v1 subdomain","unsupported_feature");
+        require(m.z_test&&(m.preview_alpha_blend?
+            !i.two_layer&&m.alpha_blend&&!m.alpha_test&&!m.z_write:m.z_write),
+            "Raster outside package depth/blend domain","unsupported_feature");
         Json raster=Json::Object{{"alpha",m.alpha},{"alpha_blend",m.alpha_blend},{"alpha_test",m.alpha_test},{"two_sided",m.two_sided},{"z_test",m.z_test},{"z_write",m.z_write}};
+        if(m.preview_alpha_blend) {
+            unit(m.alpha);raster["blend_mode"]="alpha_blend";raster["opacity"]=m.alpha;
+        }
         if(!i.two_layer) {
             require(!i.surface_streams,"Legacy single cannot carry streams","invalid_lit_binding");
             const auto& p=i.material;unit(p.normal_strength);auto bindings=Json::array();
@@ -419,6 +424,14 @@ public:
             Json result=Json::Object{{"kind","single-layer-v1"},{"raster",raster},{"bindings",bindings},{"normal_strength",p.normal_strength},
                 {"color_transform",transform(p.color_transform)},{"vertex_color_affects_material",false},
                 {"uv",Json::Object{{"coordinates",0},{"scale",vec(p.base.uv_scale)},{"offset",vec(p.base.uv_offset)},{"wrap_u",p.base.wrap_u},{"wrap_v",p.base.wrap_v}}}};
+            if(const auto& e=m.emissive) {
+                for(float value:{e->color.x,e->color.y,e->color.z,e->multiplier})
+                    require(std::isfinite(value)&&value>=0,"Invalid emissive parameter","invalid_lit_binding");
+                Json emitted=Json::Object{{"color",Json::Array{e->color.x,e->color.y,e->color.z}},{"multiplier",e->multiplier}};
+                if(!e->logical_texture.empty())emitted["texture"]=texture(s.surface->emissive_texture,e->logical_texture,false,0);
+                else require(!s.surface->emissive_texture,"Unexpected emissive texture","invalid_lit_binding");
+                result["emissive"]=std::move(emitted);
+            }
             if(const auto& h=m.tes5_specular) {
                 require(context.game=="skyrim-se-classic"||context.game=="skyrim-ng",
                         "TES5 specular source on non-TES5 material","invalid_lit_binding");

@@ -53,7 +53,9 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
             material.alpha_test=true;
             feature(result.unsupported_features,"alpha_test_projected_from_nif:block "+std::to_string(shape.block));
         }
-        if(shape.alpha_blend&&!shape.alpha_test) {
+        if(project_authored_alpha(material,shape.alpha_blend,shape.alpha_test)) {
+            feature(result.unconsumed_features,"authored_alpha_blend:block "+std::to_string(shape.block));
+        } else if(shape.alpha_blend&&!shape.alpha_test) {
             // Blended decals (road ribbons, stains) carry no cutout mask in the record.
             // Drawn opaque their soft fringe paints a dark sheet over the ground, so the
             // blend is projected as a 0.5 cutout: dense decal pixels survive, the soft
@@ -90,6 +92,15 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
         // normal/tangent pair, which the export path then refuses.
         surface.frames=shape.frames;
         surface.material=material;
+        if(material.emissive&&!material.emissive->logical_texture.empty()) {
+            const auto& key=material.emissive->logical_texture;
+            if(!textures.contains(key)) {
+                auto file=provider.read(key);
+                if(!file)throw Error("missing_asset","Resource provider returned no glow DDS",Json::Object{{"required_dependency",key}});
+                textures.emplace(key,read_dds(file));result.required_files.push_back(file->source);
+            }
+            surface.emissive_texture=textures.at(key);
+        }
         if(!material.diffuse_logical.empty())surface.diffuse=textures.at(material.diffuse_logical);
         auto probes=Json::array();
         for(const auto& v:surface.vertices) {

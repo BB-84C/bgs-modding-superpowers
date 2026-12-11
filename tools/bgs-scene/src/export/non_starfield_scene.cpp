@@ -32,6 +32,7 @@ std::string material_name(std::string_view nif_logical) {
 }
 void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
     auto& m=surface.material;
+    if(m.preview_alpha_blend)return; // source-over explicitly does not write depth
     // Alpha, alpha-test and two-sided state project through the opaque arm with the
     // authored cutout mask (the same alpha-test approximation the NiAlphaProperty
     // note records). A source that switches depth testing off is authored as a decal
@@ -160,6 +161,7 @@ constexpr std::string_view accepted_notes[]{
     "NIF block type NiTextKeyExtraData at ",
     "NIF block type NiDefaultAVObjectPalette at ",
     "NIF block type BSLightingShaderPropertyFloatController at ",
+    "NIF block type BSLightingShaderPropertyColorController at ",
     "NIF block type BSEffectShaderPropertyFloatController at ",
     "NIF block type BSEffectShaderPropertyColorController at ",
     // A node this reader does not walk. Its subtree is not drawn, which is a visible

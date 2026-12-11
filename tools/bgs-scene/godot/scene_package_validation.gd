@@ -587,15 +587,23 @@ func _uv(uv: Variant, legacy: bool, surface: Dictionary, path: String) -> bool:
 	return int(uv.coordinates)==(0 if int(uv.source_channel)<2 else 1) or fail(path,"uv_channel","Raw channel/coordinates mismatch")
 
 
-func _raster(r: Variant, path: String) -> bool:
-	var alpha_ok = f(r.alpha) and float(r.alpha) >= 0.0 and float(r.alpha) <= 1.0
-	if not keys(r,["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"],path) or not alpha_ok:
+func _raster(r: Variant, path: String, single_layer: bool = false) -> bool:
+	if not r is Dictionary:
+		return fail(path,"unsupported_raster","Expected a raster object")
+	var fields := ["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"]
+	var blend: bool = r.has("blend_mode") or r.has("opacity")
+	if blend: fields.append_array(["blend_mode","opacity"])
+	if not keys(r,fields,path) or not f(r.alpha) or float(r.alpha) < 0.0 or float(r.alpha) > 1.0:
 		return fail(path,"unsupported_raster","Authored alpha outside [0,1]")
 	# The v1 draw arm is opaque with the authored cutout mask: alpha and two-sided
 	# state are projected from the source, so only the depth pair has to hold.
 	for key in ["alpha_blend","alpha_test","two_sided","z_test","z_write"]:
 		if not boolean(r[key],path+"/"+key):
 			return fail(path,"unsupported_raster","Unsupported blend/test/cull/depth")
+	if blend:
+		return (single_layer and r.blend_mode == "alpha_blend" and f(r.opacity)
+			and r.opacity >= 0 and r.opacity <= 1 and r.alpha == r.opacity
+			and r.alpha_blend and not r.alpha_test and r.z_test and not r.z_write) or fail(path,"unsupported_raster","Invalid single-layer alpha blend state")
 	for key in ["z_test","z_write"]:
 		if not r[key]:
 			return fail(path,"unsupported_raster","Surface cannot be depth-composited")
@@ -645,6 +653,24 @@ func _mask(mask: Variant, purpose: String, surface: Dictionary, path: String) ->
 	return (mask.logical_path=="" and mask.texture_id==null and (mask.kind!="reference_one" or fp(mask.linear_r)==1.0)) or fail(path,"mask_constant","Invalid fileless mask")
 
 
+func _emissive(value: Variant, path: String) -> bool:
+	var fields := ["color","multiplier"]
+	if value is Dictionary and value.has("texture"): fields.append("texture")
+	if not keys(value,fields,path) or not vector(value.color,3,path+"/color") or not f(value.multiplier) or value.multiplier < 0:
+		return fail(path,"emissive","Expected finite nonnegative emission values")
+	for channel in value.color:
+		if channel < 0: return fail(path,"emissive","Expected nonnegative linear RGB")
+	if value.has("texture"):
+		var id = value.texture
+		if not id is String or not tables.textures.has(id):
+			return fail(path,"emissive_texture","Expected packaged color texture ID")
+		var t = tables.textures[id]
+		if t.qualifier.kind != "lit-role" or t.qualifier.value != "color" or t.domain != "linear-rgba":
+			return fail(path,"emissive_texture","Expected lit-role/color in linear-rgba domain")
+		_texture_uses[id] = true
+	return true
+
+
 func _materials() -> bool:
 	for s in scene.surfaces:
 		var m = s.material
@@ -653,6 +679,10 @@ func _materials() -> bool:
 			return fail(p,"material_kind","Unsupported material")
 		var single = m.kind=="single-layer-v1"
 		var fields = ["kind","raster","bindings","uv","normal_strength","color_transform","vertex_color_affects_material"] if single else ["kind","raster","layers","blender","blender_mask","detail_mask","detail_enabled"]
+		if m.has("emissive"):
+			if not single: return fail(p,"emissive","Emission requires a single-layer material")
+			fields.append("emissive")
+			if not _emissive(m.emissive,p+"/emissive"): return false
 		if m.has("tes5_specular"):
 			if not single or scene.game not in ["skyrim-se-classic","skyrim-ng"]:
 				return fail(p,"tes5_specular","Specular evidence requires a TES5 single layer")
@@ -669,7 +699,7 @@ func _materials() -> bool:
 			var size = u(nif.get("bytes"))
 			if size == null or not uint(h.source.block,0,4294967294,q+"/source/block") or not uint(h.source.offset,0,int(size)-20,q+"/source/offset"):
 				return fail(q,"tes5_specular","Expected a source span inside the surface NIF")
-		if not keys(m,fields,p) or not _raster(m.raster,p+"/raster"):
+		if not keys(m,fields,p) or not _raster(m.raster,p+"/raster",single):
 			return false
 		if single:
 			if not boolean(m.vertex_color_affects_material,p) or m.vertex_color_affects_material or not _layer(m,s,true,p):

@@ -50,6 +50,11 @@ struct Tes5Specular {
     Vec3 color;
     float strength{};
 };
+struct LocalEmission {
+    Vec3 color{1,1,1};
+    float multiplier{1};
+    std::string logical_texture;
+};
 struct LocalMaterial {
     SourceFile source; std::string diffuse_logical, root_template;
     Vec2 uv_scale{1,1}, uv_offset{};
@@ -57,6 +62,9 @@ struct LocalMaterial {
     bool alpha_blend{}, alpha_test{}, two_sided{}, z_write{true}, z_test{true};
     Json metadata;
     std::optional<Tes5Specular> tes5_specular;
+    // Opt-in package blend; old raster flags alone keep legacy semantics.
+    bool preview_alpha_blend{};
+    std::optional<LocalEmission> emissive;
 };
 struct Surface {
     uint32_t block_index{}; std::string name; Mat4 world;
@@ -70,6 +78,7 @@ struct Surface {
     // authored position+frame only and are textured by world position in the game). The
     // stored vertex UVs are then zero, not decoded: a consumer derives its own mapping.
     bool uv_absent{};
+    std::shared_ptr<const DdsTexture> emissive_texture;
 };
 struct LoadedAsset {
     std::string game; SourceFile nif; std::vector<Surface> surfaces;

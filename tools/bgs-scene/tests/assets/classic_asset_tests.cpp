@@ -43,7 +43,7 @@ Wire shape(uint32_t shader,bool colors=false) {
 Wire shader(uint32_t textures) {
     Wire w;w.mark("subtype");w.u32(0);net(w,none);w.mark("flags1");w.u32(0x80000000);w.mark("flags2");w.u32(1);
     w.mark("uv");w.f(.25f);w.f(-.5f);w.f(2);w.f(3);w.mark("textures");w.u32(textures);
-    w.f(0);w.f(0);w.f(0);w.f(1);w.mark("clamp");w.u32(2);w.mark("alpha");w.f(1);
+    w.mark("emissive");w.f(0);w.f(0);w.f(0);w.f(1);w.mark("clamp");w.u32(2);w.mark("alpha");w.f(1);
     w.mark("refraction");w.f(0);w.mark("glossiness");w.f(31.5f);
     w.f(.25f);w.f(.5f);w.f(.75f);w.f(1.5f);for(unsigned i=0;i<2;++i)w.f(0);return w;
 }
@@ -173,6 +173,16 @@ void decal_projection() {
             "the rejection counts the skipped decal");
     }
 }
+void glass_projection() {
+    Fixture f;f.blocks[2].patch(f.blocks[2].at["alpha"],std::bit_cast<uint32_t>(.25f));f.add_alpha(1);
+    for(bool ng:{false,true}) {
+        Memory p(f);
+        const auto a=ng?load_skyrim_ng_asset(p,"meshes/classic.nif"):load_skyrim_se_classic_asset(p,"meshes/classic.nif");
+        const auto& m=a.surfaces.at(0).material;
+        check(m.preview_alpha_blend&&m.alpha_blend&&!m.alpha_test&&m.z_test&&!m.z_write&&m.alpha==.25f,
+              "NiAlpha blend plus BSLighting fractional alpha survives for TES5 glass");
+    }
+}
 void refraction_projection() {
     // One drawable surface and one refraction plane in the same asset. The
     // first variant matches the fireplace, then isolate the two bits and the
@@ -201,7 +211,27 @@ void refraction_projection() {
     }
 }
 void tests() {
+    {
+        Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags2"],1|(1<<6));
+        s.patch(s.at["emissive"],std::bit_cast<uint32_t>(.5f));s.patch(s.at["emissive"]+12,std::bit_cast<uint32_t>(2.f));
+        Wire tex;tex.u32(3);tex.text("textures/synthetic/classic.dds");tex.text("");tex.text("textures/synthetic/actual_g.dds");
+        f.blocks[3]=std::move(tex);f.rebuild();Memory p(f);p.put("textures/synthetic/actual_g.dds",dds());
+        const auto a=load_skyrim_se_classic_asset(p,"meshes/classic.nif");const auto& s0=a.surfaces.at(0);
+        check(s0.material.emissive&&s0.material.emissive->color.x==.5f&&s0.material.emissive->multiplier==2&&
+              s0.emissive_texture&&s0.emissive_texture->file->source.logical_path=="textures/synthetic/actual_g.dds",
+              "Glow_Map binds slot 2, and carries authored RGB and strength");
+    }
+    for(bool own:{false,true})for(bool glow:{false,true})for(bool page:{false,true}) {
+        Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags1"],0x80000000u|(own?(1u<<22):0));
+        s.patch(s.at["flags2"],1u|(glow?(1u<<6):0));s.patch(s.at["emissive"],std::bit_cast<uint32_t>(.5f));
+        Wire tex;tex.u32(3);tex.text("textures/synthetic/classic.dds");tex.text("");tex.text(page?"textures/synthetic/actual_g.dds":"");
+        f.blocks[3]=std::move(tex);f.rebuild();Memory p(f);p.put("textures/synthetic/actual_g.dds",dds());
+        const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");const auto& surface=a.surfaces.at(0);
+        check(bool(surface.material.emissive)==(own||(glow&&page)),"nonzero emissive RGB alone never enables emission; glow flag needs its actual slot");
+        check(bool(surface.emissive_texture)==(page&&(own||glow)),"Own_Emit must sample a real authored _g mask even when Glow_Map bit is absent");
+    }
     decal_projection();
+    glass_projection();
     refraction_projection();
     particle_bounds();
     Fixture f;Memory p(f);auto a=load_skyrim_se_classic_asset(p,"MESHES\\CLASSIC.NIF");

@@ -149,6 +149,19 @@ int main(int argc,char** argv) {
         check(receipt.counts["textures"]==Json(4u)&&receipt.counts["geometry_bytes"]==Json(geometry_bytes)&&receipt.counts["texture_bytes"]==Json(texture_bytes),"purpose/all-mip accounting mismatch");
         check(receipt.scene_bytes==fs::file_size(receipt.scene_path),"manifest byte count");
         check(pin_scene_package_file(receipt.scene_path,limits.max_manifest_bytes).sha256==receipt.scene_sha256,"manifest readback pin");
+        auto& pane=f.asset->base.surfaces.front().material;
+        const auto opaque=pane;
+        pane.alpha=.25f;pane.alpha_blend=true;pane.preview_alpha_blend=true;pane.z_write=false;
+        pane.emissive=LocalEmission{{.25f,.5f,1},2,"textures/color.dds"};
+        f.asset->base.surfaces.front().emissive_texture=f.asset->inputs.front().textures[0];
+        const auto glass_package=export_to("glass");auto glass_bytes=bytes(glass_package.scene_path);
+        const std::string glass_text(glass_bytes.begin(),glass_bytes.end());
+        check(glass_text.find("\"blend_mode\":\"alpha_blend\"")!=std::string::npos&&
+              glass_text.find("\"opacity\":0.25")!=std::string::npos,"package keeps explicit source-over opacity");
+        pane.z_write=true;rejects("invalid_lit_binding",[&]{export_to("glass-bad-depth");});
+        check(glass_text.find("\"emissive\":{\"color\":[0.25,0.5,1],\"multiplier\":2,\"texture\":\"t0\"}")!=std::string::npos,
+              "package emissive texture is bound to the authored color-role payload");
+        pane=opaque;f.asset->base.surfaces.front().emissive_texture.reset();
         check(bytes(owned/"ok/geometry/s0.rgba8.bin")==Bytes({0,17,128,255,1,2,3,4,255,128,64,0}),"single source RGBA was lost or modulated");
         check(!fs::exists(owned/"ok/geometry/s0.uv2.bin"),"missing UV2 fabricated");
         check(bytes(owned/"ok/geometry/s1.uv2.bin").size()==24,"independent UV2 lost");

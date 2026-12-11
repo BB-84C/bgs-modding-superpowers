@@ -487,23 +487,31 @@ def fo4_height_fog(source, scene):
             "density": max(-0.02, min(0.02, density))}
 
 
-def write_preview_settings(stage, projection, fov, near=None, height_fog=None):
+def write_preview_settings(stage, projection, fov, near=None, height_fog=None, starfield_lights=None, native_shadow_roles=None):
     """Stage optional viewer settings separately from the admitted package."""
     payload = {"projection": projection, "fov": float(fov or 75.0)} if projection else {}
     if near is not None and projection:
         payload["near"] = float(near)
     if height_fog is not None:
         payload["height_fog"] = height_fog
+    if starfield_lights is not None:
+        payload["starfield_lights"] = starfield_lights
+    if native_shadow_roles:
+        payload["native_shadow_roles"] = native_shadow_roles
     if payload:
         (Path(stage) / "preview.json").write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
 
 
-def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin):
+def resident_rendering_method(game, starfield_lights):
+    return "forward_plus" if game == "starfield" and (starfield_lights or {}).get("lights") else "mobile"
+
+
+def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin, rendering_method="mobile"):
     return [
         str(godot),
         "--path", str(stage),
         "--rendering-driver", "d3d12",
-        "--rendering-method", "mobile",
+        "--rendering-method", rendering_method,
         "--gpu-index", str(adapter_index),
         "--audio-driver", "Dummy",
         "--xr-mode", "off",
@@ -657,7 +665,7 @@ def _last_lines(path, count=20):
     return lines[-count:]
 
 
-def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, timeout):
+def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, timeout, method="mobile"):
     ready_path = layout["worker"] / "ready.json"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -678,7 +686,8 @@ def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, ti
                     "check --adapter-index/--device-name (no silent fallback)",
                     exit_code=EXIT_PROCESS,
                 )
-            require(device.get("driver") == "d3d12" and device.get("method") == "mobile", "ready_device", "worker is not D3D12/mobile")
+            require(device.get("driver") == "d3d12" and device.get("method") == method,
+                    "ready_device", f"worker is not D3D12/{method}")
             require(device.get("render_loop_enabled") is False, "ready_device", "render loop must stay disabled")
             return ready
         code = process.poll()
@@ -867,17 +876,27 @@ def command_start(args):
         expected_size = (config_value["resolution"]["width"], config_value["resolution"]["height"])
     stage_pins = stage_project(product_root, layout["stage"])
     write_preview_settings(layout["stage"], getattr(args, "projection", None),
-                           getattr(args, "fov", None), getattr(args, "near", None), height_fog)
+                           getattr(args, "fov", None), getattr(args, "near", None), height_fog,
+                           getattr(args, "starfield_lights", None), getattr(args, "native_shadow_roles", None))
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
     startup["lifecycle"] = lifecycle
     startup_pin = write_new_json(layout["startup"], startup)
     prepare_profile(layout)
-    argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin)
+    starfield_lights = getattr(args, "starfield_lights", None)
+    method = resident_rendering_method(loaded["game"], starfield_lights)
+    argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin, method)
     started = time.time()
     process = spawn_resident_worker(argv, layout, lifecycle, getattr(args, "detachable", True))
     try:
         hidden = hide_process_windows(process.pid)
-        ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin, args.ready_timeout)
+        ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin,
+                               args.ready_timeout, method)
+        if method == "forward_plus":
+            setup = (ready.get("setup") or {}).get("starfield_lights") or {}
+            authored_count = len(starfield_lights["lights"])
+            require((ready.get("device") or {}).get("method") == method and
+                    len(setup.get("active") or []) == authored_count,
+                    "starfield_lights", f"Forward+ worker did not enable all {authored_count} authored light placements")
         observed_fog = (ready.get("setup") or {}).get("preview_fog")
         if height_fog is not None:
             require(isinstance(observed_fog, dict) and observed_fog.get("mode") == height_fog["mode"],
@@ -1671,18 +1690,18 @@ def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
 def _raster_degradations(scene):
     """Surfaces the preview projects with a simpler raster state than the package authored.
 
-    The v1 draw arm is opaque: an authored alpha below 1 or a blend/test request is rendered without
-    the blend (and both faces are drawn), which is a deliberately accepted projection rather than a
-    package rejection.
+    Only the explicit single-layer blend contract enters the transparent pass.
+    Legacy raster flags retain their existing preview policy.
     """
     rows = []
     for surface in scene.get("surfaces") or []:
         raster = (surface.get("material") or {}).get("raster") or {}
         alpha = raster.get("alpha", 1)
-        notes = []
-        if isinstance(alpha, (int, float)) and float(alpha) < 1.0:
+        explicit_blend = raster.get("blend_mode") == "alpha_blend"
+        notes = ["alpha_blend_preview_no_refraction"] if explicit_blend else []
+        if not explicit_blend and isinstance(alpha, (int, float)) and float(alpha) < 1.0:
             notes.append("alpha->opaque")
-        if raster.get("alpha_blend") is True:
+        if not explicit_blend and raster.get("alpha_blend") is True:
             notes.append("alpha_blend->opaque")
         if raster.get("alpha_test") is True:
             notes.append("alpha_test->opaque")
@@ -3025,6 +3044,8 @@ def command_view(args):
     def timed(name):
         timings[name] = round(time.time() - clock0, 2)
     cell_view = None
+    starfield_lights = None
+    native_shadow_roles = {}
     models = {}
     instances = []
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
@@ -3051,6 +3072,12 @@ def command_view(args):
             require(bool(models), "cell_roster", "every REFR under the cell is a marker or an effect")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
+            import cell_lights
+            native_shadow_roles = cell_lights.native_interior_shadow_roles(roster_pages, args.game)
+            if args.game == "starfield" and roster_pages and roster_pages[0].get("cell", {}).get("exterior") is False:
+                starfield_lights = cell_lights.collect_starfield_preview(
+                    {"references": [ref for page in roster_pages for ref in page.get("references", [])]},
+                    lambda file, form, path: cell_children(pipe, file, form, path))
             cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
                          "rosterSource": roster_source,
                          "markers": markers, "models": len(models), "instances": len(instances),
@@ -3391,12 +3418,18 @@ def command_view(args):
         cell_view["height_fog"] = height_fog
     worker_key = (_cache_key("worker-height-fog", package_dir.name, height_fog)
                   if height_fog is not None else package_dir.name)
+    if starfield_lights is not None:
+        cell_view["starfield_lighting"] = starfield_lights
+        worker_key = _cache_key("worker-starfield-lights", worker_key, starfield_lights)
+    if native_shadow_roles:
+        worker_key = _cache_key("worker-native-shadows", worker_key, native_shadow_roles)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
         projection=projection, fov=fov, near=overview_near_value, height_fog=height_fog,
+        starfield_lights=starfield_lights, native_shadow_roles=native_shadow_roles,
         detachable=args.keep_session or getattr(args, "reuse_worker", False),
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)

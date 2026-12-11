@@ -281,6 +281,33 @@ void curvature_and_strict_policy() {
     LitTiny skin;skin.shader_value("Skin5Layer");rejects([&]{object_project(skin);});
     LitTiny controller;controller.add(103,controller.controller,{});rejects([&]{object_project(controller);},"unsupported_empty_controller");
 }
+void glass_export_projection() {
+    for(bool authored:{false,true}) {
+        LitTiny t;t.shader_value("1LayerEffectGlass");
+        t.path(0,"tests/structural_metal_color.dds");
+        if(authored) {
+            std::erase_if(t.f.declarations,[&](const auto& d){
+                if(d.first!="CLAS"||d.second.size()<4)return false;
+                uint32_t ref{};for(unsigned i=0;i<4;++i)ref|=uint32_t(d.second[i])<<(i*8);
+                return ref==t.effect;
+            });
+            const auto effect=t.f.cls("BSMaterial::EffectSettingsComponent",{{"MaterialOverallAlpha",0xffffff11U},
+                {"IsGlass",0xffffff10U},{"FalloffStartOpacity",0xffffff11U},{"UseFallOff",0xffffff10U}});
+            Bytes values=floats({.8f});append(values,word(1,1));append(values,floats({.25f}));append(values,word(1,1));
+            t.add(100,effect,values);
+        }
+        auto file=t.build();StarfieldLitMaterialRequest req{std::string(query),context()};
+        std::shared_ptr<Database> cache;
+        auto projected=detail::project_starfield_object_surface_materials_cached(file,std::span(&req,1),cache);
+        const auto& glass=std::get<StarfieldLitMaterial>(projected.at(0));
+        require(glass.base.preview_alpha_blend&&glass.base.alpha_blend&&!glass.base.z_write&&glass.base.z_test,
+            "glass takes the ordered alpha blend, not the opaque arm");
+        require(close_to(glass.base.alpha,authored?.2f:.35f),"glass takes authored face-on opacity or declared approximation");
+        require(glass.degradation_reason=="glass_projected_approx"&&glass.base.diffuse_logical.empty()&&
+            glass.bindings[0].kind==LitBindingKind::authored_constant&&glass.bindings[0].logical_path.empty(),
+            "structural albedo is never used as the glass color");
+    }
+}
 void batch_and_legacy() {
     LitTiny t;constexpr auto alias="materials/tests/second.mat";add_alias(t,alias,200);auto file=t.build();
     const std::vector<StarfieldLitMaterialRequest> reqs{{alias,context()},{std::string(query),context()},{alias,context()}};
@@ -504,4 +531,4 @@ void empty_diff_rejection_history_and_batch_atomicity() {
     require(!returned,"missing-basis second DIFF leaked partial material results");
 }
 }
-int main() {try {modes_and_precision();constants_and_file_priority();constant_color_surface();inherited_nulls_and_order();curvature_and_strict_policy();batch_and_legacy();empty_controller_object_profile_and_strict_boundaries();empty_controller_copy_audit_preserves_source();empty_controller_profile_failures_and_batch_atomicity();empty_diff_known_basis_and_v1_strict_boundaries();empty_diff_fresh_basis_and_late_source_snapshots();empty_diff_rejection_history_and_batch_atomicity();std::cout<<"PASS "<<checks<<" object material controls\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL object material: "<<e.what()<<'\n';return 1;}}
+int main() {try {modes_and_precision();constants_and_file_priority();constant_color_surface();inherited_nulls_and_order();curvature_and_strict_policy();glass_export_projection();batch_and_legacy();empty_controller_object_profile_and_strict_boundaries();empty_controller_copy_audit_preserves_source();empty_controller_profile_failures_and_batch_atomicity();empty_diff_known_basis_and_v1_strict_boundaries();empty_diff_fresh_basis_and_late_source_snapshots();empty_diff_rejection_history_and_batch_atomicity();std::cout<<"PASS "<<checks<<" object material controls\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL object material: "<<e.what()<<'\n';return 1;}}

@@ -269,6 +269,64 @@ class XeditFileSlotTests(unittest.TestCase):
         self.assertEqual(worker._resident_instance_id("000133C6"), "refr-0133C6")
 
 
+class StarfieldAuthoredLightTests(unittest.TestCase):
+    def test_native_shadow_eligibility_uses_only_inline_binary_flags(self):
+        from cell_lights import native_interior_shadow_roles
+        def row(form, binary=None, **extra):
+            return dict(formId=form, base={"signature":"LIGH"},
+                        baseLight={"flagsBinary":binary,"flags":4096}, **extra)
+        rows = [row("shadow_omni", "1001000000001"), row("shadow_fo4_omni", "10000000000011"),
+                row("shadow_spot", "00000000001"), row("shadow_hemisphere", "000000000001"), row("flicker", "1001"),
+                row("no_inline_bits"), row("not_binary", "Shadow Omnidirectional"),
+                row("disabled", "1001000000001", initiallyDisabled=True)]
+        page = {"cell":{"exterior":False},"references":rows}
+        for game in ("skyrim-ng", "skyrim-se-classic", "fallout4"):
+            self.assertEqual(native_interior_shadow_roles([page], game),
+                             {"shadow_omni":"omni","shadow_fo4_omni":"omni","shadow_spot":"spot","shadow_hemisphere":"hemisphere"})
+        self.assertEqual(native_interior_shadow_roles([page], "starfield"), {})
+        self.assertEqual(native_interior_shadow_roles([{**page,"cell":{"exterior":True}}], "fallout4"), {})
+
+    def test_only_starfield_with_authored_lights_requests_forward_plus(self):
+        doc = {"lights": [{} for _ in range(16)]}
+        for game, lights, expected in [("starfield", doc, "forward_plus"),
+                                       ("starfield", {"lights": []}, "mobile"),
+                                       ("starfield", None, "mobile"),
+                                       ("skyrim-ng", doc, "mobile"),
+                                       ("fallout4", doc, "mobile")]:
+            method = worker.resident_rendering_method(game, lights)
+            self.assertEqual(method, expected)
+            command = worker.worker_argv("godot", "stage", 1, "log", "startup", {"bytes": 1, "sha256": "x"}, method)
+            self.assertEqual(command[command.index("--rendering-method") + 1], expected)
+
+    def test_actual_dat2_defines_extent_and_type_xrds_does_not(self):
+        from cell_lights import collect_starfield_preview
+        from copy import deepcopy
+
+        light = {"formId": "001D915F", "base": {"file": "Starfield.esm", "formId": "0007930C", "signature": "LIGH"},
+                 "position": {"x": 1, "y": 2, "z": 3, "present": True}, "rotation": {"y": 270},
+                 "baseLight": {"radius": 5, "luminousPower": 5000, "fov": 90},
+                 "lightData": {"luminousScale": 0.4, "endDistanceCap": 4}, "lightRadius": {"value": -10000}}
+        area = deepcopy(light)
+        area["formId"] = "001D9164"
+        area["areaLight"] = {"width": 2, "height": 2}
+        lookups = []
+
+        def typed(*args):
+            lookups.append(args)
+            return [{"object": {"name": "Light Type", "value": "Shadow Spotlight"}},
+                    {"object": {"name": "Color", "summary": "RGB(255, 128, 0)"}}]
+
+        result = collect_starfield_preview({"references": [light, area]}, typed)
+        spot, omni = result["lights"]
+        self.assertEqual(lookups, [("Starfield.esm", "0007930C", "DAT2")])
+        self.assertEqual((spot["kind"], spot["radius"], spot["halfAngleDegrees"], spot["energy"]), ("spot", 4, 45, 1))
+        self.assertAlmostEqual(spot["direction"][2], -1.0)
+        self.assertEqual(spot["color"], [1, 128 / 255, 0])
+        self.assertEqual(omni["kind"], "omni")
+        self.assertGreater(omni["radius"], spot["radius"])
+        self.assertIn("area_to_enlarged_omni", omni["notes"])
+
+
 class CellLightingRoutingTests(unittest.TestCase):
     def test_starfield_never_calls_tes5_fo4_auto_lighting_collector(self):
         from argparse import Namespace

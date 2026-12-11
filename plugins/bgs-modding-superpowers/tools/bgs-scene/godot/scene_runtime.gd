@@ -25,6 +25,7 @@ var _viewport: SubViewport
 var _world: Node3D
 var _camera: Camera3D
 var _shader: Shader
+var _blend_shaders: Dictionary = {}
 var _rd: RenderingDevice
 var _capture_effective: Dictionary = {}
 var _capture_origins: Dictionary = {}
@@ -42,6 +43,10 @@ var _lights_root: Node3D = null
 var _light_entries: Array = []
 var _light_limit: int = 8
 var _omni_lights: Array = []
+var _starfield_lamps: Array = []
+const SHADOW_LIGHT_LIMIT := 4
+var _native_shadow_roles: Dictionary = {}
+var _shadow_casters: Dictionary = {}
 var _attempted = false
 var _assembled = false
 var _ready = false
@@ -116,6 +121,19 @@ func setup_receipt() -> Dictionary:
 	if not _preview_fog.is_empty(): receipt["preview_fog"] = _preview_fog.duplicate()
 	if not _preview_synthetic_lights.is_empty():
 		receipt["preview_synthetic_lights"] = _preview_synthetic_lights.duplicate()
+	if not _starfield_lamps.is_empty():
+		var adopted: Array = []
+		for lamp in _starfield_lamps:
+			if lamp.visible:
+				adopted.append({"name": str(lamp.name), "kind": lamp.get_class(), "energy": lamp.light_energy,
+					"range": lamp.spot_range if lamp is SpotLight3D else lamp.omni_range,
+					"position": [lamp.position.x,lamp.position.y,lamp.position.z]})
+		receipt["starfield_lights"] = {"available":_starfield_lamps.size(),"active":adopted,
+			"rendering_method":RenderingServer.get_current_rendering_method(),
+			"configured_cluster_elements":ProjectSettings.get_setting("rendering/limits/cluster_builder/max_clustered_elements",512)}
+	if not _shadow_casters.is_empty():
+		receipt["authored_shadows"] = {"limit": SHADOW_LIGHT_LIMIT, "atlas_size": _viewport.positional_shadow_atlas_size,
+			"active": _shadow_casters.duplicate()}
 	return receipt
 
 
@@ -250,8 +268,10 @@ func _device() -> bool:
 	print("BGS_SCENE_DEVICE ",JSON.stringify(facts))
 	if not _capture_effective.device_kind in ["hardware","software-regression"]: return _v.fail("$device","device_kind","Unknown resolved device kind; no implicit CPU policy")
 	var expected_type=RenderingDevice.DEVICE_TYPE_DISCRETE_GPU if _capture_effective.device_kind=="hardware" else RenderingDevice.DEVICE_TYPE_CPU
-	if facts.driver!="d3d12" or facts.method!="mobile" or facts.adapter_type!=expected_type or facts.name!=_args["--expected-device-name"] or typeof(facts.render_loop_enabled)!=TYPE_BOOL or facts.render_loop_enabled:
-		return _v.fail("$device","device","Actual D3D12/mobile/kind/exact-name/loop-disabled device differs; no hardware/software/backend fallback")
+	# Both RD backends are admitted here; the parent pins and checks the exact
+	# requested method against ready.json, so renderer fallback cannot pass.
+	if facts.driver!="d3d12" or not facts.method in ["mobile", "forward_plus"] or facts.adapter_type!=expected_type or facts.name!=_args["--expected-device-name"] or typeof(facts.render_loop_enabled)!=TYPE_BOOL or facts.render_loop_enabled:
+		return _v.fail("$device","device","Actual D3D12/kind/exact-name/loop-disabled device differs; no hardware/software/backend fallback")
 	for key in ["d3d12","vulkan","opengl3"]:
 		var value = facts.fallbacks[key]
 		if typeof(value)!=TYPE_BOOL or value: return _v.fail("$device","fallback","Fallback not explicitly disabled")
@@ -514,6 +534,29 @@ func _material(s: Dictionary) -> ShaderMaterial:
 	var src = s.material
 	var two = src.kind=="fixed-opaque-two-layer-v1"
 	var mat = ShaderMaterial.new(); mat.shader = _shader
+	if src.raster.get("blend_mode") == "alpha_blend":
+		var double_sided: bool = src.raster.two_sided
+		if not _blend_shaders.has(double_sided):
+			var shader := Shader.new()
+			# Only the variant that writes ALPHA enters Godot's transparent pass.
+			# Keep the depth test; no depth write, no screen-space refraction.
+			var raster := "render_mode blend_mix, depth_draw_never, " + ("cull_disabled;" if double_sided else "cull_back;")
+			var code := _shader.code.replace("render_mode cull_back, depth_draw_opaque;",raster).replace("render_mode cull_disabled, depth_draw_opaque;",raster)
+			shader.code = code.replace("shader_type spatial;", "shader_type spatial;\n#define BGS_ALPHA_BLEND")
+			_blend_shaders[double_sided] = shader
+		mat.shader = _blend_shaders[double_sided]
+		mat.set_shader_parameter("authored_opacity", float(src.raster.opacity))
+		mat.set_shader_parameter("two_sided_normals",double_sided)
+	if src.has("emissive"):
+		var e: Dictionary = src.emissive
+		# Same numeric exposure reference as the Starfield placed-light preview;
+		# CDB surface emittance and LIGH flux are not physically interchangeable.
+		var divisor := 2000.0 if _scene.game == "starfield" else 1.0
+		mat.set_shader_parameter("emissive_factor", _vec(e.color) * minf(float(e.multiplier) / divisor, 8.0))
+		if e.has("texture"):
+			mat.set_shader_parameter("emissive_tex", _textures[e.texture])
+			mat.set_shader_parameter("emissive_mips", int(_uploaded_mips.get(e.texture,_tables.textures[e.texture].mip_count)))
+			mat.set_shader_parameter("emissive_has_texture", true)
 	var constants = PackedVector4Array(); constants.resize(10)
 	var transforms = PackedVector4Array([Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0)])
 	var modes = PackedVector4Array([Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0)])
@@ -615,6 +658,14 @@ func _assemble() -> bool:
 	# Authored cell lighting (XCLL) and the light set travel in optional package tables. A package
 	# without them keeps the lighting above byte-identical; one with them is lit by its own cell.
 	var preview := _preview_settings()
+	if not native_dialect and _args.get("starfield_resident_winding",false):
+		var sf: Variant = preview.get("starfield_lights")
+		if sf is Dictionary and sf.get("schema") == "bgs-scene-starfield-light-preview/v1" and sf.get("lights") is Array:
+			_add_starfield_lamps(sf.lights)
+			if not _starfield_lamps.is_empty():
+				env.ambient_light_energy = 0.14
+				light.light_energy = 0.075
+				light.light_specular = 0.0
 	_light_entries = _scene.get("lights", []) if _scene.get("lights") is Array else []
 	_light_limit = int(preview.get("light_limit", 8))
 	_lights_root = Node3D.new(); _lights_root.name = "Lights"; _world.add_child(_lights_root)
@@ -632,6 +683,9 @@ func _assemble() -> bool:
 		_omni_lights.append(omni)
 	var cell_light = _scene.get("cell_lighting")
 	if cell_light is Dictionary:
+		var roles: Variant = preview.get("native_shadow_roles")
+		if native_dialect and cell_light.cell.interior and roles is Dictionary:
+			_native_shadow_roles = roles
 		var ambient = cell_light.get("ambient")
 		if ambient is Array and ambient.size() == 3:
 			env.ambient_light_color = Color(float(ambient[0]), float(ambient[1]), float(ambient[2]))
@@ -708,9 +762,58 @@ func _light_preview_range(radius: float) -> float:
 	# radius while keeping the authored order of magnitude, and the receipt states the scale.
 	return clampf(radius * 10.0, 320.0, 1100.0)
 
+func _add_starfield_lamps(rows: Array) -> void:
+	for row in rows:
+		if not row is Dictionary or not row.get("kind") in ["omni", "spot"]:
+			continue
+		var lamp: Light3D
+		if row.kind == "spot":
+			var spot := SpotLight3D.new()
+			spot.spot_range = row.radius
+			spot.spot_angle = row.halfAngleDegrees
+			spot.spot_attenuation = row.falloff
+			lamp = spot
+		else:
+			var omni := OmniLight3D.new()
+			omni.omni_range = row.radius
+			omni.omni_attenuation = row.falloff
+			lamp = omni
+		lamp.name = "StarfieldLight_" + str(row.formId)
+		lamp.position = P * _vec(row.position)
+		lamp.light_color = Color(row.color[0], row.color[1], row.color[2])
+		lamp.light_energy = row.energy
+		lamp.light_specular = 0.20
+		lamp.shadow_enabled = false
+		lamp.set_meta("authored_shadow", row.get("castsShadows",false) == true)
+		lamp.set_meta("form_id", str(row.formId))
+		_world.add_child(lamp)
+		if lamp is SpotLight3D:
+			var aim: Vector3 = (P * _vec(row.direction)).normalized()
+			lamp.look_at(lamp.position + aim, Vector3.RIGHT if absf(aim.dot(Vector3.UP)) > 0.99 else Vector3.UP)
+		_starfield_lamps.append(lamp)
+
+
 func _place_cell_lights(eye: Vector3) -> void:
-	# Only the nearest lights are switched on: an interior can carry dozens of candles and every
-	# extra omni costs a forward pass. Distances are measured in the same converted frame.
+	_shadow_casters.clear()
+	# Forward+ keeps every SF lamp lit. Only the shadow-map budget follows the camera.
+	var eligible: Array = []
+	for lamp in _starfield_lamps:
+		lamp.shadow_enabled = false
+		if lamp.get_meta("authored_shadow", false):
+			eligible.append(lamp)
+	eligible.sort_custom(func(a: Light3D, b: Light3D):
+		var da := eye.distance_squared_to(a.position)
+		var db := eye.distance_squared_to(b.position)
+		return String(a.name) < String(b.name) if da == db else da < db)
+	for i in range(mini(SHADOW_LIGHT_LIMIT, eligible.size())):
+		var lamp: Light3D = eligible[i]
+		_viewport.positional_shadow_atlas_16_bits = false
+		lamp.shadow_bias = 0.20
+		lamp.shadow_normal_bias = 2.0
+		lamp.shadow_enabled = true
+		_shadow_casters[lamp.get_meta("form_id")] = {"authored_role":"spot","node":lamp.get_class()}
+	# Preserve the native lighting budget. Grant a shadow map only to a visible
+	# authored caster; do not substitute an unflagged nearby fill light.
 	if _omni_lights.is_empty():
 		return
 	var ranked: Array = []
@@ -723,6 +826,7 @@ func _place_cell_lights(eye: Vector3) -> void:
 	ranked.sort_custom(func(a, b): return a[0] < b[0])
 	for i in range(_omni_lights.size()):
 		var omni: OmniLight3D = _omni_lights[i]
+		omni.shadow_enabled = false
 		if i >= ranked.size():
 			omni.visible = false
 			continue
@@ -732,6 +836,11 @@ func _place_cell_lights(eye: Vector3) -> void:
 		omni.omni_range = _light_preview_range(float(pick[2].get("radius", 256.0)))
 		var colour = pick[2].get("color", [1.0, 1.0, 1.0])
 		omni.light_color = Color(float(colour[0]), float(colour[1]), float(colour[2]))
+		var form := str(pick[2].get("formId", ""))
+		var role: String = _native_shadow_roles.get(form, "")
+		if not role.is_empty() and _shadow_casters.size() < SHADOW_LIGHT_LIMIT:
+			omni.shadow_enabled = true
+			_shadow_casters[form] = {"authored_role":role,"node":"OmniLight3D"}
 
 func _vec(a: Array) -> Vector3: return Vector3(_v.fp(a[0]),_v.fp(a[1]),_v.fp(a[2]))
 func _vec4(a: Array) -> Vector4: return Vector4(a[0],a[1],a[2],a[3])
