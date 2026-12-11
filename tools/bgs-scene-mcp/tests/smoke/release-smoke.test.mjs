@@ -46,6 +46,16 @@ test("does not pass an unlit or wrong interior even if the MCP reports success",
   assert.throws(() => checkReceipt(spec, { ...data, cell: { ...cell, rosterSource: "script" } }), /native read-only/);
 });
 
+test("Starfield interior requires automatic CDB and nonempty geometry coverage", () => {
+  const spec = { mode: "Starfield", file: "Starfield.esm", cell: "00000025" };
+  const data = { game: "starfield", camera: { eye: [0, 0, 1] }, cdb: { source: "auto" },
+    diagnostic: { covered: 27 },
+    cell: { formId: spec.cell, file: spec.file, rosterSource: "cell.references", rows: 800, instances: 767 } };
+  assert.equal(checkReceipt(spec, data).covered, 27);
+  assert.throws(() => checkReceipt(spec, { ...data, cdb: { source: "explicit" } }), /automatic CDB/);
+  assert.throws(() => checkReceipt(spec, { ...data, diagnostic: { covered: 0 } }), /zero geometry coverage/);
+});
+
 test("fails a single-band ring, wrong grid, or cold export with no object draws", () => {
   const spec = { mode: "SkyrimSE", file: "Skyrim.esm", grid: [4, -12, 6, -10] };
   const ring = { textures: 18, triangles_inside: 0, triangles_drawn: 31903, levels: [{ level: 4, triangles_drawn: 100 }, { level: 16, triangles_drawn: 100 }] };
@@ -53,6 +63,12 @@ test("fails a single-band ring, wrong grid, or cold export with no object draws"
     camera: { eye: [0, 0, 1], source: "grid-centre-overview" }, land: { cells: 9, layers: 50 }, pages: { resolved: 10 },
     roster: { instances: 10 }, package: { instances: 10 }, objects: { instances: 10 }, terrain: { ring } };
   assert.equal(checkReceipt(spec, data).ringTextures, 18);
+  const waterSpec = { ...spec, water: true, camera: { eye: [0, 0, 1] } };
+  assert.throws(() => checkReceipt(waterSpec, data), /water planes/);
+  const wet = { ...data, terrain: { ...data.terrain, water_planes: { ok: true, near: 9, lod: 16, heights_bu: [-250] } } };
+  assert.equal(checkReceipt(waterSpec, wet).waterPlanes.near, 9);
+  assert.throws(() => checkReceipt(waterSpec, { ...wet, terrain: { ...wet.terrain,
+    water_planes: { ok: true, near: 0, lod: 16 } } }), /water planes/);
   assert.throws(() => checkReceipt(spec, { ...data, camera: { ...data.camera,
     occluder: { after_fraction: 0.21, within_limit: false } } }), /occlusion exceeds 20%/);
   assert.throws(() => checkReceipt(spec, { ...data, terrain: { ring: { ...ring, levels: ring.levels.slice(0, 1) } } }), /LOD16/);

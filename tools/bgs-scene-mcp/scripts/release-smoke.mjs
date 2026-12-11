@@ -11,6 +11,9 @@ import { parseArgs, promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { inflateSync } from "node:zlib";
 
+const riverwoodWaterCamera = {
+  eye: [21760, 700, 37888], look_at: [23600.654193256807, -250, 39770.8271015242], up: [0, 1, 0], fov: 64,
+};
 const cases = [
   { id: "tes5-interior", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6" },
   { id: "tes5-riverwood", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", grid: [4, -12, 6, -10] },
@@ -25,7 +28,9 @@ const cases = [
     stream: { x: [32640, 32896], z: -30200, center: [8, 7] } },
   { id: "tes5-ng-exterior-stream", cli: "tes5-ng-data", mode: "SkyrimSE", file: "Skyrim.esm", grid: [4, -12, 6, -10],
     stream: { x: [20352, 20608], z: 47000, center: [5, -12] } },
-  { id: "starfield-cell", cli: "starfield-data", mode: "Starfield", renderGame: "starfield", file: "Starfield.esm", cell: "00000025", explicit: true },
+  { id: "tes5-riverwood-water", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", grid: [4, -12, 6, -10],
+    water: true, camera: riverwoodWaterCamera },
+  { id: "starfield-cell", cli: "starfield-data", mode: "Starfield", renderGame: "starfield", file: "Starfield.esm", cell: "00000025" },
   { id: "starfield-eleos", cli: "starfield-data", mode: "Starfield", file: "Starfield.esm", grid: [0, 0, 0, 0],
     worldspace: "Starfield.esm:0017910E", explicit: true },
 ];
@@ -37,9 +42,8 @@ const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence di
   MO2 must be started on the selected profile, or pass --mo2-owned-state <empty private directory>
   for a cold canonical launch by xEdit. Hold the Data and render slots. The helper
   acquires the MO2 slot for cold starts and restores the prior profile after exit.
-  [--case starfield-eleos|starfield-cell --starfield-data <Starfield Data>]
-  Starfield checks are separate and explicit; starfield-cell requires a release with
-  automatic interior CDB support.
+  [--starfield-data <Starfield Data> (adds the zero-config Stock interior)]
+  Use --case starfield-eleos separately to add the Starfield BTD exterior check.
   --godot <Godot exe> --device-name <exact GPU name> [--adapter-index 0]
   [--python python] [--ready-seconds 900] [--case <name> ...]
   [--keep-images] [--profile-guard <profile-guard.py>]
@@ -115,7 +119,9 @@ export function checkReceipt(spec, data) {
     assert.ok(positive(cell.rows), "empty interior roster");
     if (spec.mode === "Starfield") {
       assert.ok(positive(cell.instances), "Starfield interior has no placed instances");
-      return { cell: spec.cell, rows: cell.rows, instances: cell.instances, zeroConfig: true };
+      assert.equal(data.cdb?.source, "auto", "expected automatic CDB selection");
+      assert.ok(positive(data.diagnostic?.covered), "Starfield interior has zero geometry coverage");
+      return { cell: spec.cell, rows: cell.rows, instances: cell.instances, covered: data.diagnostic.covered, zeroConfig: true };
     }
     assert.ok(positive(cell.lights), "interior receipt does not report any exported lights (cell.lights)");
     assert.equal(cell.cell_lighting, "package", "interior package has no cell lighting");
@@ -128,7 +134,11 @@ export function checkReceipt(spec, data) {
     assert.ok(data.btd && positive(data.objects?.instances), "missing Starfield BTD or placed objects");
     return { grid: spec.grid, btd: data.btd, objects: data.objects.instances, zeroConfig: true };
   }
-  assert.equal(data.camera.source, "grid-centre-overview", "missing default overview camera");
+  if (spec.camera) assert.deepEqual(data.camera.eye, spec.camera.eye, "exterior camera did not use the requested eye");
+  else assert.equal(data.camera.source, "grid-centre-overview", "missing default overview camera");
+  const water = data.terrain?.water_planes;
+  if (spec.water) assert.ok(water?.ok === true && positive(water.near) && water.heights_bu?.includes(-250),
+    "Riverwood did not draw the authored near water planes");
   assert.equal(data.land?.cells, 9, "missing near LAND cells");
   assert.ok(positive(data.land?.layers) && positive(data.pages?.resolved), "missing near LAND layers/pages");
   assert.ok(positive(data.roster?.instances) && positive(data.package?.instances) && positive(data.objects?.instances), "no placed objects in exterior");
@@ -143,7 +153,7 @@ export function checkReceipt(spec, data) {
   }
   return { grid: spec.grid, cells: data.land.cells, layers: data.land.layers, pages: data.pages.resolved,
     objects: data.objects.instances, ringTextures: ring.textures, ringSkipped: ring.skipped?.length, ringTriangles: ring.triangles_drawn,
-    ...(occluder ? { occluder } : {}) };
+    ...(occluder ? { occluder } : {}), ...(spec.water ? { waterPlanes: water } : {}) };
 }
 
 async function editCellInMemory(spec, atomic, callScene, diffRecord, dataPath) {
@@ -190,7 +200,7 @@ export async function run(argv) {
   const opt = args(argv);
   if (opt.help) { console.log(usage); return 0; }
   const selected = cases.filter(c => opt.case ? opt.case.includes(c.id) :
-    !c.explicit && (!["tes5-ng-data", "mo2-data"].includes(c.cli) || opt[c.cli]));
+    !c.explicit && (!["tes5-ng-data", "mo2-data", "starfield-data"].includes(c.cli) || opt[c.cli]));
   for (const name of opt.case ?? []) assert.ok(selected.some(c => c.id === name), `unknown --case ${name}`);
   const tree = requirePath(opt.release, "release", "isDirectory");
   const out = requirePath(opt.out, "out");
@@ -473,9 +483,10 @@ export async function run(argv) {
             }
             console.log(`VIEW ${spec.id}`);
             const { data, image, pin } = await callScene(spec.cell ? { cell: spec.cell } :
-              { worldspace: spec.worldspace ?? "0000003C", grid: spec.grid });
+              { worldspace: spec.worldspace ?? "0000003C", grid: spec.grid, ...(spec.camera ? { camera: spec.camera } : {}) });
             const facts = checkReceipt(spec, data);
-            if (opt["keep-images"]) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
+            // The water case has a separate visual acceptance step; always retain its frame.
+            if (opt["keep-images"] || spec.water) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
             report.cases.push({ id: spec.id, ok: true, elapsedMs: Date.now() - t0, png: pin, ...facts });
             console.log(`PASS ${spec.id} ${JSON.stringify(facts)}`);
           } catch (error) {
