@@ -159,3 +159,25 @@ object with one entry per phase plus cache_hit_* flags.
   the package (`cell.lights`, `cell.cell_lighting`).
 - Flicker is carried by the contract but not animated yet; the worker hands the exporter the
   17-column arm and drops the optional flicker triples.
+
+### Fallout 4 height-fog preview
+
+For the ordinary distance fog and lights, give `view --cell FORMID --light-list LIGHTS.txt` to
+an exporter with light-list support. To project authored height fog, also pass
+`--fo4-height-fog LIGHTING.json` to `view`, or to `start --scene SCENE.json` on an already lit
+package. The sidecar is `bgs-scene-lights/v1` with `game: "fallout4"` and matching interior
+`cell.file` / `cell.formId`. It augments preview settings without rewriting the package. The
+worker uses `cellLighting.effective`, not the unmerged local lighting or template by itself.
+
+- `Environment.fog_height` = mean of `nearHeightMid` and `farHeightMid`. Source Z and Godot Y
+  align with the same sign and scale, so the numeric height is unchanged by the basis conversion.
+- `Environment.fog_height_density` = `(low - high) / max(mean(nearHeightRange, farHeightRange), 1 BU)`
+  clamped to ±0.02, where `low` is the mean of `fogNearScale` and `fogFarScale` and `high` is
+  `highDensityScale` times the mean of `fogHighNearScale` and `fogHighFarScale`. Two zero ranges
+  or equal densities contribute no height dependence. Positive values thicken fog below the plane.
+- This is a single [Godot Environment fog](https://docs.godotengine.org/en/stable/classes/class_environment.html#class-environment-property-fog-height-density),
+  not FO4's independent near/far height ramps, four fog colors or volumetric scattering. The
+  distance preview keeps the package's near color and density `clamp(0.22 / fogFar, 0.00002, 0.02)`.
+  `start.cell_fog` reports Godot's adopted settings; `view.cell.height_fog` reports the mapping.
+  Earl Sterling’s House (`00001E44`) has identical low/high scales: it retains ordinary distance
+  fog, with zero additional height density.

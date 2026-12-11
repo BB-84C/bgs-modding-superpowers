@@ -431,14 +431,53 @@ def build_startup(layout, scene, capture_pin, device_name, session_id):
     }
 
 
-def write_preview_settings(stage, projection, fov, near=None):
-    """Drop the viewer projection next to the staged product; the capture contract stays untouched."""
-    if not projection:
-        return
-    payload = {"projection": projection, "fov": float(fov or 75.0)}
-    if near is not None:
+def fo4_height_fog(source, scene):
+    """Project two authored FO4 height ramps into Godot's one preview fog plane."""
+    code = "fo4_height_fog"
+    require(isinstance(source, dict) and source.get("schema") == "bgs-scene-lights/v1"
+            and source.get("game") == scene.get("game") == "fallout4", code,
+            "a Fallout 4 bgs-scene-lights/v1 sidecar and Fallout 4 package are required")
+    cell = source.get("cell")
+    lighting = scene.get("cell_lighting")
+    package_cell = lighting.get("cell") if isinstance(lighting, dict) else None
+    require(isinstance(cell, dict) and isinstance(package_cell, dict)
+            and cell.get("interior") is package_cell.get("interior") is True
+            and all(isinstance(cell.get(key), str) and cell[key]
+                    and cell[key].casefold() == str(package_cell.get(key, "")).casefold()
+                    for key in ("file", "formId")), code,
+            "sidecar cell identity must match the lit interior package")
+    authored = source.get("cellLighting")
+    effective = authored.get("effective") if isinstance(authored, dict) else None
+    require(isinstance(effective, dict), code, "missing cellLighting.effective")
+
+    def number(key, low, high):
+        value = effective.get(key)
+        require(type(value) in (int, float) and low <= value <= high, code,
+                f"invalid or absent effective {key}")
+        return float(value)
+
+    mids = [number(f"{end}HeightMid", -1e9, 1e9) for end in ("near", "far")]
+    ranges = [number(f"{end}HeightRange", 0.0, 1e9) for end in ("near", "far")]
+    low = sum(number(f"fog{end}Scale", 0.0, 1e4) for end in ("Near", "Far")) * 0.5
+    high = sum(number(f"fogHigh{end}Scale", 0.0, 1e4) for end in ("Near", "Far")) * 0.5
+    high *= number("highDensityScale", 0.0, 1e4)
+    # Source Z maps to Godot Y without a scale or sign change. A positive Godot density
+    # thickens the fog below the plane; equal authored scales add no height dependence.
+    height = sum(mids) * 0.5
+    density = (low - high) / max(sum(ranges) * 0.5, 1.0) if any(ranges) else 0.0
+    return {"mode": "fo4-height-fog-preview/v1", "height": height,
+            "density": max(-0.02, min(0.02, density))}
+
+
+def write_preview_settings(stage, projection, fov, near=None, height_fog=None):
+    """Stage optional viewer settings separately from the admitted package."""
+    payload = {"projection": projection, "fov": float(fov or 75.0)} if projection else {}
+    if near is not None and projection:
         payload["near"] = float(near)
-    (Path(stage) / "preview.json").write_text(json.dumps(payload), encoding="utf-8")
+    if height_fog is not None:
+        payload["height_fog"] = height_fog
+    if payload:
+        (Path(stage) / "preview.json").write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
 
 
 def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin):
@@ -729,6 +768,10 @@ def command_start(args):
     require(str(godot) not in ("", ".") and godot.is_file(), "godot", "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
     product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
     loaded = load_scene(args.scene)
+    height_fog = getattr(args, "height_fog", None)
+    if getattr(args, "fo4_height_fog", None) is not None:
+        height_fog = fo4_height_fog(read_json(args.fo4_height_fog, cap=1024 * 1024),
+                                    read_json(args.scene, cap=MAX_SCENE_JSON))
     camera = camera_from_arguments(args)
     layout["session_dir"].mkdir(parents=True)
     if args.capture_config:
@@ -743,7 +786,7 @@ def command_start(args):
         expected_size = (config_value["resolution"]["width"], config_value["resolution"]["height"])
     stage_pins = stage_project(product_root, layout["stage"])
     write_preview_settings(layout["stage"], getattr(args, "projection", None),
-                           getattr(args, "fov", None), getattr(args, "near", None))
+                           getattr(args, "fov", None), getattr(args, "near", None), height_fog)
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
     startup_pin = write_new_json(layout["startup"], startup)
     prepare_profile(layout)
@@ -753,6 +796,10 @@ def command_start(args):
     hidden = hide_process_windows(process.pid)
     try:
         ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin, args.ready_timeout)
+        observed_fog = (ready.get("setup") or {}).get("preview_fog")
+        if height_fog is not None:
+            require(isinstance(observed_fog, dict) and observed_fog.get("mode") == height_fog["mode"],
+                    "fo4_height_fog", "worker did not adopt the FO4 height-fog preview")
     except WorkerError:
         process.kill()
         raise
@@ -792,6 +839,7 @@ def command_start(args):
     save_control(layout, control)
     return {
         "ok": True,
+        **({"cell_fog": ready["setup"]["preview_fog"]} if height_fog is not None else {}),
         "session_id": args.session_id,
         "pid": process.pid,
         "session_dir": str(layout["session_dir"]),
@@ -2383,6 +2431,7 @@ def command_view(args):
         # a second view of the same room must not spend a minute re-exporting it.
         roster_digest = _file_digest(refr_list)
         input_key = _cache_key("package", args.game, _file_digest(exporter), roster_digest,
+                               _file_digest(light_list) if light_list is not None else None,
                                _tree_digest(export_root),
                                getattr(args, "max_scene_models", None),
                                getattr(args, "max_scene_instances", None),
@@ -2479,19 +2528,27 @@ def command_view(args):
         if cell_bounds is not None:
             cell_view["bounds"] = cell_bounds
             cell_view["floors"] = floors
+    height_source = getattr(args, "fo4_height_fog", None)
+    height_fog = (fo4_height_fog(read_json(height_source, cap=1024 * 1024), _scene_document)
+                  if height_source is not None else None)
+    if height_fog is not None:
+        require(cell_view is not None, "fo4_height_fog", "--fo4-height-fog requires --cell in view")
+        cell_view["height_fog"] = height_fog
+    worker_key = (_cache_key("worker-height-fog", package_dir.name, height_fog)
+                  if height_fog is not None else package_dir.name)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
-        projection=projection, fov=fov, near=overview_near_value,
+        projection=projection, fov=fov, near=overview_near_value, height_fog=height_fog,
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)
     view_hint = camera_view_hint(camera, instances, cell_bounds)
     if view_hint is not None and cell_view is not None:
         cell_view["view"] = view_hint
     timings["package_ready"] = round(time.time() - clock0, 2)
-    reusable = (live_worker(cache_root, package_dir.name, args.work_root)
+    reusable = (live_worker(cache_root, worker_key, args.work_root)
                 if getattr(args, "reuse_worker", False) else None)
     if reusable is not None:
         reused = reusable["session_id"]
@@ -2524,7 +2581,7 @@ def command_view(args):
     started = command_start(start_args)
     timings["worker_start"] = round(time.time() - clock0, 2)
     if getattr(args, "reuse_worker", False):
-        remember_worker(cache_root, package_dir.name, started)
+        remember_worker(cache_root, worker_key, started)
     shot = None
     closed = None
     try:
@@ -2708,6 +2765,8 @@ def build_parser():
     _add_session_arguments(start)
     _add_launch_arguments(start)
     start.add_argument("--camera", help="initial camera as one JSON object")
+    start.add_argument("--fo4-height-fog", type=Path,
+                       help="matching Fallout 4 bgs-scene-lights/v1 JSON for height fog")
     start.add_argument("--projection", choices=("orthogonal", "perspective"),
                        help="preview camera projection; orthogonal is the accepted default")
     start.add_argument("--fov", type=float,
@@ -2792,6 +2851,8 @@ def build_parser():
     view.add_argument("--light-list", type=Path,
                       help="authored light/XCLL text for the exporter (else BGS_SCENE_LIGHT_LIST, "
                            "else generated from the session when that module exists)")
+    view.add_argument("--fo4-height-fog", type=Path,
+                      help="matching Fallout 4 bgs-scene-lights/v1 JSON for height fog")
     view.add_argument("--exporter", required=True, type=Path, help="bgs-scene-export executable")
     view.add_argument("--root-block", type=int,
                       help="explicit NIF footer root; omitted = auto (starfield discovers it with --diagnostic)")
