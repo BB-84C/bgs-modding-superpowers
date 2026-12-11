@@ -2109,7 +2109,10 @@ def resolve_light_list(args, pipe, cell_file, cell_id, pages, game, exporter):
     environment = os.environ.get("BGS_SCENE_LIGHT_LIST")
     if environment:
         return Path(environment)
-    if not pages:
+    # This collector understands TES5/FO4 XCLL only. A live Starfield reply
+    # can otherwise produce an empty default fog row (far=0), which the
+    # Godot package consumer correctly refuses. Explicit Starfield lists remain opt-in.
+    if game not in {"skyrim-ng", "skyrim-se-classic", "fallout4"} or not pages:
         return None
     try:
         import cell_lights

@@ -185,6 +185,23 @@ class AssetConvergenceTests(unittest.TestCase):
             self.assertEqual(result, good)
 
 
+class CellLightingRoutingTests(unittest.TestCase):
+    def test_starfield_never_calls_tes5_fo4_auto_lighting_collector(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        pages = [{"cell": {"file": "Starfield.esm", "formId": "00000025"}, "references": []}]
+        with patch.object(worker, "exporter_accepts_light_list", return_value=True), \
+                patch.dict(worker.os.environ, {"BGS_SCENE_LIGHT_LIST": ""}), \
+                patch("cell_lights.collect", side_effect=AssertionError("Wrong lighting adapter")) as collect:
+            self.assertIsNone(worker.resolve_light_list(Namespace(work_root=Path.cwd(), session_id="unused"), None, "Starfield.esm", "00000025",
+                                                         pages, "starfield", "unused"))
+            collect.assert_not_called()
+            self.assertEqual(worker.resolve_light_list(Namespace(light_list="explicit.txt"), None,
+                                                        "Starfield.esm", "00000025", pages,
+                                                        "starfield", "unused"), Path("explicit.txt"))
+
+
 class CaptureConfigTests(unittest.TestCase):
     def test_software_720p_exact_shape(self):
         value = worker.build_capture_config(
