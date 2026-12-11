@@ -37,7 +37,7 @@ struct Parser {
     std::map<size_t,uint32_t> classic_data_ref;
     std::vector<uint32_t> pending_classic_shapes;
     struct TextureSet { Json slots,fields;std::string diffuse,normal,glow; };
-    std::set<uint32_t> classic_glow_shaders;
+    std::set<uint32_t> classic_glow_shaders,classic_own_emit_shaders;
     std::vector<std::optional<TextureSet>> texture_sets;
     std::vector<uint32_t> inline_texture_refs;
     std::vector<bool> texture_set_admitted;
@@ -667,11 +667,15 @@ struct Parser {
         const auto ec=floats("emissiveColor",3);const auto mult=floats("emissiveMultiple",1)[0];
         // SLSF2_Glow_Map selects the authored slot; SLSF1_Own_Emit admits
         // the explicitly serialized shader color even without a glow page.
-        const bool glow=(f2&(1u<<6))!=0;
-        if(glow||(f1&(1u<<22))) {
+        const bool glow=(f2&(1u<<6))!=0,own=(f1&(1u<<22))!=0;
+        if(glow||own) {
             LocalEmission e{{ec[0],ec[1],ec[2]},mult,{}};
-            if(glow&&e.color.x==0&&e.color.y==0&&e.color.z==0&&!(f1&(1u<<22)))e.color={1,1,1};
-            if(valid_emission(e)) {m.emissive=std::move(e);if(glow)classic_glow_shaders.insert(index);}
+            if(glow&&!own&&e.color.x==0&&e.color.y==0&&e.color.z==0)e.color={1,1,1};
+            if(valid_emission(e)) {
+                m.emissive=std::move(e);
+                if(glow)classic_glow_shaders.insert(index);
+                if(own)classic_own_emit_shaders.insert(index);
+            }
             else feature(out.unconsumed,"emissive_values_unqualified:block "+std::to_string(index));
         }
         const auto clamp=integer("textureClampMode");
@@ -742,8 +746,14 @@ struct Parser {
             auto& material=*out.inline_materials[index];const auto& set=*texture_sets[ref];
             if(set.diffuse.empty())fail("missing_asset","local diffuse slot0",blocks[ref].offset,"No diffuse in texture set; no white fallback");
             material.diffuse_logical=texture_path(set.diffuse);
-            if(material.emissive&&classic_glow_shaders.contains(uint32_t(index))&&!set.glow.empty())
-                material.emissive->logical_texture=texture_path(set.glow);
+            if(material.emissive) {
+                const auto id=uint32_t(index);
+                const bool own=classic_own_emit_shaders.contains(id),glow=classic_glow_shaders.contains(id);
+                const auto path=set.glow.empty()?std::string{}:normalize_logical_path(texture_path(set.glow));
+                if(!path.empty()&&((glow&&path.ends_with(".dds"))||(own&&path.ends_with("_g.dds"))))
+                    material.emissive->logical_texture=path;
+                else if(!own)material.emissive.reset();
+            }
             material.metadata["texture_slots"]=set.slots;material.metadata["texture_set_fields"]=set.fields;
             if(texture_set_admitted[index]) {
                 material.metadata["material_mode"]="texture_set_material_admitted_as_default";
