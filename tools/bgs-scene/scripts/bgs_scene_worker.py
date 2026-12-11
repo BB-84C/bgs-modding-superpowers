@@ -787,11 +787,16 @@ def exchange(control, layout, op, payload, timeout):
     raw = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
     client.submit(raw, sequence)
     deadline = time.monotonic() + timeout
+    response_path = layout["worker"] / "responses" / f"{sequence:08d}.json"
     while True:
-        result = client.result(sequence)
-        if result["status"] == "responded":
-            response = result["response"]
-            break
+        # The worker publishes the complete response by rename. Until then, a
+        # full Client.result() only reparses ready.json and rehashes the same
+        # immutable request; perform the guarded, digest-bound read once it exists.
+        if os.path.lexists(response_path):
+            result = client.result(sequence)
+            if result["status"] == "responded":
+                response = result["response"]
+                break
         if not pid_alive(control["pid"]):
             raise WorkerError("process_exited", f"worker pid {control['pid']} is gone before response {sequence}", exit_code=EXIT_PROCESS)
         if time.monotonic() > deadline:

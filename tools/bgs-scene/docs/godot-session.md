@@ -204,7 +204,7 @@ scene 三字段必须与已载包完全对应。每次明确填写实际下一�
 camera 必须完整包含 `eye/look_at/up` 三分量数组及正 `span`。它是 source preview
 坐标中的绝对正交相机，span 是垂直范围，水平范围由画幅比决定；eye 与 look_at 不重合，
 up 非零且不平行视线。placements 是已知 `instance_id` 到 16 分量矩阵数组的非空对象。
-新 worker 在 ready 的 `setup.compact_interaction_receipts` 声明支持精简回执。交互式镜头及截图用此能力：仅返回相机、状态版本、画质、校验的 draw 数和截图钉，不重复序列化整份网格/实例列表。`state.get`、默认协议以及记录更新仍可读完整状态。两种截图都保留诊断/彩色双绘制和 PNG 解码逐字节核对。截图回执的 `render_performance` 记录 viewport CPU/GPU 渲染时间、draw calls 和 Godot 进程显存；手动绘制模式下 `engine_fps` 是引擎循环计数，**不是画面帧率**，也不等同于 MCP 往返耗时。
+新 worker 在 ready 的 `setup.compact_interaction_receipts` 声明支持精简回执。交互式镜头及截图用此能力：仅返回相机、状态版本、画质、校验的 draw 数和截图钉，不重复序列化整份网格/实例列表。`state.get`、默认协议以及记录更新仍可读完整状态。底层 `capture` 默认保留诊断/彩色双绘制和 PNG 解码逐字节核对。新版 MCP 的 `scene_capture` 默认请求单次彩色绘制，Python 校验实际 RGBA8 的尺寸与 SHA-256 后用 zlib level 1 输出无损 PNG。`diagnostic: true` 可明确请求原来的审计；不纂造 `covered` 或 `invalid` 数字。`delivery: "file"` 只返回 host-local 路径和钉；需要跨机器查看时仍可默认 inline；文件要跨 `scene_close` 保存就另给 `out`。`phase_us` 分列 worker 诊断、编码/解码、Python 校验/编码和 worker 请求往返；MCP 另报文件复制/发布及 inline base64。截图回执的 `render_performance` 记录 viewport CPU/GPU 渲染时间、draw calls 和 Godot 进程显存；手动绘制模式下 `engine_fps` 是引擎循环计数，**不是画面帧率**，也不等同于 MCP 往返耗时。
 
 矩阵为 row-major、column-vector、有限 f32、仿射末行 `[0,0,0,1]`、正行列式。
 平移位于索引 3/7/11，不是 Euler 或增量命令。
