@@ -341,16 +341,38 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
     stuck = set()
     skipped = []
     payload = {}
+    argv = [str(args.exporter), "export-scene-package", "--game", args.game,
+            "--root", str(mirror), "--out", str(package_dir), "--work-root", str(work),
+            "--dataset-id", "%s-%s-exterior" % (args.game, args.worldspace_name),
+            "--revision", "1",
+            "--source-manifest", str(manifest), "--json",
+            "--refr-list", str(refr_list),
+            "--max-scene-models", "512", "--max-scene-instances", "4096",
+            "--max-scene-draws", "8192"]
+    if getattr(args, 'world_overview', False):
+        support = W._exporter_payload(args.exporter, ['--help'], timeout=15)
+        if args.game in (support.get('data') or {}).get('collect_missing_games', []):
+            scan_argv = argv[2:]
+            output_flag = scan_argv.index('--out')
+            del scan_argv[output_flag:output_flag+2]
+            seq = 0
+            def scan():
+                nonlocal seq
+                seq += 1
+                report = work / ('overview-missing-%d.json' % seq)
+                payload = W._exporter_payload(args.exporter, ['export-scene-package', *scan_argv, '--collect-missing', str(report)])
+                return W._checked_missing_report(payload, W.read_json(report) if report.is_file() else None)
+            def freeze_extra(paths):
+                created, _ = freeze_paths(args, FREEZE_INDEX, root, paths)
+                if created:
+                    W.cell_asset_mirror(root,mirror)
+            W.materialize_until_complete(scan, mirror, freeze_extra, attempts=5)
+            payload = W._exporter_payload(args.exporter, argv[1:])
+            scene = package_dir / 'scene.json'
+            W.require(payload.get('ok') and scene.is_file(), 'overview_export', json.dumps(payload.get('error') or {})[:600])
+            return scene, W._skipped_ledger(payload)
     for attempt in range(24):
         shutil.rmtree(package_dir, ignore_errors=True)
-        argv = [str(args.exporter), "export-scene-package", "--game", args.game,
-                "--root", str(mirror), "--out", str(package_dir), "--work-root", str(work),
-                "--dataset-id", "%s-%s-exterior" % (args.game, args.worldspace_name),
-                "--revision", "1",
-                "--source-manifest", str(manifest), "--json",
-                "--refr-list", str(refr_list),
-                "--max-scene-models", "512", "--max-scene-instances", "4096",
-                "--max-scene-draws", "8192"]
         done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
         payload = {}
         for line in (done.stdout or "").splitlines():
