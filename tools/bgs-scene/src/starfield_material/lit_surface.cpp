@@ -403,19 +403,30 @@ BlenderState blender(Projection& p,uint32_t id) {
 }
 } // namespace
 
-Selection select(Database& db,const StarfieldLitMaterialRequest& request) {
+static Selection select_impl(Database& db,const StarfieldLitMaterialRequest& request,bool export_preview) {
     Projection p(db,request);const auto root=p.object(p.root,"LayeredMaterial",true);const auto state=classify(p,root);
     if(mask(state)==1)return {Route::legacy_single,p.root,{},0};
+    if(export_preview&&mask(state)==7&&state.shader=="3LayerStandard") {
+        p.need(state.blenders[0]&&state.blenders[1]&&std::all_of(state.blenders.begin()+2,state.blenders.end(),[](auto id){return id==0;}),
+            "three-layer preview requires exactly two ordered Blender links",p.root);
+        return {Route::opaque_two_layer,p.root,{state.layers[0],state.layers[1]},state.blenders[0],state.layers[2],state.blenders[1]};
+    }
     p.need(mask(state)==3&&state.shader=="2LayerStandard","new surface route requires exact 2LayerStandard/mask3",p.root);
     p.need(state.blenders[0]!=0&&std::all_of(state.blenders.begin()+1,state.blenders.end(),[](uint32_t id){return id==0;}),"new surface requires one ordered Blender",p.root);
     return {Route::opaque_two_layer,p.root,{state.layers[0],state.layers[1]},state.blenders[0]};
 }
+Selection select(Database& db,const StarfieldLitMaterialRequest& request) {
+    return select_impl(db,request,false);
+}
 OpaqueTwoLayerProjection project_two_layer(Database& db,const StarfieldLitMaterialRequest& request,const Selection& selection) {
     Projection p(db,request);p.context();const auto root=p.object(p.root,"LayeredMaterial");const auto selected=classify(p,root);
-    p.need(selection.route==Route::opaque_two_layer&&selection.root==p.root&&mask(selected)==3&&selected.shader=="2LayerStandard"&&
-        selection.layers==std::array<uint32_t,2>{selected.layers[0],selected.layers[1]}&&selection.blender==selected.blenders[0]&&selection.blender,
-        "stale/incorrect typed two-layer selection",p.root);
-    p.need(std::all_of(selected.blenders.begin()+1,selected.blenders.end(),[](uint32_t id){return id==0;}),"extra active Blender is unsupported",p.root);
+    const bool three=selection.layer2!=0;
+    p.need(selection.route==Route::opaque_two_layer&&selection.root==p.root&&mask(selected)==(three?7u:3u)&&
+        selected.shader==(three?"3LayerStandard":"2LayerStandard")&&selection.layer2==selected.layers[2]&&
+        selection.layers==std::array<uint32_t,2>{selected.layers[0],selected.layers[1]}&&selection.blender==selected.blenders[0]&&selection.blender&&
+        selection.blender1==selected.blenders[1]&&bool(selection.blender1)==three,
+        "stale/incorrect typed layered selection",p.root);
+    p.need(std::all_of(selected.blenders.begin()+(three?2:1),selected.blenders.end(),[](uint32_t id){return id==0;}),"extra active Blender is unsupported",p.root);
     const auto flags=root_flags(p,root);OpaqueTwoLayerProjection out;
     for(size_t i=0;i<out.layers.size();++i) {
         try {out.layers[i]=layer(p,selection.layers[i],i==1?&out.layers[0]:nullptr);out.layers[i].evidence["layer_ordinal"]=i;}
@@ -426,12 +437,21 @@ OpaqueTwoLayerProjection project_two_layer(Database& db,const StarfieldLitMateri
     p.need(!out.blender.use_vertex_mask||request.context.color_count==request.context.vertex_count,
         "two-layer vertex mask needs a complete authored RGBA stream",p.root);
     out.blender_mask=scalar_mask(p,blend.mask,blend.uv_id,ScalarMaskPurpose::blender);
+    if(three) {
+        auto& step=out.third_layer.emplace();
+        step.layer=layer(p,selection.layer2,&out.layers[0]);step.layer.evidence["layer_ordinal"]=2;
+        const auto next=blender(p,selection.blender1);
+        step.blender=next.projection;
+        p.need(!step.blender.use_vertex_mask||request.context.color_count==request.context.vertex_count,
+            "third-layer vertex mask needs a complete authored RGBA stream",p.root);
+        step.mask=scalar_mask(p,next.mask,next.uv_id,ScalarMaskPurpose::blender);
+    }
     out.detail_mask=scalar_mask(p,flags.detail,flags.detail_uv,ScalarMaskPurpose::global_detail);
     out.detail_enabled=flags.detail_flag&&flags.detail_settings_enabled;
     out.raster.source=db.input.source;out.raster.root_template="reference-opaque-two-layer-v1";out.raster.two_sided=flags.two_sided;
     // LocalMaterial UV remains canonical/unused; four projections are the sole
     // UV authorities. No Layer0 diffuse/texture is mirrored into this raster.
-    out.evidence=p.audit();out.evidence["shader_model"]="2LayerStandard";out.evidence["layer_mask"]=3;
+    out.evidence=p.audit();out.evidence["shader_model"]=selected.shader;out.evidence["layer_mask"]=mask(selected);
     out.evidence["detail_flag"]=flags.detail_flag;out.evidence["detail_settings_enabled"]=flags.detail_settings_enabled;
     out.evidence["detail_enabled"]=out.detail_enabled;out.evidence["normal_domain"]="finite constants/UV/parameters; texture-sampled degeneracy must reject in renderer before publish, never flat fallback";
     out.raster.metadata=out.evidence;return out;
@@ -559,7 +579,7 @@ std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& d
         }
         bool selected_two=false;
         try {
-            const auto selection=sfmat::lit_surface::select(db,request);
+            const auto selection=sfmat::lit_surface::select_impl(db,request,export_degrade);
             selected_two=selection.route==sfmat::lit_surface::Route::opaque_two_layer;
             if(selection.route==sfmat::lit_surface::Route::legacy_single)results.emplace_back(sfmat::lit_surface::project_legacy_object_request(db,request));
             else if(selected_two)results.emplace_back(sfmat::lit_surface::project_two_layer(db,request,selection));

@@ -83,6 +83,13 @@ struct PositionContrastProjection {
     TwoLayerNormalMode normal_mode{TwoLayerNormalMode::additive_xy};
     Json evidence;
 };
+// Export-only suffix; the fixed two-layer arm remains byte-compatible.
+inline constexpr unsigned starfield_preview_layer_cap=3;
+template<class Layer,class Mask> struct ThirdLayer {
+    Layer layer;
+    PositionContrastProjection blender;
+    Mask mask;
+};
 struct OpaqueTwoLayerProjection {
     LocalMaterial raster; // Source/raster/depth only; never a composite diffuse.
     std::array<PbrLayerProjection,2> layers;
@@ -91,6 +98,7 @@ struct OpaqueTwoLayerProjection {
     ScalarMaskProjection detail_mask;
     bool detail_enabled{false}; // Requires root constructor/handler qualification.
     Json evidence;
+    std::optional<ThirdLayer<PbrLayerProjection,ScalarMaskProjection>> third_layer;
 };
 struct OpaqueTwoLayerInputs {
     std::array<PbrLayerInputs,2> layers;
@@ -99,6 +107,7 @@ struct OpaqueTwoLayerInputs {
     ScalarMaskInputs detail_mask;
     bool detail_enabled{false};
     Json evidence;
+    std::optional<ThirdLayer<PbrLayerInputs,ScalarMaskInputs>> third_layer;
 };
 using StarfieldSurfaceProjection =
     std::variant<StarfieldLitMaterial, OpaqueTwoLayerProjection>;
