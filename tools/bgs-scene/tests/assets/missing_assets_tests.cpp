@@ -72,8 +72,9 @@ int main() {
         Memory provider;provider.nif=std::make_shared<FileData>(file(b.build()));
         const std::vector<LitModelSpec> models{{"a","meshes/synthetic/batch.nif",0},{"b","meshes/synthetic/missing.nif",0}};
         const std::set<std::string_view> expected{"geometries/synthetic/a.mesh","geometries/synthetic/b.mesh",
-            "meshes/synthetic/missing.nif","textures/tests/l0 color.dds","textures/tests/l0-normal.dds",
-            "textures/tests/l0-rough.dds"}; // production export currently freezes only the degraded Layer0 bindings
+            "meshes/synthetic/missing.nif","textures/tests/blender-mask.dds","textures/tests/detail-mask.dds",
+            "textures/tests/l0 color.dds","textures/tests/l0-normal.dds","textures/tests/l0-rough.dds",
+            "textures/tests/l1-normal.dds","textures/tests/l1-rough.dds"};
         auto r=collect_starfield_missing_assets(provider,&cdb,models,{},std::nullopt,
             [](std::string_view path){return path=="meshes/synthetic/batch.nif";});
         Json::Array paths;for(auto path:expected)paths.emplace_back(path);
