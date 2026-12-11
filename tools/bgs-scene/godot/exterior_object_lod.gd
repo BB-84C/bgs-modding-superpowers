@@ -12,6 +12,7 @@ render_mode cull_disabled, unshaded;
 uniform vec3 lod_sun_direction = vec3(0.42,0.79,0.44);
 uniform vec3 lod_sun_color = vec3(1.0,0.97,0.90);
 uniform bool snow_variant = false;
+uniform bool bound_atlas_irradiance = false;
 uniform sampler2D color_image : source_color, filter_linear_mipmap, repeat_disable;
 uniform sampler2D owner_image : filter_nearest, repeat_disable;
 uniform ivec2 min_cell;
@@ -51,7 +52,13 @@ void fragment() {
 		// add a restrained upward-facing snow tint, not a runtime snow claim.
 		base = mix(base, vec3(0.52,0.56,0.60),0.57*smoothstep(0.18,0.84,n.y));
 	}
-	ALBEDO = base * (vec3(0.64) + 0.58*lod_sun_color*diffuse);
+	vec3 irradiance = vec3(0.64) + 0.58*lod_sun_color*diffuse;
+	if (bound_atlas_irradiance) {
+		// Keep the preview's ambient/sun direction and tint, without applying
+		// a second exposure boost to the authored FO4 diffuse atlas.
+		irradiance /= max(1.0, max(irradiance.r, max(irradiance.g, irradiance.b)));
+	}
+	ALBEDO = base * irradiance;
 }
 """
 
@@ -185,7 +192,8 @@ static func attach(root: Node3D, bytes: PackedByteArray) -> Dictionary:
 			triangles += count
 			material.set_shader_parameter("lod_sun_direction",Terrain.scene_sun_direction)
 			material.set_shader_parameter("lod_sun_color",Terrain.scene_sun_color)
-			material.set_shader_parameter("snow_variant", layer.game != "fallout4" and str(part.get("name", "")).to_lower().begins_with("objsnow"))
+			material.set_shader_parameter("bound_atlas_irradiance", layer.game == "fallout4")
+			material.set_shader_parameter("snow_variant", layer.game in ["skyrim-se-classic", "skyrim-ng"] and str(part.get("name", "")).to_lower().begins_with("objsnow"))
 			nodes.append([mesh,material,level])
 	var mask := ImageTexture.create_from_image(ownership(bounds,near,accepted))
 	var container := Node3D.new()
