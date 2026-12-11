@@ -237,7 +237,8 @@ function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Paramet
       // A worldspace view is a whole pipeline (roster, terrain, pages, export, a Godot job),
       // not one worker request: it needs the job budget, not the per-request budget.
       : command === "view" && extras.worldspace ? config.jobTimeoutSeconds + 300
-      : command === "view" && extras.game === "starfield" && extras.cell ? Math.max(360, config.readyTimeoutSeconds + 300)
+      // 490 s of worker phases + 20 s host cleanup, separate from CDB resolution.
+      : command === "view" && extras.game === "starfield" && extras.cell && extras.assetArchives?.length ? 510
       : command === "close" ? config.exitTimeoutSeconds + 20
         : command === "world-capture" ? config.jobTimeoutSeconds + 60
           : config.timeoutSeconds + 30;

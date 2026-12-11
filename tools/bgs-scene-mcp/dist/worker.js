@@ -138,6 +138,8 @@ export function buildWorkerArgv(config, command, extras = {}) {
                 argv.push("--asset-archive", archive);
             if (extras.bgsArchive)
                 argv.push("--bgs-archive", extras.bgsArchive);
+            if (extras.game === "starfield" && extras.cell && extras.assetArchives?.length)
+                argv.push("--bounded-starfield-cell");
             if (extras.assetSource)
                 argv.push("--asset-source", extras.assetSource);
             if (extras.cdb)

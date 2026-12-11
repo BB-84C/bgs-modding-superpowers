@@ -214,7 +214,7 @@ export async function resolveViewCdb(options) {
         try {
             const extract = options.extract ?? (async (exe, input, out) => {
                 const r = await run(exe, ["--json", "extract", input, "--filter", CDB_MEMBER, "--out", out,
-                    "--allow-game-data"], process.env, 120000);
+                    "--allow-game-data"], process.env, 30000);
                 if (r.code !== 0 || JSON.parse(r.stdout)?.ok !== true) {
                     throw new Error(`bgs-archive could not extract ${CDB_MEMBER}: ${(r.stderr || r.stdout).slice(-600)}`);
                 }

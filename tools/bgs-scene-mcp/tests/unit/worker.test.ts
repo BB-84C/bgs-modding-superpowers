@@ -100,6 +100,7 @@ describe("buildWorkerArgv", () => {
       bgsArchive: "D:\\tools\\bgs-archive.exe" });
     expect(flagValue(argv, "--cdb")).toBe("D:\\cache\\materialsbeta.cdb");
     expect(flagValue(argv, "--bgs-archive")).toBe("D:\\tools\\bgs-archive.exe");
+    expect(argv).toContain("--bounded-starfield-cell");
     expect(argv.filter(arg => arg === "--asset-archive")).toHaveLength(2);
     expect(argv).not.toContain("--root");
   });

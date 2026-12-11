@@ -1387,6 +1387,20 @@ def materialize_until_complete(run, root, ensure_missing, attempts=24, after_rou
     return payload, ledger, {path for path in attempted if (root / path).is_file()}
 
 
+# Seconds. Keep in lockstep with the Starfield cell parent budget in the MCP.
+# Asset work and package publication have separate deadlines: neither can
+# consume the renderer's time. Freeze includes both initial NIFs and dependencies.
+STARFIELD_CELL_BUDGET = {"preflight": 40, "archive_index": 20, "freeze": 210,
+                         "scan": 25, "export": 135, "godot_ready": 55,
+                         "capture": 15, "close": 15, "delivery": 15}
+
+
+def view_stage_timeout(name, started, budget, clock=time.monotonic):
+    elapsed = max(0.0, clock() - started)
+    return WorkerError(f"{name}_budget", f"{name} timed out: elapsed {elapsed:.2f}s, "
+                       f"budget {budget:.2f}s, over by {max(0.0, elapsed - budget):.2f}s")
+
+
 def _exporter_payload(exporter, argv, timeout=900):
     completed = subprocess.run([str(exporter)] + argv, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=timeout)
@@ -2033,6 +2047,22 @@ def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
     span = 2.0 * distance * math.tan(math.radians(fov_degrees) / 2.0)
     return {"eye": eye, "look_at": look_at, "up": [0.0, 0.0, 1.0],
             "span": max(span, 120.0)}
+
+
+def starfield_cell_camera(instances):
+    """Aim across the leading end of the longest room axis in native Starfield units."""
+    bounds = cell_bounds_from_instances(instances, pad=0.0)
+    lo, size = bounds["min"], bounds["size"]
+    major = 0 if size[0] > size[1] else 1
+    cross = 1 - major
+    floor = room_floor_z(instances)
+    eye, aim = list(bounds["center"]), list(bounds["center"])
+    eye[major] = lo[major] - max(1.0, size[major] * 0.30)
+    aim[major] = lo[major] + max(1.0, size[major] * 0.27)
+    eye[cross] = aim[cross] = lo[cross] + size[cross] * 0.80
+    eye[2], aim[2] = floor + 1.3, floor + 0.2
+    return {"eye": eye, "look_at": aim, "up": [0.0, 0.0, 1.0],
+            "span": max(1.0, 2.0 * math.dist(eye, aim) * math.tan(math.radians(35.0)))}
 
 
 def frame_camera(bounds, target_fill=1.0):
@@ -3006,19 +3036,49 @@ def command_view(args):
             "asset_convergence", "asset limits must be 1..100 rounds and 0..1800 seconds (exclusive zero)")
     convergence_deadline = time.monotonic() + convergence_seconds
     scan_supported = cell_view is not None and args.game == "starfield" and b"--collect-missing" in exporter.read_bytes()
-    # Leave time for Starfield's package publication after the read-only asset scan.
-    scan_deadline = convergence_deadline - min(35.0, convergence_seconds * 0.20)
+    profile = STARFIELD_CELL_BUDGET if scan_supported and getattr(args, "bounded_starfield_cell", False) else None
+    require(not getattr(args, "bounded_starfield_cell", False) or profile, "asset_scan",
+            "The bounded Starfield cell route requires a dependency-scan-capable exporter")
+    stage_times = {}
+
+    def run_stage(name, task, *pos, **kw):
+        started = time.monotonic()
+        try:
+            return task(*pos, **kw)
+        except subprocess.TimeoutExpired as error:
+            raise view_stage_timeout(name, started, float(error.timeout)) from None
+        except WorkerError as error:
+            if profile and error.code == "timeout":
+                raise view_stage_timeout(name, started, profile[name]) from error
+            raise
+        finally:
+            stage_times[name] = stage_times.get(name, 0.0) + time.monotonic() - started
+
+    def remaining(stage):
+        return max(0.0, profile[stage] - stage_times.get(stage, 0.0))
+
+    def freeze_deadline():
+        return min(extraction_deadline, time.monotonic() + remaining("freeze")) if profile else extraction_deadline
+
+    # A scan publishes names, not a package. In the bounded route, publication
+    # receives its own budget irrespective of the time archive reads consumed.
+    scan_deadline = (time.monotonic() + sum(profile[key] for key in ("archive_index", "freeze", "scan"))
+                     if profile else convergence_deadline - min(35.0, convergence_seconds * 0.20))
     extraction_deadline = scan_deadline if scan_supported else convergence_deadline
     if cell_view is not None and args.asset_archive:
         import scene_asset_freeze
         freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, args.asset_archive)
-        freezer.prefill()
+        if profile:
+            run_stage("archive_index", freezer.prefill, deadline=time.monotonic() + remaining("archive_index"))
+        else:
+            run_stage("archive_index", freezer.prefill)
         assets_root = layout["work_root"] / (args.session_id + "-assets")
         assets_root.mkdir(parents=True, exist_ok=True)
         needed = [nif for nif in models]
         indexed = all(archive in freezer.searched for archive in freezer.archives)
-        freezer.ensure(assets_root, [p for p in needed if not indexed or p.lower() in freezer.found],
-                       workers=6 if args.game == "starfield" else 1, deadline=extraction_deadline)
+        run_stage("freeze", freezer.ensure, assets_root,
+                  [p for p in needed if not indexed or p.lower() in freezer.found],
+                  workers=6 if args.game == "starfield" else 1, deadline=freeze_deadline())
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
     if cell_view is not None and args.asset_source and not args.asset_source.startswith("data:"):
@@ -3127,8 +3187,9 @@ def command_view(args):
                     # A missing member in a fully indexed archive set is an asset gap,
                     # not permission to abort a package with otherwise usable models.
                     indexed = all(archive in freezer.searched for archive in freezer.archives)
-                    freezer.ensure(export_root, [p for p in paths if not indexed or p.lower() in freezer.found],
-                                   workers=6 if args.game == "starfield" else 1, deadline=extraction_deadline)
+                    run_stage("freeze", freezer.ensure, export_root,
+                              [p for p in paths if not indexed or p.lower() in freezer.found],
+                              workers=6 if args.game == "starfield" else 1, deadline=freeze_deadline())
                 elif args.asset_source:
                     # Use the call-owned cache, never the resolver's game-root default.
                     materialize_mo2_paths(args.asset_source, paths, export_root, cache_dir=cache_root / "dependency-index")
@@ -3143,8 +3204,8 @@ def command_view(args):
                 if candidate.exists():
                     shutil.rmtree(candidate)
                 argv[out_slot] = str(candidate)
-                timeout = max(0.001, convergence_deadline - time.monotonic())
-                payload = _exporter_payload(exporter, argv, timeout=timeout)
+                timeout = remaining("export") if profile else convergence_deadline - time.monotonic()
+                payload = run_stage("export", _exporter_payload, exporter, argv, timeout=max(0.001, timeout))
                 if payload.get("ok") is True:
                     require((candidate / "scene.json").is_file(), "export",
                             "exporter reported success without scene.json")
@@ -3159,8 +3220,11 @@ def command_view(args):
                     scans += 1
                     report = layout["work_root"] / f"{args.session_id}.asset-scan-{scans}.json"
                     require(not report.exists(), "asset_scan", "missing-assets report must be fresh")
-                    reply = _exporter_payload(exporter, argv + ["--collect-missing", str(report)],
-                                              timeout=max(0.001, scan_deadline - time.monotonic()))
+                    timeout = scan_deadline - time.monotonic()
+                    if profile:
+                        timeout = min(timeout, remaining("scan"))
+                    reply = run_stage("scan", _exporter_payload, exporter,
+                                      argv + ["--collect-missing", str(report)], timeout=max(0.001, timeout))
                     return _checked_missing_report(reply, read_json(report) if report.is_file() else None)
 
                 try:
@@ -3168,9 +3232,10 @@ def command_view(args):
                         run_scan, export_root, ensure_missing, attempts=convergence_rounds,
                         deadline=scan_deadline)
                 except WorkerError as error:
-                    if error.code != "asset_convergence_cap":
+                    if error.code not in {"asset_convergence_cap", "scan_budget"}:
                         raise
-                    scan = {"asset_convergence": {"degraded": "asset_convergence_cap", "assets": {"unresolved": []}}}
+                    scan = {"asset_convergence": {"degraded": "asset_convergence_cap", "assets": {"unresolved": []},
+                                                        "asset_budget_reason": str(error)}}
                     frozen_paths = set()
                 convergence = scan.get("asset_convergence") or {}
                 # A scan cannot publish a package. Even on a scan cap try the current
@@ -3218,7 +3283,10 @@ def command_view(args):
     cell_bounds = cell_bounds_from_instances(instances) if cell_view is not None else None
     floors = floor_levels(instances) if cell_view is not None else []
     if camera is None and cell_view is not None:
-        camera = cached_camera(cache_root, package_dir.name, frame)
+        if args.game == "starfield" and frame == "interior":
+            camera = starfield_cell_camera(instances)
+        else:
+            camera = cached_camera(cache_root, package_dir.name, frame)
     if camera is None:
         timings["camera_start"] = round(time.time() - clock0, 2)
         inside = cell_view is not None and frame == "interior"
@@ -3239,7 +3307,7 @@ def command_view(args):
     timings["camera"] = round(time.time() - clock0, 2)
     interior_frame = cell_view is not None and args.frame == "interior"
     projection = args.projection or ("perspective" if interior_frame else "orthogonal")
-    default_fov = 90.0 if frame == "cell" else 75.0
+    default_fov = 90.0 if frame == "cell" else (70.0 if args.game == "starfield" else 75.0)
     fov = args.fov if args.fov is not None else (default_fov if projection == "perspective" else None)
     if cell_view is not None:
         scene_document = read_json(scene)
@@ -3304,24 +3372,30 @@ def command_view(args):
             (out_dir / (args.session_id + "-view.json")).write_text(
                 json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
             return receipt
-    started = command_start(start_args)
+    if profile:
+        start_args.ready_timeout = min(start_args.ready_timeout, profile["godot_ready"])
+    started = run_stage("godot_ready", command_start, start_args)
     timings["worker_start"] = round(time.time() - clock0, 2)
     if getattr(args, "reuse_worker", False):
         remember_worker(cache_root, worker_key, started)
     shot = None
     closed = None
     try:
-        if camera is not None:
+        if camera is not None and not profile:
             command_camera(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
                                               timeout=args.timeout, camera=json.dumps(camera),
                                               eye=None, look_at=None, up=None, span=None))
-        shot = command_capture(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
-                                                  timeout=args.timeout))
+        shot = run_stage("capture", command_capture, argparse.Namespace(
+            work_root=args.work_root, session_id=args.session_id,
+            timeout=min(args.timeout, profile["capture"]) if profile else args.timeout))
         timings["capture"] = round(time.time() - clock0, 2)
     finally:
         if not args.keep_session and not getattr(args, "reuse_worker", False):
-            closed = command_close(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
-                                                      timeout=args.timeout, exit_timeout=args.exit_timeout))
+            close_part = profile["close"] / 2 if profile else None
+            closed = run_stage("close", command_close, argparse.Namespace(
+                work_root=args.work_root, session_id=args.session_id,
+                timeout=min(args.timeout, close_part) if close_part else args.timeout,
+                exit_timeout=min(args.exit_timeout, close_part) if close_part else args.exit_timeout))
     out_dir = Path(godot_session.ordinary_path(str(args.out)))
     out_dir.mkdir(parents=True, exist_ok=True)
     source = layout["worker"] / shot["png"]
@@ -3340,7 +3414,7 @@ def command_view(args):
                      "bits": {field["path"]: field["bits"] for field in row["fields"]}} for row in read],
         "cell": cell_view,
         "package": {"path": str(scene), "sha256": pin(scene)["sha256"], "bytes": scene.stat().st_size,
-                    "exporter": pin(exporter)["sha256"]},
+                    "exporter": pin(exporter)["sha256"], "counts": _scene_document.get("counts")},
         "manifest": pin(manifest),
         "root_blocks": {nif: block for nif, block in model_blocks.items()},
         "refr_list": pin(refr_list) if refr_list is not None else None,
@@ -3350,6 +3424,8 @@ def command_view(args):
         "diagnostic": shot.get("diagnostic"),
         "worker": {"start": started, "capture": shot, "close": closed},
         **convergence,
+        **({"budget_seconds": profile, "stage_seconds": {k: round(v, 3) for k, v in stage_times.items()}}
+           if profile else {}),
         "timings": dict(timings, total=round(time.time() - clock0, 2)),
     }
     (out_dir / (args.session_id + "-view.json")).write_text(
@@ -4075,6 +4151,8 @@ def build_parser():
                       help="draw ceiling handed to the exporter (default 8192)")
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
+    view.add_argument("--bounded-starfield-cell", action="store_true",
+                      help="apply the stock Starfield MCP phase budgets")
     view.add_argument("--asset-max-rounds", type=int, default=24,
                       help="maximum interior asset export rounds (default: 24)")
     view.add_argument("--asset-time-budget", type=float, default=240.0,

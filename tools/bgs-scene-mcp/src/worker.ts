@@ -172,6 +172,7 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       if (extras.root) argv.push("--root", extras.root);
       for (const archive of extras.assetArchives ?? []) argv.push("--asset-archive", archive);
       if (extras.bgsArchive) argv.push("--bgs-archive", extras.bgsArchive);
+      if (extras.game === "starfield" && extras.cell && extras.assetArchives?.length) argv.push("--bounded-starfield-cell");
       if (extras.assetSource) argv.push("--asset-source", extras.assetSource);
       if (extras.cdb) argv.push("--cdb", extras.cdb);
       argv.push("--exporter", extras.exporter as string);

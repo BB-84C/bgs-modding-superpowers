@@ -185,6 +185,27 @@ class AssetConvergenceTests(unittest.TestCase):
             self.assertEqual(result, good)
 
 
+class StarfieldCellBudgetTests(unittest.TestCase):
+    def test_starfield_cell_default_camera_uses_native_room_scale(self):
+        room = [{"translation": xyz} for xyz in [(-3.5, -2.7, 1), (3.5, 12.7, 1), (0, 4, 6.5)]]
+        pose = worker.starfield_cell_camera(room)
+        self.assertAlmostEqual(pose["eye"][2], 2.3)
+        self.assertLess(pose["eye"][1], -2.7)
+        self.assertGreater(pose["look_at"][1], -2.7)
+        self.assertLess(pose["span"], 20.0)
+
+    def test_timeout_names_phase_and_measured_overrun(self):
+        error = worker.view_stage_timeout("export", 110.0, 135.0, clock=lambda: 247.25)
+        self.assertEqual(error.code, "export_budget")
+        self.assertIn("elapsed 137.25s, budget 135.00s, over by 2.25s", str(error))
+
+    def test_stage_allocations_fit_the_mcp_envelope(self):
+        phases = worker.STARFIELD_CELL_BUDGET
+        self.assertEqual(sum(phases.values()), 530)
+        self.assertLessEqual(sum(phases.values()) - phases["preflight"], 510)
+        self.assertLessEqual(phases["preflight"] + 510, 600)
+
+
 class CellLightingRoutingTests(unittest.TestCase):
     def test_starfield_never_calls_tes5_fo4_auto_lighting_collector(self):
         from argparse import Namespace
