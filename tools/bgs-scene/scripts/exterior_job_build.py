@@ -740,6 +740,18 @@ def build_starfield(args):
         terrain, terrain_receipt = SF.build(
             pipe, args.file, args.worldspace, lambda form: W._file_for_form_id(files, form),
             args.terrain, diagnostic, root, out, grid, lambda paths: freeze(paths, required=True))
+        from exterior_water import starfield_water_sources, starfield_persistent_water
+        persistent = starfield_persistent_water(pipe,args.file,args.worldspace,roster_row)
+        x0,y0,x1,y1 = grid
+        candidates = list({row['refr']:row for row in rows if abs(row['translation'][2]) <= 5000}.values())
+        extra = [row for row in persistent if x0 <= math.floor(row['translation'][0]/100) <= x1
+                 and y0 <= math.floor(row['translation'][1]/100) <= y1 and abs(row['translation'][2])<=5000]
+        candidates = list({row['refr']:row for row in (*candidates,*extra)}.values())
+        water, water_refs = starfield_water_sources(pipe, args.file, args.worldspace, grid, candidates,
+                                                   lambda form: W._file_for_form_id(files, form))
+    from exterior_water import starfield_water_meshes
+    starfield_water_meshes(water, water_refs, freeze, diagnostic, root)
+    water_pin = W.write_new_json(out/'water.json', water) if water['planes'] or water['meshes'] else None
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     # GRID queries may return the same persistent placement in more than one cell.
     rows = list({row["refr"]: row for row in rows if abs(row["translation"][2]) <= 5000}.values())
@@ -747,6 +759,10 @@ def build_starfield(args):
     models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True, water_deferred=deferred)
     roster = {"rows": len(rows), "models": len(models), "instances": len(instances),
               "markers": markers, "effects": effects, "water_surface_deferred": len(deferred)}
+    accepted = {e["refr"] for e in water["water_projected_approx"] if e["status"] == "water_projected_approx"}
+    deferred = [row for row in deferred if row["refr"] not in accepted]
+    roster["water_surface_deferred"] = len(deferred)
+    roster["water_projected_approx"] = len(accepted)
     if deferred:
         (out / "water_surface_deferred.json").write_text(json.dumps(deferred, indent=1), encoding="utf-8")
     batches = partition_starfield_placements(instances)
@@ -785,6 +801,8 @@ def build_starfield(args):
            "poses": [{"id": "starfield-exterior", "camera": {
                "eye": args.eye or [cx - span * .35, z + span * .35, -cy + span * .45],
                "look_at": args.look_at or [cx, z, -cy], "up": [0, 1, 0], "fov": args.fov}}]}
+    if water_pin:
+        job['water_planes'] = water_pin
     consume = None
     if args.package_stream:
         from exterior_stream_control import PackageDelivery
@@ -812,6 +830,7 @@ def build_starfield(args):
     if not args.package_stream:
         W.write_atomic_json(out / "job.json", job)
     summary = {"job": str(out / "job.json"), "roster": roster, "btd": terrain_receipt,
+               "water": {"planes": len(water["planes"]),"meshes":water["water_projected_approx"]},
                "package": package_info, "timings": {"archive_index_s": index_s, "roster_s": roster_s,
                "btd_s": terrain_receipt["elapsed_s"], "model_freeze_s": model_freeze_s,
                 "dependency_scan_s": discovery.get("scan_s", 0), "dependency_freeze_s": discovery.get("freeze_s", 0),

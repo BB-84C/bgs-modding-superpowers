@@ -349,7 +349,7 @@ class StockBuilder:
 
 
 class Renderer:
-    def __init__(self, args, layout, lod, product, *, terrain=None):
+    def __init__(self, args, layout, lod, product, *, terrain=None, water_planes=None):
         import bgs_scene_worker as W
         self.W, self.layout, self.seq = W, layout, 0
         self.root = layout['session_dir']
@@ -362,6 +362,8 @@ class Renderer:
                    device_name=args.device_name, lod_ring=lod, frames_per_pose=3, ground_objects=True)
         if terrain is not None:
             job["terrain"] = terrain
+        if water_planes is not None:
+            job["water_planes"] = water_planes
         config = W.write_new_json(layout['staged_config'], job)
         W.stage_project(product, layout['stage'], W.EXTERIOR_CLOSURE)
         W.prepare_profile(layout)
@@ -532,10 +534,16 @@ class StarfieldWindow:
         with self.sources_lock:
             with xedit_pipe.XeditPipe(self.args.xedit_pid) as pipe:
                 rows = B.roster_from_pipe(pipe, self.args.file, self.args.worldspace, cell, cell)
-        # A persistent ref may be returned in several cells; give it one
-        # stable anchor cell rather than mounting and drawing it twice.
-        rows = list({r['refr']:r for r in rows if (math.floor(r['translation'][0]/100),
-            math.floor(r['translation'][1]/100)) == cell and abs(r['translation'][2]) <= 5000}.values())
+                # A persistent ref may be returned in several cells; give it one
+                # stable anchor cell rather than mounting and drawing it twice.
+                rows = list({r['refr']:r for r in rows if (math.floor(r['translation'][0]/100),
+                    math.floor(r['translation'][1]/100)) == cell and abs(r['translation'][2]) <= 5000}.values())
+                from exterior_water import starfield_water_sources, starfield_water_meshes
+                extra = [row for row in self.args.water_persistent if
+                         (math.floor(row['translation'][0]/100),math.floor(row['translation'][1]/100))==cell]
+                water_rows = list({row['refr']:row for row in (*rows,*extra)}.values())
+                water,water_refs=starfield_water_sources(pipe,self.args.file,self.args.worldspace,(*cell,*cell),water_rows,
+                                                        self.args.water_file_for_id,include_planes=False)
         models, instances, _, _ = W.build_cell_scene(rows, full_form_ids=True, water_deferred=[])
         self.freeze_members(models)
         batches = B.partition_starfield_placements(instances)
@@ -561,6 +569,14 @@ class StarfieldWindow:
             shutil.rmtree(path.parent)
             return {'sha256':pin['sha256'], 'released':True}
         try:
+            starfield_water_meshes(water,water_refs,self.freeze_members,
+                                  self.args.exporter.with_name('bgs-scene.exe'),self.work/'assets')
+            water_pin = W.write_new_json(area/'water.json',water) if water['meshes'] else None
+            with self.lock:
+                if water_pin and cell in self.wanted and self.generation.get(cell,0)==token:
+                    self.request(op='update',mount={self.key(cell):{'packages':[], 'hidden':True,'water_planes':water_pin}})
+                    self.roots.add(cell)
+                    Path(water_pin['path']).unlink()
             _, parts = B.export_starfield_chains(batches, export, workers=1, consumer=mount)
             with self.lock:
                 if cell not in self.wanted or self.generation.get(cell, 0) != token:
@@ -572,7 +588,7 @@ class StarfieldWindow:
                     return None
             stats = {'cell':list(cell),'eligible':len(instances),
                 'placements':sum((q.get('counts') or {}).get('instances',0) for q in parts),
-                'packages':len(parts),'export_s':round(sum(q['elapsed_s'] for q in parts),3),
+                'packages':len(parts),'water':water['water_projected_approx'],'export_s':round(sum(q['elapsed_s'] for q in parts),3),
                 'ready_s':round(time.monotonic()-started,3)}
             return {**stats, "timings": {k:stats[k] for k in ("eligible", "placements", "packages", "export_s", "ready_s")}}
         except BaseException:
@@ -664,7 +680,14 @@ def run_starfield(W, args, job, poses, size, layout):
     # In camera-cell units; the last seam sample is inside the authored extent.
     bounds = (int(grid['originX']/100), int(grid['originX']/100)+grid['width']//128,
               int(grid['originY']/100), int(grid['originY']/100)+grid['height']//128)
-    renderer = Renderer(args,layout,{},args.product_root,terrain=terrain)
+    from exterior_water import starfield_water_sources, starfield_persistent_water
+    args.water_file_for_id=lambda f: W._file_for_form_id(files,f)
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        args.water_persistent=starfield_persistent_water(pipe,args.file,args.worldspace,B.roster_row)
+        world_water,_=starfield_water_sources(pipe,args.file,args.worldspace,
+                (bounds[0],bounds[2],bounds[1]-1,bounds[3]-1),[],args.water_file_for_id)
+    water_pin=W.write_new_json(work/'water-planes.json',world_water) if world_water['planes'] else None
+    renderer = Renderer(args,layout,{},args.product_root,terrain=terrain,water_planes=water_pin)
     result = dict(schema='bgs-scene-exterior-stream-result/v1',window_size=size,pid=renderer.process.pid,
                   session_id=args.session_id,frames=[],transitions=[],exports=[])
     try:

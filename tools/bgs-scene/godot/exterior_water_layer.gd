@@ -48,7 +48,7 @@ static func _material(shader: Shader, row: Dictionary) -> ShaderMaterial:
 		material.set_shader_parameter("deep", _color(row["deep_rgb"], float(row.get("deep_alpha", 0.86))))
 		if row.has("reflection_rgb"):
 			material.set_shader_parameter("reflection", _color(row["reflection_rgb"], 1.0))
-		material.set_shader_parameter("depth_bu", maxf(128.0, float(row.get("depth_bu", 512.0))))
+		material.set_shader_parameter("depth_bu", maxf(0.1 if row.get("depth_units") == "starfield-meters" else 128.0, float(row.get("depth_bu", 512.0))))
 		material.set_shader_parameter("reflectivity", float(row.get("reflectivity", 0.3)))
 		material.set_shader_parameter("fresnel_base", float(row.get("fresnel", 0.02)))
 		material.set_shader_parameter("fog_amount", float(row.get("fog_amount", 1.0)))
@@ -96,6 +96,25 @@ static func attach(parent: Node3D, layer: Dictionary) -> Dictionary:
 		seen[key] = true
 		if plane.get("material") != null and not palette.has(plane.material):
 			return {"ok": false, "code": "water_material_reference"}
+	var water_meshes: Variant = layer.get("meshes", [])
+	if not water_meshes is Array:
+		return {"ok": false, "code": "water_meshes"}
+	for part in water_meshes:
+		if not part is Dictionary or not part.get("positions") is Array or not part.get("indices") is Array:
+			return {"ok": false, "code": "water_mesh_shape"}
+		var vertices: Array = part.positions
+		var indices: Array = part.indices
+		if vertices.size() < 3 or vertices.size() > 65536 or indices.is_empty() or indices.size() % 3 != 0 or not palette.has(part.get("material")):
+			return {"ok": false, "code": "water_mesh_shape"}
+		for vertex in vertices:
+			if not vertex is Array or vertex.size() != 3:
+				return {"ok": false, "code": "water_mesh_vertex"}
+			for scalar in vertex:
+				if typeof(scalar) not in [TYPE_INT,TYPE_FLOAT] or not is_finite(float(scalar)) or absf(float(scalar)) > 1000000.0:
+					return {"ok": false, "code": "water_mesh_vertex"}
+		for index in indices:
+			if typeof(index) not in [TYPE_INT,TYPE_FLOAT] or int(index) != index or index < 0 or index >= vertices.size():
+				return {"ok": false, "code": "water_mesh_index"}
 	var node := Node3D.new()
 	node.name = "water_planes"
 	var shader := Shader.new()
@@ -122,5 +141,26 @@ static func attach(parent: Node3D, layer: Dictionary) -> Dictionary:
 		counts[plane.scope] += 1
 		if not counts.heights_bu.has(plane.height_bu):
 			counts.heights_bu.append(plane.height_bu)
+	if not water_meshes.is_empty():
+		counts["meshes"] = water_meshes.size()
+		counts["water_projected_approx"] = layer.get("water_projected_approx", [])
+	for part in water_meshes:
+		var positions := PackedVector3Array()
+		for xyz in part.positions:
+			positions.append(Vector3(xyz[0], xyz[2], -xyz[1]))
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = positions
+		arrays[Mesh.ARRAY_INDEX] = PackedInt32Array(part.indices)
+		var surface := ArrayMesh.new()
+		surface.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		var mesh_instance := MeshInstance3D.new()
+		mesh_instance.mesh = surface
+		var key: String = part.material
+		if not materials.has(key):
+			materials[key] = _material(shader, palette[key])
+		mesh_instance.material_override = materials[key]
+		mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		node.add_child(mesh_instance)
 	parent.add_child(node)
 	return counts

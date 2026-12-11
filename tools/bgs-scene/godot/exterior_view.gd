@@ -246,22 +246,27 @@ func _build_environment() -> void:
 
 
 func _load_water() -> void:
-	var spec: Dictionary = _config.get("water_planes", {})
+	var report := _attach_water(_world, _config.get("water_planes", {}))
+	if not report.is_empty() and _fail_code == 0:
+		_terrain["water_planes"] = report
+
+
+func _attach_water(parent: Node3D, spec: Dictionary) -> Dictionary:
 	if spec.is_empty():
-		return
+		return {}
 	var raw := _pinned(spec, "water_planes")
 	if _fail_code != 0:
-		return
+		return {}
 	var admitted := JsonAdmission.new().admit(raw, 268435456)
 	if not admitted.ok:
 		_fail("water_planes_json", 65)
-		return
-	var report := WaterLayer.attach(_world, admitted.value)
+		return {}
+	var report := WaterLayer.attach(parent, admitted.value)
 	if not report.ok:
 		_fail_detail = report
 		_fail("water_planes_schema", 65)
-		return
-	_terrain["water_planes"] = report
+		return {}
+	return report
 
 
 func _load() -> void:
@@ -1496,6 +1501,9 @@ func _stream_load() -> void:
 		_terrain = _load_btd_terrain(btd)
 		if _fail_code != 0:
 			return
+		_load_water()
+		if _fail_code != 0:
+			return
 		_loaded = true
 		_stream_publish("ready.json", {"pid": OS.get_process_id(), "adapter": RenderingServer.get_video_adapter_name(),
 			"viewport": _viewport.get_instance_id(), "terrain": _terrain})
@@ -1555,6 +1563,10 @@ func _stream_mount_btd(key: String, spec: Dictionary) -> void:
 		_stream_cell_roots[key] = holder
 		_stream_cell_seen[key] = {}
 		_stream_cell_normal_rids[key] = []
+	if spec.has("water_planes"):
+		_attach_water(_stream_cell_roots[key], spec.water_planes)
+		if _fail_code != 0:
+			return
 	for pin in spec.get("packages", []):
 		_surface_cache.clear()
 		_material_cache.clear()

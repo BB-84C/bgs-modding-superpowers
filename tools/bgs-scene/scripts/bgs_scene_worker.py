@@ -3012,7 +3012,7 @@ def command_worldspace_view(args):
                    for frame in result["frames"]],
         "timings": {**built.get("timings", {}), "build_s": built_seconds,
                     "render_s": result.get("elapsed_s")},
-        "btd": built.get("btd"),
+        "btd": built.get("btd"), "water": built.get("water"),
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),
     }
