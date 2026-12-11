@@ -179,6 +179,16 @@ void degraded_tangent_controls() {
               "repair/skip is auditable without weakening writer admission");
     }
 }
+void missing_second_layer_dependency_keeps_geometry() {
+    auto p=mixed_fixture();p.files.erase(two_files[5]);
+    const auto cdb=file("materials/export.cdb");
+    const auto out=export_load(p,*cdb);
+    const auto& asset=*out.scene.models.at(0).asset;
+    check(out.scene.draw_sources.size()==4&&asset.base.surfaces.size()==2&&!asset.inputs[0].two_layer,
+        "a missing blender page must not remove either instance or the valid sibling");
+    check(std::any_of(asset.export_retention->unsupported_features.begin(),asset.export_retention->unsupported_features.end(),[](const auto& s){return s.starts_with("layered_dependency_missing:block 4:");}),
+        "fallback reports the missing upper-layer dependency against its original block");
+}
 void model_local_admission_controls() {
     const auto cdb=file("materials/export.cdb");
     for(std::string_view failure:{"rgba","uv","layer","dds","index"}) {
@@ -269,7 +279,7 @@ int main(int argc,char** argv) {
     try {
         degraded_tangent_controls();
         if(argc!=2||std::string_view(argv[1])!="--tangent-only") {
-            retention_controls();budget_and_absent_controls();model_local_admission_controls();
+            retention_controls();budget_and_absent_controls();missing_second_layer_dependency_keeps_geometry();model_local_admission_controls();
             model_preflight_controls();cached_draw_bounds_controls();shared_single_controls();
         }
         std::cout<<"PASS "<<checks<<" export retention controls\n";return 0;
