@@ -468,7 +468,7 @@ def scan_starfield_dependencies(args, out, root, freeze, models, instances):
             'freeze_s': round(freeze_s, 2), 'convergence': report.get('asset_convergence')}, report.get('model_assets')
 
 
-def export_starfield_chains(batches, export, *, workers):
+def export_starfield_chains(batches, export, *, workers, consumer=None):
     """Distinct primary chains can export concurrently; committed draw order must not change."""
     def chain(item):
         primary, batch = item
@@ -477,12 +477,17 @@ def export_starfield_chains(batches, export, *, workers):
         while batch:
             label = first if not outputs else '%s-spill-%03d' % (first, len(outputs))
             package, info, batch = export(batch, label)
+            if consumer is not None:
+                info["handoff"] = consumer(package)
             outputs.append((package, info))
         return outputs
 
     tasks = list(enumerate(batches, start=1))
     if not tasks:
         return [], []
+    if consumer is not None:
+        done = [part for task in tasks for part in chain(task)]
+        return [], [item[1] for item in done]
     with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
         done = [part for group in pool.map(chain, tasks) for part in group]
     return [item[0] for item in done], [item[1] for item in done]
@@ -693,17 +698,6 @@ def build_starfield(args):
         return export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid,
                                       scan=not shared_scan)
 
-    export_tick = time.monotonic()
-    package_pins, parts = export_starfield_chains(batches, export, workers=parallel)
-    export_wall_s = round(time.monotonic() - export_tick, 2)
-    package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
-    package_info["dependencyClosure"] = discovery
-    reuse["extraction_s"] = round(reuse["extraction_s"], 3)
-    package_info["frozenMembers"] = reuse
-    package_info["exportWorkers"] = min(parallel, len(batches))
-    package_info["bytePlan"] = {"estimatedBytes": estimates, "initialPackages": len(batches),
-                                "nativeSpillPackages": len(parts) - len(batches)}
-    export_s = round(time.monotonic() - t, 2)
     # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.
     x0, y0, x1, y1 = grid
     cx = (x0 + x1 + 1) * 50.0
@@ -716,18 +710,41 @@ def build_starfield(args):
            "poses": [{"id": "starfield-exterior", "camera": {
                "eye": args.eye or [cx - span * .35, z + span * .35, -cy + span * .45],
                "look_at": args.look_at or [cx, z, -cy], "up": [0, 1, 0], "fov": args.fov}}]}
+    consume = None
+    if args.package_stream:
+        from exterior_stream_control import PackageDelivery
+        job["package_stream"] = str(args.package_stream)
+        W.write_atomic_json(out / "job.json", job)
+        delivery = PackageDelivery(args.package_stream, out, args.stream_timeout)
+        consume = delivery.mount
+        parallel = 1
+
+    export_tick = time.monotonic()
+    package_pins, parts = export_starfield_chains(batches, export, workers=parallel, consumer=consume)
+    export_wall_s = round(time.monotonic() - export_tick, 2)
+    package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
+    package_info["dependencyClosure"] = discovery
+    reuse["extraction_s"] = round(reuse["extraction_s"], 3)
+    package_info["frozenMembers"] = reuse
+    package_info["exportWorkers"] = min(parallel, len(batches))
+    package_info["bytePlan"] = {"estimatedBytes": estimates, "initialPackages": len(batches),
+                                "nativeSpillPackages": len(parts) - len(batches)}
+    export_s = round(time.monotonic() - t, 2)
     if len(package_pins) == 1:
         job["package"] = package_pins[0]
     elif package_pins:
         job["packages"] = package_pins
-    (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
+    if not args.package_stream:
+        W.write_atomic_json(out / "job.json", job)
     summary = {"job": str(out / "job.json"), "roster": roster, "btd": terrain_receipt,
                "package": package_info, "timings": {"archive_index_s": index_s, "roster_s": roster_s,
                "btd_s": terrain_receipt["elapsed_s"], "model_freeze_s": model_freeze_s,
                 "dependency_scan_s": discovery.get("scan_s", 0), "dependency_freeze_s": discovery.get("freeze_s", 0),
                 "export_only_wall_s": export_wall_s,
                 "native_export_sum_s": round(sum(p["native_export_s"] for p in parts), 2), "export_s": export_s}}
-    (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    W.write_atomic_json(out / "build.json", summary)
+    if consume is not None:
+        delivery.finish()
     return 0
 
 
@@ -739,6 +756,8 @@ def main(argv=None):
     parser.add_argument("--game", default="skyrim-se-classic", choices=sorted(GAMES))
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--frozen-members", type=Path)
+    parser.add_argument("--package-stream", type=Path)
+    parser.add_argument("--stream-timeout", type=float, default=180.0)
     parser.add_argument("--bgs-archive", type=Path, required=True)
     parser.add_argument("--exporter", type=Path, required=True)
     parser.add_argument("--terrain", type=Path, required=True)

@@ -115,6 +115,43 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         groups = builder.starfield_scan_rows(rows, limit=2)
         self.assertEqual([[item['refr'] for item in group] for group in groups], [['1', '2'], ['4']])
 
+    def test_package_is_removed_only_after_exact_ack(self):
+        import tempfile
+        from exterior_stream_control import PackageDelivery
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / 'package-001'
+            folder.mkdir()
+            manifest = folder / 'scene.json'
+            manifest.write_bytes(b'package')
+            channel = PackageDelivery(root, root, 1)
+            pin = {'path': str(manifest), 'sha256': 'a' * 64}
+            with patch.object(channel, 'request', return_value={'mounted': 'package-001', 'sha256': 'bad'}):
+                with self.assertRaisesRegex(ValueError, 'acknowledge exact package'):
+                    channel.mount(pin)
+            self.assertTrue(manifest.is_file())
+            def accept(**msg):
+                self.assertTrue(manifest.is_file())
+                self.assertEqual(msg, {'op': 'update', 'mount': {'package-001': {'packages': [pin]}}})
+                return {'mounted': 'package-001', 'sha256': pin['sha256'], 'placements': 2}
+            with patch.object(channel, 'request', side_effect=accept):
+                self.assertEqual(channel.mount(pin)['packageBytes'], len(b'package'))
+            self.assertFalse(folder.exists())
+
+    def test_serial_package_handoff_completes_before_next_export(self):
+        events = []
+        rows = [[{'refr': 'a'}, {'refr': 'b'}], [{'refr': 'c'}]]
+        def export(batch, label):
+            events.append(('export', label))
+            return {'path': label}, {'part': label}, batch[1:]
+        def mount(pin):
+            events.append(('ack-and-release', pin['path']))
+        pins, parts = builder.export_starfield_chains(rows, export, workers=3, consumer=mount)
+        self.assertEqual(pins, [])
+        labels = ['package-001', 'package-001-spill-001', 'package-002']
+        self.assertEqual([p['part'] for p in parts], labels)
+        self.assertEqual(events, [(step, label) for label in labels for step in ('export', 'ack-and-release')])
+
     def test_parallel_batch_output_order_matches_sequential_with_spills(self):
         from threading import Barrier
         batches = [[{'refr': 'a'}, {'refr': 'b'}], [{'refr': 'c'}]]

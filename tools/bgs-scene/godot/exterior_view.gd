@@ -236,6 +236,9 @@ func _load() -> void:
 		_terrain = _load_btd_terrain(terrain_cfg)
 		if _fail_code != 0:
 			return
+		if _config.has("package_stream"):
+			_package_stream = str(_config["package_stream"])
+			return
 		_objects = _load_object_packages()
 		if _fail_code != 0:
 			return
@@ -870,6 +873,83 @@ func _resolved_pages(doc: Dictionary, size: int) -> Dictionary:
 	return pages
 
 
+# Same monotonically sequenced mailbox as the LAND stream. The BTD world
+# already owns terrain; an update attaches exactly one package to that world.
+var _package_stream := ""
+var _package_stream_seq := 0
+var _package_stream_seen: Dictionary = {}
+var _package_stream_parts: Array = []
+var _package_stream_total := {"instances": 0, "grounded": 0, "alpha_cut": 0,
+	"missing": 0, "texture_count": 0, "normal_mapped_draws": 0}
+
+func _package_ack(fields: Dictionary) -> bool:
+	var path := _package_stream.path_join("%d.json" % _package_stream_seq)
+	var temp := path + ".tmp"
+	var file := FileAccess.open(temp, FileAccess.WRITE)
+	if file == null:
+		_fail("stream_ack_write", 65)
+		return false
+	fields["ok"] = true
+	fields["seq"] = _package_stream_seq
+	file.store_string(JSON.stringify(fields))
+	file.close()
+	if DirAccess.rename_absolute(temp, path) != OK:
+		_fail("stream_ack_publish", 65)
+		return false
+	return true
+
+func _package_stream_process() -> void:
+	var request := _package_stream.path_join("request-%d.json" % (_package_stream_seq + 1))
+	if not FileAccess.file_exists(request):
+		return
+	var doc: Variant = JSON.parse_string(FileAccess.get_file_as_string(request))
+	if not doc is Dictionary or int(doc.get("seq", -1)) != _package_stream_seq + 1:
+		_fail("stream_sequence", 65)
+		return
+	_package_stream_seq += 1
+	if doc.get("op") == "frame":
+		if int(doc.get("mounted_packages", -1)) != _package_stream_parts.size():
+			_fail("stream_package_count", 65)
+			return
+		if not _package_ack({}):
+			return
+		_objects = _package_stream_total
+		_objects["parts"] = _package_stream_parts
+		_objects["package_count"] = _package_stream_parts.size()
+		_objects["unique_placements"] = _package_stream_seen.size()
+		_package_stream = ""
+		_loaded = true
+		_pose_index = 0
+		_begin_pose()
+		return
+	var mount: Variant = doc.get("mount", {})
+	if doc.get("op") != "update" or not mount is Dictionary or mount.size() != 1:
+		_fail("stream_mount", 65)
+		return
+	var key: String = str(mount.keys()[0])
+	var spec: Variant = mount[key]
+	var pins: Variant = spec.get("packages", []) if spec is Dictionary else null
+	if not pins is Array or pins.size() != 1 or not pins[0] is Dictionary:
+		_fail("stream_package", 65)
+		return
+	var pin: Dictionary = pins[0]
+	var part := _attach_object_package(pin, _package_stream_seen)
+	if _fail_code != 0:
+		return
+	_package_stream_parts.append(part)
+	for field in _package_stream_total:
+		_package_stream_total[field] += int(part.get(field, 0))
+	_package_ack({"mounted": key, "sha256": pin.get("sha256"),
+		"placements": part.get("unique_placements", 0)})
+
+func _attach_object_package(pin: Dictionary, seen: Dictionary) -> Dictionary:
+	# File, texture and surface IDs belong to one scene.json. Node references
+	# retain the resources after these package-local caches are reset.
+	_surface_cache.clear()
+	_material_cache.clear()
+	_package_images.clear()
+	return _load_objects(pin, seen)
+
 func _load_object_packages() -> Dictionary:
 	var pins: Array = _config.get("packages", [])
 	if _config.has("package"):
@@ -880,12 +960,7 @@ func _load_object_packages() -> Dictionary:
 	var total := {"instances": 0, "grounded": 0, "alpha_cut": 0, "missing": 0, "texture_count": 0, "normal_mapped_draws": 0}
 	var parts: Array = []
 	for pin in pins:
-		# File, texture and surface IDs are only meaningful inside their own scene.json.
-		# Existing bound resources stay alive through MeshInstance3D, not through the cache.
-		_surface_cache.clear()
-		_material_cache.clear()
-		_package_images.clear()
-		var part := _load_objects(pin, seen_instances)
+		var part := _attach_object_package(pin, seen_instances)
 		if _fail_code != 0:
 			return {}
 		parts.append(part)
@@ -1319,6 +1394,9 @@ func _begin_pose() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if not _package_stream.is_empty():
+		_package_stream_process()
+		return false
 	if _fail_code != 0:
 		quit(_fail_code)
 		return true
