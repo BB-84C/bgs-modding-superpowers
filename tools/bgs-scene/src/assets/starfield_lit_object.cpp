@@ -302,14 +302,20 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         try {
             export_profile::Scope phase(export_profile::Phase::assembly);
             std::shared_ptr<const LitVertexStreams> saved;
-            if(budget&&std::holds_alternative<StarfieldLitMaterial>(projections[j])) {
+            auto save_single_streams=[&] {
+                if(!budget)return;
                 budget->observe();
                 auto [entry,fresh]=saved_single_streams.try_emplace(meshes[j].get());
                 if(fresh)entry->second=std::make_shared<const LitVertexStreams>(meshes[j]->surface_streams);
                 saved=entry->second;
-            }
+            };
             // Payload budget has already charged this Surface's own copies,
             // regardless of whether source mesh bytes/decoded arrays are shared.
+            auto append_single=[&](StarfieldLitMaterial& material) {
+                save_single_streams();
+                auto shading=*meshes[j];shading.surface_streams={};
+                lit_assembly::append_surface(result,resources,bindings[i],0,std::move(shading),std::move(material),true);
+            };
             if(auto* legacy=std::get_if<StarfieldLitMaterial>(&projections[j])) {
                 if(legacy->base.root_template=="reference-opaque-two-layer-v1")
                     throw Error("invalid_lit_binding","New raster template cannot masquerade as a legacy projection");
@@ -318,10 +324,20 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
                         legacy->degradation_reason+":block "+
                         std::to_string(g.block)+":"+bindings[i].logical_material);
                 if(budget&&bindings[i].logical_material.empty())legacy->base.source=base.nif;
-                auto shading=*meshes[j];shading.surface_streams={};
-                lit_assembly::append_surface(result,resources,bindings[i],0,std::move(shading),std::move(*legacy),true);
-            } else lit_assembly::append_two_layer_surface(result,resources,bindings[i],0,*meshes[j],
+                append_single(*legacy);
+            } else try {
+                lit_assembly::append_two_layer_surface(result,resources,bindings[i],0,*meshes[j],
                 std::move(std::get<OpaqueTwoLayerProjection>(projections[j])));
+            } catch(const Error& error) {
+                if(!budget||error.code()!="missing_asset")throw;
+                // DDS binds precede publication. Keep read bytes charged; the
+                // old Layer0 projection still must bind its own dependencies.
+                auto flat=detail::project_starfield_layer0_for_export(cdb,requests[j],budget->material_database);
+                append_single(flat);
+                unsupported_features.push_back("material_semantics_degraded:two_layer->layer0:block "+
+                    std::to_string(g.block)+":"+bindings[i].logical_material);
+                unsupported_features.push_back("layered_dependency_missing:block "+std::to_string(g.block)+":"+error.what());
+            }
             if(budget) {
                 if(result.inputs.back().two_layer)saved=result.inputs.back().surface_streams;
                 const auto& mesh=meshes[j]->mesh;

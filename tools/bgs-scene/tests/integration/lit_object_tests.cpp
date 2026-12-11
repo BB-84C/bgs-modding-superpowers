@@ -274,6 +274,12 @@ std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface
     const FileData& cdb,std::span<const StarfieldLitMaterialRequest> requests,std::shared_ptr<sfmat::Database>&) {
     return project_starfield_object_surface_materials(cdb,requests);
 }
+StarfieldLitMaterial detail::project_starfield_layer0_for_export(const FileData& cdb,const StarfieldLitMaterialRequest&,
+    const std::shared_ptr<sfmat::Database>&) {
+    StarfieldLitMaterial flat;flat.base.source=cdb.source;
+    flat.bindings[0]={LitBindingKind::authored_constant,"",{.2f,.3f,.4f,1},{}};
+    return flat;
+}
 DdsTexture read_lit_dds(const FileData& f,LitRole role) {
     if(per_object_projection_proof) {
         check(object_proof.succeeded&&object_proof.nif==nif_seen&&

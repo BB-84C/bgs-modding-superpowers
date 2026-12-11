@@ -590,4 +590,9 @@ std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface
     sfmat::check(&db->input==&file,"invalid_arguments","CDB cache is bound to a different source");
     return project_surface_batch(*db,requests,true);
 }
+StarfieldLitMaterial detail::project_starfield_layer0_for_export(const FileData& file,
+    const StarfieldLitMaterialRequest& request,const std::shared_ptr<sfmat::Database>& db) {
+    sfmat::check(db && &db->input==&file,"invalid_arguments","Layer0 fallback requires the request's immutable CDB");
+    return sfmat::lit_surface::project_export_fallback(*db,request,"two_layer->layer0",true);
+}
 } // namespace bgs::scene
