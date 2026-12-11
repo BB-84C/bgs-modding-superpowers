@@ -3615,8 +3615,31 @@ def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config
     ]
 
 
+def exterior_package_pins(job):
+    """Normalize legacy single-package and ordered multi-package configs without ambiguity."""
+    require(not ("package" in job and "packages" in job), "exterior_package",
+            "Use package or packages, not both")
+    if "packages" in job:
+        pins = job["packages"]
+        require(isinstance(pins, list) and bool(pins), "exterior_package",
+                "packages must be a nonempty array of package pins")
+    else:
+        pins = [job["package"]] if "package" in job else []
+    seen = set()
+    for item in pins:
+        require(isinstance(item, dict) and isinstance(item.get("path"), str)
+                and bool(item["path"]) and type(item.get("bytes")) is int and item["bytes"] > 0
+                and isinstance(item.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]),
+                "exterior_package", "Every package needs a path, byte count, and SHA-256")
+        path = os.path.normcase(os.path.normpath(item["path"]))
+        require(path not in seen, "exterior_package", "Duplicate package path: " + item["path"])
+        seen.add(path)
+    return pins
+
+
 def run_exterior_job(args, job, layout, godot, product_root):
     """Stage, launch and verify one exterior job; shared by `exterior-view` and `view --worldspace`."""
+    exterior_package_pins(job)
     # A worldspace view creates its session directory (and its chain output) before the job
     # reaches this point, so this must not insist on creating it fresh.
     layout["session_dir"].mkdir(parents=True, exist_ok=True)
@@ -3692,10 +3715,12 @@ def command_exterior_view(args):
         require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
                 "exterior_pin", f"{label} pin does not match the file bytes")
 
-    for key in ("land", "package", "terrain_page", "terrain_pages"):
+    for key in ("land", "terrain_page", "terrain_pages"):
         pin = job.get(key)
         if pin is not None:
             check_pin(key, pin)
+    for index, package_pin in enumerate(exterior_package_pins(job)):
+        check_pin(f"packages[{index}]", package_pin)
     # Far LOD ring -- one band per level, or the flat single-band shape older jobs use. Every
     # tile envelope and every page is pinned like the near block.
     for entry in exterior_ring_pins(job.get("lod_ring")):

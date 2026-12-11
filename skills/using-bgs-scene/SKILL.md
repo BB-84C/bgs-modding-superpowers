@@ -176,7 +176,7 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
 - Allow a few minutes for an exterior: the tool reads the roster, resolves terrain and object
   assets, exports the scene, and renders it. The inline frame is the success signal; do not retry
   a call that is still running.
-- For Eleos Retreat use `scene_view({"session":"xs_…","worldspace":"Starfield.esm:0017910E","grid":[0,0,0,0]})`. The worker follows the winning WRLD Surface Block to its authored BTD, reads the requested live CELL roster, and resolves base pages through LTEX and the material database. Current BTDB v6 scope is the centered 5×5 fixed-world overlay, at most seven terrain colour pages and 4,096 native placements per request; Starfield does not take a classic `ring`. The host supplies `bgs-scene-btd` beside the exporter or as `BGS_SCENE_BTD`.
+- For Eleos Retreat use `scene_view({"session":"xs_…","worldspace":"Starfield.esm:0017910E","grid":[0,0,0,0]})`. The worker follows the winning WRLD Surface Block to its authored BTD, reads the requested live CELL roster, and resolves base pages through LTEX and the material database. Current BTDB v6 scope is the centered 5×5 fixed-world overlay, at most seven terrain colour pages. Larger object rosters are batched into packages of at most 4,096 placements and composited into one exterior. Starfield does not take a classic `ring`. The host supplies `bgs-scene-btd` beside the exporter or as `BGS_SCENE_BTD`.
 - Failures name the stage: `worldspace_data` (session has no Data directory), `worldspace_grid`
   (bad grid), `worldspace_ring` (bad ring document), `worldspace_build` (the chain failed — the
   message carries the builder's own output, not a one-line summary), `exterior_failed` (the
