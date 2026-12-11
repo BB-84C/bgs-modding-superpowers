@@ -9,6 +9,8 @@ import { xeditSessionTool } from "./tools/session.js";
 import { xeditListCapabilitiesTool } from "./tools/list-capabilities.js";
 import { makeFindRecordHandler } from "./tools/find-record.js";
 import { makeReadRecordHandler } from "./tools/read-record.js";
+import { makeDiffAgainstMasterHandler } from "./tools/diff-against-master.js";
+import { makeBuildReferencesHandler } from "./tools/build-references.js";
 import { makeInspectConflictsHandler } from "./tools/inspect-conflicts.js";
 import { makeInspectConflictsDeepHandler } from "./tools/inspect-conflicts-deep.js";
 import { makeFindRecordsByPatternHandler } from "./tools/find-records-by-pattern.js";
@@ -81,6 +83,18 @@ export function buildServerToolset(opts: ServerToolsetOptions): ServerToolset {
   const listCaps = xeditListCapabilitiesTool({ adapter: opts.adapter, getContext: getCtx, audit });
   const find = makeFindRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
   const read = makeReadRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+  const diffAgainstMaster = makeDiffAgainstMasterHandler({
+    adapter: opts.adapter,
+    registry,
+    audit,
+    getContext: getCtx,
+  });
+  const buildReferences = makeBuildReferencesHandler({
+    adapter: opts.adapter,
+    registry,
+    audit,
+    getContext: getCtx,
+  });
   const inspect = makeInspectConflictsHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
   const inspectDeep = makeInspectConflictsDeepHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
   const findByPattern = makeFindRecordsByPatternHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
@@ -117,6 +131,8 @@ export function buildServerToolset(opts: ServerToolsetOptions): ServerToolset {
     xedit_find_records_by_pattern: findByPattern,
     xedit_create_child_record: createChild,
     xedit_navigate_ancestry: navigateAncestry,
+    xedit_diff_against_master: diffAgainstMaster,
+    xedit_build_references: buildReferences,
     xedit_call: trackCreated,
   };
 

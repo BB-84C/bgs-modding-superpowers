@@ -200,6 +200,34 @@ def select_light_refs(cell_refs):
     return selected
 
 
+def fetch_cell_references(call, file, form_id, grid=None, max_refs=20000, limit=2000):
+    """Read one cell's references with `includeLightRadius`, paging until exhausted.
+
+    `call(command, args)` is the daemon pipe call. The option rides on `cell.references`
+    (contract 0.35) and only adds `lightRadius` to LIGH rows, so a daemon that predates it
+    answers exactly as before and the walk in `collect` still supplies the radius.
+    """
+    rows = []
+    offset = 0
+    while True:
+        args = {"file": file, "formId": form_id, "maxRefs": max_refs,
+                "includeLightRadius": True}
+        if grid is not None:
+            args["grid"] = list(grid)
+        if offset:
+            args["offset"] = offset
+        reply = call("cell.references", args) or {}
+        if not reply.get("ok"):
+            raise RuntimeError("cell.references failed: %s" % (reply.get("error"),))
+        result = reply.get("result") or {}
+        page = result.get("references") or []
+        rows.extend(page)
+        offset += len(page)
+        if not page or not result.get("hasMore"):
+            break
+    return {"cell": (result if rows else {}).get("cell") or {}, "references": rows}
+
+
 def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max_depth=MAX_WALK_DEPTH):
     """Build the bgs-scene-lights/v1 document for one cell.
 
@@ -224,14 +252,25 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
         if ligh_id not in ligh_cache:
             ligh_cache[ligh_id] = parse_ligh(fields_of(ligh_id))
         data = ligh_cache[ligh_id]
-        # A light REFR is only read for its XRDS radius override, which is a direct child of
-        # the record. Walking the rest of the placement record cost ~4 extra round trips per
-        # light and found nothing.
-        ref_fields = _flatten(children, cell_file, ref["formId"], max_depth=LIGHT_REF_DEPTH)
-        xrds = number(find(ref_fields, "xrds"))
-        radius, radius_source = data["radius"], "ligh_data"
-        if xrds is not None and abs(xrds) > 1.0:
-            radius, radius_source = abs(xrds), "xrds"
+        # Contract 0.35 can put the REFR's XRDS radius on the reference row itself
+        # (`cell.references {includeLightRadius:true}`). When it is there the per-light children
+        # walk disappears; when it is absent the walk below still yields the same number.
+        radius, radius_source, xrds = data["radius"], "ligh_data", None
+        row_radius = ref.get("lightRadius")
+        if isinstance(row_radius, dict) and row_radius.get("present") and row_radius.get("value") is not None:
+            xrds = float(row_radius["value"])
+            if abs(xrds) > 1.0:
+                radius, radius_source = abs(xrds), "xrds"
+            radius_from_row = abs(xrds) > 1.0
+        else:
+            # A light REFR is only read for its XRDS radius override, which is a direct child of
+            # the record. Walking the rest of the placement record cost ~4 extra round trips per
+            # light and found nothing.
+            ref_fields = _flatten(children, cell_file, ref["formId"], max_depth=LIGHT_REF_DEPTH)
+            xrds = number(find(ref_fields, "xrds"))
+            if xrds is not None and abs(xrds) > 1.0:
+                radius, radius_source = abs(xrds), "xrds"
+            radius_from_row = False
         position = ref.get("position") or {}
         rotation = ref.get("rotation") or {}
         lights.append({
@@ -249,6 +288,7 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
             "scale": float(ref.get("scale") or 1.0),
             "radius": radius,
             "radiusSource": radius_source,
+            "radiusFromRow": radius_from_row,
             "xrdsRaw": xrds,
             "color": data["color"],
             "flags": data["flags"],

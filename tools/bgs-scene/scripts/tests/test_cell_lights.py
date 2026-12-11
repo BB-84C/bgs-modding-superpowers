@@ -248,5 +248,45 @@ class CacheTests(unittest.TestCase):
         self.assertFalse([1 for form_id, path in seen if "Ambient Colors" in path])
 
 
+    def test_light_radius_on_the_row_skips_the_refr_walk(self):
+        # Contract 0.35 `cell.references {includeLightRadius:true}` puts the REFR's XRDS radius
+        # on the reference row, so the per-light children walk must not run at all, and the
+        # negative stored value is still used through abs().
+        import copy
+
+        cell_refs = copy.deepcopy(CELL_REFS)
+        light_rows = [row for row in cell_refs["references"]
+                      if (row.get("base") or {}).get("signature") == "LIGH"]
+        self.assertTrue(light_rows, "the fixture must carry light references")
+        for row in light_rows:
+            row["lightRadius"] = {"present": True, "value": -260.991913, "unit": "native BU"}
+        seen = []
+
+        def counting_children(file, form_id, path=""):
+            seen.append(form_id)
+            return record_tree({**LIGH, **REFR, **CELL})(file, form_id, path)
+
+        document = cell_lights.collect(cell_refs, counting_children, "Skyrim.esm")
+        lights = document["lights"]
+        self.assertTrue(lights, "the fixture carries light rows")
+        from_row = [light for light in lights if light.get("radiusFromRow")]
+        self.assertEqual(len(from_row), len(lights),
+                         "every emitted light takes its radius from its own row")
+        for light in from_row:
+            self.assertAlmostEqual(light["radius"], 260.991913, places=4)
+            self.assertEqual(light["radiusSource"], "xrds")
+        walked_light_rows = [form_id for form_id in seen
+                             if form_id in {row["formId"] for row in light_rows}]
+        self.assertEqual(walked_light_rows, [],
+                         "a row that already carries the radius must not be walked")
+
+    def test_missing_radius_on_the_row_falls_back_to_the_walk(self):
+        document = cell_lights.collect(CELL_REFS, record_tree({**LIGH, **REFR, **CELL}),
+                                       "Skyrim.esm")
+        for light in document["lights"]:
+            self.assertFalse(light.get("radiusFromRow"),
+                             "without the option the radius still comes from the walk")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
