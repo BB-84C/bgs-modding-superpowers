@@ -1,5 +1,7 @@
 #include "bgs_scene/scene_package.hpp"
 #include "bgs_scene/missing_assets.hpp"
+#include "../export/export_profile.hpp"
+#include <cstdlib>
 #include <windows.h>
 #include <charconv>
 #include <cmath>
@@ -396,6 +398,8 @@ int scan_missing(const Request& r,const fs::path& exe) {
 }
 }
 int wmain(int argc,wchar_t** argv) {
+    const auto* profile=std::getenv("BGS_SCENE_EXPORT_PROFILE");
+    export_profile::Command measured(profile&&std::string_view(profile)=="1");
     _setmode(_fileno(stdout),_O_BINARY);SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
     try {
         std::vector<std::string> args;for(int i=1;i<argc;++i)args.push_back(wide_to_utf8(argv[i]));
@@ -426,7 +430,10 @@ int wmain(int argc,wchar_t** argv) {
         LitExportScene scene;
         if(starfield) {
             FrozenRootProvider cdb_provider(r.cdb.parent_path(),r.limits.max_source_file_bytes);
-            const auto cdb=cdb_provider.read(path_to_utf8(r.cdb.filename()));
+            const auto cdb=[&] {
+                export_profile::Scope phase(export_profile::Phase::input_io);
+                return cdb_provider.read(path_to_utf8(r.cdb.filename()));
+            }();
             scene=r.member_block?
                 load_starfield_lit_member_scene_for_export(provider,*cdb,r.models,r.instances,r.limits.scene,policy,*r.member_block):
                 load_starfield_lit_scene_for_export(provider,*cdb,r.models,r.instances,r.limits.scene,policy);

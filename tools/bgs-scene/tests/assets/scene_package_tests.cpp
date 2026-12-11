@@ -119,7 +119,8 @@ struct Fixture {
         scene.required_files=asset->base.required_files;scene.unique_input_bytes=retained->input_bytes;scene.unique_geometry_bytes=360;
         loaded.stats.max_object_geometry_bytes=360;loaded.stats.max_object_input_bytes=retained->input_bytes;
         for(const auto& f:scene.required_files)loaded.stats.max_source_file_bytes=std::max(loaded.stats.max_source_file_bytes,f.size);
-        // The context gained a leading `game` field (defaults to "starfield"); keep the\n        // synthetic package byte-identical by naming that default explicitly.\n        context={std::string("starfield"),"synthetic-test-only",1,std::string(64,'a'),std::string(64,'b'),fs::canonical(root),{}};
+        // Keep the synthetic package identity explicit after introducing the game field.
+        context={std::string("starfield"),"synthetic-test-only",1,std::string(64,'a'),std::string(64,'b'),fs::canonical(root),{}};
     }
 };
 }
