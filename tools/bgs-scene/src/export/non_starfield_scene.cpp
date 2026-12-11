@@ -161,6 +161,7 @@ constexpr std::string_view accepted_notes[]{
     "NIF block type NiTextKeyExtraData at ",
     "NIF block type NiDefaultAVObjectPalette at ",
     "NIF block type BSLightingShaderPropertyFloatController at ",
+    "NIF block type BSLightingShaderPropertyColorController at ",
     "NIF block type BSEffectShaderPropertyFloatController at ",
     "NIF block type BSEffectShaderPropertyColorController at ",
     // A node this reader does not walk. Its subtree is not drawn, which is a visible
