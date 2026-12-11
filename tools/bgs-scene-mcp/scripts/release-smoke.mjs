@@ -100,9 +100,14 @@ export function checkReceipt(spec, data) {
   assert.ok(positive(ring?.textures), "outer terrain has no bound textures");
   assert.equal(ring.triangles_inside, 0, "LOD triangles intrude into the near block");
   for (const level of [4, 16]) assert.ok(ring.levels?.some(band => band.level === level && positive(band.triangles_drawn)), `no visible LOD${level} band`);
+  const occluder = data.camera.occluder;
+  if (occluder) {
+    assert.ok(Number.isFinite(occluder.after_fraction) && occluder.after_fraction <= 0.20 && occluder.within_limit === true,
+      `central near occlusion exceeds 20%: ${JSON.stringify(occluder)}`);
+  }
   return { grid: spec.grid, cells: data.land.cells, layers: data.land.layers, pages: data.pages.resolved,
     objects: data.objects.instances, ringTextures: ring.textures, ringSkipped: ring.skipped?.length, ringTriangles: ring.triangles_drawn,
-    ...(data.camera.occluder ? { occluder: data.camera.occluder } : {}) };
+    ...(occluder ? { occluder } : {}) };
 }
 
 function alive(pid) {
