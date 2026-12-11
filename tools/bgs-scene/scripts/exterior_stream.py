@@ -65,7 +65,8 @@ class CellCache:
                     self.ready[cell] = data
                 else:
                     self.failed[cell] = error
-                self.history.append(dict(cell=cell, export_ms=(time.perf_counter()-started)*1000, error=error))
+                self.history.append(dict(cell=cell, export_ms=(time.perf_counter()-started)*1000, error=error,
+                                         stages=(data or {}).get('timings', {})))
                 self.pending = None
                 self.cv.notify_all()
 
@@ -124,12 +125,20 @@ class StockBuilder:
         B, W, a = self.classic, self.worker, self.args
         out = self.directory/'cells'/f'{cell[0]},{cell[1]}'
         out.mkdir(parents=True)
+        stamp = time.perf_counter
+        timings = dict(exporter_ms=0.0, exporter_calls=0, dependency_freeze_ms=0.0,
+                       dependency_files=0, mirror_ms=0.0, seed_freeze_ms=0.0, seed_files=0)
         with B.xedit_pipe.XeditPipe(a.xedit_pid) as pipe:
+            started = stamp()
             doc = W._xedit_call(pipe, 'terrain.land_layers', dict(file=a.file, formId=a.worldspace,
                        gridMin=list(cell), gridMax=list(cell), maxCells=1, includeHeight=True), 'stream LAND')
             if len(doc.get('cells', [])) != 1 or tuple(doc['cells'][0]['grid']) != cell:
                 raise ValueError(f'no LAND for {cell}')
+            timings['land_ms'] = (stamp()-started)*1000
+            started = stamp()
             rows = B.roster_from_pipe(pipe, a.file, a.worldspace, cell, cell)
+            timings['roster_ms'] = (stamp()-started)*1000
+            started = stamp()
 
             def extract(logical):
                 found = self.root/logical
@@ -148,11 +157,18 @@ class StockBuilder:
         W.write_new_json(land, doc)
         W.write_new_json(pages, table)
         W.fill_unresolved_pages(pages)
+        timings['land_pages_ms'] = (stamp()-started)*1000
         models, instances, _, _ = W.build_cell_scene(rows, full_form_ids=True)
         pins, count = [], 0
         if instances:
-            B.freeze_paths(a, self.index, self.root, sorted(models))
+            started = stamp()
+            created, _ = B.freeze_paths(a, self.index, self.root, sorted(models))
+            timings['seed_freeze_ms'] = (stamp()-started)*1000
+            timings['seed_files'] = len(created)
+            timings['seed_models'] = len(models)
+            started = stamp()
             aliases = W.cell_asset_mirror(self.root, self.mirror)
+            timings['mirror_ms'] += (stamp()-started)*1000
             for offset, batch in enumerate(B.partition_classic_placements(instances)):
                 part = out/f'part-{offset:02}'
                 work = part/'work'
@@ -164,14 +180,14 @@ class StockBuilder:
                     xedit=dict(pid=a.xedit_pid, files=[a.file], identity={'formId': a.worldspace}), records=[],
                     cell=dict(file=a.file, formId=a.worldspace, gridMin=list(cell), gridMax=list(cell), rows=len(rows))))
                 try:
-                    scene, _ = B.export_package(a, part, work, self.root, self.mirror, roster, manifest)
+                    scene, _ = B.export_package(a, part, work, self.root, self.mirror, roster, manifest, timings=timings)
                 except SystemExit as exc:
                     if 'Every model in the roster was skipped' not in str(exc):
                         raise
                     continue
                 pins.append(B.pin(scene))
                 count += W.read_json(scene)['counts']['instances']
-        return dict(land=B.pin(land), terrain_pages=B.pin(pages), packages=pins, placements=count)
+        return dict(land=B.pin(land), terrain_pages=B.pin(pages), packages=pins, placements=count, timings=timings)
 
 
 class Renderer:
@@ -296,7 +312,8 @@ def run(args):
             if job.get('verify_return'):
                 first = dict(poses[0], id='return-cache-proof')
                 result['return_probe'] = capture(first, centers[0], 0)
-            result['exports'] = cache.snapshot()['history']
+        # Include the final in-flight cell, even if the camera left before it completed.
+        result['exports'] = cache.snapshot()['history']
     finally:
         result['worker_exit_code'] = renderer.close()
     result['ok'] = result['worker_exit_code'] == 0
