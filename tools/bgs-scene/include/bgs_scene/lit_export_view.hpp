@@ -95,6 +95,9 @@ struct LitExportBudgetState {
     std::optional<uint32_t> member_block;
     // One parsed CDB and event index across all model loads of this request.
     std::shared_ptr<sfmat::Database> material_database;
+    // Set only on the native Starfield export path. Admission before the
+    // draw roster is fixed lets a bad surface be removed transactionally.
+    uint64_t (*admit_surface)(const Surface&,const LitSurfaceInputs&,const LitExportSurfaceRetention&,bool){};
     void observe() {
         auto n=export_add(unique_input_bytes,export_product(4,export_add(committed_geometry_bytes,pending_geometry_bytes)));
         n=export_add(n,export_product(2,stats.max_source_file_bytes));
@@ -158,6 +161,7 @@ LitAsset load_skyrim_ng_lit_object_for_export(ResourceProvider&,std::string_view
 // per-surface frame/UV degradation recorded by the loader.
 LitAsset load_fo4_lit_object_for_export(ResourceProvider&,std::string_view,const FileData*,
     uint32_t,const LitObjectLimits&,LitExportBudgetState&);
+void validate_export_placed_asset(const LitAsset&,const Mat4& placement);
 LitScene load_starfield_lit_scene_impl(ResourceProvider&,const FileData*,
     std::span<const LitModelSpec>,std::span<const LitInstanceSpec>,const LitSceneLimits&,
     LitExportBudgetState*,LitExportObjectLoader);

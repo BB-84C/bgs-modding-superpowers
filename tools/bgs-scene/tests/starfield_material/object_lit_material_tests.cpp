@@ -390,6 +390,21 @@ void empty_controller_profile_failures_and_batch_atomicity() {
     directory_fixture::DirectoryFixture directory;directory.add();directory.missing_aux=true;auto directory_file=directory.build();
     const StarfieldLitMaterialRequest directory_request{std::string(query),context()};
     rejects([&]{project_starfield_object_lit_materials(directory_file,std::span(&directory_request,1));},"unsupported_directory_metadata");
+    // Strict diagnostic inspection keeps its refusal, while the exporter still publishes a surface.
+    {
+        std::shared_ptr<Database> cache;
+        auto out=detail::project_starfield_object_surface_materials_cached(directory_file,std::span(&directory_request,1),cache);
+        const auto& fallback=std::get<StarfieldLitMaterial>(out.at(0));
+        require(fallback.degradation_reason=="unsupported_directory_metadata"&&
+                fallback.bindings[0].kind==LitBindingKind::authored_constant,
+                "Directory semantics must be recorded, with a constant when there is no authored _color page");
+    }
+    {
+        auto file=user.build();std::shared_ptr<Database> cache;
+        auto out=detail::project_starfield_object_surface_materials_cached(file,std::span(&directory_request,1),cache);
+        const auto& fallback=std::get<StarfieldLitMaterial>(out.at(0));
+        require(fallback.degradation_reason=="unsupported_selected_type", "USER-only semantics must be explicitly degraded in export");
+    }
     ObjectControllerTiny batch;batch.controller_event();constexpr auto alias="materials/tests/controller-second.mat";add_alias(batch,alias,200);auto file=batch.build();
     const std::vector<StarfieldLitMaterialRequest> good{{std::string(query),context()},{alias,context()}};
     require(project_starfield_object_lit_materials(file,good).size()==2,"qualified profile must support multiple material requests");

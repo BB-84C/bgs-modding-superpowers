@@ -47,6 +47,7 @@ export interface CommandExtras {
   cdb?: string;
   exporter?: string;
   out?: string;
+  inlineReceipt?: boolean;
   rootBlock?: number;
   diagnostic?: string;
   keepSession?: boolean;
@@ -136,6 +137,7 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       const hasRecords = Array.isArray(extras.records) && extras.records.length > 0;
       const hasCell = typeof extras.cell === "string" && extras.cell.trim() !== "";
       if (!hasRecords && !hasCell && !hasWorldspace) throw new Error("view requires records, cell or worldspace+grid");
+      if (extras.inlineReceipt) argv.push("--inline-receipt");
       if (hasWorldspace) {
         const grid = extras.grid ?? [];
         if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
@@ -185,7 +187,7 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
     }
     case "world-capture": {
       if (!extras.config) throw new Error("world-capture requires a job config path");
-      argv.push("--config", extras.config, "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex));
+      argv.push(...sessionArgs(config), "--config", extras.config, "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex));
       if (config.godot) argv.push("--godot", config.godot);
       if (config.productRoot) argv.push("--product-root", config.productRoot);
       argv.push("--job-timeout", String(config.jobTimeoutSeconds));

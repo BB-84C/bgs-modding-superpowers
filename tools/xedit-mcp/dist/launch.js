@@ -215,7 +215,7 @@ export async function launchDaemon(opts) {
         // sees an empty load order via xedit_session and the integration test fails the
         // appropriate assertion with the empty envelope captured as semantic-RED evidence.
         return {
-            pid: launchedPid,
+            pid: launchedPid, createdUtcTicks: ticks,
             adapter,
             waitForExit: (timeoutMs) => waitForManagedProcessExit({ ...original, timeoutMs }),
             stop: (force) => stopManagedProcess(original, force),

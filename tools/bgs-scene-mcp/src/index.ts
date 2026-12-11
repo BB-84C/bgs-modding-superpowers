@@ -37,6 +37,8 @@ import { readdirSync as readRegistryDir } from "node:fs";
 import {
   deleteSceneSessionRecord,
   observeSceneSessionClose,
+  observeWorkerStarts,
+  sweepStaleSceneSessions,
   planAdoption,
   readSceneSessionRecords,
   removeSessionWorkRoot,
@@ -117,6 +119,7 @@ class SceneSession implements SessionLike {
   readonly startedAt: string;
   readonly deviceName: string;
   pid: number | null;
+  workerStartedMs?: number;
   captureSize: [number, number] | null;
   /** Directory captured PNGs are copied to when the caller named one. */
   outDir?: string;
@@ -199,6 +202,7 @@ class SceneSession implements SessionLike {
       sessionDir: this.sessionDir,
       scenePath: this.scenePath,
       workerPid: this.pid,
+      workerStartedMs: this.workerStartedMs,
       hostPid,
       startedAt: this.startedAt,
       deviceName: this.deviceName,
@@ -292,6 +296,12 @@ function newSessionId(): string {
  * purpose: the default lives inside the session work root, which scene_close
  * removes, so a caller that wants the image must be able to point somewhere else.
  */
+function captureDimensions(data: Record<string, unknown>): [number, number] | null {
+  const size = (data.png as { size?: unknown } | undefined)?.size;
+  return Array.isArray(size) && size.length === 2 && size.every(n => Number.isSafeInteger(n) && n > 0)
+    ? [size[0], size[1]] : null;
+}
+
 function resolveOutDir(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string" || value.trim() === "") throw new Error("out must be an absolute directory path");
@@ -323,6 +333,7 @@ const TOOL_DEFINITIONS = [
         adapterIndex: { type: "number", description: "Qualified GPU ordinal; defaults from host config." },
         scene: { type: "string", description: "Alias for package." },
         out: { type: "string", description: "Absolute directory that receives captured PNGs. Default: a folder inside the session work root, which scene_close deletes — pass this when the image must outlive the session." },
+        receipt: { type: "string", enum: ["file", "inline"], description: "Use inline to write only the first PNG to out. The receipt still appears in the response. Default: file (also writes a JSON sidecar when starting from xEdit)." },
         worldspace: { type: "string", description: "WRLD form id (e.g. \"0000003C\" for Tamriel): render an exterior cell grid of that worldspace in one call. Also accepted by scene_start." },
         grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace, e.g. [4, -12, 6, -10]." },
         ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document; the chain builds LOD 4 and 16 bands itself when omitted." },
@@ -409,6 +420,7 @@ const TOOL_DEFINITIONS = [
         width: { type: "integer", minimum: 1, description: "Capture width (default 1280)." },
         height: { type: "integer", minimum: 1, description: "Capture height (default 720)." },
         out: { type: "string", description: "Absolute output directory (default under the session work root)." },
+        receipt: { type: "string", enum: ["file", "inline"], description: "Use inline to write only the PNG to out. The receipt still appears in the response. Default: file (also writes a JSON sidecar)." },
         worldspace: { type: "string", description: "WRLD form id: render an exterior cell grid instead of a record or cell." },
         grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace." },
         ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document for the far ring." },
@@ -426,7 +438,7 @@ const TOOL_DEFINITIONS = [
   },  {
     name: "scene_world_capture",
     description:
-      "Run one world-capture job (bgs-scene-world-capture/v1 config) through the worker CLI. Returns frame pins and, when a frame exists, the first frame inline.",
+      "Run one pinned world-capture job (bgs-scene-world-capture/v1 or bgs-scene-exterior-view/v1); load once and capture up to 16 ordered poses. Returns frame pins and the first image inline.",
     inputSchema: {
       type: "object",
       properties: {
@@ -522,8 +534,12 @@ async function main(): Promise<void> {
   // Persist resident ownership and audit receipts. Legacy workers may still be
   // adopted after a restart; newly launched workers watch their owner.
   const persist = (session: SceneSession) => {
+    if (session.pid !== null && session.workerStartedMs === undefined && !session.adopted) {
+      session.workerStartedMs = observeWorkerStarts([session.pid]).get(session.pid);
+    }
     writeSceneSessionRecord(settings.workRoot, session.record(process.pid));
   };
+  const staleAtStartup = sweepStaleSceneSessions(settings.workRoot);
   const adoptedSessions: string[] = [];
   const reclaimedSessions: Array<{ id: string; reason: string }> = [];
   const reconcileClose = (record: SceneSessionRecord) => {
@@ -551,6 +567,7 @@ async function main(): Promise<void> {
       deviceName: record.deviceName,
     });
     session.adopted = true;
+    session.workerStartedMs = record.workerStartedMs;
     session.xeditSession = record.xeditSession;
     session.game = record.game;
     session.xeditPid = record.xeditPid;
@@ -572,13 +589,8 @@ async function main(): Promise<void> {
       adoptedSessions.push(session.id);
       continue;
     }
-    // The worker is gone. Try one orderly close (it may still reap a surviving
-    // child), then drop the record and its frames so a dead session cannot keep
-    // hundreds of megabytes on disk.
-    await runWorker(session.config(), "close");
-    const cleaned = removeSessionWorkRoot(settings.workRoot, session.id);
-    deleteSceneSessionRecord(settings.workRoot, session.id);
-    reclaimedSessions.push({ id: session.id, reason: cleaned.removed ? "worker gone; work directory removed" : `worker gone; work directory kept (${cleaned.reason})` });
+    // A failed IPC probe does not prove death. Retire only with OS evidence.
+    staleAtStartup.push(...sweepStaleSceneSessions(settings.workRoot, isPidAlive, undefined, [record]));
   }
 
   const tools = withSessionSelector(TOOL_DEFINITIONS);
@@ -607,9 +619,12 @@ async function main(): Promise<void> {
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const name = request.params.name;
-    const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+  async function callTool(name: string, args: Record<string, unknown>) {
+    if ((name === "scene_start" || name === "scene_view") && args.receipt !== undefined &&
+        args.receipt !== "inline" && args.receipt !== "file") {
+      return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: 'receipt must be "file" or "inline"' }, true);
+    }
+    const inlineReceipt = args.receipt === "inline";
 
     if (name === "scene_start") {
       if (typeof args.session === "string" && args.session.trim().startsWith("sc_")) {
@@ -665,7 +680,7 @@ async function main(): Promise<void> {
         const outcome = await runWorker(config, "view", {
           game, xeditPid: xsession.daemonPid, worldspace: String(args.worldspace).trim(), grid,
           ring: typeof args.ring === "string" ? args.ring : undefined, dataDir: xsession.dataPath,
-          exporter: settings.exporter, out: outDir ?? join(workRoot, "out"),
+          exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
           camera: exteriorCamera(args), jobTimeout: settings.jobTimeoutSeconds, ...overviewKnobs(args),
         });
         if (!outcome.ok) return failure(name, outcome);
@@ -756,7 +771,7 @@ async function main(): Promise<void> {
         if (typeof args.height === "number") config.height = args.height;
         const outcome = await runWorker(config, "view", {
           game, xeditPid, records, cell: wantsCell ? String(args.cell).trim() : undefined,
-          root, exporter: settings.exporter, out: outDir ?? join(workRoot, "out"),
+          root, exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
           assetSource: wantsCell ? stockCellAssetSource(xsession) : undefined,
           camera: preset, keepSession: true,
         }).finally(() => {
@@ -775,7 +790,7 @@ async function main(): Promise<void> {
           id, workRoot, scenePath: (data.package as { path?: string } | undefined)?.path ?? join(workRoot, `${id}-pkg`, "scene.json"),
           pid: (data.worker as { start?: { pid?: number } } | undefined)?.start?.pid ?? null,
           sessionDir: workRoot,
-          captureSize: null,
+          captureSize: captureDimensions(data),
           deviceName: settings.deviceName,
         }));
         session.xeditSession = xeditSelector;
@@ -864,7 +879,7 @@ async function main(): Promise<void> {
         godot: settings.godot,
         productRoot: settings.productRoot,
         workRoot: settings.workRoot,
-        sessionId: "world",
+        sessionId: `world_${randomBytes(8).toString("hex")}`,
         timeoutSeconds: settings.timeoutSeconds,
         device: settings.device,
         adapterIndex: settings.adapterIndex,
@@ -879,8 +894,8 @@ async function main(): Promise<void> {
       const outcome = await runWorker(base, "world-capture", { config: configPath, dryRun: args.dryRun === true });
       if (!outcome.ok) return failure(name, outcome);
       const data = outcome.data ?? {};
-      const frames = Array.isArray(data.frames) ? data.frames as { png?: { path?: string } }[] : [];
-      const firstPng = frames[0]?.png?.path;
+      const frames = Array.isArray(data.frames) ? data.frames as { path?: string; png?: { path?: string } }[] : [];
+      const firstPng = frames[0]?.png?.path ?? frames[0]?.path;
       if (typeof firstPng === "string") {
         try {
           return imageEnvelope(firstPng, { ok: true, tool: name, data });
@@ -1003,6 +1018,7 @@ async function main(): Promise<void> {
         cdb: typeof args.cdb === "string" ? args.cdb : undefined,
         exporter: resolvedExporter,
         out: typeof args.out === "string" ? args.out : undefined,
+        inlineReceipt,
         rootBlock: typeof args.rootBlock === "number" ? args.rootBlock : undefined,
         diagnostic: typeof args.diagnostic === "string" ? args.diagnostic : undefined,
         camera,
@@ -1300,6 +1316,25 @@ async function main(): Promise<void> {
       default:
         return jsonResult({ ok: false, tool: name, code: "unknown_tool", summary: `Unknown tool ${name}` }, true);
     }
+  }
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name } = request.params;
+    const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+    if (name !== "scene_status" && name !== "scene_start") return callTool(name, args);
+    const stale = [...staleAtStartup.splice(0), ...sweepStaleSceneSessions(settings.workRoot)];
+    for (const row of stale) sessions.delete(row.id);
+    const requested = stale.find(row => row.id === args.session);
+    if (name === "scene_status" && requested) {
+      return jsonResult({ ok: true, tool: name, sessionId: requested.id, data: { ...requested, reclaimed: stale } });
+    }
+    const result = await callTool(name, args);
+    const text = result.content.find(row => row.type === "text");
+    if (text && stale.length) {
+      const body = JSON.parse(text.text);
+      text.text = JSON.stringify({ ...body, data: { ...body.data, reclaimed: stale } });
+    }
+    return result;
   });
 
   const shutdown = async () => {

@@ -159,6 +159,11 @@ Replay replay(const Database& db,const std::set<uint32_t>& selected,const std::v
         // Every valid root has already triggered copyBaseObject and allocated
         // its component at the original source ordinal. Non-RGB/unused USER
         // payloads may remain opaque, but cannot delay that structural event.
+        if(profile==ReplayProfile::export_color_fallback&&
+            (e.name==directory_component||e.name=="BSBind::ControllerComponent"||(consume_payload&&!consume_payload(e)))) {
+            it->value.reset();it->payload_skipped=true;it->ordinals.push_back(e.ordinal);
+            r.skipped_payload_events.push_back(e);r.dispositions[e.ordinal]=PayloadDisposition::consumer_skipped;continue;
+        }
         if((profile==ReplayProfile::empty_controller_static_v1||profile==ReplayProfile::empty_controller_static_v2)&&e.name=="BSBind::ControllerComponent") {
             check(!it->payload_skipped,"unsupported_empty_controller","cannot qualify Controller after a prior consumer skip");
             const bool empty_diff=profile==ReplayProfile::empty_controller_static_v2&&e.ordinal<db.chunks.size()&&db.chunks[e.ordinal].tag=="DIFF";

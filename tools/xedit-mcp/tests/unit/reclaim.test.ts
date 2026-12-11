@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { readOwnedReceipts, reclaimOrphanedOwnedDaemons } from "../../src/reclaim.js";
+import { readOwnedReceipts, reclaimOrphanedOwnedDaemons, sweepStaleXeditSessions } from "../../src/reclaim.js";
 
 function sandbox() {
   const root = mkdtempSync(join(tmpdir(), "xedit-reclaim-"));
@@ -44,6 +44,25 @@ const OTHER_HOST = process.ppid;
 const OTHER_HOST_STARTED = 1_700_000_000_000;
 
 describe("owned daemon reclamation", () => {
+  it("retire dead and recycled daemon records without touching owner receipts", () => {
+    const box = sandbox();
+    const time = 1_700_000_000_000;
+    const ticks = String(621355968000000000n + BigInt(time) * 10000n);
+    const matches = ["xs_00000001", "xs_00000002", "xs_00000003", "xs_00000004"];
+    for (const [i, id] of matches.entries()) {
+      const file = join(box.registry, `${id}.json`);
+      box.record(id, 800 + i, "stock-read-only", OTHER_HOST);
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), createdUtcTicks: ticks }));
+    }
+    const owner = box.receipt("xedit-client-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 801);
+    const expired = sweepStaleXeditSessions(box.env, pid => pid !== 800,
+      pid => pid === 801 ? time + 1_000 : pid === 802 ? time : undefined);
+    expect(expired.map(r => [r.id, r.reason]).sort()).toEqual([[matches[0], "process_exited"], [matches[1], "pid_reused"]]);
+    expect(expired.every(r => r.status === "stale" && r.registryRemoved)).toBe(true);
+    expect(existsSync(owner)).toBe(true);
+    expect(existsSync(join(box.registry, `${matches[2]}.json`))).toBe(true);
+    expect(existsSync(join(box.registry, `${matches[3]}.json`))).toBe(true);
+  });
   it("reads only well-formed receipts", () => {
     const box = sandbox();
     box.receipt("xedit-client-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1234);

@@ -149,7 +149,7 @@ func _validate_job(cfg: Variant) -> bool:
 		return false
 	if not cfg.output is String or not str(cfg.output).is_absolute_path():
 		return false
-	if not cfg.poses is Array or cfg.poses.is_empty() or cfg.poses.size() > 6:
+	if not cfg.poses is Array or cfg.poses.is_empty() or cfg.poses.size() > 16:
 		return false
 	var ids: Dictionary = {}
 	for pose in cfg.poses:

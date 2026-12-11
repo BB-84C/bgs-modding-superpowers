@@ -53,6 +53,33 @@ D3D11/WARP renderer. Shared type headers do not imply a graphics-device call.
 The recorded CPU qualification built 13 targets including its selected tests;
 that count is not the dependency count of this single-target build.
 
+## Starfield material degradation during export
+
+The package exporter and its dependency scanner use the same retained-surface material policy. Qualified single-layer materials are unchanged. Multi-layer material export keeps Layer0's colour, normal and roughness, without the upper layer, blender or masks (`two_layer->layer0`). If a required material semantic is unsupported, the exporter replays only the selected material's supported links and colour-bearing components. It uses the first reachable `_color.dds`, an authored texture replacement or tint, or a documented name/neutral colour fallback. `material_semantics_degraded:<reason>` in the retained asset's `unsupported_features` identifies affected surfaces; these are preview approximations, not authored shader equivalents. Strict material inspection and the reference renderer retain their existing projection policies.
+
+## Discover missing Starfield assets without publishing a package
+
+Add `--collect-missing <new-json-file>` to a Starfield export request. The
+report must be a new file beneath the owned `--work-root` and must not overlap
+inputs or `--out`. Package-only options can be omitted. No package is written,
+even if all discoverable files are present. Exit `0` means no missing files,
+`3` means missing files were found, and `2` means the command failed. Both `0`
+and `3` write the report and return it in the stdout JSON envelope's `data`.
+
+The `bgs-scene-missing-assets/v1` report contains `complete`, sorted unique
+`missing_assets`, and `missing_details`. Each detail gives `logical_path`,
+`type` (`nif`, `mesh`, `material`, `texture`), and `references` with logical model
+path, model ID and (for textures) material path. `skipped` records inspection
+failures separately; `complete` describes discovery, not renderability.
+
+A present NIF provides its retained slot-zero mesh paths. Material requests are
+projected from the shared CDB independently of mesh presence, so all qualified
+texture channels and masks can be requested in the same pass. If a relevant NIF
+or the CDB itself is missing, its child references cannot be known yet. A
+material identity absent from a present CDB is an inspection skip, not a loose
+`.mat` dependency. Run normal export without the flag after freeze convergence;
+only normal export verifies actual mesh streams and texture payloads.
+
 ## Export a new package
 
 All path placeholders must be replaced with explicit qualified paths. Prepare

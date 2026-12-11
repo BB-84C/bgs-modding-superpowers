@@ -15,6 +15,8 @@ const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
 # Ground contact is a small preview correction, not a replacement for authored Z.
 # The observed FO4 LAND vs LOD seam error reaches 68 BU; allow one 8-BU step past it.
 const FO4_LAND_CONTACT_TOLERANCE_BU := 72.0
+# About one BTD LOD0 sample spacing (0.78125 m); retain larger authored separations.
+const STARFIELD_BTD_CONTACT_TOLERANCE_M := 0.75
 
 const OBJECT_SHADER := """shader_type spatial;
 render_mode cull_disabled;
@@ -69,10 +71,17 @@ var _poses: Array = []
 var _started: int = 0
 var _viewport: SubViewport
 var _world: Node3D
+const CameraClearance = preload("res://exterior_camera_clearance.gd")
 var _camera: Camera3D
+var _occluder_bounds: Array = []
 var _pose_index: int = 0
 var _wait: int = 0
 var _frames: Array = []
+var _pose_started_us: int = 0
+var _ready_ms: float = 0.0
+var _applied_camera: Dictionary = {}
+var _pose_ground: Dictionary = {}
+var _ground_meshes: Array[MeshInstance3D] = []
 var _terrain: Dictionary = {}
 var _terrain_source: String = "land_layers"
 var _object_shader: Shader
@@ -951,13 +960,17 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 			# Two terrain sources, one shape: the land document samples its own near cells,
 			# the BTD source samples its material/height grid. Neither changes the other.
 			var ground := 0.0
+			var tolerance := NAN
 			if _terrain_source == "btd_surface":
-				ground = _btd_ground_offset(float(values[1]), -float(values[2]))
+				ground = _btd_ground_height(float(values[1]), -float(values[2]))
+				tolerance = STARFIELD_BTD_CONTACT_TOLERANCE_M
 			else:
 				ground = LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
-			var offset := float(values[0]) - ground
 			if _terrain_source == "land_layers" and str(scene.get("game", "")) == "fallout4":
-				offset = _fo4_land_contact_offset(float(values[0]), ground)
+				tolerance = FO4_LAND_CONTACT_TOLERANCE_BU
+			var offset := float(values[0]) - ground
+			if is_finite(tolerance):
+				offset = _ground_contact_offset(float(values[0]), ground, tolerance)
 				if not is_finite(offset):
 					continue
 			offsets[instance] = offset
@@ -991,6 +1004,8 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 		node.material_override = _object_material(material_row)
 		node.transform = _basis(positioned)
 		root.add_child(node)
+		if _config.has("overview_clearance"):
+			_occluder_bounds.append({"instance": instance, "bounds": node.global_transform * mesh.get_aabb()})
 		drawn += 1
 		if bool(material_row.raster.get("alpha_test", false)):
 			alpha_cut += 1
@@ -1001,9 +1016,9 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 
 ## Snap only plausible terrain contacts; hanging meshes and raised structures
 ## keep their record placement. This offset is added to world translation Z.
-static func _fo4_land_contact_offset(lowest_z: float, terrain_z: float) -> float:
+static func _ground_contact_offset(lowest_z: float, terrain_z: float, tolerance: float) -> float:
 	var delta := terrain_z - lowest_z
-	return delta if is_finite(delta) and absf(delta) <= FO4_LAND_CONTACT_TOLERANCE_BU else NAN
+	return delta if is_finite(delta) and absf(delta) <= tolerance else NAN
 
 
 func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Dictionary) -> ArrayMesh:
@@ -1118,8 +1133,14 @@ func _material_tint(material_row: Dictionary) -> Color:
 	if raw is Color:
 		return raw
 	for binding in material_row.get("bindings", []):
-		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
+		if str(binding.get("role", "")) != "color":
+			continue
+		if binding.get("texture_id") != null:
 			return Color(1.0, 1.0, 1.0)
+		var constant: Variant = binding.get("constant")
+		if str(binding.get("kind", "")) == "authored_constant" and constant is Array \
+				and constant.size() >= 3:
+			return Color(float(constant[0]), float(constant[1]), float(constant[2]))
 	return Color(0.45, 0.45, 0.45)
 
 
@@ -1236,15 +1257,66 @@ func _basis(matrix: Array) -> Transform3D:
 	return Transform3D(basis, Vector3(float(matrix[3]), float(matrix[7]), float(matrix[11])))
 
 
+## Ray test the actual LAND/LOD surface under an authored route point, including clipped or
+## stitched triangles. Never treat vertical seam skirts or objects as the walkable ground.
+func _route_ground(x: float, z: float) -> Dictionary:
+	if _ground_meshes.is_empty():
+		for node in _world.get_children():
+			if node is MeshInstance3D and (str(node.name).begins_with("NEAR_") or str(node.name).begins_with("LOD")):
+				_ground_meshes.append(node)
+	var ground: Dictionary = {}
+	var origin := Vector3(x, 100000.0, z)
+	for node in _ground_meshes:
+		if node.mesh == null or node.mesh.get_surface_count() == 0:
+			continue
+		var box := node.get_aabb()
+		if x < box.position.x or x > box.end.x or z < box.position.z or z > box.end.z:
+			continue
+		var arrays := node.mesh.surface_get_arrays(0)
+		var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+		for i in range(0, indices.size(), 3):
+			var hit: Variant = Geometry3D.ray_intersects_triangle(origin, Vector3.DOWN,
+				points[indices[i]], points[indices[i + 1]], points[indices[i + 2]])
+			if hit != null and (ground.is_empty() or hit.y > float(ground.height_bu)):
+				ground = {"height_bu": hit.y, "surface": str(node.name)}
+	return ground
+
+
 func _begin_pose() -> void:
 	if _pose_index >= _poses.size():
 		_finish()
 		return
+	_pose_started_us = Time.get_ticks_usec()
+	if _pose_index == 0:
+		_ready_ms = (_pose_started_us - _started) / 1000.0
 	var pose: Dictionary = _poses[_pose_index]
+	var eye := _vec(pose.camera.eye)
+	var look := _vec(pose.camera.look_at)
+	var up := _vec(pose.camera.up)
+	_pose_ground = {}
+	if pose.has("ground_offset_bu"):
+		_pose_ground = _route_ground(eye.x, eye.z)
+		if _pose_ground.is_empty():
+			_fail_detail = {"pose": pose.id, "x": eye.x, "z": eye.z}
+			_fail("route_ground_missing", 65)
+			return
+		var delta_y := float(_pose_ground.height_bu) + float(pose.ground_offset_bu) - eye.y
+		eye.y += delta_y
+		look.y += delta_y
 	_camera.projection = Camera3D.PROJECTION_PERSPECTIVE
 	_camera.current = true
-	_camera.fov = float(pose.camera.fov)
-	_camera.look_at_from_position(_vec(pose.camera.eye), _vec(pose.camera.look_at), _vec(pose.camera.up))
+	# A terrain-relative route pose already has an authored eye/aim offset. Auto clearance
+	# only selects between default overview cameras, not explicit route poses.
+	_applied_camera = pose.camera.duplicate(true)
+	if pose.has("ground_offset_bu"):
+		_applied_camera["eye"] = [eye.x, eye.y, eye.z]
+		_applied_camera["look_at"] = [look.x, look.y, look.z]
+	elif _config.has("overview_clearance"):
+		var aspect := float(_viewport.size.x) / float(_viewport.size.y)
+		_applied_camera = CameraClearance.choose(_applied_camera, _config.overview_clearance.get("alternate", {}), _occluder_bounds, aspect)
+	_camera.fov = float(_applied_camera.fov)
+	_camera.look_at_from_position(_vec(_applied_camera.eye), _vec(_applied_camera.look_at), _vec(_applied_camera.up))
 	_wait = int(_config.get("frames_per_pose", 4))
 
 
@@ -1260,6 +1332,8 @@ func _process(_delta: float) -> bool:
 	if _pose_index >= _poses.size():
 		return false
 	_shoot()
+	if _fail_code != 0:
+		return false
 	_pose_index += 1
 	_begin_pose()
 	return false
@@ -1283,8 +1357,11 @@ func _shoot() -> void:
 		return
 	file.store_buffer(png)
 	file.close()
+	var digest := _sha(png)
 	_frames.append({"id": str(pose.id), "path": path, "bytes": png.size(),
-		"sha256": _sha(png), "width": image.get_width(), "height": image.get_height()})
+		"sha256": digest, "width": image.get_width(), "height": image.get_height(),
+		"camera": _applied_camera, "ground": _pose_ground,
+		"elapsed_ms": (Time.get_ticks_usec() - _pose_started_us) / 1000.0})
 
 
 ## ---- Starfield BTD terrain source -------------------------------------------
@@ -1491,9 +1568,9 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 ## Ground offset for one instance: the BTD surface is a regular grid of native (x, y) samples
 ## with the height in native z, sampled bilinearly at the same (x, -y) convention the land path
 ## uses so the object grounding code stays one branch.
-func _btd_ground_offset(x: float, y: float) -> float:
+func _btd_ground_height(x: float, y: float) -> float:
 	if _btd_heights.is_empty() or _btd_grid.is_empty():
-		return 0.0
+		return NAN
 	var width := int(_btd_grid.width)
 	var height := int(_btd_grid.height)
 	var origin: Vector2 = _btd_grid.origin
@@ -1501,7 +1578,7 @@ func _btd_ground_offset(x: float, y: float) -> float:
 	var gx := (x - origin.x) / step
 	var gy := (-y - origin.y) / step
 	if gx < 0.0 or gy < 0.0 or gx > float(width - 1) or gy > float(height - 1):
-		return 0.0
+		return NAN
 	var x0 := int(floor(gx))
 	var y0 := int(floor(gy))
 	var x1 := mini(x0 + 1, width - 1)
@@ -1533,7 +1610,9 @@ func _finish() -> void:
 		"device": {"name": RenderingServer.get_video_adapter_name(),
 			"driver": RenderingServer.get_current_rendering_driver_name(),
 			"method": RenderingServer.get_current_rendering_method()},
-		"viewport": {"width": int(_config.resolution.width), "height": int(_config.resolution.height)},
+		"worker_pid": OS.get_process_id(), "ready_ms": _ready_ms,
+		"viewport": {"width": int(_config.resolution.width), "height": int(_config.resolution.height),
+			"instance_id": _viewport.get_instance_id(), "camera_instance_id": _camera.get_instance_id()},
 		"terrain": _terrain, "objects": _objects, "frames": _frames,
 		"color_space": "sRGB as read back; no second encoding",
 		"scope": "near terrain from the configured source (terrain.land_layers or the Starfield BTD grid) plus scene-package objects, one frame per pose"}

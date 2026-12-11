@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
-import { checkPng, checkReceipt } from "../../scripts/release-smoke.mjs";
+import * as smoke from "../../scripts/release-smoke.mjs";
+const { checkPng, checkReceipt } = smoke;
 
 function chunk(name, data) {
   const header = Buffer.alloc(8);
@@ -27,6 +28,15 @@ test("requires an inline 720p PNG with complete scanlines, not just an image blo
   assert.throws(() => checkPng(image(frame(Buffer.alloc(4)))), /image data length/);
 });
 
+test("an owned-edit comparison requires the same camera and different inline frames", () => {
+  const camera = { eye: [-738, -778, 165], look_at: [-655, -711, 30], up: [0, 0, 1], span: 200 };
+  const before = { data: { camera }, pin: { sha256: "first" } };
+  const after = { data: { camera: { ...camera } }, pin: { sha256: "second" } };
+  assert.doesNotThrow(() => smoke.checkEditFrames(before, after, camera));
+  assert.throws(() => smoke.checkEditFrames(before, before, camera), /identical frames/);
+  assert.throws(() => smoke.checkEditFrames(before, { ...after, data: { camera: { ...camera, span: 199 } } }, camera), /camera drift/);
+});
+
 test("does not pass an unlit or wrong interior even if the MCP reports success", () => {
   const spec = { mode: "Fallout4", file: "Fallout4.esm", cell: "00001E44" };
   const cell = { file: spec.file, formId: spec.cell, rows: 316, lights: 14, rosterSource: "cell.references", cell_lighting: "package" };
@@ -43,6 +53,8 @@ test("fails a single-band ring, wrong grid, or cold export with no object draws"
     camera: { eye: [0, 0, 1], source: "grid-centre-overview" }, land: { cells: 9, layers: 50 }, pages: { resolved: 10 },
     roster: { instances: 10 }, package: { instances: 10 }, objects: { instances: 10 }, terrain: { ring } };
   assert.equal(checkReceipt(spec, data).ringTextures, 18);
+  assert.throws(() => checkReceipt(spec, { ...data, camera: { ...data.camera,
+    occluder: { after_fraction: 0.21, within_limit: false } } }), /occlusion exceeds 20%/);
   assert.throws(() => checkReceipt(spec, { ...data, terrain: { ring: { ...ring, levels: ring.levels.slice(0, 1) } } }), /LOD16/);
   assert.throws(() => checkReceipt(spec, { ...data, objects: { instances: 0 } }), /no placed objects/);
   assert.throws(() => checkReceipt({ ...spec, grid: [6, 6, 8, 8] }, data), /wrong exterior grid/);

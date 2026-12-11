@@ -89,7 +89,8 @@ describe("buildWorkerArgv", () => {
     expect(flagValue(world, "--adapter-index")).toBe("1");
     expect(flagValue(world, "--job-timeout")).toBe("3600");
     expect(world).toContain("--dry-run");
-    expect(world).not.toContain("--session-id");
+    expect(flagValue(world, "--session-id")).toBe("sc_abc");
+    expect(flagValue(world, "--work-root")).toBe("D:\\work\\sc_abc");
   });
 
   test("missing required extras fail before spawning", () => {
@@ -230,6 +231,14 @@ describe("buildWorkerArgv view", () => {
     expect(flagValue(argv, "--asset-source")).toBe(assetSource);
     expect(flagValue(argv, "--width")).toBe("640");
     expect(flagValue(argv, "--height")).toBe("360");
+  });
+
+  test("inline receipts use the same worker contract for an interior and an exterior", () => {
+    const interior = { ...extras, inlineReceipt: true };
+    const exterior = { ...interior, records: [], worldspace: "0000003C", grid: [6, 6, 8, 8], dataDir: "D:\\Game\\Data" };
+    expect(buildWorkerArgv(config(), "view", interior)).toContain("--inline-receipt");
+    expect(buildWorkerArgv(config(), "view", exterior)).toContain("--inline-receipt");
+    expect(buildWorkerArgv(config(), "view", extras)).not.toContain("--inline-receipt");
   });
 
   test("accepts a cdb file for starfield only when provided", () => {

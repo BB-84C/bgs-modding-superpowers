@@ -1,18 +1,25 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-import { ownedCommandAllowed } from "../../src/owned.js";
+import { ownedCommandAllowed, ownedReadTimeoutSeconds } from "../../src/owned.js";
 
 describe("owned Stock command policy", () => {
   // Contract 0.30/0.31 added read-only commands; an owned-edit session must not treat
   // them as writes, or the scene roster silently falls back to the Pascal script.
-  it.each(["cell.references", "terrain.land_layers"])("%s is admitted on both routes", (command) => {
+  it.each(["cell.references", "terrain.land_layers", "records.diff_against_master", "system.build_references"])("%s is admitted on both routes", (command) => {
     expect(ownedCommandAllowed(command, false)).toBe(true);
     expect(ownedCommandAllowed(command, true)).toBe(true);
     // The launcher independently checks the same read before opening the pipe.
     const script = readFileSync(new URL("../../../mo2-vfs-launcher/lib/xedit-client.owned.ps1", import.meta.url), "utf8");
     const readList = /^\s*\$allowed\s*=\s*@\(([^)]*)\)/m.exec(script)?.[1];
     expect(readList?.split(",").map((name) => name.trim())).toContain(`'${command}'`);
+  });
+
+  it("reserves 900 seconds for reference building without widening ordinary read budgets", () => {
+    const env = { BGS_XEDIT_OWNED_READ_TIMEOUT_SECONDS: "30" };
+    expect(ownedReadTimeoutSeconds(env, "system.build_references")).toBe(900);
+    expect(ownedReadTimeoutSeconds(env, "records.diff_against_master")).toBe(30);
+    expect(ownedReadTimeoutSeconds({}, "system.ping")).toBe(60);
   });
 
   it("admits the long-standing read commands on the read-only route", () => {

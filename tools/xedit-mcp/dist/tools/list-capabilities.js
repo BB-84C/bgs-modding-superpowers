@@ -27,6 +27,7 @@ export function xeditListCapabilitiesTool(opts) {
                     contractVersion: ctx.capabilities.contractVersion,
                     contractVersionExpected: CAPABILITIES_DIGEST.contractVersionExpected,
                     gameMode: ctx.capabilities.gameMode,
+                    supports: ctx.capabilities.supports,
                     groups: CAPABILITIES_DIGEST.groups,
                     drift: { onlyInDigest, onlyInLive },
                 },

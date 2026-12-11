@@ -37,6 +37,7 @@ public:
             if(budget_)budget_->observe(); // known inputs/reserves before provider IO
             ++scene_.provider_reads;file=provider_.read(path);
             if(!file)throw Error("missing_asset","Scene resource provider returned no file");
+            if(budget_&&file->bytes.empty())throw Error("malformed_input","Empty asset has no exportable source receipt");
             // Aggregate bytes are only known after the provider returns. Charge
             // before caching/decoding, not as a fictitious preallocation limit.
             account(*file);
@@ -133,8 +134,13 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
     SceneBudget resources(provider,cdb,result,budget); // caller CDB charge once, no copy
     using AssetKey=std::pair<std::string,uint32_t>;
     std::map<AssetKey,std::shared_ptr<const LitAsset>> assets;
-    std::map<std::string_view,size_t,std::less<>> instance_counts;
-    for(const auto& instance:instances)++instance_counts[instance.model_id];
+    std::map<std::string_view,std::vector<const LitInstanceSpec*>,std::less<>> model_instances;
+    for(const auto& instance:instances)model_instances[instance.model_id].push_back(&instance);
+    auto validate_placements=[&](const LitAsset& asset,const LitModelSpec& spec) {
+        if(budget&&budget->admit_surface)
+            for(const auto* instance:model_instances.at(spec.id))
+                validate_export_placed_asset(asset,instance->transform);
+    };
     result.models.reserve(models.size());
     uint64_t draw_count=0;
     for(size_t i=0;i<models.size();++i) {
@@ -145,18 +151,25 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
                 ++result.object_loads;
                 auto asset=export_loader?export_loader(resources,spec.logical_nif,cdb,spec.root_block,limits.object_limits,*budget):
                     load_starfield_lit_object(resources,spec.logical_nif,*cdb,spec.root_block,limits.object_limits);
+                validate_placements(asset,spec);
                 resources.account_geometry(asset);
+                if(budget&&asset.export_retention) {
+                    budget->stats.max_object_input_bytes=std::max(budget->stats.max_object_input_bytes,asset.export_retention->input_bytes);
+                    budget->stats.max_object_geometry_bytes=std::max(budget->stats.max_object_geometry_bytes,asset.export_retention->geometry_bytes);
+                }
                 found=assets.emplace(key,std::make_shared<const LitAsset>(std::move(asset))).first;
-            }
-            // Source counts are known only after the complete object qualifies.
-            // Charge before growing the draw list or loading the next model.
-            charge(draw_count,product(found->second->base.surfaces.size(),instance_counts.at(spec.id)),limits.max_draws,
-                "Scene aggregate draw budget exceeded");
-            result.models.push_back({std::move(spec),found->second});
+            } else validate_placements(*found->second,spec);
+            result.models.push_back({spec,found->second});
         }catch(const Error& error) {
-            if(budget) {result.skipped.push_back(spec.logical_nif+":"+error.code()+":"+error.what());continue;}
+            if(budget) {
+                budget->pending(0);
+                result.skipped.push_back(spec.logical_nif+":"+error.code()+":"+error.what());continue;
+            }
             model_error(error,spec,i);
         }
+        // The roster-wide draw budget must fail, not silently truncate models.
+        charge(draw_count,product(result.models.back().asset->base.surfaces.size(),model_instances.at(spec.id).size()),limits.max_draws,
+            "Scene aggregate draw budget exceeded");
     }
     result.instances.assign(instances.begin(),instances.end());
     std::map<std::string_view,uint32_t,std::less<>> model_indices;
