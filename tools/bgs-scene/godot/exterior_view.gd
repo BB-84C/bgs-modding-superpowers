@@ -1882,7 +1882,11 @@ uniform sampler2D tex9 : source_color, filter_linear_mipmap_anisotropic, repeat_
 uniform sampler2D tex10 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex11 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 varying vec3 wp;
-void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+varying vec3 btd_view_normal;
+void vertex() {
+	wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	btd_view_normal = MODELVIEW_NORMAL_MATRIX * NORMAL;
+}
 void fragment() {
 	vec2 native = vec2(wp.x, -wp.z);
 	vec2 uv = ( (native - world_origin) / sample_step + vec2(0.5) ) / grid_size;
@@ -1903,9 +1907,10 @@ void fragment() {
 	if (page_count > 9) { colour += texture(tex9, tile).rgb * c.g; }
 	if (page_count > 10) { colour += texture(tex10, tile).rgb * c.b; }
 	if (page_count > 11) { colour += texture(tex11, tile).rgb * c.a; }
-	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
-	if (dot(n, CAMERA_POSITION_WORLD - wp) < 0.0) { n = -n; }
-	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
+	// Interpolated height-field normals are shared across fine and coarse faces.
+	// A screen-space cross product gives every coarse triangle its own flat light band.
+	vec3 n = normalize(btd_view_normal);
+	NORMAL = dot(n, VIEW) < 0.0 ? -n : n;
 	ALBEDO = colour;
 	ROUGHNESS = 1.0;
 	SPECULAR = 0.0;
