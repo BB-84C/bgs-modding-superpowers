@@ -12,6 +12,9 @@ const LodRingLayer = preload("res://lod_ring_layer.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
+# Ground contact is a small preview correction, not a replacement for authored Z.
+# The observed FO4 LAND vs LOD seam error reaches 68 BU; allow one 8-BU step past it.
+const FO4_LAND_CONTACT_TOLERANCE_BU := 72.0
 
 const OBJECT_SHADER := """shader_type spatial;
 render_mode cull_disabled;
@@ -906,7 +909,12 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 				ground = _btd_ground_offset(float(values[1]), -float(values[2]))
 			else:
 				ground = LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
-			offsets[instance] = float(values[0]) - ground
+			var offset := float(values[0]) - ground
+			if _terrain_source == "land_layers" and str(scene.get("game", "")) == "fallout4":
+				offset = _fo4_land_contact_offset(float(values[0]), ground)
+				if not is_finite(offset):
+					continue
+			offsets[instance] = offset
 			grounded += 1
 
 	# The package places objects in the game's native frame (z up); the terrain module
@@ -942,6 +950,13 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 			alpha_cut += 1
 	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
 		"missing": missing, "texture_count": _images.size()}
+
+
+## Snap only plausible terrain contacts; hanging meshes and raised structures
+## keep their record placement. This offset is added to world translation Z.
+static func _fo4_land_contact_offset(lowest_z: float, terrain_z: float) -> float:
+	var delta := terrain_z - lowest_z
+	return delta if is_finite(delta) and absf(delta) <= FO4_LAND_CONTACT_TOLERANCE_BU else NAN
 
 
 func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Dictionary) -> ArrayMesh:
