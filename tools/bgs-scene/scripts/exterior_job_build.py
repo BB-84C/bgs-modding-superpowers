@@ -150,7 +150,7 @@ def lod_page_logical(worldspace, level, x, y):
     return "textures/terrain/%s/%s.%d.%d.%d.dds" % (worldspace, worldspace, level, x, y)
 
 
-def build_lod_level(args, out, root, index, level, margin):
+def build_lod_level(args, out, root, index, level, margin, *, materialize=None):
     """One ring band: freeze its BTRs, then let `lod-tiles` produce `lod-tiles.json`.
 
     The tiles are named explicitly (`--tile X:Y`) instead of by rectangle: the converter
@@ -160,8 +160,11 @@ def build_lod_level(args, out, root, index, level, margin):
     """
     x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
     coords = [(gx, gy) for gx in range(x0, x1 + 1, level) for gy in range(y0, y1 + 1, level)]
-    created, stuck = freeze_paths(
-        args, index, root, [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
+    paths = [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords]
+    if materialize is None:
+        _, stuck = freeze_paths(args, index, root, paths)
+    else:
+        _, stuck = materialize(paths + [lod_page_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
     if stuck:
         print("ring tiles no archive carries (level %d): %s"
               % (level, json.dumps(stuck[:5])), flush=True)
@@ -177,8 +180,9 @@ def build_lod_level(args, out, root, index, level, margin):
         # `--tile=X:Y`, not `--tile X:Y`: a negative cell coordinate ("-16:-16") would
         # otherwise be parsed as another option.
         argv.append("--tile=%d:%d" % (gx, gy))
-    for archive in GAMES[args.game]["textures"]:
-        argv.extend(["--archive", str(args.data_dir / archive)])
+    if materialize is None:
+        for archive in GAMES[args.game]["textures"]:
+            argv.extend(["--archive", str(args.data_dir / archive)])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise SystemExit("lod-tiles level %d failed:\n%s\n%s"

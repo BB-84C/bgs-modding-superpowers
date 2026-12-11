@@ -131,9 +131,12 @@ class StockBuilder:
         self.root.mkdir()
         inputs = classic.GAMES[args.game]
         archive_paths = [args.data_dir/n for n in [*inputs['meshes'], *inputs['textures']]]
-        self.index = classic.FREEZE.ArchiveIndex(args.bgs_archive, archive_paths)
-        self.index.prefill()
-        classic.FREEZE_INDEX = self.index
+        self.index = None
+        if not args.asset_source:
+            self.index = classic.FREEZE.ArchiveIndex(args.bgs_archive, archive_paths)
+            self.index.prefill()
+        self.asset_cache = directory / 'mo2-index'
+        self.unavailable = set()
         self.page_rows = {}
         self.input_lock = threading.Lock()  # xEdit and freeze mutation; native reads run outside
         self.aliases = {}
@@ -145,7 +148,8 @@ class StockBuilder:
         self.args.grid_min, self.args.grid_max = grid_min, grid_max
         bands, previous = [], [0., 1., 0., 1.]
         for level in (4, 16):
-            manifest = self.classic.build_lod_level(self.args, self.directory, self.root, self.index, level, 1)
+            manifest = self.classic.build_lod_level(self.args, self.directory, self.root, self.index, level, 1,
+                materialize=self.freeze if self.args.asset_source else None)
             rectangle = manifest['world_rect']
             if bands and not self.classic.rect_contains(rectangle, previous):
                 raise ValueError('fixed LOD bands do not cover each other')
@@ -155,7 +159,17 @@ class StockBuilder:
         return dict(levels=bands)
 
     def freeze(self, paths):
-        return self.classic.freeze_paths(self.args, self.index, self.root, sorted(paths))
+        if not self.args.asset_source:
+            return self.classic.freeze_paths(self.args, self.index, self.root, sorted(paths))
+        # Every stream asset originates in the same MO2 profile. Missing files do not silently
+        # fall back to the stock archive, which could resurrect a masked or optional mod asset.
+        missing = [p for p in sorted(set(paths)) if not (self.root/p).is_file() and p not in self.unavailable]
+        if missing:
+            self.worker.materialize_mo2_paths(self.args.asset_source, missing, self.root, cache_dir=self.asset_cache)
+        created = [p for p in missing if (self.root/p).is_file()]
+        blocked = [p for p in missing if p not in created]
+        self.unavailable.update(blocked)
+        return created, blocked
 
     def extend_mirror(self, paths):
         for path in paths:
@@ -459,6 +473,19 @@ def run(args):
         coverage |= window((x0,y0), size) | window((x1,y1), size)
     lo = (min(c[0] for c in coverage), min(c[1] for c in coverage))
     hi = (max(c[0] for c in coverage), max(c[1] for c in coverage))
+    file, args.worldspace = W.worldspace_selector(args.worldspace)
+    if file and args.file and file.casefold() != args.file.casefold():
+        raise ValueError('conflicting worldspace plugin selectors')
+    args.file = file or args.file or ('Fallout4.esm' if args.game == 'fallout4' else 'Skyrim.esm')
+    if args.asset_source and not args.asset_source.startswith('mo2:'):
+        raise ValueError('stream asset source must be an MO2 profile')
+    if args.worldspace_name is None:
+        import xedit_pipe
+        with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+            value = W._xedit_call(pipe, 'records.get', dict(file=args.file, formId=args.worldspace), 'stream worldspace')
+        args.worldspace_name = str((value.get('object') or {}).get('editorId', '')).lower()
+    if not args.worldspace_name or not all(c.isascii() and (c.isalnum() or c in '_-') for c in args.worldspace_name):
+        raise ValueError('worldspace has no safe BTR asset stem')
     layout = W.new_session_layout(args.work_root, args.session_id)
     layout['session_dir'].mkdir(parents=True)
     builder = StockBuilder(args, layout['session_dir'])

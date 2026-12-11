@@ -269,7 +269,7 @@ const TOOL_DEFINITIONS = [
                 out: { type: "string", description: "Absolute directory that receives captured PNGs. Default: a folder inside the session work root, which scene_close deletes — pass this when the image must outlive the session." },
                 receipt: { type: "string", enum: ["file", "inline"], description: "Use inline to write only the first PNG to out. The receipt still appears in the response. Default: file (also writes a JSON sidecar when starting from xEdit)." },
                 worldspace: { type: "string", description: "WRLD form id (e.g. \"0000003C\" for Tamriel): render an exterior cell grid of that worldspace in one call. Also accepted by scene_start." },
-                stream: { type: "boolean", description: "FO4 Stock: keep a resident exterior with streaming LAND and objects." },
+                stream: { type: "boolean", description: "FO4 / Skyrim SE (Classic and NG), Stock or MO2: keep a resident exterior streaming LAND and objects." },
                 windowSize: { type: "integer", minimum: 1, maximum: 9, description: "Odd near-window side length, default 5 (stream only)." },
                 grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace, e.g. [4, -12, 6, -10]." },
                 ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document; the chain builds LOD 4 and 16 bands itself when omitted." },
@@ -621,12 +621,21 @@ async function main() {
                 if (args.stream === true) {
                     let stream;
                     try {
-                        if (game !== "fallout4" || xsession.launchMode !== "stock-read-only" || xsession.gameMode !== "Fallout4") {
-                            throw new Error("streaming currently requires a Fallout4 stock-read-only xEdit session");
+                        if (game !== "fallout4" && game !== "skyrim-se-classic" && game !== "skyrim-ng") {
+                            throw new Error("streaming currently supports Fallout 4 and Skyrim SE (Classic and NG)");
                         }
-                        const worldspace = String(args.worldspace).trim().toUpperCase();
-                        if (!/^(FALLOUT4\.ESM:)?0{0,6}3C$/.test(worldspace))
-                            throw new Error("FO4 streaming currently supports Commonwealth (0000003C)");
+                        if (game !== resolveViewGame(xsession))
+                            throw new Error("streaming game differs from xEdit session");
+                        let assetSource;
+                        if (xsession.launchMode === "mo2") {
+                            if (!xsession.moRoot || !xsession.moProfile)
+                                throw new Error("MO2 streaming requires an identified instance and profile");
+                            assetSource = `mo2:${xsession.moRoot}:${xsession.moProfile}`;
+                        }
+                        else if (xsession.launchMode !== "stock-read-only") {
+                            throw new Error("streaming requires an MO2 or stock-read-only xEdit session");
+                        }
+                        const worldspace = String(args.worldspace).trim();
                         if (grid[2] < grid[0] || grid[3] < grid[1] || grid[2] - grid[0] >= 32 || grid[3] - grid[1] >= 32) {
                             throw new Error("streaming grid must be ordered and at most 32x32 cells");
                         }
@@ -644,7 +653,7 @@ async function main() {
                                 throw new Error(`${key} must be an integer in 64..4096`);
                             config[key] = n;
                         }
-                        stream = new ExteriorStream(config, { worldspace: "0000003C", grid, size, camera, dataDir: xsession.dataPath,
+                        stream = new ExteriorStream(config, { worldspace, game, assetSource, grid, size, camera, dataDir: xsession.dataPath,
                             xeditPid: xsession.daemonPid, exporter: settings.exporter, terrain: process.env.BGS_SCENE_TERRAIN,
                             archive: process.env.BGS_SCENE_BGS_ARCHIVE || process.env.BGS_ARCHIVE_EXE || "D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe" });
                         const ready = await stream.ready;

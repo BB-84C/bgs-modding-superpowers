@@ -42,6 +42,7 @@ export class ExteriorStream {
 
   constructor(config: WorkerConfig, input: {
     worldspace: string; dataDir: string; xeditPid: number; exporter: string; terrain?: string;
+    game: "fallout4" | "skyrim-se-classic" | "skyrim-ng"; assetSource?: string;
     archive: string; grid: number[]; camera: StreamCamera; size: number;
   }) {
     if (!config.godot) throw new Error("streaming requires BGS_SCENE_GODOT");
@@ -51,7 +52,8 @@ export class ExteriorStream {
     const err = openSync(join(config.workRoot, "stream.stderr.log"), "wx");
     try {
       this.child = spawn(config.python, ["-X", "utf8", "-B", config.script, "stream-exterior", "--interactive",
-        "--config", path, "--work-root", config.workRoot, "--session-id", config.sessionId,
+        "--config", path, "--work-root", config.workRoot, "--session-id", config.sessionId, "--game", input.game,
+        ...(input.assetSource ? ["--asset-source", input.assetSource] : []),
         "--xedit-pid", String(input.xeditPid), "--worldspace", input.worldspace, "--data-dir", input.dataDir,
         "--exporter", input.exporter, "--terrain", input.terrain || join(dirname(input.exporter), "bgs-scene-terrain.exe"),
         "--bgs-archive", input.archive, "--godot", config.godot, "--product-root", config.productRoot,
