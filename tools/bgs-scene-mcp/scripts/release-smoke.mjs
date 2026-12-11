@@ -21,7 +21,10 @@ const cases = [
   { id: "mo2-classic-interior", cli: "mo2-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6", mo2: true },
   { id: "tes5-scene-rebind", cli: "tes5-ng-data", mode: "SkyrimSE", renderGame: "skyrim-ng",
     file: "Skyrim.esm", cell: "000133C6", edit: true, rebind: true },
-  { id: "fo4-exterior-stream", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 10, 8], stream: true },
+  { id: "fo4-exterior-stream", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 10, 8],
+    stream: { x: [32640, 32896], z: -30200, center: [8, 7] } },
+  { id: "tes5-ng-exterior-stream", cli: "tes5-ng-data", mode: "SkyrimSE", file: "Skyrim.esm", grid: [4, -12, 6, -10],
+    stream: { x: [20352, 20608], z: 47000, center: [5, -12] } },
   { id: "starfield-cell", cli: "starfield-data", mode: "Starfield", renderGame: "starfield", file: "Starfield.esm", cell: "00000025", explicit: true },
   { id: "starfield-eleos", cli: "starfield-data", mode: "Starfield", file: "Starfield.esm", grid: [0, 0, 0, 0],
     worldspace: "Starfield.esm:0017910E", explicit: true },
@@ -321,9 +324,10 @@ export async function run(argv) {
           const t0 = Date.now();
           try {
             if (spec.stream) {
-              const camera = x => ({ eye: [x, 0, -30200], look_at: [x + 800, -28, -30200], up: [0, 1, 0], fov: 68 });
+              const { x: [startX, nextX], z, center } = spec.stream;
+              const camera = x => ({ eye: [x, 0, z], look_at: [x + 800, -28, z], up: [0, 1, 0], fov: 68 });
               const opened = unwrap(await call(scene, "scene_start", {
-                session, worldspace: "0000003C", grid: spec.grid, stream: true, windowSize: 5, camera: camera(32640),
+                session, worldspace: "0000003C", grid: spec.grid, stream: true, windowSize: 5, camera: camera(startX),
               }, 180_000), "scene_start stream");
               const id = opened.sessionId, pid = opened.data?.pid;
               assert.match(id ?? "", /^sc_[a-f0-9]+$/, "no streaming scene ID");
@@ -331,14 +335,14 @@ export async function run(argv) {
               let result;
               try {
                 assert.ok(positive(pid) && opened.data.session?.streaming, "not a resident stream");
-                const moved = unwrap(await call(scene, "scene_camera", { session: id, camera: camera(32896) }), "scene_camera stream");
-                assert.deepEqual(moved.data?.movement?.center, [8, 7], "camera did not cross the cell boundary");
+                const moved = unwrap(await call(scene, "scene_camera", { session: id, camera: camera(nextX) }), "scene_camera stream");
+                assert.deepEqual(moved.data?.movement?.center, center, "camera did not cross the cell boundary");
                 assert.equal(moved.data?.movement?.entered?.length, 5, "no new column requested");
                 const end = Date.now() + 120_000;
                 while (true) {
                   const state = unwrap(await call(scene, "scene_status", { session: id }), "scene_status stream").data;
                   assert.equal(state.session?.pid, pid, "stream worker was replaced");
-                  if (state.ready_cells?.some(([x, y]) => x === 8 && y === 7)) break;
+                  if (state.ready_cells?.some(([x, y]) => x === center[0] && y === center[1])) break;
                   assert.ok(Date.now() < end, "stream near cell did not become ready");
                   await sleep(1000);
                 }
@@ -349,7 +353,7 @@ export async function run(argv) {
                 const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
                 if (opt["keep-images"]) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
                 result = { id: spec.id, ok: true, elapsedMs: Date.now() - t0, png: pin,
-                  center: [8, 7], nearObjects: hot.data.camera_cell_placements, workerPid: pid };
+                  center, nearObjects: hot.data.camera_cell_placements, workerPid: pid };
               } finally {
                 const close = unwrap(await call(scene, "scene_close", { session: id }), "scene_close stream");
                 assert.equal(close.data?.exitCode, 0, "stream worker did not exit cleanly");
