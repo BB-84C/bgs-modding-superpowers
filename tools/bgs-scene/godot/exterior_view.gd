@@ -1008,6 +1008,10 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 			break
 	var threshold := float(material_row.raster.get("alpha_threshold", 0.5))
 	var tint := _material_tint(material_row)
+	# Debug aid: paint every surface that binds no colour page magenta, so "no colour page here"
+	# can be checked against the picture instead of against a draw count.
+	if bool(_config.get("debug_untextured", false)) and texture == null:
+		tint = Color(1.0, 0.0, 1.0)
 	# Every value that reaches a shader uniform belongs in the key: sharing one material
 	# between two tints is invisible in code and obvious only in the rendered frame.
 	var key := "%s|%s|%.2f|%s|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), threshold,

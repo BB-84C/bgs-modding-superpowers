@@ -649,6 +649,33 @@ def material_name_constant(material: str) -> list | None:
     return None
 
 
+## A surface with no colour page and no admitted Layer0 tint still needs a colour: dark neutral
+## metal reads as a stand-in where white reads as a lighting bug.
+STAND_IN_DEFAULT = [0.24, 0.24, 0.25]
+
+
+def stand_in_constant(nif_logical: str) -> tuple[list | None, str]:
+    """`(colour, material)` named by the first material of a NIF that carries a colour word.
+
+    The diagnostic-scene projection that Path A uses reports no `logical_material`, so the NIF's
+    own `.mat` strings are the only per-model material evidence here; the material database route
+    in `resolve_material_color` has already failed by the time this is called. When no material
+    carries a colour word the base still gets `STAND_IN_DEFAULT`, so no surface is left to the
+    viewer's default white.
+    """
+    nif = extract(nif_logical)
+    if nif is None:
+        return None, ""
+    materials = prefer_own_material(nif_logical, nif_material_paths(nif))[:6]
+    for material in materials:
+        tint = material_name_constant(material)
+        if tint is not None:
+            return tint, material
+    if materials:
+        return list(STAND_IN_DEFAULT), materials[0]
+    return None, ""
+
+
 def resolve_material_color(nif_logical: str) -> tuple[str | None, str]:
     """Fallback for materials the lit projection refuses: NIF material scan -> CDB slot 0."""
     cdb = extract(CDB)
@@ -878,24 +905,17 @@ def recolour_scene(bases_path: Path) -> int:
         color, how = resolve_material_color(modl)
         if not color:
             reasons[how] = reasons.get(how, 0) + 1
-            # No page anywhere: name the colour from the material so the surface is not left to
-            # the viewer's default white. Recorded as a stand-in, not as an authored albedo.
-            named = 0
-            for draw in plain:
-                row = meshes.get(str(draw.get("mesh")))
-                if row is None:
-                    continue
-                for row_draw in rows:
-                    if str(row_draw.get("mesh")) != str(draw.get("mesh")):
-                        continue
-                    stand_in = material_name_constant(str(row_draw.get("logical_material") or ""))
-                    if stand_in is None:
+            # No page anywhere: name the colour from the NIF's own cited material so the surface
+            # is not left to the viewer's default white. Recorded as a stand-in, never as authored.
+            stand_in, chosen = stand_in_constant(modl)
+            if stand_in is not None:
+                for draw in plain:
+                    row = meshes.get(str(draw.get("mesh")))
+                    if row is None:
                         continue
                     row["color"] = stand_in
                     row["color_source"] = "material_name_constant"
-                    named += 1
-                    break
-            if named:
+                    row["color_material"] = chosen
                 recoloured += 1
             continue
         name = copy_texture(color)
@@ -1166,18 +1186,14 @@ def main() -> int:
                     else:
                         texture_skips[color_how] = texture_skips.get(color_how, 0) + 1
                         # Neither a page nor an admitted Layer0 tint: name the colour from the
-                        # material itself so the surface does not fall back to the viewer's white.
-                        named_meshes = 0
-                        for row in draws:
-                            named = material_name_constant(str(row.get("logical_material") or ""))
-                            if named is None:
-                                continue
-                            row_meta = mesh_meta[row["mesh"]]
-                            row_meta["color"] = named
-                            row_meta["color_source"] = "material_name_constant"
-                            row_meta["color_material"] = row["logical_material"]
-                            named_meshes += 1
-                        if named_meshes:
+                        # NIF's own material so the surface does not fall back to the viewer's white.
+                        stand_in, chosen = stand_in_constant(nif)
+                        if stand_in is not None:
+                            for row in draws:
+                                row_meta = mesh_meta[row["mesh"]]
+                                row_meta["color"] = stand_in
+                                row_meta["color_source"] = "material_name_constant"
+                                row_meta["color_material"] = chosen
                             bases_with_stand_in += 1
                     non_identity = False
                     for row in draws:

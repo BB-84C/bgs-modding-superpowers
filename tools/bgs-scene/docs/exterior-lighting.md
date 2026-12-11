@@ -89,9 +89,13 @@ fields; the values above are the defaults and the ones the acceptance images use
 - `ROUGHNESS = 1`, `SPECULAR = 0`: a pure lambert preview, so "flat white" in a review means the
   material has no authored albedo, not that lighting failed.
 - Albedo = colour page x `tint`, where `tint` is the package's constant colour. Surfaces with no
-  colour page in any archive and no admitted Layer0 tint get a **stand-in** colour named by their
-  own material file (`...TileGrey01` -> grey) and marked `color_source: material_name_constant` in
-  the scene's `meshes.json`; the viewer no longer falls back to an invented white.
+  colour page in any archive and no admitted Layer0 tint get a **stand-in** colour: the colour word
+  in their own material file (`...TileGrey01` -> grey) when it has one, otherwise a dark neutral
+  metal (`0.24`), recorded as `color_source: material_name_constant` in the scene's `meshes.json`.
+  Nothing falls back to the viewer's invented white any more; a job can still set
+  `debug_untextured: true` to paint every surface that binds no colour page magenta, which is how
+  "how much of this picture has no colour page" was measured (Eleos: 57 of 2,837 surfaces,
+  9.5 % of draws but only 2.4 % of triangles -- the white structure is a textured light metal).
 
 ## Alpha cut-out
 
