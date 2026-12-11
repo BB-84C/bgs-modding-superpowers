@@ -1172,45 +1172,91 @@ def read_view_record(pipe, files, file_name, form_id, game):
 
 
 #: The exporter names a dependency it could not open as `... Required resource is missing: <path>`.
-MISSING_RESOURCE = re.compile(r"Required resource is missing:\s*([^\s\"']+)")
+MISSING_RESOURCE = re.compile(r"Required resource is missing:\s*(.+?)\s*$")
 
 
-def materialize_until_complete(run, root, ensure_missing, attempts=24, after_round=None):
-    """Run an exporter, materialize every dependency it names, retry until it names nothing new.
+def _missing_assets(payload, ledger):
+    context = (payload.get("error") or {}).get("context") or {}
+    data = payload.get("data") or {}
+    candidates = data.get("missing_assets", context.get("missing_assets"))
+    if not isinstance(candidates, list):
+        candidates = [match.group(1) for line in ledger if (match := MISSING_RESOURCE.search(line))]
+    paths = set()
+    for value in candidates:
+        if not isinstance(value, str):
+            continue
+        value = value.strip().strip("\"'")
+        if not value or any(ord(c) < 32 or c in ':*?"<>|' for c in value):
+            continue
+        path = value.replace("\\", "/")
+        if all(part not in ("", ".", "..") and not part.endswith((".", " ")) for part in path.split("/")):
+            paths.add(path)
+    return paths
 
-    `run()` returns one exporter payload (`--json`). `ensure_missing(paths)` lifts those logical
-    paths into `root` (archive freezer, MO2 resolver, ...). Returns
-    `(payload, skipped_ledger, materialized_paths)`. Shared by `view --cell` and by the exterior
-    block job (`exterior_job_build.py`), so there is exactly one convergence rule.
+
+def _checked_missing_report(payload, report):
+    rc = payload.get("_returncode")
+    require(rc in (0, 3) and payload.get("ok") is True, "asset_scan",
+            "missing-asset scan failed: " + json.dumps(payload.get("error") or payload.get("_stderr"))[:800])
+    require(isinstance(report, dict) and report.get("schema") == "bgs-scene-missing-assets/v1"
+            and report.get("complete") is (rc == 0) and isinstance(report.get("missing_assets"), list)
+            and bool(report["missing_assets"]) is (rc == 3) and isinstance(report.get("skipped"), list),
+            "asset_scan", "missing-asset scan exit code and report disagree")
+    return {"ok": True, "data": report}
+
+
+def materialize_until_complete(run, root, ensure_missing, attempts=24, after_round=None, *, deadline=None):
+    """Return (payload, skip ledger, fetched paths), retaining usable output on a cap.
+
+    The producer must retain its last successful output across attempts. `deadline`
+    is a monotonic deadline; do not start another extraction or export past it.
     """
-    materialized = set()
-    for _attempt in range(attempts):
-        payload = run()
+    root = Path(root)
+    attempted = set()
+    observed_missing = set()
+    last_success = None
+    for attempt in range(attempts):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        try:
+            payload = run()
+        except subprocess.TimeoutExpired:
+            if deadline is None or time.monotonic() < deadline:
+                raise
+            break
         ledger = _skipped_ledger(payload)
-        paths = []
-        for line in ledger:
-            match = MISSING_RESOURCE.search(str(line))
-            if not match:
-                continue
-            candidate = match.group(1).strip()
-            if candidate and candidate not in materialized and not (Path(root) / candidate).is_file():
-                paths.append(candidate)
-        if payload.get("ok") is True and not paths:
-            return payload, ledger, materialized
+        missing = {path for path in _missing_assets(payload, ledger) if not (root / path).is_file()}
+        observed_missing.update(missing)
+        paths = sorted(missing - attempted)
+        if payload.get("ok") is True:
+            last_success = (payload, ledger, missing)
+            if not paths:
+                if missing:
+                    payload = dict(payload, asset_convergence={"assets": {"unresolved": sorted(missing)}})
+                return payload, ledger, {path for path in attempted if (root / path).is_file()}
+        if attempt + 1 == attempts or (deadline is not None and time.monotonic() >= deadline):
+            break
         if not paths:
             detail = payload.get("error") or payload.get("_stderr") or ""
             raise WorkerError("export", "exporter failed (%s): %s"
                               % (payload.get("_returncode"), json.dumps(detail)[:800]))
-        ensure_missing(sorted(set(paths)))
-        materialized.update(paths)
+        ensure_missing(paths)
+        attempted.update(paths)
         if after_round is not None:
             after_round()
-    raise WorkerError("export", "the cell kept asking for new assets")
+    if last_success is None:
+        raise WorkerError("asset_convergence_cap", "asset convergence reached its cap with no usable package")
+    payload, ledger, missing_from_package = last_success
+    # Assets fetched after the retained export are still unresolved in that package.
+    unresolved = sorted(missing_from_package | {path for path in observed_missing if not (root / path).is_file()})
+    payload = dict(payload, asset_convergence={"degraded": "asset_convergence_cap",
+                                                "assets": {"unresolved": unresolved}})
+    return payload, ledger, {path for path in attempted if (root / path).is_file()}
 
 
-def _exporter_payload(exporter, argv):
+def _exporter_payload(exporter, argv, timeout=900):
     completed = subprocess.run([str(exporter)] + argv, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=900)
+                               encoding="utf-8", errors="replace", timeout=timeout)
     stdout = (completed.stdout or "").strip()
     payload = {}
     if stdout:
@@ -1660,6 +1706,7 @@ def cell_asset_mirror(root, mirror):
         shutil.rmtree(mirror)
     mirror.mkdir(parents=True)
     aliases = {}
+    spaced = []
     for path in root.rglob("*"):
         if not path.is_file():
             continue
@@ -1669,10 +1716,16 @@ def cell_asset_mirror(root, mirror):
         _link_or_copy(path, target)
         logical = relative.as_posix()
         if " " in logical:
-            cleaned = logical.replace(" ", "_")
-            alias = mirror / cleaned
+            spaced.append((logical, path))
+    for logical, path in spaced:
+        cleaned = logical.replace(" ", "_")
+        alias = mirror / cleaned
+        # A real file (or an alias on a previously frozen root) wins over a generated alias.
+        if not alias.exists():
             alias.parent.mkdir(parents=True, exist_ok=True)
             _link_or_copy(path, alias)
+            aliases[logical] = cleaned
+        elif alias.is_file() and alias.samefile(path):
             aliases[logical] = cleaned
     return aliases
 
@@ -2781,6 +2834,15 @@ def command_view(args):
     asset_mirror = None
     export_root = root
     freezer = None
+    convergence: dict = {}
+    convergence_rounds = getattr(args, "asset_max_rounds", 24)
+    convergence_seconds = getattr(args, "asset_time_budget", 240.0)
+    require(1 <= convergence_rounds <= 100 and 0 < convergence_seconds <= 1800,
+            "asset_convergence", "asset limits must be 1..100 rounds and 0..1800 seconds (exclusive zero)")
+    convergence_deadline = time.monotonic() + convergence_seconds
+    scan_supported = cell_view is not None and args.game == "starfield" and b"--collect-missing" in exporter.read_bytes()
+    scan_deadline = convergence_deadline - min(75.0, convergence_seconds * 0.35)
+    extraction_deadline = scan_deadline if scan_supported else convergence_deadline
     if cell_view is not None and args.asset_archive:
         import scene_asset_freeze
         freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, args.asset_archive)
@@ -2788,7 +2850,9 @@ def command_view(args):
         assets_root = layout["work_root"] / (args.session_id + "-assets")
         assets_root.mkdir(parents=True, exist_ok=True)
         needed = [nif for nif in models]
-        freezer.ensure(assets_root, needed)
+        indexed = all(archive in freezer.searched for archive in freezer.archives)
+        freezer.ensure(assets_root, [p for p in needed if not indexed or p.lower() in freezer.found],
+                       workers=6 if args.game == "starfield" else 1, deadline=extraction_deadline)
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
     if cell_view is not None and args.asset_source:
@@ -2872,7 +2936,8 @@ def command_view(args):
         # Package cache: identical roster + asset bytes + exporter mean an identical package, so
         # a second view of the same room must not spend a minute re-exporting it.
         roster_digest = _file_digest(refr_list)
-        input_key = _cache_key("package", args.game, _file_digest(exporter), roster_digest,
+        input_key = _cache_key("package-v2", args.game, _file_digest(exporter), roster_digest,
+                               _file_digest(light_list) if light_list is not None else None,
                                _tree_digest(export_root),
                                getattr(args, "max_scene_models", None),
                                getattr(args, "max_scene_instances", None),
@@ -2885,12 +2950,19 @@ def command_view(args):
             package_dir = cached_package
         else:
             cached_package.parent.mkdir(parents=True, exist_ok=True)
-            argv[argv.index("--out") + 1] = str(cached_package)
-            frozen = set()
+            out_slot = argv.index("--out") + 1
+            candidate_paths = (package_dir, package_dir.with_name(package_dir.name + "-retry"))
+            require(not any(path.exists() for path in candidate_paths), "package_exists",
+                    "use a new session id for asset convergence")
+            last_package = None
 
             def ensure_missing(paths):
                 if freezer is not None:
-                    freezer.ensure(export_root, paths)
+                    # A missing member in a fully indexed archive set is an asset gap,
+                    # not permission to abort a package with otherwise usable models.
+                    indexed = all(archive in freezer.searched for archive in freezer.archives)
+                    freezer.ensure(export_root, [p for p in paths if not indexed or p.lower() in freezer.found],
+                                   workers=6 if args.game == "starfield" else 1, deadline=extraction_deadline)
                 elif args.asset_source:
                     materialize_mo2_paths(args.asset_source, paths, export_root)
                 else:
@@ -2899,17 +2971,63 @@ def command_view(args):
                                       "given" % paths[0])
 
             def run_export():
-                shutil.rmtree(cached_package, ignore_errors=True)
-                return _exporter_payload(exporter, argv)
+                nonlocal last_package
+                candidate = candidate_paths[0] if last_package != candidate_paths[0] else candidate_paths[1]
+                if candidate.exists():
+                    shutil.rmtree(candidate)
+                argv[out_slot] = str(candidate)
+                timeout = max(0.001, convergence_deadline - time.monotonic())
+                payload = _exporter_payload(exporter, argv, timeout=timeout)
+                if payload.get("ok") is True:
+                    require((candidate / "scene.json").is_file(), "export",
+                            "exporter reported success without scene.json")
+                    last_package = candidate
+                return payload
 
-            def after_round():
-                frozen.update(frozen_paths)
-                if freezer is not None:
-                    write_cell_refr_list(refr_list, instances, aliases)
+            if scan_supported:
+                scans = 0
+                # Keep a share of the pre-render budget for the one actual export.
+                def run_scan():
+                    nonlocal scans
+                    scans += 1
+                    report = layout["work_root"] / f"{args.session_id}.asset-scan-{scans}.json"
+                    require(not report.exists(), "asset_scan", "missing-assets report must be fresh")
+                    reply = _exporter_payload(exporter, argv + ["--collect-missing", str(report)],
+                                              timeout=max(0.001, scan_deadline - time.monotonic()))
+                    return _checked_missing_report(reply, read_json(report) if report.is_file() else None)
 
-            frozen_paths = set()
-            payload, skipped, frozen_paths = materialize_until_complete(
-                run_export, export_root, ensure_missing, after_round=after_round)
+                try:
+                    scan, _, frozen_paths = materialize_until_complete(
+                        run_scan, export_root, ensure_missing, attempts=convergence_rounds,
+                        deadline=scan_deadline)
+                except WorkerError as error:
+                    if error.code != "asset_convergence_cap":
+                        raise
+                    scan = {"asset_convergence": {"degraded": "asset_convergence_cap", "assets": {"unresolved": []}}}
+                    frozen_paths = set()
+                convergence = scan.get("asset_convergence") or {}
+                # A scan cannot publish a package. Even on a scan cap try the current
+                # frozen root once, letting the exporter skip its unavailable models.
+                convergence_deadline = max(convergence_deadline, time.monotonic() + 1.0)
+                payload = run_export()
+                require(payload.get("ok") is True, "export",
+                        "final export did not produce a usable package: " + json.dumps(payload.get("error"))[:800])
+                skipped = _skipped_ledger(payload)
+                unresolved = _missing_assets(payload, skipped) | set((convergence.get("assets") or {}).get("unresolved", []))
+                if unresolved:
+                    convergence["assets"] = {"unresolved": sorted(path for path in unresolved if not (Path(export_root) / path).is_file())}
+            else:
+                payload, skipped, frozen_paths = materialize_until_complete(
+                    run_export, export_root, ensure_missing, attempts=convergence_rounds,
+                    deadline=convergence_deadline)
+                convergence = payload.get("asset_convergence") or {}
+            package_dir = last_package
+            if not convergence:
+                last_package.rename(cached_package)
+                package_dir = cached_package
+            for candidate in candidate_paths:
+                if candidate != package_dir and candidate.exists():
+                    shutil.rmtree(candidate)
             for line in skipped:
                 logical, code, detail = _split_skip(line)
                 degraded.append({"logical_nif": logical, "reason": code, "detail": detail[:200],
@@ -3006,7 +3124,7 @@ def command_view(args):
                                "sha256": pin(target)["sha256"], "size": shot.get("size")},
                        "records": [], "cell": cell_view, "camera": camera,
                        "view_hint": (view_hint or {}).get("view_hint") if view_hint else None,
-                       "diagnostic": shot.get("diagnostic"),
+                       "diagnostic": shot.get("diagnostic"), **convergence,
                        "timings": dict(timings, total=round(time.time() - clock0, 2))}
             (out_dir / (args.session_id + "-view.json")).write_text(
                 json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
@@ -3056,6 +3174,7 @@ def command_view(args):
         "view_hint": (view_hint or {}).get("view_hint") if view_hint else None,
         "diagnostic": shot.get("diagnostic"),
         "worker": {"start": started, "capture": shot, "close": closed},
+        **convergence,
         "timings": dict(timings, total=round(time.time() - clock0, 2)),
     }
     (out_dir / (args.session_id + "-view.json")).write_text(
@@ -3745,6 +3864,10 @@ def build_parser():
                       help="draw ceiling handed to the exporter (default 8192)")
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
+    view.add_argument("--asset-max-rounds", type=int, default=24,
+                      help="maximum interior asset export rounds (default: 24)")
+    view.add_argument("--asset-time-budget", type=float, default=240.0,
+                      help="interior freeze/export time budget in seconds (default: 240)")
     view.add_argument("--bgs-archive", type=Path,
                       default=Path(r"D:\RE\.dsh\tools\bgs-archive\bgs-archive.exe"),
                       help="bgs-archive executable for --asset-archive")

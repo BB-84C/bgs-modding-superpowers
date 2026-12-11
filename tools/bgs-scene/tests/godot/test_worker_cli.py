@@ -23,6 +23,69 @@ def png_bytes(width, height):
     return header + body + b"\x00\x00\x00\x00"
 
 
+class AssetConvergenceTests(unittest.TestCase):
+    def test_cap_returns_last_success_without_freezing_an_unusable_round(self):
+        missing = "geometries/a/second.mesh"
+        with tempfile.TemporaryDirectory() as folder:
+            payload = {"ok": True, "data": {"missing_assets": [missing, missing]}}
+            frozen = []
+            result, ledger, pulled = worker.materialize_until_complete(
+                lambda: payload, folder, frozen.append, attempts=1)
+            self.assertEqual(result["asset_convergence"],
+                             {"degraded": "asset_convergence_cap", "assets": {"unresolved": [missing]}})
+            self.assertEqual((ledger, pulled, frozen), ([], set(), []))
+            self.assertNotIn("asset_convergence", payload)
+
+    def test_deadline_keeps_last_success_but_not_an_all_failed_run(self):
+        from unittest.mock import patch
+
+        path = "textures/with spaces.dds"
+        with tempfile.TemporaryDirectory() as folder:
+            reply = {"ok": True, "data": {"missing_assets": [path]}}
+            with patch.object(worker.time, "monotonic", side_effect=[10, 11, 12]):
+                args = (lambda: reply, folder, lambda _: self.fail("timed-out round was extracted"))
+                result, _, _ = worker.materialize_until_complete(*args, deadline=11)
+            self.assertEqual(result["asset_convergence"]["assets"]["unresolved"], [path])
+            reply = {"ok": False, "error": {"context": {"missing_assets": [path]}}}
+            with self.assertRaisesRegex(worker.WorkerError, "no usable package"):
+                worker.materialize_until_complete(lambda: reply, folder, lambda _: None, attempts=1)
+
+    def test_later_failure_at_cap_keeps_earlier_package_and_its_missing_assets(self):
+        path = "textures/medical instruments/a.dds"
+        good = {"ok": True, "data": {"skipped": ["meshes/a.nif:missing_asset:Required resource is missing: " + path]}}
+        bad = {"ok": False, "error": {"context": {"missing_assets": ["geometries/b/c.mesh"]}}}
+        run = iter([good, bad])
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / path
+            def pull(paths):
+                self.assertEqual(paths, [path])
+                target.parent.mkdir(parents=True)
+                target.write_bytes(b"asset")
+            result, ledger, frozen = worker.materialize_until_complete(lambda: next(run), folder, pull, attempts=2)
+            self.assertEqual(frozen, {path})
+            self.assertEqual(ledger, good["data"]["skipped"])
+            self.assertEqual(result["asset_convergence"]["assets"]["unresolved"], ["geometries/b/c.mesh", path])
+
+    def test_scan_only_exit_codes_are_not_package_success(self):
+        report = {"schema": "bgs-scene-missing-assets/v1", "complete": False,
+                  "missing_assets": ["textures/a.dds"], "skipped": []}
+        self.assertEqual(worker._checked_missing_report({"_returncode": 3, "ok": True}, report)["data"], report)
+        for code in (0, 2):
+            with self.assertRaises(worker.WorkerError):
+                worker._checked_missing_report({"_returncode": code, "ok": True}, report)
+
+    def test_structured_closure_uses_success_and_error_arms(self):
+        paths = ["textures/a file.dds", "geometries/x/y.mesh"]
+        bad = {"ok": False, "error": {"context": {"missing_assets": [*paths, "../foreign", "C:/foreign"]}}}
+        good = {"ok": True, "data": {"missing_assets": []}}
+        run = iter([bad, good])
+        with tempfile.TemporaryDirectory() as folder:
+            frozen = []
+            result, _, _ = worker.materialize_until_complete(lambda: next(run), folder, frozen.append)
+            self.assertEqual(frozen, [sorted(paths)])
+            self.assertEqual(result, good)
+
+
 class CaptureConfigTests(unittest.TestCase):
     def test_software_720p_exact_shape(self):
         value = worker.build_capture_config(
