@@ -148,7 +148,10 @@ uint64_t validate_surface(const Surface& s,const LitSurfaceInputs& in,const LitE
     }
     if(explicit_cdb) {
         finite(s.material.alpha);
-        admit(s.material.z_test&&s.material.z_write&&!s.material.tes5_specular,"Starfield raster outside export domain");
+        const auto& m=s.material;
+        admit(m.z_test&&!m.tes5_specular&&(m.preview_alpha_blend?
+            !in.two_layer&&m.alpha_blend&&!m.alpha_test&&!m.z_write&&m.alpha>=0&&m.alpha<=1:m.z_write),
+            "Starfield raster outside export domain");
     }
     auto bytes=detail::export_add(detail::export_product(n,20),detail::export_product(in.frames.size(),28));
     bytes=detail::export_add(bytes,detail::export_product(s.indices.size(),4));

@@ -57,6 +57,25 @@ that count is not the dependency count of this single-target build.
 
 The package exporter and its dependency scanner use the same retained-surface material policy. Qualified single-layer materials are unchanged. Multi-layer material export keeps Layer0's colour, normal and roughness, without the upper layer, blender or masks (`two_layer->layer0`). If a required material semantic is unsupported, the exporter replays only the selected material's supported links and colour-bearing components. It uses the first reachable `_color.dds`, an authored texture replacement or tint, or a documented name/neutral colour fallback. `material_semantics_degraded:<reason>` in the retained asset's `unsupported_features` identifies affected surfaces; these are preview approximations, not authored shader equivalents. Strict material inspection and the reference renderer retain their existing projection policies.
 
+## Single-layer source-over previews
+
+A `material.raster` can carry the optional pair `blend_mode: "alpha_blend"`
+with `opacity` (finite `[0,1]`). The pair is valid only for `single-layer-v1`:
+`alpha == opacity`, `alpha_blend: true`, `alpha_test: false`, `z_test: true`,
+and `z_write: false`. Consumers source-over composite color with
+`opacity * base_color_alpha`; absent fields retain legacy semantics. Opaque,
+cutout and fixed opaque two-layer packages keep their previous representation.
+
+The Starfield glass projection consumes the typed glass/translucent shader
+class and effect opacity. An enabled angular falloff is approximated by the
+face-on/start endpoint multiplied by `MaterialOverallAlpha`, not the specular
+opacity override. `glass_projected_approx` records the simplification; the
+color is a qualified glass color page, authored Layer0 tint, or neutral gray,
+never the structural layer's albedo. It does not evaluate refraction or OIT.
+TES5 and FO4 preserve fractional authored surface alpha when the local
+material or NiAlphaProperty asks for blending without alpha test; tested
+foliage and opaque-alpha decals keep their old treatment.
+
 ## Discover missing assets without publishing a package
 
 Add `--collect-missing <new-json-file>` to an export request. The `--help`

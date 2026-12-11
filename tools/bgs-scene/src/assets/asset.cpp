@@ -73,12 +73,23 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
         // normal/tangent lanes, never "present but dropped".
         s.frames=shape.frames;s.uv_absent=shape.uv_absent;
         s.material=material;s.diffuse=diffuse;
+        if(project_authored_alpha(s.material,shape.alpha_blend||material.alpha_blend,shape.alpha_test||material.alpha_test))
+            feature(result.unconsumed_features,"authored_alpha_blend:block "+std::to_string(shape.block));
         auto probes=Json::array();
         for(const auto& vertex:s.vertices) {
             expand_bounds(result.world_bounds,transform_point(s.world,vertex.position));
             if(s.diffuse)probes.push_back(sample_probe(*s.diffuse,vertex.uv,s.material));
         }
         s.metadata["diffuse_cpu_probes"]=std::move(probes);result.surfaces.push_back(std::move(s));
+    }
+    // These three BGSM diagnostics are covered only when every draw using
+    // that exact material qualified for source-over. Unrelated effects remain
+    // in the original unsupported ledger.
+    for(const auto& [path,material]:materials) {
+        if(!std::any_of(result.surfaces.begin(),result.surfaces.end(),[&](const Surface& s){return s.material.source.logical_path==path;}))continue;
+        if(std::any_of(result.surfaces.begin(),result.surfaces.end(),[&](const Surface& s){return s.material.source.logical_path==path&&!s.material.preview_alpha_blend;}))continue;
+        for(const char* note:{"BGSM bAlphaBlend: ","BGSM nonopaque alpha: ","BGSM nonstandard depth state: "})
+            std::erase(result.unsupported_features,std::string(note)+path);
     }
     if(result.surfaces.empty())throw Error("unsupported_feature","No supported reachable draw surfaces");
     result.metadata=Json::Object{{"mode","base-color-local-v1"},{"provider_scope",provider.scope()},{"nif",std::move(nif.metadata)},
