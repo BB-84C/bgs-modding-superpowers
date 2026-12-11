@@ -65,6 +65,8 @@ struct LocalMaterial {
     // Opt-in package blend; old raster flags alone keep legacy semantics.
     bool preview_alpha_blend{};
     std::optional<LocalEmission> emissive;
+    // TES5 BSLighting environment-map arm, with decal flags clear.
+    bool tes5_transmissive_candidate{};
 };
 struct Surface {
     uint32_t block_index{}; std::string name; Mat4 world;

@@ -69,7 +69,17 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
             material.alpha_test=true;
             feature(result.unsupported_features,"alpha_test_projected_from_nif:block "+std::to_string(shape.block));
         }
-        if(!pure_glass&&project_authored_alpha(material,shape.alpha_blend,shape.alpha_test)) {
+        const auto texture_name=std::string_view(material.diffuse_logical).substr(material.diffuse_logical.find_last_of('/')+1);
+        auto shape_name=shape.name;for(char& c:shape_name)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+        const bool transmissive_blend=material.tes5_transmissive_candidate&&shape.alpha_source_over&&!shape.alpha_test&&
+            !texture_name.empty()&&(texture_name.find("glass")!=std::string_view::npos||shape_name.starts_with("liquid"));
+        if(!pure_glass&&transmissive_blend&&material.alpha>=0&&material.alpha<=1) {
+            // Even when material alpha is 1 the actual glass texture carries
+            // transparency. 0.5 cutout used to turn this whole surface solid.
+            material.alpha_blend=true;material.alpha_test=false;material.z_test=true;
+            material.z_write=false;material.preview_alpha_blend=true;
+            feature(result.unconsumed_features,"transmissive_source_over:block "+std::to_string(shape.block));
+        } else if(!pure_glass&&project_authored_alpha(material,shape.alpha_blend,shape.alpha_test)) {
             feature(result.unconsumed_features,"authored_alpha_blend:block "+std::to_string(shape.block));
         } else if(!pure_glass&&shape.alpha_blend&&!shape.alpha_test) {
             // Blended decals (road ribbons, stains) carry no cutout mask in the record.

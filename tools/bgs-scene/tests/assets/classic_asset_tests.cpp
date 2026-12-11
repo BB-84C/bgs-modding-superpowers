@@ -228,7 +228,21 @@ void pure_glass_and_color_controller() {
         } catch(const Error& e){if(!fire||e.code()!="unsupported_feature")throw;++checks;}
     }
 }
+void transmissive_vs_decal() {
+    for(bool decal:{false,true})for(bool authored_test:{false,true}) {
+        Fixture f;auto& shader=f.blocks[2];
+        shader.patch(shader.at["subtype"],1);
+        shader.patch(shader.at["flags1"],0x80000000u|(decal?(1u<<26):0));
+        f.blocks[3]=textures("textures/synthetic/glasstile.dds");
+        f.add_alpha(uint16_t(4333|(authored_test?512:0)));
+        Memory p(f);p.put("textures/synthetic/glasstile.dds",dds());
+        const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");const auto& m=a.surfaces.at(0).material;
+        check(m.preview_alpha_blend==(!decal&&!authored_test)&&m.alpha_test==(decal||authored_test),
+            "authored source-over glass uses texture alpha even at scalar alpha 1; decal/cutout stay tested");
+    }
+}
 void tests() {
+    transmissive_vs_decal();
     pure_glass_and_color_controller();
     {
         Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags2"],1|(1<<6));

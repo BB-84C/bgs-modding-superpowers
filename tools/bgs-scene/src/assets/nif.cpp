@@ -187,7 +187,7 @@ struct Parser {
     // fields in NiAlphaProperty::Sync). Bit 9 is the alpha-test enable. Only that bit
     // changes this projection: a blended surface is still drawn opaque with the
     // authored cutout mask, which is what the foliage needs.
-    bool alpha_test_property(uint32_t alpha_ref,Json& j,bool& blended) {
+    bool alpha_test_property(uint32_t alpha_ref,Json& j,bool& blended,bool* source_over=nullptr) {
         if(alpha_ref==no_ref||alpha_ref>=blocks.size()||blocks[alpha_ref].type!="NiAlphaProperty")return false;
         Reader ar(std::span(file.bytes).subspan(blocks[alpha_ref].offset,blocks[alpha_ref].size),"NiAlphaProperty");
         // The block starts with NiObjectNET — name ref, extra-data list, controller ref — so
@@ -199,6 +199,7 @@ struct Parser {
         ar.u32();
         const auto alpha_flags=ar.u16();const auto threshold8=ar.u8();
         const bool tested=(alpha_flags&512)!=0;blended=bool(alpha_flags&1);
+        if(source_over)*source_over=blended&&((alpha_flags>>1)&15)==6&&((alpha_flags>>5)&15)==7;
         j["alpha_property"]=Json::Object{{"block_index",alpha_ref},{"flags",alpha_flags},
             {"alpha_test",tested},{"blend",bool(alpha_flags&1)},{"test_func",(alpha_flags>>10)&7},
             {"threshold_8bit",threshold8},{"evaluated",true}};
@@ -211,7 +212,7 @@ struct Parser {
         o.skin_ref=skin;
         if(skin!=no_ref)feature(out.unsupported,"NIF skin dependency on block "+std::to_string(index));
         if(alpha!=no_ref&&!object_lod)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
-        s.alpha_test=alpha_test_property(alpha,j,s.alpha_blend);
+        s.alpha_test=alpha_test_property(alpha,j,s.alpha_blend,&s.alpha_source_over);
         if(shader!=no_ref&&shader<blocks.size()&&blocks[shader].type=="BSEffectShaderProperty")s.effect_shader=true;
         if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))feature(out.unsupported,"shader_property_missing_admitted_as_default"); // default opaque material
         auto descriptor_offset=b.offset+r.offset();auto desc=r.u64();auto flags=desc>>44;uint32_t stride=uint32_t(desc&15)*4;
@@ -472,7 +473,7 @@ struct Parser {
             shader=no_ref;
         }
         if(alpha!=no_ref)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
-        s.alpha_test=alpha_test_property(alpha,j,s.alpha_blend);
+        s.alpha_test=alpha_test_property(alpha,j,s.alpha_blend,&s.alpha_source_over);
         // A LOD shape appends its three level sizes, which a static draw does not use.
         if(b.type=="BSLODTriShape")r.skip(12);
         if(r.remaining())fail("malformed_input","classic shape extent",b.offset+r.offset(),"Unexpected NiTriShape tail");
@@ -663,6 +664,7 @@ struct Parser {
     if(type!=0)feature(out.unsupported,"lighting_subtype_admitted_as_default:"+std::to_string(type));
         LocalMaterial m;m.source=file.source;
         const auto f1=integer("shaderFlags1"),f2=integer("shaderFlags2");
+        m.tes5_transmissive_candidate=type==1&&!(f1&((1u<<26)|(1u<<27)));
         const auto uv_offset=floats("uvOffset",2),uv_scale=floats("uvScale",2);
         m.uv_offset={uv_offset[0],uv_offset[1]};m.uv_scale={uv_scale[0],uv_scale[1]};
         auto texture_offset=b.offset+r.offset();auto texture_set=ref(r,b.offset,"classic texture set");

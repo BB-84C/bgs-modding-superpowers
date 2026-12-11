@@ -84,7 +84,7 @@ struct Shape {
     bool alpha_test{};
     // NiAlphaProperty blending (flags bit 0) without the test bit: a blended decal or
     // stain. Drawn opaque it paints a dark sheet, so the export projects it as a cutout.
-    bool alpha_blend{};
+    bool alpha_blend{}, alpha_source_over{};
 };
 struct Nif {
     std::vector<Shape> shapes;
