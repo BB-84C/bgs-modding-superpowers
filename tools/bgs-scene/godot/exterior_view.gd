@@ -78,6 +78,13 @@ var _ready_ms: float = 0.0
 var _applied_camera: Dictionary = {}
 var _pose_ground: Dictionary = {}
 var _ground_meshes: Array[MeshInstance3D] = []
+var _stream_directory := ""
+var _stream_cell_roots: Dictionary = {}
+var _stream_pending: Dictionary = {}
+var _stream_ring_materials: Array[ShaderMaterial] = []
+var _stream_mask: ImageTexture
+var _stream_skirts: Node3D
+var _stream_seq := 0
 var _terrain: Dictionary = {}
 var _terrain_source: String = "land_layers"
 var _object_shader: Shader
@@ -121,7 +128,8 @@ func _initialize() -> void:
 		_fail("config_schema", 64)
 		return
 	_poses = _config.get("poses", [])
-	if _poses.is_empty():
+	_stream_directory = str(_config.get("stream_control", ""))
+	if _poses.is_empty() and _stream_directory.is_empty():
 		_fail("poses", 64)
 		return
 	print("BGS_EXTERIOR_DEVICE ", JSON.stringify({
@@ -213,6 +221,9 @@ func _build_environment() -> void:
 
 
 func _load() -> void:
+	if not _stream_directory.is_empty():
+		_stream_load()
+		return
 	var terrain_cfg: Dictionary = _config.get("terrain", {})
 	_terrain_source = str(terrain_cfg.get("source", "land_layers"))
 	if _terrain_source == "btd_surface":
@@ -428,7 +439,10 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 			_fail("footprint_degenerate", 65)
 			return {}
 		if index == 0:
-			if expected.is_empty() or not _rect_matches(ring_rect, expected):
+			if not _stream_directory.is_empty():
+				# Fixed fallback terrain must initially cover the entire moving window.
+				ring_rect = []
+			elif expected.is_empty() or not _rect_matches(ring_rect, expected):
 				_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
 					"near_block_rect": expected}
 				_fail("footprint_degenerate", 65)
@@ -881,7 +895,7 @@ func _load_object_packages() -> Dictionary:
 	return total
 
 
-func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dictionary:
+func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: Node3D = null) -> Dictionary:
 	var raw := _read(str(package_cfg.path), int(package_cfg.bytes), 268435456)
 	if raw.is_empty() or _sha(raw) != str(package_cfg.sha256):
 		_fail("package_pin", 65)
@@ -973,7 +987,7 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 	var frame := Node3D.new()
 	frame.name = "objects"
 	frame.rotation = Vector3(-PI / 2.0, 0.0, 0.0)
-	_world.add_child(frame)
+	(parent if parent != null else _world).add_child(frame)
 	var root := Node3D.new()
 	frame.add_child(root)
 	for draw in draw_rows:
@@ -1248,9 +1262,16 @@ func _route_ground(x: float, z: float) -> Dictionary:
 		for node in _world.get_children():
 			if node is MeshInstance3D and (str(node.name).begins_with("NEAR_") or str(node.name).begins_with("LOD")):
 				_ground_meshes.append(node)
+		for cell in _stream_cell_roots.values():
+			for node in cell.get_children():
+				if node is MeshInstance3D and str(node.name).begins_with("NEAR_"):
+					_ground_meshes.append(node)
+	var active_near := _stream_cell_roots.has("%d,%d" % [floori(x / 4096.0), floori(-z / 4096.0)])
 	var ground: Dictionary = {}
 	var origin := Vector3(x, 100000.0, z)
 	for node in _ground_meshes:
+		if active_near and str(node.name).begins_with("LOD"):
+			continue
 		if node.mesh == null or node.mesh.get_surface_count() == 0:
 			continue
 		var box := node.get_aabb()
@@ -1265,6 +1286,143 @@ func _route_ground(x: float, z: float) -> Dictionary:
 			if hit != null and (ground.is_empty() or hit.y > float(ground.height_bu)):
 				ground = {"height_bu": hit.y, "surface": str(node.name)}
 	return ground
+
+
+func _stream_publish(name: String, payload: Dictionary) -> void:
+	var path := _stream_directory.path_join(name)
+	var staging := path + ".next"
+	var output := FileAccess.open(staging, FileAccess.WRITE)
+	if output == null:
+		_fail("stream_publish", 73)
+		return
+	output.store_string(JSON.stringify(payload))
+	output.close()
+	if DirAccess.rename_absolute(staging, path) != OK:
+		_fail("stream_publish", 73)
+
+
+func _stream_load() -> void:
+	_terrain = {"ring": _load_lod_ring_levels({})}
+	if _fail_code != 0:
+		return
+	for node in _world.get_children():
+		if node is MeshInstance3D and str(node.name).begins_with("LOD"):
+			_stream_ring_materials.append(node.material_override)
+	_loaded = true
+	_stream_publish("ready.json", {"pid": OS.get_process_id(), "adapter": RenderingServer.get_video_adapter_name(),
+		"viewport": _viewport.get_instance_id(), "ring": _terrain.ring})
+
+
+func _stream_mount(key: String, spec: Dictionary) -> void:
+	var raw := _pinned(spec.land, "stream_land")
+	if _fail_code != 0:
+		return
+	var admitted := JsonAdmission.new().admit(raw, 67108864)
+	if not admitted.ok:
+		_fail("stream_land_json", 65)
+		return
+	var doc := _normalise_land(admitted.value)
+	_config["terrain_pages"] = spec.terrain_pages
+	var pages := _resolved_pages(doc, 128)
+	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages, _page_normals)
+	if not cells.has(key):
+		_fail("stream_land_cell", 65)
+		return
+	if not _images.has("exterior_neutral_ground"):
+		_placeholder_pages({}, 128)
+	var holder := Node3D.new()
+	_world.add_child(holder)
+	LodRingLayer.add_near(holder, cells, _images)
+	_terrain_cells[key] = cells[key]
+	var seen: Dictionary = {}
+	for pin in spec.get("packages", []):
+		_surface_cache.clear()
+		_material_cache.clear()
+		_package_images.clear()
+		_load_objects(pin, seen, holder)
+		if _fail_code != 0:
+			return
+	_stream_cell_roots[key] = holder
+
+
+func _stream_apply(message: Dictionary) -> void:
+	for key in message.get("drop", []):
+		if _stream_cell_roots.has(key):
+			var holder: Node3D = _stream_cell_roots[key]
+			_world.remove_child(holder)
+			holder.queue_free()
+			_stream_cell_roots.erase(key)
+			_terrain_cells.erase(key)
+	var entries: Dictionary = message.get("mount", {})
+	for key in entries:
+		if not _stream_cell_roots.has(key):
+			_stream_mount(str(key), entries[key])
+			if _fail_code != 0:
+				return
+	_ground_meshes.clear()
+	if _stream_skirts == null or not entries.is_empty() or not message.get("drop", []).is_empty():
+		if _stream_skirts != null:
+			_world.remove_child(_stream_skirts)
+			_stream_skirts.queue_free()
+		_stream_skirts = Node3D.new()
+		_world.add_child(_stream_skirts)
+		var skirt_page: Texture2D = _images.get("exterior_neutral_ground")
+		if not _terrain_cells.is_empty():
+			skirt_page = _images.get(_terrain_cells.values()[0].surfaces[0].page, skirt_page)
+		LodRingLayer.add_near_skirt(_stream_skirts, _terrain_cells, skirt_page, 1500.0, 0.0)
+		for node in _stream_skirts.get_children():
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var size := int(message.size)
+	var radius := size >> 1
+	var origin := Vector2i(int(message.center[0]) - radius, int(message.center[1]) - radius)
+	var mask := Image.create_empty(size, size, false, Image.FORMAT_R8)
+	for key in _stream_cell_roots:
+		var grid := str(key).split(",")
+		var c := Vector2i(int(grid[0]), int(grid[1])) - origin
+		if c.x >= 0 and c.y >= 0 and c.x < size and c.y < size:
+			mask.set_pixel(c.x, c.y, Color.WHITE)
+	_stream_mask = ImageTexture.create_from_image(mask)
+	for material in _stream_ring_materials:
+		material.set_shader_parameter("resident_land", _stream_mask)
+		material.set_shader_parameter("resident_rect", Vector3(origin.x, origin.y, size))
+
+
+func _stream_process() -> void:
+	if not _loaded:
+		return
+	if not _stream_pending.is_empty():
+		if _wait > 0:
+			_wait -= 1
+			return
+		_shoot()
+		if _fail_code == 0:
+			_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq,
+				"frame": _frames.pop_back(), "resident_keys": _stream_cell_roots.keys()})
+		_stream_pending = {}
+		return
+	var request := _stream_directory.path_join("request.json")
+	if not FileAccess.file_exists(request):
+		return
+	var message: Variant = JSON.parse_string(FileAccess.get_file_as_string(request))
+	DirAccess.remove_absolute(request)
+	if not message is Dictionary or int(message.get("seq", -1)) != _stream_seq + 1:
+		_fail("stream_sequence", 65)
+		return
+	_stream_seq += 1
+	if message.get("op") == "close":
+		_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq})
+		quit(_fail_code)
+		return
+	if message.get("op") != "frame":
+		_fail("stream_operation", 65)
+		return
+	_stream_apply(message)
+	if _fail_code != 0:
+		return
+	_stream_pending = message
+	_poses = [message.pose]
+	_pose_index = 0
+	_begin_pose()
 
 
 func _begin_pose() -> void:
@@ -1301,6 +1459,9 @@ func _process(_delta: float) -> bool:
 	if _fail_code != 0:
 		quit(_fail_code)
 		return true
+	if not _stream_directory.is_empty():
+		_stream_process()
+		return false
 	if _viewport == null or _poses.is_empty() or not _loaded:
 		return false
 	if _wait > 0:

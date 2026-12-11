@@ -1,0 +1,60 @@
+"""CPU contract tests for spatial streaming; no assets, process, or GPU."""
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from exterior_stream import CellCache, camera_cell, window
+
+
+class WindowTests(unittest.TestCase):
+    def test_floor_and_godot_north_sign(self):
+        self.assertEqual(camera_cell([-1, 180, 1]), (-1, -1))
+        self.assertEqual(camera_cell([4096, 180, -4096]), (1, 1))
+
+    def test_axial_shift_and_disjoint_regions(self):
+        a, b = window((7, 7), 5), window((8, 7), 5)
+        self.assertEqual(len(a), 25)
+        self.assertEqual(b - a, {(10, y) for y in range(5, 10)})
+        self.assertEqual(a - b, {(5, y) for y in range(5, 10)})
+        self.assertFalse(a & window((100, 7), 5))
+
+    def test_pending_dedup_and_reentry_without_export(self):
+        entered = threading.Event()
+        permit = threading.Event()
+        calls = []
+
+        def export(cell):
+            calls.append(cell)
+            entered.set()
+            if not permit.wait(5):
+                raise RuntimeError('test exporter timeout')
+            return {'cell': cell}
+
+        with CellCache(export) as cache:
+            first = cache.move((7, 7), 1)
+            self.assertTrue(entered.wait(5))
+            self.assertFalse(cache.snapshot()['ready'])
+            self.assertEqual(cache.move((7, 7), 1)['entered'], [])
+            permit.set()
+            self.assertTrue(cache.wait_for((7, 7), 5))
+            self.assertEqual(first['entered'], [(7, 7)])
+            self.assertEqual(cache.move((8, 7), 1)['left'], [(7, 7)])
+            self.assertTrue(cache.wait_for((8, 7), 5))
+            self.assertEqual(cache.move((7, 7), 1)['cache_hits'], [(7, 7)])
+            self.assertIn((7, 7), cache.snapshot()['ready'])
+        self.assertEqual(calls, [(7, 7), (8, 7)])
+
+    def test_failed_cell_is_missing_without_requeue_loop(self):
+        def export(_):
+            raise ValueError('missing LAND')
+        with CellCache(export) as cache:
+            cache.move((0, 0), 1)
+            self.assertFalse(cache.wait_for((0, 0), 5))
+            self.assertIn((0, 0), cache.snapshot()['failed'])
+            self.assertFalse(cache.snapshot()['ready'])
+
+
+if __name__ == '__main__':
+    unittest.main()

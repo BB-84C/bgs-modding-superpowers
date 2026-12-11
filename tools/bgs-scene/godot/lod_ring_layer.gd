@@ -89,6 +89,8 @@ uniform vec4 neighbor_right;
 uniform vec4 neighbor_down;
 uniform vec4 neighbor_up;
 uniform float page_fade_bu = 0.0;
+uniform sampler2D resident_land : filter_nearest, repeat_disable;
+uniform vec3 resident_rect = vec3(0.0);
 uniform vec4 debug_color = vec4(0.0);
 uniform bool flat_normal = false;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
@@ -106,6 +108,14 @@ void vertex() {
 		: normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
+	if (resident_rect.z > 0.0) {
+		vec2 cell = floor(vec2(world_xz.x, -world_xz.y) / 4096.0) - resident_rect.xy;
+		if (all(greaterThanEqual(cell, vec2(0.0))) && all(lessThan(cell, vec2(resident_rect.z)))) {
+			if (texture(resident_land, (cell + vec2(0.5)) / resident_rect.z).r > 0.5) {
+				discard;
+			}
+		}
+	}
 	vec3 albedo = texture(diffuse_tex, UV).rgb;
 	// A neighbour's (0,0) is not this tile's (0,0). Project into the sampled page's
 	// own origin and span, and clamp to its shared edge rather than wrapping to the far edge.
@@ -1039,7 +1049,8 @@ static func _height_bounds(near_heights: Dictionary) -> Array:
 ## Downward wall along the near block's outer boundary. The LOD ring is a coarser heightfield and
 ## even a stitched edge can leave a sliver where the two polylines disagree; a skirt hides it.
 ## `depth` is in BU below the near edge height.
-static func add_near_skirt(parent: Node3D, near_cells: Dictionary, texture: Texture2D = null, depth: float = 160.0) -> int:
+static func add_near_skirt(parent: Node3D, near_cells: Dictionary, texture: Texture2D = null,
+		depth: float = 160.0, reach: float = 256.0) -> int:
 	var vertices := PackedVector3Array()
 	var indices := PackedInt32Array()
 	for key in near_cells.keys():
@@ -1068,7 +1079,6 @@ static func add_near_skirt(parent: Node3D, near_cells: Dictionary, texture: Text
 				1: outward = Vector3(1, 0, 0)
 				2: outward = Vector3(0, 0, 1)
 				_: outward = Vector3(0, 0, -1)
-			var reach := 256.0
 			for step in 32:
 				var a_pos := _edge_point(gx, gy, heights, side, step)
 				var b_pos := _edge_point(gx, gy, heights, side, step + 1)
