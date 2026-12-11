@@ -454,7 +454,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var profiles: Array = []
 	var previous_rect: Array = []
 	var previous_native: Array = []
-	var occupied: Array = [expected]
+	var occupied: Array = []
 	var drawn := 0
 	var triangles_in := 0
 	var inside := 0
@@ -482,6 +482,9 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 					"near_block_rect": expected}
 				_fail("footprint_degenerate", 65)
 				return {}
+			else:
+				# Finite LAND occupies Godot XZ; the native expected rectangle has the opposite Z sign.
+				occupied.append(ring_rect)
 		elif not previous_native.is_empty() and not _rect_matches(ring_rect, previous_native):
 			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint,
 				"previous_world_rect": previous_native}

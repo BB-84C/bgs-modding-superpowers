@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { openSync, closeSync, writeFileSync } from "node:fs";
+import { openSync, closeSync, fstatSync, readSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 export function streamCamera(value) {
@@ -27,6 +27,31 @@ function waitFor(promise, ms, message) {
         const timer = setTimeout(() => reject(new Error(message)), ms);
         promise.then(resolve, reject).finally(() => clearTimeout(timer));
     });
+}
+const STDERR_LOG = "stream.stderr.log";
+/** Copy the diagnostics before cleanup; never read an unbounded worker log. */
+export function streamStderrTail(workRoot) {
+    try {
+        const fd = openSync(join(workRoot, STDERR_LOG), "r");
+        try {
+            const info = fstatSync(fd);
+            if (!info.isFile() || info.size === 0)
+                return undefined;
+            const buffer = Buffer.alloc(Math.min(info.size, 8192));
+            const offset = info.size - buffer.length;
+            const read = readSync(fd, buffer, 0, buffer.length, offset);
+            let tail = buffer.toString("utf8", 0, read);
+            if (offset > 0 && tail.includes("\n"))
+                tail = tail.slice(tail.indexOf("\n") + 1);
+            return tail.trimEnd().split(/\r?\n/).slice(-40).join("\n") || undefined;
+        }
+        finally {
+            closeSync(fd);
+        }
+    }
+    catch {
+        return undefined;
+    }
 }
 export class ExteriorStream {
     seq = 0;

@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ExteriorStream, streamCamera } from "./exterior-stream.js";
+import { ExteriorStream, streamCamera, streamStderrTail } from "./exterior-stream.js";
 
 import {
   buildWorkerArgv,
@@ -772,8 +772,11 @@ async function main(): Promise<void> {
             return jsonResult({ ok: true, tool: name, sessionId: id, data: { ...ready, session: session.snapshot() } });
           } catch (error) {
             if (stream) { try { await stream.close(60_000); } catch { /* preserve in-flight diagnostics */ } }
-            if (!stream?.active) removeSessionWorkRoot(settings.workRoot, id);
-            return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: (error as Error).message }, true);
+            const stderrTail = streamStderrTail(workRoot);
+            // The shared finally may clean this only once the controller and its child are down.
+            if (stream?.active) scratch.keep = true;
+            return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: (error as Error).message,
+              ...(stderrTail ? { stderrTail } : {}) }, true);
           }
         }
         const outcome = await runCapture(config, "view", {
