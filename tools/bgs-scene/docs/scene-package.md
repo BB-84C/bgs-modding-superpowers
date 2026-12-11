@@ -89,10 +89,10 @@ and nonnegative finite authored `multiplier`. An optional `texture` is an
 existing `lit-role` color texture ID in the `linear-rgba` domain. The resident
 preview uses the single layer's UV transform, address modes, and uploaded mip
 range. It decodes the UNORM page's RGB from sRGB once and multiplies it with
-linear `color` and the preview energy. Texture alpha does not enter the emission
-term; it still controls opacity on the transparent path. Without a texture
-emission uses the linear color alone. Without the emissive field it adds no
-self-light.
+linear `color` and the preview energy. Emissive texture alpha is ignored;
+transparent opacity is still determined by the raster contract and base-color
+texture alpha. Without an emissive texture the preview uses the linear color
+and preview energy alone. Without the emissive field it adds no self-light.
 
 The Starfield preview uses the same numeric display reference as the
 [authored light preview](starfield-interior-lights.md): `energy = min(8,
