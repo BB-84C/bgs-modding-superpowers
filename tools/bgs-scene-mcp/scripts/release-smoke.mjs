@@ -266,7 +266,9 @@ export async function run(argv) {
   assert.ok(lstatSync(work).isDirectory(), "did not create private scratch");
   const temp = join(work, "tmp"), registry = join(work, "registry"), stock = join(work, "stock");
   for (const dir of [temp, registry, stock]) mkdirSync(dir);
-  const env = { ...process.env, TEMP: temp, TMP: temp, TMPDIR: temp, PYTHONUTF8: "1",
+  // Inherit the Host's temporary-directory settings. Only the MCP may isolate
+  // its own workers; setting these here would mask production spawn defects.
+  const env = { ...process.env, PYTHONUTF8: "1",
     BGS_XEDIT_CLIENT_SCRIPT: launcher, BGS_XEDIT_STOCK_EXECUTABLE: xeditExe, BGS_XEDIT_STOCK_STATE_DIR: stock,
     BGS_XEDIT_ALLOWED_STOCK_ROOTS: JSON.stringify([...new Set(Object.values(paths).map(dirname))]),
     BGS_XEDIT_READY_TIMEOUT_SECONDS: String(ready), BGS_XEDIT_SESSION_REGISTRY: registry,
@@ -281,7 +283,11 @@ export async function run(argv) {
   delete env.BGS_SCENE_VIEW_CACHE;
   delete env.BGS_MO2_ASSETS_CACHE;
   if (ownedMo2State) env.BGS_MO2_PROFILE_STATE_DIR = ownedMo2State;
-  const report = { schema: "bgs-scene-release-smoke/v1", release: tree, cases: [], cleanupErrors: [] };
+  const tempKeys = ["TEMP", "TMP", "TMPDIR"];
+  const tempEnvironment = Object.fromEntries(tempKeys.map(key => [key, env[key] ?? null]));
+  assert.ok(tempKeys.every(key => env[key] === process.env[key]), "MCP temp overrides would invalidate release smoke");
+  const report = { schema: "bgs-scene-release-smoke/v1", release: tree, inheritedMcpTemp: true, tempEnvironment,
+    cases: [], cleanupErrors: [] };
   const clients = [];
   const call = (client, name, parameters = {}, timeout = 120_000) => client.callTool({ name, arguments: parameters }, undefined, { timeout });
   const pids = new Set();
@@ -465,9 +471,11 @@ export async function run(argv) {
               const found = unwrap(await call(xedit, "xedit_find_records_by_pattern", { session, file,
                 parentFormId: spec.cell, signatures: ["REFR"], baseEditorIdRegex: "^clf_CoatRack$", limit: 10 }),
               "find FO4 light REFR").data;
-              assert.equal(found.matches?.length, 1, "expected one mod-origin coat rack in Fallon's Basement");
-              const formId = canonicalId(found.matches[0].formId);
-              assert.match(formId, /^FE[0-9A-F]{6}$/, "expected a light FormID in the actual MO2 roster");
+              // Two placements share this base. Pin the trial's authored object ID,
+              // not its order-dependent light slot (the middle three digits).
+              const target = (found.matches ?? []).filter(row => /^FE[0-9A-F]{3}0A8$/.test(canonicalId(row.formId)));
+              assert.equal(target.length, 1, "expected one light REFR with the trial's object ID 0A8");
+              const formId = canonicalId(target[0].formId);
               const roster = await atomic("cell.references", { file: spec.file, formId: spec.cell, limit: 2000 });
               const original = roster.references?.find(row => canonicalId(row.formId) === formId);
               assert.ok(Number.isFinite(original?.position?.z), "no original Z in the winning CELL roster");
