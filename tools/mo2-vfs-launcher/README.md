@@ -54,6 +54,17 @@ Probe usage:
 pwsh -NoProfile -File .\tools\mo2-vfs-launcher\mo2-vfs-probe.ps1 --path .\tools\mo2-vfs-launcher\some-target.ps1 --result-path .\probe-result.json
 ```
 
+## Canonical desktop profile startup (Windows hosts)
+
+To enable managed cold start, configure **both** the MO2 MCP and xEdit MCP processes with:
+
+- `BGS_MO2_DESKTOP_LAUNCHER`: absolute path to the host's canonical `mo2-launch.ps1`. This host adapter owns the approved root-to-shortcut mapping and Explorer dispatch; its `live-slot.py` must be beside it. The product never invents a shortcut or starts `ModOrganizer.exe` directly.
+- `BGS_MO2_PROFILE_STATE_DIR`: existing private writable directory for per-launch receipts and the selected-profile recovery journal. Retain the journal while its lease is active.
+
+`mo2_switch_profile` uses plan/apply and requires an allowed profile and the machine-wide MO2 slot. `restore_on_exit` defaults to `true`; set it to `false` in the plan to retain the new selection after a successful, broker-verified start. Stop dependent tools before closing MO2 normally. Do not release the supervisor's slot explicitly: it releases after the old `selected_profile` bytes have been restored. If a modal blocks normal close, a failed start reports restoration pending until the owned MO2 exits. No dialog choice is accepted and the INI is not patched while MO2 is running.
+
+For `xedit_start({ launchMode: "mo2", moRoot, moProfile, gameMode, launcherPath, dataPath })`, the same managed path starts a stopped MO2 instance and uses `moProfile` as its `selected_profile`. After `xedit_stop`, close the MO2 window normally to restore the previous selection. An existing organizer on the requested profile is borrowed, not restarted or closed. If another target is running, first close it or use the separate profile switch tool. Without host configuration, xEdit can still borrow a matching organizer through its broker; it never spawns MO2 directly.
+
 ## xEdit outer client
 
 `xedit-client.ps1` lives beside the generic launcher and provides the MO2-facing client for native xEdit automation. The generic launcher remains tool-agnostic; xEdit-specific process and request logic belongs in the neighboring outer-client layer.

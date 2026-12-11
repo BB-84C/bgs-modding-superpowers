@@ -345,8 +345,8 @@ function Assert-XeditClientOwnedReadRequest($Request, [bool]$MutationConsent = $
         @($Request.Keys | Where-Object { $_ -cnotin @('requestId', 'command', 'args') }).Count -ne 0) {
         throw 'Invalid owned read envelope'
     }
-    # Scene reads must pass both this launcher policy and xedit-mcp's STOCK_READ policy.
-    $allowed = @('system.ping','system.describe','system.capabilities','session.get_dirty_state','files.list','files.get','files.get_header','files.get_masters','records.find_by_editor_id','records.find_by_form_id','records.get','records.list','records.base_record','records.winning_override','records.conflict_status','records.referenced_by','records.references','records.children','records.master_or_self','records.apply_filter','elements.get','elements.children','cell.references','terrain.land_layers')
+    # Reads and the in-memory reference index must pass both this policy and xedit-mcp's STOCK_READ.
+    $allowed = @('system.ping','system.describe','system.capabilities','system.build_references','session.get_dirty_state','files.list','files.get','files.get_header','files.get_masters','records.find_by_editor_id','records.find_by_form_id','records.get','records.list','records.base_record','records.winning_override','records.conflict_status','records.referenced_by','records.references','records.children','records.master_or_self','records.apply_filter','records.diff_against_master','elements.get','elements.children','cell.references','terrain.land_layers')
     # An owned-edit session may also change records in memory. Saving/writing stays impossible:
     # only this fixed edit set is admitted, and the daemon never receives a save command.
     $allowedEdit = @('elements.set_value','elements.set_values','records.create','records.copy_into','records.delete','records.mark_deleted','files.create')
@@ -364,7 +364,7 @@ function Invoke-XeditClientAutomationReadOwned([string[]]$Arguments) {
         $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames $names
         if ($options.Count -ne $names.Count -or $Arguments.Count -ne $names.Count * 2) { throw 'Owned read requires exactly its declared options' }
         $timeout = 0
-        if (-not [int]::TryParse($options['--timeout-seconds'], [ref]$timeout) -or $timeout -lt 1 -or $timeout -gt 60) { throw 'Owned read timeout must be 1–60 seconds' }
+        if (-not [int]::TryParse($options['--timeout-seconds'], [ref]$timeout) -or $timeout -lt 1 -or $timeout -gt 900) { throw 'Owned read timeout must be 1–900 seconds' }
         $requestPath = Get-XeditClientOwnedFullPath $options['--request-file']
         $responsePath = Get-XeditClientOwnedFullPath $options['--response-file']
         $scratchParent = [IO.Path]::GetDirectoryName($requestPath)
@@ -385,6 +385,9 @@ function Invoke-XeditClientAutomationReadOwned([string[]]$Arguments) {
         # The receipt decides whether this session may edit in memory; a read-only
         # receipt still rejects every edit command.
         Assert-XeditClientOwnedReadRequest $request ([bool]$receipt.mutationConsent)
+        if ($timeout -gt 60 -and $request.command -cne 'system.build_references') {
+            throw 'Only system.build_references may exceed the 60-second owned read budget'
+        }
         # Serialize the checked object, not untrusted file bytes (including duplicate keys).
         $wire = $request | ConvertTo-Json -Compress -Depth 8
         $owner = Open-XeditClientOwnedProcess $receipt.pid $receipt.executablePath $receipt.createdUtcTicks

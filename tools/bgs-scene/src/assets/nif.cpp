@@ -263,7 +263,10 @@ struct Parser {
         // B is the third axis of the source frame, not a reconstruction from the
         // cross product: |B| is checked to stay near one, which is what makes the
         // three independently stored fields one vector.
-        const bool shading_frames=(flags&8)&&(flags&16);
+        // The strict FO4 object-LOD adapter publishes XYZ/UV/indices, not
+        // tangent space. Its exact descriptor still validates the lane layout;
+        // don't turn unconsumed bitangent bytes into a draw-admission failure.
+        const bool shading_frames=!object_lod&&(flags&8)&&(flags&16);
         auto count_offset=b.offset+r.offset();uint32_t tris=profile.narrow_triangles?r.u16():r.u32();uint16_t vertices=r.u16();uint32_t size=r.u32();
         // A skinned SSE shape keeps its vertex buffer and triangles in the
         // NiSkinPartition its NiSkinInstance names, and leaves the inline Data Size at
@@ -1500,6 +1503,38 @@ Nif read_nif(const FileData& file,NifDialect dialect) {
     if(!p.pending_classic_shapes.empty())p.resolve_classic_shapes();
     p.resolve_inline_materials();
     p.graph();return std::move(p.out);
+}
+NifTextureDependencies read_nif_texture_dependencies(const FileData& file,NifDialect dialect) {
+    Parser p(file,dialect);p.read_table();
+    NifTextureDependencies out;
+    // Inventory declared bindings, not just the drawable subset. A bad or
+    // unsupported geometry, shader tail, or sibling binding must not hide
+    // its texture set. Never inspect arbitrary strings or decode triangles.
+    for(const auto& b:p.blocks) {
+        Reader r(std::span(file.bytes).subspan(b.offset,b.size),b.type);
+        try {
+            if(b.type=="BSShaderTextureSet") {
+                const auto n=r.u32();count(r,n,4,"texture-set slots",32);
+                for(uint32_t i=0;i<n;++i) {
+                    auto raw=r.sized_string();
+                    if(!raw.empty()&&raw.back()=='\0')raw.pop_back();
+                    if(!raw.empty())out.textures.push_back(std::move(raw));
+                }
+            } else if(dialect==NifDialect::Fo4Bs130&&
+                      (b.type=="BSLightingShaderProperty"||b.type=="BSEffectShaderProperty")) {
+                if(b.type=="BSLightingShaderProperty")r.skip(4); // BS130 shader type before NiObjectNET
+                auto raw=p.name(r,b.offset);
+                // A NiObjectNET name can also be a label, not a material path.
+                auto folded=raw;
+                for(char& c:folded)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+                if(folded.ends_with(".bgsm")||folded.ends_with(".bgem"))out.materials.push_back(std::move(raw));
+            }
+        } catch(const Error& e) {
+            if(e.code()=="resource_limit")throw;
+            out.skipped.emplace_back(e.code(),e.what(),Json::Object{{"block_type",b.type},{"offset",b.offset}});
+        }
+    }
+    return out;
 }
 } // namespace bgs::scene::assets
 

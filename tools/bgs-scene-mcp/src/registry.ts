@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 import { isPidAlive } from "./zero-config.js";
 
@@ -21,6 +22,7 @@ export interface SceneSessionRecord {
   scenePath: string;
   /** Resident worker pid as the CLI reported it (null when the CLI did not say). */
   workerPid: number | null;
+  workerStartedMs?: number;
   /** MCP process that created the record; adoption only happens once this is dead. */
   hostPid: number;
   startedAt: string;
@@ -29,6 +31,8 @@ export interface SceneSessionRecord {
   xeditSession?: string;
   game?: string;
   xeditPid?: number;
+  xeditSource?: string;
+  trackedRecords?: string[];
   /** Directory the caller asked captured PNGs to be copied to, when it named one. */
   outDir?: string;
   /** False for a finite exterior job (no resident worker to adopt). */
@@ -90,6 +94,7 @@ function parseRecord(value: unknown): SceneSessionRecord | undefined {
     sessionDir: row.sessionDir,
     scenePath: row.scenePath,
     workerPid: typeof row.workerPid === "number" && Number.isInteger(row.workerPid) && row.workerPid > 0 ? row.workerPid : null,
+    ...(typeof row.workerStartedMs === "number" && Number.isFinite(row.workerStartedMs) ? { workerStartedMs: row.workerStartedMs } : {}),
     hostPid: row.hostPid,
     startedAt: row.startedAt,
     deviceName: typeof row.deviceName === "string" ? row.deviceName : "",
@@ -98,10 +103,23 @@ function parseRecord(value: unknown): SceneSessionRecord | undefined {
     xeditSession: typeof row.xeditSession === "string" ? row.xeditSession : undefined,
     game: typeof row.game === "string" ? row.game : undefined,
     xeditPid: typeof row.xeditPid === "number" ? row.xeditPid : undefined,
+    xeditSource: typeof row.xeditSource === "string" ? row.xeditSource : undefined,
+    trackedRecords: Array.isArray(row.trackedRecords)
+      ? row.trackedRecords.filter((item): item is string => typeof item === "string") : undefined,
     outDir: typeof row.outDir === "string" ? row.outDir : undefined,
     resident: typeof row.resident === "boolean" ? row.resident : undefined,
     ...(row.closeReason === "idle_timeout" || row.closeReason === "parent_exited" ? { closeReason: row.closeReason } : {}),
   };
+}
+
+function readSceneSessionRecord(workRoot: string, id: string): SceneSessionRecord | undefined {
+  if (!/^sc_[0-9a-f]+$/.test(id)) return undefined;
+  try {
+    const row = parseRecord(JSON.parse(readFileSync(join(sceneRegistryDir(workRoot), `${id}.json`), "utf8")));
+    return row?.id === id ? row : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function readSceneSessionRecords(workRoot: string): SceneSessionRecord[] {
@@ -148,12 +166,60 @@ export function planAdoption(records: SceneSessionRecord[], selfPid = process.pi
   return { adopt, ownedByLiveHost };
 }
 
+/** One bounded process-table query per sweep; unavailable identity is not evidence of death. */
+export function observeWorkerStarts(pids: number[]): Map<number, number> {
+  const ids = [...new Set(pids)].filter(pid => Number.isSafeInteger(pid) && pid > 0 && isPidAlive(pid));
+  const result = new Map<number, number>();
+  if (process.platform !== "win32" || !ids.length) return result;
+  const probe = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
+    `Get-Process -Id ${ids.join(",")} -ErrorAction SilentlyContinue | ForEach-Object { try { '{0} {1}' -f $_.Id, ([DateTimeOffset]$_.StartTime).ToUnixTimeMilliseconds() } catch {} }`],
+  { encoding: "utf8", timeout: 4_000, windowsHide: true });
+  if (!probe.stdout) return result;
+  for (const line of probe.stdout.split(/\r?\n/)) {
+    const match = /^(\d+) (\d+)$/.exec(line.trim());
+    if (match) result.set(Number(match[1]), Number(match[2]));
+  }
+  return result;
+}
+
+export function sweepStaleSceneSessions(workRoot: string, alive = isPidAlive,
+  starts?: ReadonlyMap<number, number>, records = readSceneSessionRecords(workRoot)) {
+  const observed = starts ?? observeWorkerStarts(records.flatMap(r => r.resident !== false && r.workerPid ? [r.workerPid] : []));
+  return records.flatMap(record => {
+    if (record.resident === false || record.workerPid === null) return [];
+    const started = observed.get(record.workerPid);
+    const cutoff = Date.parse(record.startedAt);
+    const mismatch = started !== undefined && (record.workerStartedMs !== undefined
+      ? started !== record.workerStartedMs : started > cutoff + 5_000);
+    const reason = !alive(record.workerPid) ? "process_exited" : mismatch ? "pid_reused" : undefined;
+    if (!reason) return [];
+    // The process probe may have taken a few seconds. Do not erase work for
+    // a record another host has replaced since the snapshot.
+    const current = readSceneSessionRecord(workRoot, record.id);
+    if (!current || JSON.stringify(current) !== JSON.stringify(record)) return [];
+    const closed = reason === "process_exited" ? observeSceneSessionClose(record, () => false) : record;
+    const registryRemoved = deleteSceneSessionRecord(workRoot, record.id);
+    return [{ id: record.id, pid: record.workerPid, status: "stale" as const, reason,
+      ...(closed.closeReason ? { closeReason: closed.closeReason } : {}),
+      registryRemoved, cleanup: registryRemoved ? removeSessionWorkRoot(workRoot, record.id, record.outDir)
+        : { removed: false, reason: "registry entry could not be removed" } }];
+  });
+}
+
 /** Remove one session's work directory. Only ever called for this registry's own ids. */
-export function removeSessionWorkRoot(workRoot: string, id: string): { removed: boolean; reason?: string } {
-  if (!/^sc_[0-9a-f]+$/.test(id)) return { removed: false, reason: "refused: session id is not a scene session id" };
+export function removeSessionWorkRoot(workRoot: string, id: string, outDir?: string): { removed: boolean; reason?: string } {
+  if (!/^s[cv]_[0-9a-f]+$/.test(id)) return { removed: false, reason: "refused: id is not a scene work directory id" };
   const target = join(workRoot, id);
   if (!existsSync(target)) return { removed: false, reason: "already absent" };
   try {
+    const physical = realpathSync(target);
+    if (physical !== join(realpathSync(workRoot), id)) return { removed: false, reason: "refused: work directory resolves outside work root" };
+    if (outDir && existsSync(outDir)) {
+      const output = relative(physical, realpathSync(outDir));
+      if (!output || (output !== ".." && !output.startsWith(".." + sep) && !isAbsolute(output))) {
+        return { removed: false, reason: "retained: caller output is inside work directory" };
+      }
+    }
     rmSync(target, { recursive: true, force: true, maxRetries: 3 });
     return { removed: true };
   } catch (error) {

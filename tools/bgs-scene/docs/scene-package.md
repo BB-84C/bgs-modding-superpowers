@@ -57,9 +57,10 @@ that count is not the dependency count of this single-target build.
 
 The package exporter and its dependency scanner use the same retained-surface material policy. Qualified single-layer materials are unchanged. Multi-layer material export keeps Layer0's colour, normal and roughness, without the upper layer, blender or masks (`two_layer->layer0`). If a required material semantic is unsupported, the exporter replays only the selected material's supported links and colour-bearing components. It uses the first reachable `_color.dds`, an authored texture replacement or tint, or a documented name/neutral colour fallback. `material_semantics_degraded:<reason>` in the retained asset's `unsupported_features` identifies affected surfaces; these are preview approximations, not authored shader equivalents. Strict material inspection and the reference renderer retain their existing projection policies.
 
-## Discover missing Starfield assets without publishing a package
+## Discover missing assets without publishing a package
 
-Add `--collect-missing <new-json-file>` to a Starfield export request. The
+Add `--collect-missing <new-json-file>` to an export request. The `--help`
+envelope's `data.collect_missing_games` array lists supported adapters. The
 report must be a new file beneath the owned `--work-root` and must not overlap
 inputs or `--out`. Package-only options can be omitted. No package is written,
 even if all discoverable files are present. Exit `0` means no missing files,
@@ -72,13 +73,22 @@ The `bgs-scene-missing-assets/v1` report contains `complete`, sorted unique
 path, model ID and (for textures) material path. `skipped` records inspection
 failures separately; `complete` describes discovery, not renderability.
 
-A present NIF provides its retained slot-zero mesh paths. Material requests are
-projected from the shared CDB independently of mesh presence, so all qualified
-texture channels and masks can be requested in the same pass. If a relevant NIF
-or the CDB itself is missing, its child references cannot be known yet. A
-material identity absent from a present CDB is an inspection skip, not a loose
-`.mat` dependency. Run normal export without the flag after freeze convergence;
-only normal export verifies actual mesh streams and texture payloads.
+For Starfield a present NIF provides its retained slot-zero mesh paths. Its
+material bindings are discovered from the shared CDB independently of mesh
+presence, using the same material projection policy as export. A material
+identity absent from a present CDB is not a loose `.mat` dependency.
+
+For Fallout 4 the scanner walks the NIF block directory, reads material names
+from lighting/effect properties, and reads all authored texture slots in present
+BGSM/BGEM files. TES5 Classic and NG use the NIF's embedded `BSShaderTextureSet`
+paths; these are also discovered in FO4. The scan does not decode geometry or
+DDS data, so a rejected geometry or missing sibling material cannot conceal a
+present texture set. This inventories declared paths, including unprojected
+channels; it does not claim they are all sampled. Plugin-side `TXST`/`LAND`
+records are a separate xEdit readback, not files or implicit exporter inputs.
+
+Missing parent files cannot expose their undiscovered children. Run normal
+export without the flag after freeze convergence to verify renderable payloads.
 
 ## Export a new package
 

@@ -74,7 +74,8 @@ export function buildWorkerArgv(config, command, extras = {}) {
             // directory the session already runs against.
             const required = hasWorldspace
                 ? { game: extras.game, xeditPid: extras.xeditPid, exporter: extras.exporter }
-                : { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
+                : { game: extras.game, xeditPid: extras.xeditPid,
+                    ...(extras.assetArchives?.length ? {} : { root: extras.root }), exporter: extras.exporter };
             for (const [field, value] of Object.entries(required)) {
                 if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
                     throw new Error(`view requires ${field}`);
@@ -84,6 +85,8 @@ export function buildWorkerArgv(config, command, extras = {}) {
             const hasCell = typeof extras.cell === "string" && extras.cell.trim() !== "";
             if (!hasRecords && !hasCell && !hasWorldspace)
                 throw new Error("view requires records, cell or worldspace+grid");
+            if (extras.inlineReceipt)
+                argv.push("--inline-receipt");
             if (hasWorldspace) {
                 const grid = extras.grid ?? [];
                 if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
@@ -133,7 +136,16 @@ export function buildWorkerArgv(config, command, extras = {}) {
                 argv.push("--record", record);
             if (hasCell)
                 argv.push("--cell", String(extras.cell));
-            argv.push("--root", extras.root);
+            if (extras.root)
+                argv.push("--root", extras.root);
+            for (const archive of extras.assetArchives ?? [])
+                argv.push("--asset-archive", archive);
+            if (extras.bgsArchive)
+                argv.push("--bgs-archive", extras.bgsArchive);
+            if (extras.game === "starfield" && extras.cell && extras.assetArchives?.length)
+                argv.push("--bounded-starfield-cell");
+            if (extras.assetSource)
+                argv.push("--asset-source", extras.assetSource);
             if (extras.cdb)
                 argv.push("--cdb", extras.cdb);
             argv.push("--exporter", extras.exporter);
@@ -163,7 +175,7 @@ export function buildWorkerArgv(config, command, extras = {}) {
         case "world-capture": {
             if (!extras.config)
                 throw new Error("world-capture requires a job config path");
-            argv.push("--config", extras.config, "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex));
+            argv.push(...sessionArgs(config), "--config", extras.config, "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex));
             if (config.godot)
                 argv.push("--godot", config.godot);
             if (config.productRoot)
@@ -302,9 +314,9 @@ export function withSessionSelector(tools) {
                 ...schema,
                 properties: {
                     ...(schema.properties ?? {}),
-                    session: {
+                    session: schema.properties?.session ?? {
                         type: "string",
-                        description: "Session id returned by scene_start. May be omitted only while exactly one session exists.",
+                        description: "Resident scene id (sc_...) returned by scene_start. Omit on scene_status to list sessions; on other controls omit only when exactly one scene exists.",
                     },
                 },
             },

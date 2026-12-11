@@ -67,6 +67,11 @@ GAMES = {
         "worldspace": "commonwealth",
     },
 }
+# NG keeps the same classic LAND/BTR formats. The official Steam layout does
+# not have the optional Patch BSA carried by the Classic fixture.
+GAMES["skyrim-ng"] = dict(GAMES["skyrim-se-classic"], meshes=[
+    name for name in GAMES["skyrim-se-classic"]["meshes"] if name != "Skyrim - Patch.bsa"
+])
 MISSING_ASSET = re.compile(r"Required resource is missing:\s*([^\s\"']+)")
 
 
@@ -147,7 +152,7 @@ def lod_page_logical(worldspace, level, x, y):
     return "textures/terrain/%s/%s.%d.%d.%d.dds" % (worldspace, worldspace, level, x, y)
 
 
-def build_lod_level(args, out, root, index, level, margin):
+def build_lod_level(args, out, root, index, level, margin, *, materialize=None):
     """One ring band: freeze its BTRs, then let `lod-tiles` produce `lod-tiles.json`.
 
     The tiles are named explicitly (`--tile X:Y`) instead of by rectangle: the converter
@@ -157,8 +162,11 @@ def build_lod_level(args, out, root, index, level, margin):
     """
     x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
     coords = [(gx, gy) for gx in range(x0, x1 + 1, level) for gy in range(y0, y1 + 1, level)]
-    created, stuck = freeze_paths(
-        args, index, root, [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
+    paths = [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords]
+    if materialize is None:
+        _, stuck = freeze_paths(args, index, root, paths)
+    else:
+        _, stuck = materialize(paths + [lod_page_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
     if stuck:
         print("ring tiles no archive carries (level %d): %s"
               % (level, json.dumps(stuck[:5])), flush=True)
@@ -174,8 +182,9 @@ def build_lod_level(args, out, root, index, level, margin):
         # `--tile=X:Y`, not `--tile X:Y`: a negative cell coordinate ("-16:-16") would
         # otherwise be parsed as another option.
         argv.append("--tile=%d:%d" % (gx, gy))
-    for archive in GAMES[args.game]["textures"]:
-        argv.extend(["--archive", str(args.data_dir / archive)])
+    if materialize is None:
+        for archive in GAMES[args.game]["textures"]:
+            argv.extend(["--archive", str(args.data_dir / archive)])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise SystemExit("lod-tiles level %d failed:\n%s\n%s"
@@ -251,7 +260,32 @@ def freeze_paths(args, index, root, paths):
     return created, stuck
 
 
-def export_package(args, out, work, root, mirror, refr_list, manifest):
+CLASSIC_PACKAGE_MODELS = 512
+CLASSIC_PACKAGE_PLACEMENTS = 4096
+
+
+def partition_classic_placements(instances):
+    """Retain complete REFRs in spatial batches fitting both native package limits."""
+    if len(instances) <= CLASSIC_PACKAGE_PLACEMENTS and len({row["logical"] for row in instances}) <= CLASSIC_PACKAGE_MODELS:
+        return [instances]
+    if len({row["refr"].casefold() for row in instances}) != len(instances):
+        raise ValueError("Duplicate REFR in classic exterior roster")
+    rows = sorted(instances, key=lambda row: (math.floor(row["translation"][1] / 4096),
+                                               math.floor(row["translation"][0] / 4096), row["refr"].casefold()))
+    batches, current, models = [], [], set()
+    for row in rows:
+        model = row["logical"]
+        if len(current) == CLASSIC_PACKAGE_PLACEMENTS or (model not in models and len(models) == CLASSIC_PACKAGE_MODELS):
+            batches.append(current)
+            current, models = [], set()
+        current.append(row)
+        models.add(model)
+    if current:
+        batches.append(current)
+    return batches
+
+
+def export_package(args, out, work, root, mirror, refr_list, manifest, timings=None):
     """Export the block, widening the frozen root until the export stops asking for new files.
 
     The first rounds usually end refused: the exporter reports `Every model in the roster was
@@ -272,7 +306,11 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
                 "--refr-list", str(refr_list),
                 "--max-scene-models", "512", "--max-scene-instances", "4096",
                 "--max-scene-draws", "8192"]
+        started = time.perf_counter()
         done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if timings is not None:
+            timings['exporter_ms'] += (time.perf_counter() - started) * 1000
+            timings['exporter_calls'] += 1
         payload = {}
         for line in (done.stdout or "").splitlines():
             line = line.strip()
@@ -299,11 +337,18 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
             raise SystemExit("export failed (%d): %s\n%s\n%s"
                              % (done.returncode, (error.get("message") or "")[:400],
                                 done.stdout[-2500:], done.stderr[-1500:]))
+        started = time.perf_counter()
         created, blocked = freeze_paths(args, FREEZE_INDEX, root, sorted(wanted))
+        if timings is not None:
+            timings['dependency_freeze_ms'] += (time.perf_counter() - started) * 1000
+            timings['dependency_files'] += len(created)
         frozen |= set(created)
         stuck |= set(blocked)
         if created:
+            started = time.perf_counter()
             W.cell_asset_mirror(root, mirror)
+            if timings is not None:
+                timings['mirror_ms'] += (time.perf_counter() - started) * 1000
         print("freeze round %d: +%d files, %d unfreezable, %d still skipped"
               % (attempt + 1, len(created), len(blocked), len(skipped)), flush=True)
         if not created and payload.get("ok") is not True:
@@ -791,7 +836,8 @@ def main(argv=None):
     work.mkdir(exist_ok=True)
     summary = {}
 
-    # 1. Ground document and roster.
+    # 1. Ground document, water and roster.
+    water_pin = None
     if args.land_json and args.roster_json:
         land = json.loads(args.land_json.read_text(encoding="utf-8"))
         rows = json.loads(args.roster_json.read_text(encoding="utf-8"))
@@ -810,13 +856,24 @@ def main(argv=None):
                     raise SystemExit("daemon %s never answered: %s" % (args.xedit_pid, error))
                 _time.sleep(2.0)
         with pipe:
-            reply = pipe.call("terrain.land_layers", {
-                "file": args.file, "formId": args.worldspace,
+            import exterior_water
+            capabilities = W._xedit_call(pipe, "system.capabilities", {}, "exterior water capabilities")
+            query = {"file": args.file, "formId": args.worldspace,
                 "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
-                "includeHeight": True})
+                "maxCells": len(block_grids(args.grid_min, args.grid_max)), "includeHeight": True}
+            if (capabilities.get("supports") or {}).get("cellWaterMetadata"):
+                query["includeWater"] = True
+            reply = pipe.call("terrain.land_layers", query)
             if reply.get("ok") is not True:
                 raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
             land = reply["result"]
+            water = exterior_water.collect_water(pipe, land, args.grid_min, args.grid_max, bool(args.ring_levels), args.game)
+            water_path = out / "water-planes.json"
+            W.write_new_json(water_path, water)
+            water_pin = pin(water_path)
+            summary["water"] = {"planes": len(water["planes"]), "lod_planes": sum(p["scope"] == "lod" for p in water["planes"])}
+            land["cells"] = [cell for cell in land["cells"] if cell.get("landPresent", True)]
+            land["cellCount"] = len(land["cells"])
             rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
     else:
         raise SystemExit("give --xedit-pid, or --land-json together with --roster-json")
@@ -876,13 +933,26 @@ def main(argv=None):
                                "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
                                "rows": len(rows), "rosterSource": "cell.references"}}
     manifest.write_text(json.dumps(manifest_value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    scene_json, skipped = export_package(args, out, work, root, mirror, refr_list, manifest)
-    exported = json.loads(scene_json.read_text(encoding="utf-8"))
-    counts = exported.get("counts") or {}
-    summary["package"] = {"models": counts.get("models"), "instances": counts.get("instances"),
-                          "bytes": scene_json.stat().st_size, "skipped": len(skipped)}
-    print("package: models=%s instances=%s skipped=%d"
-          % (counts.get("models"), counts.get("instances"), len(skipped)), flush=True)
+    batches = partition_classic_placements(instances)
+    scene_pins, skipped = [], []
+    counts = dict(models=0, instances=0, bytes=0, skipped=0, batches=len(batches))
+    for batch_index, batch in enumerate(batches):
+        batch_out = out if len(batches) == 1 else out / f"batch-{batch_index + 1:02}"
+        batch_work = work if len(batches) == 1 else batch_out / "work"
+        batch_work.mkdir(parents=True, exist_ok=True)
+        batch_roster = refr_list if len(batches) == 1 else batch_out / "refr-list.txt"
+        if len(batches) > 1:
+            W.write_cell_refr_list(batch_roster, batch, aliases, "radians")
+        scene_json, batch_skipped = export_package(args, batch_out, batch_work, root, mirror, batch_roster, manifest)
+        native_counts = json.loads(scene_json.read_text(encoding="utf-8"))["counts"]
+        scene_pins.append(pin(scene_json))
+        for key in ("models", "instances"):
+            counts[key] += int(native_counts.get(key, 0))
+        counts["bytes"] += scene_json.stat().st_size
+        skipped.extend(batch_skipped)
+    counts["skipped"] = len(skipped)
+    summary["package"] = counts
+    print("package: %s" % json.dumps(counts), flush=True)
     if skipped:
         print("first skip: %s" % skipped[0][:200], flush=True)
 
@@ -921,7 +991,7 @@ def main(argv=None):
     job = {
         "schema": "bgs-scene-exterior-view/v1",
         "land": pin(out / "land.json"),
-        "package": pin(scene_json),
+        **({"package": scene_pins[0]} if len(scene_pins) == 1 else {"packages": scene_pins}),
         "terrain_pages": pin(page_table),
         "resolution": {"width": 1280, "height": 720},
         "device": {"kind": "hardware"},
@@ -936,6 +1006,8 @@ def main(argv=None):
     }
     if bands:
         job["lod_ring"] = {"levels": bands}
+    if water_pin is not None:
+        job["water_planes"] = water_pin
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
@@ -945,4 +1017,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

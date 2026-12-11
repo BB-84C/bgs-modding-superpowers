@@ -1,5 +1,7 @@
 #include "bgs_scene/scene_package.hpp"
 #include "bgs_scene/missing_assets.hpp"
+#include "../export/export_profile.hpp"
+#include <cstdlib>
 #include <windows.h>
 #include <charconv>
 #include <cmath>
@@ -317,7 +319,6 @@ Request parse(const std::vector<std::string>& args) {
     if(!r.missing_report)for(const char* flag:{"--out","--source-manifest","--dataset-id","--revision"}) {
         if(!seen.contains(flag))throw Error("invalid_arguments","Required option missing",Json::Object{{"argument",flag}});
     }
-    if(r.missing_report&&r.context.game!="starfield")throw Error("unsupported_arguments","--collect-missing currently supports Starfield only");
     // The explicit material CDB is a starfield-only source; every other adapter
     // declares its material origin itself (NIF texture set / BGSM), so passing
     // --cdb there is a caller error rather than a silently ignored option.
@@ -364,16 +365,21 @@ fs::path executable() {
 Json envelope(bool ok,Json data,Json error=nullptr) {return Json::Object{{"ok",ok},{"command","export-scene-package"},{"data",std::move(data)},{"error",std::move(error)}};}
 int scan_missing(const Request& r,const fs::path& exe) {
     auto protected_paths=r.protected_roots;
-    protected_paths.insert(protected_paths.end(),{r.root,r.cdb,exe});
+    protected_paths.insert(protected_paths.end(),{r.root,exe});
+    if(!r.cdb.empty())protected_paths.push_back(r.cdb);
     for(const auto* p:{&r.out,&r.source_manifest})if(!p->empty())protected_paths.push_back(*p);
     for(const auto* p:{&r.refr_list,&r.place_matrix_file,&r.light_list})if(*p)protected_paths.push_back(**p);
     validate_scene_package_destination(r.work,*r.missing_report,protected_paths);
     FrozenRootProvider provider(r.root,r.limits.max_source_file_bytes);
-    FrozenRootProvider cdb_provider(r.cdb.parent_path(),r.limits.max_source_file_bytes);
-    const auto cdb_name=path_to_utf8(r.cdb.filename());
-    const auto cdb=cdb_provider.contains(cdb_name)?cdb_provider.read(cdb_name):std::shared_ptr<const FileData>{};
-    auto report=collect_starfield_missing_assets(provider,cdb.get(),r.models,r.limits.scene.object_limits,
-        r.member_block,[&](std::string_view path){return provider.contains(path);},cdb?std::string{}:"materials/"+cdb_name);
+    const auto contains=[&](std::string_view path){return provider.contains(path);};
+    MissingAssetReport report;
+    if(r.context.game=="starfield") {
+        FrozenRootProvider cdb_provider(r.cdb.parent_path(),r.limits.max_source_file_bytes);
+        const auto cdb_name=path_to_utf8(r.cdb.filename());
+        const auto cdb=cdb_provider.contains(cdb_name)?cdb_provider.read(cdb_name):std::shared_ptr<const FileData>{};
+        report=collect_starfield_missing_assets(provider,cdb.get(),r.models,r.limits.scene.object_limits,
+            r.member_block,contains,cdb?std::string{}:"materials/"+cdb_name);
+    } else report=collect_classic_missing_assets(provider,r.context.game,r.models,r.limits.scene.object_limits,contains);
     const auto text=report.data.dump()+"\n";
     if(text.size()>r.limits.max_manifest_bytes||text.size()>MAXDWORD)
         throw Error("resource_limit","Missing-assets report exceeds manifest budget");
@@ -392,13 +398,16 @@ int scan_missing(const Request& r,const fs::path& exe) {
 }
 }
 int wmain(int argc,wchar_t** argv) {
+    const auto* profile=std::getenv("BGS_SCENE_EXPORT_PROFILE");
+    export_profile::Command measured(profile&&std::string_view(profile)=="1");
     _setmode(_fileno(stdout),_O_BINARY);SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
     try {
         std::vector<std::string> args;for(int i=1;i<argc;++i)args.push_back(wide_to_utf8(argv[i]));
         if(args.size()==1&&(args[0]=="help"||args[0]=="--help")) {
             std::cout<<envelope(true,Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"placement","matrix-only; row-major column vectors, affine positive determinant"},
                 {"usage","export-scene-package --game starfield|fallout4|skyrim-se-classic|skyrim-ng --root ROOT [--cdb FILE required for starfield, rejected otherwise] --model ID LOGICAL_NIF ROOT_BLOCK --place-matrix INSTANCE MODEL M00 ... M33 [repeat groups] | --refr-list FILE | --place-matrix-file FILE --out NEW_DIR --work-root OWNED_ROOT --dataset-id ID --revision N --source-manifest FILE [--protected-root ROOT] [--max-scene-models N] [--max-scene-instances N] [--max-scene-draws N] [--max-scene-input-bytes N] [--max-scene-geometry-bytes N] [--max-object-surfaces N] [--max-object-input-bytes N] [--max-object-geometry-bytes N] [--max-source-file-bytes N] [--max-textures N] [--max-decoded-texture-bytes N] [--max-decode-scratch-bytes N] [--max-manifest-bytes N] [--max-output-bytes N] [--max-working-set-estimate-bytes N] [--working-set-headroom-bytes N] [--json]"},
-                {"collect_missing","Starfield only: --collect-missing NEW_JSON beneath --work-root; no package; exit 0=complete, 3=missing, 2=error"},
+                {"collect_missing","--collect-missing NEW_JSON beneath --work-root; no package; exit 0=complete, 3=missing, 2=error"},
+                 {"collect_missing_games",Json::Array{"starfield","fallout4","skyrim-se-classic","skyrim-ng"}},
                  {"non_starfield_domain","geometry plus the surface NIF embedded slot-0 diffuse; no separate material source, an empty shading-frame stream, and ROOT_BLOCK 0 selects the whole NIF"}}).dump()<<"\n";return 0;
         }
         if(args.empty()||args[0]!="export-scene-package")throw Error("invalid_arguments","Expected export-scene-package or help");
@@ -421,7 +430,10 @@ int wmain(int argc,wchar_t** argv) {
         LitExportScene scene;
         if(starfield) {
             FrozenRootProvider cdb_provider(r.cdb.parent_path(),r.limits.max_source_file_bytes);
-            const auto cdb=cdb_provider.read(path_to_utf8(r.cdb.filename()));
+            const auto cdb=[&] {
+                export_profile::Scope phase(export_profile::Phase::input_io);
+                return cdb_provider.read(path_to_utf8(r.cdb.filename()));
+            }();
             scene=r.member_block?
                 load_starfield_lit_member_scene_for_export(provider,*cdb,r.models,r.instances,r.limits.scene,policy,*r.member_block):
                 load_starfield_lit_scene_for_export(provider,*cdb,r.models,r.instances,r.limits.scene,policy);

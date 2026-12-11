@@ -1,0 +1,18 @@
+{
+  "schema": "bgs-scene-godot-runtime-profiles/v1",
+  "profiles": {
+    "godot-4.7.2-win64-d3d12/v1": {
+      "qualification": "Current qualified Windows GUI AMD64 D3D12/Mobile baseline, not an automatic version range",
+      "retirement_condition": "Replace only after a separately qualified runtime profile is published with product source",
+      "source_revision": "ed1daf0bf001b61586d9930840f2f1394092c079",
+      "executable": {
+        "bytes": 180858888,
+        "sha256": "ab1824f85bfd8e0e4128182c000c4003a3e042245b2967848d089b2a04b22424"
+      },
+      "machine": 34404,
+      "subsystem": 2,
+      "rendering_driver": "d3d12",
+      "rendering_method": "mobile"
+    }
+  }
+}

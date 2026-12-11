@@ -21,9 +21,9 @@ import argparse
 import json
 import os
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -73,7 +73,7 @@ class ArchiveIndex:
                 return self.found[wanted]
         return None
 
-    def extract(self, root, logical_path):
+    def extract(self, root, logical_path, *, timeout=1800):
         """Extract one logical path into root, returning the absolute target path."""
         archive = self.locate(logical_path)
         if archive is None:
@@ -81,7 +81,7 @@ class ArchiveIndex:
         wanted = logical_path.replace("\\", "/").lower()
         filter_path = self.spelling.get(wanted, logical_path)
         completed = _run([self.bgs_archive, "extract", archive, "--filter", filter_path,
-                          "--out", str(root), "--allow-game-data"])
+                          "--out", str(root), "--allow-game-data"], timeout=timeout)
         if completed.returncode != 0:
             raise RuntimeError("extract failed for " + logical_path + ": " +
                                (completed.stderr or completed.stdout)[:300])
@@ -121,9 +121,18 @@ class ArchiveIndex:
             if not (root / logical).is_file():
                 missing.setdefault(logical.lower(), logical)
         def pull(path):
-            if deadline is not None and time.monotonic() >= deadline:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 return None
-            self.extract(root, path)
+            try:
+                if remaining is None or path.lower() not in self.found:
+                    self.extract(root, path)
+                else:
+                    self.extract(root, path, timeout=remaining)
+            except subprocess.TimeoutExpired:
+                # Extraction may leave an incomplete file; never expose it to the exporter.
+                (root / path).unlink(missing_ok=True)
+                return None
             return path
 
         if workers > 1 and len(missing) > 1 and all(path in self.found for path in missing):
@@ -132,7 +141,7 @@ class ArchiveIndex:
         return [created for path in missing.values() if (created := pull(path)) is not None]
 
 
-    def ensure_grouped(self, root, logical_paths, *, workers=1):
+    def ensure_grouped(self, root, logical_paths, *, workers=1, deadline=None):
         """One archive read per bounded group of exact winning-member names."""
         root = Path(root)
         by_archive = {}
@@ -166,8 +175,18 @@ class ArchiveIndex:
             archive, members = task
             spellings = [s for _, s in members]
             pattern = spellings[0] if len(spellings) == 1 else '{' + ','.join(spellings) + '}'
-            result = _run([self.bgs_archive, '--json', 'extract', archive, '--filter', pattern,
-                           '--out', str(root), '--allow-game-data'])
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return []
+            argv = [self.bgs_archive, '--json', 'extract', archive, '--filter', pattern,
+                    '--out', str(root), '--allow-game-data']
+            try:
+                result = _run(argv) if remaining is None else _run(argv, timeout=remaining)
+            except subprocess.TimeoutExpired:
+                # Do not leave partial files for a later export pass.
+                for key, _ in members:
+                    (root / key).unlink(missing_ok=True)
+                return []
             try:
                 payload = json.loads(result.stdout)
             except ValueError:
@@ -185,7 +204,7 @@ class ArchiveIndex:
         with ThreadPoolExecutor(max_workers=min(workers, len(work))) as pool:
             return [name for batch in pool.map(pull, work) for name in batch]
 
-    def prefill(self):
+    def prefill(self, *, deadline=None):
         """List every archive once so later lookups are dictionary hits.
 
         A whole cell asks for several hundred logical paths; one filtered `list` per path and
@@ -194,7 +213,8 @@ class ArchiveIndex:
         for archive in self.archives:
             if archive in self.searched:
                 continue
-            completed = _run([self.bgs_archive, "list", archive, "--json", "--allow-game-data"])
+            remaining = 1800 if deadline is None else max(0.001, deadline - time.monotonic())
+            completed = _run([self.bgs_archive, "list", archive, "--json", "--allow-game-data"], timeout=remaining)
             if completed.returncode != 0:
                 continue
             for row in _parse_envelope(completed.stdout):

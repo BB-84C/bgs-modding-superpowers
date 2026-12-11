@@ -14,6 +14,7 @@ const ctx: ToolContext = {
     contractVersion: "0.10",
     gameMode: "Fallout4",
     commands: ["system.describe", "records.get", "records.brand_new_thing"],
+    supports: { reverseNavigation: true },
     fetchedAt: "now",
   },
 };
@@ -31,6 +32,7 @@ describe("xedit_list_capabilities tool", () => {
       drift: { onlyInDigest: string[]; onlyInLive: string[] };
     };
     expect(data.contractVersion).toBe("0.10");
+    expect(data).toMatchObject({ supports: { reverseNavigation: true } });
     expect(data.groups.length).toBeGreaterThan(0);
     expect(data.drift.onlyInLive).toContain("records.brand_new_thing");
     expect(data.drift.onlyInDigest.length).toBeGreaterThan(0);

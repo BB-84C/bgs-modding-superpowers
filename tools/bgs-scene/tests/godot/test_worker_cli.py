@@ -108,6 +108,146 @@ class ResidentLifecycleTests(unittest.TestCase):
             worker.resident_lifecycle(56, 56, env={})
 
 
+class ViewReceiptTests(unittest.TestCase):
+    def test_inline_keeps_png_without_sidecar_in_both_view_modes(self):
+        from types import SimpleNamespace
+        for worldspace in (False, True):
+            with self.subTest(worldspace=worldspace), tempfile.TemporaryDirectory() as scratch:
+                out = Path(scratch)
+                raster = out / "frame.png"
+                raster.write_bytes(png_bytes(640, 360))
+                receipt = {"ok": True, "png": {"path": str(raster)}}
+                worker.write_view_receipt(SimpleNamespace(session_id="test", inline_receipt=True),
+                                          out, receipt, worldspace=worldspace)
+                self.assertEqual(list(out.iterdir()), [raster])
+                worker.write_view_receipt(SimpleNamespace(session_id="test"), out, receipt, worldspace=worldspace)
+                suffix = "worldspace" if worldspace else "view"
+                self.assertEqual(json.loads((out / f"test-{suffix}.json").read_text()), receipt)
+
+
+class ReleaseRouteTests(unittest.TestCase):
+    def test_ng_has_classic_land_inputs_without_requiring_classic_patch_bsa(self):
+        import exterior_job_build as builder
+        classic, ng = builder.GAMES["skyrim-se-classic"], builder.GAMES["skyrim-ng"]
+        self.assertEqual(ng["worldspace"], "tamriel")
+        self.assertEqual(ng["textures"], classic["textures"])
+        self.assertIn("Skyrim - Meshes0.bsa", ng["meshes"])
+        self.assertNotIn("Skyrim - Patch.bsa", ng["meshes"])
+
+    def test_stock_data_source_uses_roster_and_no_mo2_root(self):
+        self.assertEqual(worker.asset_resolver_source_args("data:X:/Game/Data|X:/Probe/plugins.txt"),
+                         ["--data-dir", "X:/Game/Data", "--plugins", "X:/Probe/plugins.txt"])
+
+
+class AssetConvergenceTests(unittest.TestCase):
+    def test_cap_returns_last_success_without_freezing_an_unusable_round(self):
+        missing = "geometries/a/second.mesh"
+        with tempfile.TemporaryDirectory() as folder:
+            payload = {"ok": True, "data": {"missing_assets": [missing, missing]}}
+            frozen = []
+            result, ledger, pulled = worker.materialize_until_complete(
+                lambda: payload, folder, frozen.append, attempts=1)
+            self.assertEqual(result["asset_convergence"],
+                             {"degraded": "asset_convergence_cap", "assets": {"unresolved": [missing]}})
+            self.assertEqual((ledger, pulled, frozen), ([], set(), []))
+            self.assertNotIn("asset_convergence", payload)
+
+    def test_deadline_keeps_last_success_but_not_an_all_failed_run(self):
+        from unittest.mock import patch
+
+        path = "textures/with spaces.dds"
+        with tempfile.TemporaryDirectory() as folder:
+            reply = {"ok": True, "data": {"missing_assets": [path]}}
+            with patch.object(worker.time, "monotonic", side_effect=[10, 11, 12]):
+                args = (lambda: reply, folder, lambda _: self.fail("timed-out round was extracted"))
+                result, _, _ = worker.materialize_until_complete(*args, deadline=11)
+            self.assertEqual(result["asset_convergence"]["assets"]["unresolved"], [path])
+            reply = {"ok": False, "error": {"context": {"missing_assets": [path]}}}
+            with self.assertRaisesRegex(worker.WorkerError, "no usable package"):
+                worker.materialize_until_complete(lambda: reply, folder, lambda _: None, attempts=1)
+
+    def test_later_failure_at_cap_keeps_earlier_package_and_its_missing_assets(self):
+        path = "textures/medical instruments/a.dds"
+        good = {"ok": True, "data": {"skipped": ["meshes/a.nif:missing_asset:Required resource is missing: " + path]}}
+        bad = {"ok": False, "error": {"context": {"missing_assets": ["geometries/b/c.mesh"]}}}
+        run = iter([good, bad])
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / path
+            def pull(paths):
+                self.assertEqual(paths, [path])
+                target.parent.mkdir(parents=True)
+                target.write_bytes(b"asset")
+            result, ledger, frozen = worker.materialize_until_complete(lambda: next(run), folder, pull, attempts=2)
+            self.assertEqual(frozen, {path})
+            self.assertEqual(ledger, good["data"]["skipped"])
+            self.assertEqual(result["asset_convergence"]["assets"]["unresolved"], ["geometries/b/c.mesh", path])
+
+    def test_scan_only_exit_codes_are_not_package_success(self):
+        report = {"schema": "bgs-scene-missing-assets/v1", "complete": False,
+                  "missing_assets": ["textures/a.dds"], "skipped": []}
+        self.assertEqual(worker._checked_missing_report({"_returncode": 3, "ok": True}, report)["data"], report)
+        for code in (0, 2):
+            with self.assertRaises(worker.WorkerError):
+                worker._checked_missing_report({"_returncode": code, "ok": True}, report)
+
+    def test_structured_closure_uses_success_and_error_arms(self):
+        paths = ["textures/a file.dds", "geometries/x/y.mesh"]
+        bad = {"ok": False, "error": {"context": {"missing_assets": [*paths, "../foreign", "C:/foreign"]}}}
+        good = {"ok": True, "data": {"missing_assets": []}}
+        run = iter([bad, good])
+        with tempfile.TemporaryDirectory() as folder:
+            frozen = []
+            result, _, _ = worker.materialize_until_complete(lambda: next(run), folder, frozen.append)
+            self.assertEqual(frozen, [sorted(paths)])
+            self.assertEqual(result, good)
+
+
+class StarfieldCellBudgetTests(unittest.TestCase):
+    def test_starfield_cell_camera_uses_walkable_storey_and_faces_objects(self):
+        room = [{"logical": "meshes/items/chair.nif", "translation": [0, y, 2.1]} for y in (1, 2, 3)]
+        room.append({"logical": "meshes/floor.nif", "translation": [0, -20, 7]})
+        anchors = [{"model": "meshes/markers/navmeshseedmarker01.nif", "translation": xyz}
+                   for xyz in [(-1, -1, 2), (1, 1, 2), (0, 0, 2.1), (9, 9, 20)]]
+        pose = worker.starfield_cell_camera(room, anchors)
+        self.assertAlmostEqual(pose["eye"][2], 3.65)
+        self.assertTrue(-1 <= pose["eye"][1] <= 1)
+        self.assertGreater(pose["look_at"][1], pose["eye"][1])
+        self.assertLess(pose["span"], 20.0)
+
+    def test_starfield_single_seed_is_kept_inside_walk_area(self):
+        room = [{"logical": "meshes/furniture/chair01.nif", "translation": [9, 5, 10.4]}]
+        seed = [{"model": "meshes/markers/navmeshseedmarker01.nif", "translation": [6, 6, 10.4]}]
+        self.assertEqual(worker.starfield_cell_camera(room, seed)["eye"], [6, 6, 12.05])
+
+    def test_timeout_names_phase_and_measured_overrun(self):
+        error = worker.view_stage_timeout("export", 110.0, 135.0, clock=lambda: 247.25)
+        self.assertEqual(error.code, "export_budget")
+        self.assertIn("elapsed 137.25s, budget 135.00s, over by 2.25s", str(error))
+
+    def test_stage_allocations_fit_the_mcp_envelope(self):
+        phases = worker.STARFIELD_CELL_BUDGET
+        self.assertEqual(sum(phases.values()), 530)
+        self.assertLessEqual(sum(phases.values()) - phases["preflight"], 510)
+        self.assertLessEqual(phases["preflight"] + 510, 600)
+
+
+class CellLightingRoutingTests(unittest.TestCase):
+    def test_starfield_never_calls_tes5_fo4_auto_lighting_collector(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        pages = [{"cell": {"file": "Starfield.esm", "formId": "00000025"}, "references": []}]
+        with patch.object(worker, "exporter_accepts_light_list", return_value=True), \
+                patch.dict(worker.os.environ, {"BGS_SCENE_LIGHT_LIST": ""}), \
+                patch("cell_lights.collect", side_effect=AssertionError("Wrong lighting adapter")) as collect:
+            self.assertIsNone(worker.resolve_light_list(Namespace(work_root=Path.cwd(), session_id="unused"), None, "Starfield.esm", "00000025",
+                                                         pages, "starfield", "unused"))
+            collect.assert_not_called()
+            self.assertEqual(worker.resolve_light_list(Namespace(light_list="explicit.txt"), None,
+                                                        "Starfield.esm", "00000025", pages,
+                                                        "starfield", "unused"), Path("explicit.txt"))
+
+
 class CaptureConfigTests(unittest.TestCase):
     def test_software_720p_exact_shape(self):
         value = worker.build_capture_config(

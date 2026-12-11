@@ -1,4 +1,5 @@
 #include "bgs_scene/scene_package.hpp"
+#include "export_profile.hpp"
 #include "bgs_scene/instances.hpp"
 #include <windows.h>
 #include <bcrypt.h>
@@ -209,17 +210,40 @@ void observe(Budgets& b,std::string_view name,uint64_t value) {
 Json budget_json(const Budgets& b){auto a=Json::array();for(const auto& [n,v]:b)a.push_back(Json::Object{{"name",n},{"limit",v.limit},{"origin",v.caller?"caller":"default"},{"observed",v.observed}});return a;}
 void put_u32(std::vector<uint8_t>& b,uint32_t v){for(unsigned i=0;i<4;++i)b.push_back(uint8_t(v>>(8*i)));}
 void put_float(std::vector<uint8_t>& b,float f){finite(f);put_u32(b,std::bit_cast<uint32_t>(f));}
+ScenePackageFilePin pin_open_file(HANDLE file,const fs::path& expected,uint64_t max_bytes) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    require(GetFileInformationByHandle(file,&info)!=0&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),"Pinned file is not plain","unsafe_path");
+    const auto actual=opened_path(file);
+    require(path_is_within(actual,expected)&&path_is_within(expected,actual),"Opened file path changed","unsafe_path");
+    const uint64_t size=(uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
+    require(size<=max_bytes&&size<=exact_integer,"Pinned file exceeds budget","resource_limit");
+    Hash hash;std::array<uint8_t,65536> chunk{};uint64_t read=0;
+    while(read<size){DWORD got{},want=static_cast<DWORD>(std::min<uint64_t>(chunk.size(),size-read));
+        require(ReadFile(file,chunk.data(),want,&got,nullptr)&&got==want,"Short pinned file read","io_error");hash.update(std::span(chunk.data(),got));read+=got;}
+    return {actual,size,hash.finish()};
+}
 class Writer {
     fs::path path_;Handle file_;Hash hash_;uint64_t size_{};
 public:
-    explicit Writer(const fs::path& path):path_(path),file_(CreateFileW(extended(path).c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)){
+    explicit Writer(const fs::path& path):path_(path),file_(CreateFileW(extended(path).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,CREATE_NEW,
+                                                                      FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)){
         require(file_.h!=INVALID_HANDLE_VALUE,"Cannot exclusively create payload","io_error");}
     void append(std::span<const uint8_t> data){hash_.update(data);size_=add(size_,data.size());while(!data.empty()){
         const auto n=static_cast<DWORD>(std::min<size_t>(data.size(),1024*1024));DWORD wrote{};
         require(WriteFile(file_.h,data.data(),n,&wrote,nullptr)&&wrote==n,"Payload write failed","io_error");data=data.subspan(n);}}
-    ScenePackageFilePin finish(){require(FlushFileBuffers(file_.h)!=0,"Payload flush failed","io_error");file_.close();
-        const auto h=hash_.finish();auto actual=pin_scene_package_file(path_,size_);
-        require(actual.bytes==size_&&actual.sha256==h,"Payload readback differs from written bytes","io_error");return actual;}
+    ScenePackageFilePin finish(){
+        {
+            export_profile::Scope phase(export_profile::Phase::write_flush);
+            require(FlushFileBuffers(file_.h)!=0,"Payload flush failed","io_error");
+        }
+        export_profile::Scope phase(export_profile::Phase::write_readback);
+        require(SetFilePointerEx(file_.h,LARGE_INTEGER{},nullptr,FILE_BEGIN)!=0,"Cannot rewind payload for readback","io_error");
+        // Keep exclusive ownership from create through flush and byte proof.
+        // Still check the path and digest; never reopen a replaceable name.
+        const auto h=hash_.finish();auto actual=pin_open_file(file_.h,checked_path(path_,false),size_);
+        require(actual.bytes==size_&&actual.sha256==h,"Payload readback differs from written bytes","io_error");
+        file_.close();return actual;
+    }
 };
 struct TextureRow {
     const DdsTexture* texture{};bool mask{};uint32_t kind{};std::string id,source;
@@ -238,8 +262,12 @@ public:
     std::map<std::tuple<std::string,fs::path,uint64_t,std::string>,std::string> source_ids;
     std::map<std::tuple<fs::path,uint64_t,std::string>,ScenePackageFilePin> physical;
     std::map<std::tuple<fs::path,uint64_t,std::string,bool,uint32_t,std::string>,size_t> texture_ids;
+    std::set<const FileData*> verified_texture_bytes; // borrowed from scene-owned immutable bindings
     uint64_t geometry_bytes{},texture_bytes{},vertices{},indices{},surface_count{},file_count{},input_bytes{},max_input{};
-    Package(const LitExportScene& l,const ScenePackageContext& c,const ScenePackageLimits& caps):loaded(l),context(c),limits(caps),view(make_lit_export_view(l)),meter(budgets(caps,c.caller_limit_names)){}
+    Package(const LitExportScene& l,const ScenePackageContext& c,const ScenePackageLimits& caps):loaded(l),context(c),limits(caps),view([&]{
+        export_profile::Scope phase(export_profile::Phase::export_view);
+        return make_lit_export_view(l);
+    }()),meter(budgets(caps,c.caller_limit_names)){}
     std::string source(const SourceFile& s) {
         require(s.size>0&&s.size<=exact_integer,"Missing source byte identity");hash_string(s.sha256);
         require(!s.physical_path.empty()&&s.physical_path.is_absolute(),"Source lacks absolute physical identity","unsafe_path");
@@ -248,6 +276,7 @@ public:
         if(!physical.contains(pk)) {
             observe(meter,"source_file_bytes",std::max(max_input,s.size));
             observe(meter,"unique_input_bytes",add(input_bytes,s.size));
+            export_profile::Scope phase(export_profile::Phase::source_pin);
             auto pin=pin_scene_package_file(s.physical_path,limits.max_source_file_bytes);
             require(pin.bytes==s.size&&pin.sha256==s.sha256,"Source changed since typed acquisition","source_changed");
             require(path_is_within(pin.path,s.physical_path)&&path_is_within(s.physical_path,pin.path),"Source opened identity changed","source_changed");
@@ -265,8 +294,12 @@ public:
     }
     std::string texture(const std::shared_ptr<const DdsTexture>& t,const std::string& path,bool mask,uint32_t kind) {
         require(t&&t->file,"Declared texture lacks immutable bytes","invalid_lit_binding");logical(path,"textures/",".dds");
-        require(t->file->source.logical_path==path&&t->file->source.size==t->file->bytes.size()&&sha256(t->file->bytes)==t->file->source.sha256,
+        require(t->file->source.logical_path==path&&t->file->source.size==t->file->bytes.size(),
             "Texture source/retained bytes mismatch","invalid_lit_binding");
+        if(verified_texture_bytes.emplace(t->file.get()).second) {
+            export_profile::Scope phase(export_profile::Phase::texture_verify);
+            require(sha256(t->file->bytes)==t->file->source.sha256,"Texture source/retained bytes mismatch","invalid_lit_binding");
+        }
         require(mask?kind<=1:kind<5,"Unknown texture role/purpose","invalid_lit_binding");
         const auto src=source(t->file->source);const auto& s=t->file->source;
         // Keep logical aliases as separate rows so every binding still resolves
@@ -423,15 +456,8 @@ public:
 ScenePackageFilePin pin_scene_package_file(const std::filesystem::path& path,uint64_t max_bytes) {
     using namespace package_detail;auto p=checked_path(path,false);
     Handle file(CreateFileW(extended(p).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
-    require(file.h!=INVALID_HANDLE_VALUE,"Cannot open pinned file","io_error");BY_HANDLE_FILE_INFORMATION info{};
-    require(GetFileInformationByHandle(file.h,&info)!=0&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),"Pinned file is not plain","unsafe_path");
-    const auto actual=opened_path(file.h);require(path_is_within(actual,p)&&path_is_within(p,actual),"Opened file path changed","unsafe_path");
-    const uint64_t size=(uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
-    require(size<=max_bytes&&size<=exact_integer,"Pinned file exceeds budget","resource_limit");
-    Hash hash;std::array<uint8_t,65536> chunk{};uint64_t read=0;
-    while(read<size){DWORD got{},want=static_cast<DWORD>(std::min<uint64_t>(chunk.size(),size-read));
-        require(ReadFile(file.h,chunk.data(),want,&got,nullptr)&&got==want,"Short pinned file read","io_error");hash.update(std::span(chunk.data(),got));read+=got;}
-    return {actual,size,hash.finish()};
+    require(file.h!=INVALID_HANDLE_VALUE,"Cannot open pinned file","io_error");
+    return pin_open_file(file.h,p,max_bytes);
 }
 void validate_scene_package_limits(const ScenePackageLimits& l) {
     using namespace package_detail;(void)budgets(l,{});validate_lit_object_limits(l.scene.object_limits);
@@ -457,6 +483,7 @@ void validate_scene_package_destination(const std::filesystem::path& work_root,c
 
 namespace package_detail {
 void Package::prepare() {
+    export_profile::Scope phase(export_profile::Phase::package_prepare);
     validate_scene_package_limits(limits);identifier(context.dataset_id);
     require(context.revision>0&&context.revision<=exact_integer,"Invalid revision","invalid_arguments");
     hash_string(context.producer_executable_sha256);hash_string(context.producer_source_manifest_sha256);
@@ -629,6 +656,7 @@ uint64_t Package::admit_manifest() {
 }
 
 void Package::emit(OwnedOutput& output) {
+    export_profile::Scope phase(export_profile::Phase::write);
 #ifdef BGS_SCENE_PACKAGE_TEST_HOOKS
     package_test::emission_enter();
 #endif
@@ -667,6 +695,7 @@ void Package::emit(OwnedOutput& output) {
         for(const auto& mip:t.mips) {
             const std::span<const uint8_t> slice=std::span(source_bytes).subspan(mip.offset,mip.size_bytes);
             writer.append(slice);
+            export_profile::Scope phase(export_profile::Phase::texture_mip_hash);
             const auto digest=sha256(slice);hash_string(digest);
             textures.at(texture_cursor)["mips"].at(level++)["sha256"]=digest;
             offset=add(offset,slice.size());
@@ -736,7 +765,10 @@ ScenePackageReceipt write_scene_package(const LitExportScene& scene,const SceneP
     defer_admission=package_test::defer_admission_for_counterfactual();
 #endif
     uint64_t admitted_manifest_bytes=0;
-    if(!defer_admission)admitted_manifest_bytes=package.admit_manifest();
+    if(!defer_admission) {
+        export_profile::Scope phase(export_profile::Phase::manifest);
+        admitted_manifest_bytes=package.admit_manifest();
+    }
     auto protected_all=package.protected_paths;protected_all.insert(protected_all.end(),protected_inputs.begin(),protected_inputs.end());
 #ifdef BGS_SCENE_PACKAGE_TEST_HOOKS
     package_test::staging_enter();
@@ -745,13 +777,18 @@ ScenePackageReceipt write_scene_package(const LitExportScene& scene,const SceneP
     try {
         package.emit(output);
         if(defer_admission)admitted_manifest_bytes=package.admit_manifest();
-        const auto text=package.manifest_text();
-        require(text.size()==admitted_manifest_bytes,"Real hashes changed admitted manifest length","internal_error");
-        Writer manifest(output.file_path("scene.json"));manifest.append(std::span(reinterpret_cast<const uint8_t*>(text.data()),text.size()));
-        const auto pin=manifest.finish();auto document=package.document();
-        // Json remains output-only; operator[] accesses our own builder, not parsed input.
-        ScenePackageReceipt receipt{output.destination_path()/"scene.json",pin.bytes,pin.sha256,document["counts"].to_core(),budget_json(package.meter).to_core()};
-        output.publish();return receipt;
+        auto receipt=[&] {
+            export_profile::Scope phase(export_profile::Phase::final_manifest);
+            const auto text=package.manifest_text();
+            require(text.size()==admitted_manifest_bytes,"Real hashes changed admitted manifest length","internal_error");
+            Writer manifest(output.file_path("scene.json"));manifest.append(std::span(reinterpret_cast<const uint8_t*>(text.data()),text.size()));
+            const auto pin=manifest.finish();auto document=package.document();
+            // Json remains output-only; operator[] accesses our own builder, not parsed input.
+            return ScenePackageReceipt{output.destination_path()/"scene.json",pin.bytes,pin.sha256,
+                document["counts"].to_core(),budget_json(package.meter).to_core()};
+        }();
+        {export_profile::Scope phase(export_profile::Phase::publication);output.publish();}
+        return receipt;
     }catch(const Error& original){auto ctx=original.context();try{output.cleanup();ctx["owned_staging_cleanup"]="complete";}
         catch(const std::exception& cleanup){ctx["owned_staging_residue"]=path_to_utf8(output.staging_path());ctx["cleanup_error"]=cleanup.what();}
         throw Error(original.code(),original.what(),std::move(ctx));

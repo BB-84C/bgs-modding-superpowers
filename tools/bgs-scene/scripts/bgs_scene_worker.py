@@ -79,7 +79,7 @@ CLOSURE = (
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
-                    "scene_json_admission.gd", "signed_normal_texture.gd")
+                    "scene_json_admission.gd", "signed_normal_texture.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -1005,7 +1005,11 @@ def finalize_world_job(layout, job_output, job, argv, pid, exit_code, elapsed, p
 
 
 def command_world_capture(args):
-    """Run the finite portable-world job: stage, launch, wait for exit, verify the receipt."""
+    """Run a pinned portable world or native exterior with one renderer and ordered poses."""
+    config_path = Path(godot_session.ordinary_path(args.config))
+    raw_job = read_json(config_path)
+    if isinstance(raw_job, dict) and raw_job.get("schema") == "bgs-scene-exterior-view/v1":
+        return command_exterior_view(args, raw_job)
     layout = new_session_layout(args.work_root, args.session_id)
     require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
             "--adapter-index must be a non-negative integer")
@@ -1091,7 +1095,8 @@ def command_capture(args):
     shot = verify_capture(response, layout, control.get("capture_size"))
     control["last_capture"] = shot
     save_control(layout, control)
-    return {"ok": True, "status": "completed", "sequence": int(response["sequence"]), "state_revision": int(response["state_revision"]), **shot}
+    return {"ok": True, "status": "completed", "sequence": int(response["sequence"]),
+            "state_revision": int(response["state_revision"]), "camera": state_camera(response), **shot}
 
 
 def apply_record_batch(layout, control, batch_value, *, reason, timeout, session=None, generation=None, batch_pin=None, game=None):
@@ -1247,12 +1252,23 @@ def _file_for_form_id(files, form_id):
     raise WorkerError("xedit_base", "no loaded file owns form prefix %s" % prefix)
 
 
-def read_view_record(pipe, files, file_name, form_id, game):
+def read_view_record(pipe, files, file_name, form_id, game, *, winning=False):
     """Read one REFR's seven leaves, its base object and that base model filename through xEdit."""
     text = form_id[2:] if form_id[:2].lower() == "0x" else form_id
     if not (1 <= len(text) <= 8 and all(c in "0123456789abcdefABCDEF" for c in text)):
         raise WorkerError("record_form_id", "record form id must be 1..8 hex digits: %s" % form_id)
     text = text.upper().zfill(8)
+    record_file = file_name
+    if winning:
+        resolved = _xedit_call(pipe, "records.winning_override", {"file": file_name, "formId": text},
+                               "%s:%s winning override" % (file_name, text))
+        winner = resolved.get("object") or {}
+        locator = resolved.get("locator") or {}
+        require(winner.get("signature") in {"REFR", "ACHR"} and not winner.get("isDeleted")
+                and str(locator.get("formId", "")).upper() == text and bool(locator.get("file")),
+                "record_rebind", "Cannot refresh deleted or replaced placement %s:%s" % (file_name, text))
+        file_name = locator["file"]
+        record_file = _file_for_form_id(files, text)
     fields = []
     bit_source = "payload-bits"
     for path in REFR_FIELDS:
@@ -1290,7 +1306,8 @@ def read_view_record(pipe, files, file_name, form_id, game):
     base_file = _file_for_form_id(files, base_id)
     nif = _logical_nif(_xedit_model_path(pipe, base_file, base_id))
     return {
-        "record": {"file": file_name, "formId": text},
+        "record": {"file": record_file, "formId": text},
+        "sourceFile": file_name,
         "bit_source": bit_source,
         "signature": signature,
         "base": {"file": base_file, "formId": base_id, "display": display[:200]},
@@ -1382,6 +1399,20 @@ def materialize_until_complete(run, root, ensure_missing, attempts=24, after_rou
     payload = dict(payload, asset_convergence={"degraded": "asset_convergence_cap",
                                                 "assets": {"unresolved": unresolved}})
     return payload, ledger, {path for path in attempted if (root / path).is_file()}
+
+
+# Seconds. Keep in lockstep with the Starfield cell parent budget in the MCP.
+# Asset work and package publication have separate deadlines: neither can
+# consume the renderer's time. Freeze includes both initial NIFs and dependencies.
+STARFIELD_CELL_BUDGET = {"preflight": 40, "archive_index": 20, "freeze": 210,
+                         "scan": 25, "export": 135, "godot_ready": 55,
+                         "capture": 15, "close": 15, "delivery": 15}
+
+
+def view_stage_timeout(name, started, budget, clock=time.monotonic):
+    elapsed = max(0.0, clock() - started)
+    return WorkerError(f"{name}_budget", f"{name} timed out: elapsed {elapsed:.2f}s, "
+                       f"budget {budget:.2f}s, over by {max(0.0, elapsed - budget):.2f}s")
 
 
 def _exporter_payload(exporter, argv, timeout=900):
@@ -1771,29 +1802,34 @@ def materialize_mo2_assets(source, refr_list, destination):
     return destination
 
 
-def materialize_mo2_paths(source, paths, destination):
+def asset_resolver_source_args(source):
+    if source.startswith("data:"):
+        data, _, plugins = source[len("data:"):].partition("|")
+        return ["--data-dir", data] + (["--plugins", plugins] if plugins else [])
+    require(source.startswith("mo2:"), "asset_source", "expected a data: or mo2: asset source")
+    raw = source[len("mo2:"):]
+    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
+    return ["--root", root or raw, "--profile", profile or "Default"]
+
+
+def materialize_mo2_paths(source, paths, destination, *, cache_dir=None):
     """Materialize explicit virtual paths through MO2 priority into an existing virtual Data root.
 
     Same resolver as `materialize_mo2_assets`, but driven by an explicit path list: this is how a
     missing dependency the exporter named (Starfield's external `geometries/<h>/<h>.mesh`, a texture
     a NIF names) is lifted into the root without re-listing the whole roster.
     """
-    raw = source[len("mo2:"):]
-    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
-    if not root:
-        root, profile = raw, "Default"
     engine = Path(os.environ.get("BGS_MO2_ASSETS_ENGINE", str(MO2_ASSETS_ENGINE)))
     installed = shutil.which("mo2-assets")
+    require(engine.is_dir() or installed is not None, "asset_source", "asset resolver not found")
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     paths_file = destination.parent / (destination.name + ".extra-paths.txt")
     paths_file.write_text("\n".join(sorted(paths)) + "\n", encoding="utf-8")
-    launcher = [installed] if installed else [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"]
-    argv = launcher + ["resolve-assets",
-                       "--root", root, "--profile", profile or "Default",
-                       "--paths-file", str(paths_file),
-                       "--materialize", str(destination)]
-    cache_dir = os.environ.get("BGS_MO2_ASSETS_CACHE")
+    launcher = [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"] if engine.is_dir() else [installed]
+    argv = launcher + ["resolve-assets", *asset_resolver_source_args(source),
+                       "--paths-file", str(paths_file), "--materialize", str(destination)]
+    cache_dir = cache_dir or os.environ.get("BGS_MO2_ASSETS_CACHE")
     if cache_dir:
         argv.extend(["--cache-dir", str(cache_dir)])
     resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
@@ -2031,6 +2067,48 @@ def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
             "span": max(span, 120.0)}
 
 
+def starfield_cell_camera(instances, roster):
+    """Choose a same-storey aisle and face the densest cone of placed props.
+
+    These are authored navmesh seed REFRs, not decoded NAVM triangles. Keep
+    them as pose evidence even though the exporter deliberately omits them.
+    """
+    seeds = sorted({tuple(row["translation"]) for row in roster
+                    if "navmeshseedmarker" in row["model"].lower()})
+    furniture = [item["translation"] for item in instances
+                 if any(key in item["logical"] for key in ("/furniture/", "bench", "counter", "table", "stool"))]
+    doors = [row["translation"] for row in roster
+             if any(key in row["model"].lower() for key in ("doormarker", "teleportmarker"))]
+    anchors = seeds or furniture or doors or [item["translation"] for item in instances]
+    # Never average the height of two decks. Prefer the plane supported by the
+    # most seeds (within 25 cm), and use its median height as the floor proxy.
+    plane = max(anchors, key=lambda point: sum(abs(a[2] - point[2]) <= 0.25 for a in anchors))[2]
+    level = [a for a in anchors if abs(a[2] - plane) <= 0.25]
+    floor = _median([a[2] for a in level])
+    centre = [(min(a[i] for a in level) + max(a[i] for a in level)) * 0.5 for i in (0, 1)]
+    # With multiple anchors use the bounding-box centre; a single observed
+    # seed is stronger evidence than a guessed offset into the nearest wall.
+    eye = [*centre, floor + 1.65]
+    def nearby_props():
+        for item in instances:
+            if not item["logical"].startswith(("meshes/items/", "meshes/furniture/", "meshes/setdressing/")):
+                continue
+            x, y, z = item["translation"]
+            dx, dy = x - eye[0], y - eye[1]
+            distance = math.hypot(dx, dy)
+            if 0.8 <= distance <= 12 and floor - 0.25 <= z <= floor + 2.7:
+                yield dx / distance, dy / distance, distance
+    points = list(nearby_props())
+    headings = [(math.cos(i * math.pi / 16), math.sin(i * math.pi / 16)) for i in range(32)]
+    def sector(heading):
+        return [distance for x, y, distance in points if heading[0] * x + heading[1] * y >= 0.69]
+    heading = max(headings, key=lambda h: (len(sector(h)), sum(sector(h))))
+    distance = min(7.0, max(2.5, _median(sector(heading)) if points else 4.0))
+    aim = [eye[0] + heading[0] * distance, eye[1] + heading[1] * distance, floor + 0.95]
+    return {"eye": eye, "look_at": aim, "up": [0.0, 0.0, 1.0],
+            "span": 2.0 * math.dist(eye, aim) * math.tan(math.radians(35.0))}
+
+
 def frame_camera(bounds, target_fill=1.0):
     """Three-quarter camera whose projected AABB fills the requested fraction of the frame."""
     if bounds is None:
@@ -2105,7 +2183,10 @@ def resolve_light_list(args, pipe, cell_file, cell_id, pages, game, exporter):
     environment = os.environ.get("BGS_SCENE_LIGHT_LIST")
     if environment:
         return Path(environment)
-    if not pages:
+    # This collector understands TES5/FO4 XCLL only. A live Starfield reply
+    # can otherwise produce an empty default fog row (far=0), which the
+    # Godot package consumer correctly refuses. Explicit Starfield lists remain opt-in.
+    if game not in {"skyrim-ng", "skyrim-se-classic", "fallout4"} or not pages:
         return None
     try:
         import cell_lights
@@ -2355,8 +2436,10 @@ def command_roster(args):
                 if key in seen:
                     continue
                 seen.append(key)
-                row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game)
+                row = read_view_record(pipe, files, file_name.strip(), form_id.strip(), args.game,
+                                       winning=getattr(args, "winning", False))
                 records.append({"file": row["record"]["file"], "formId": row["record"]["formId"],
+                                "sourceFile": row["sourceFile"],
                                 "signature": row["signature"], "nif": row["nif"],
                                 "instance_id": "refr-" + row["record"]["formId"][-6:],
                                 "fields": [{"path": field["path"], "bits": field["bits"]}
@@ -2878,6 +2961,18 @@ def command_worldspace_view(args):
                                        height=getattr(args, "camera_height", None),
                                        distance=getattr(args, "camera_distance", None),
                                        yaw=getattr(args, "camera_yaw", None))
+            if override is None and all(getattr(args, key, None) is None
+                                        for key in ("camera_height", "camera_distance", "camera_yaw")):
+                # The worker can test the actual staged geometry after renderer transforms
+                # and ground contact have been applied. Explicit caller poses stay fixed.
+                bearing = sorted(camera["bearing_candidates"], key=lambda row: (
+                    row["near_ratio"] > WORLDSPACE_NEAR_SHARE_LIMIT, -row["ahead"], row["near_ratio"]))[1]
+                eye = camera["eye"]
+                alternate = dict(camera, **_overview_candidate(
+                    eye[0], -eye[2], eye[1] - camera["height"], camera["height"],
+                    camera["distance"], camera["pitch"], bearing["yaw"]))
+                alternate.update(yaw=bearing["yaw"], near_ratio=bearing["near_ratio"], instances_ahead=bearing["ahead"])
+                job["overview_clearance"] = {"alternate": alternate}
         job["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
         job["device"] = {"kind": args.device}
         job["device_name"] = args.device_name
@@ -2895,6 +2990,7 @@ def command_worldspace_view(args):
         write_new_json(job_path, job)
         runner = argparse.Namespace(**{**vars(args), "config": job_path, "dry_run": False})
         result = run_exterior_job(runner, job, layout, godot, product_root)
+    camera = result["frames"][0].get("camera", camera)
     out = Path(godot_session.ordinary_path(str(args.out)))
     out.mkdir(parents=True, exist_ok=True)
     png = out / (args.session_id + "-worldspace.png")
@@ -2920,9 +3016,18 @@ def command_worldspace_view(args):
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),
     }
-    write_new_json(out / (args.session_id + "-worldspace.json"), receipt)
+    write_view_receipt(args, out, receipt, worldspace=True)
     return receipt
 
+
+def write_view_receipt(args, out, receipt, *, worldspace=False):
+    if getattr(args, "inline_receipt", False):
+        return
+    if worldspace:
+        write_new_json(out / (args.session_id + "-worldspace.json"), receipt)
+    else:
+        (out / (args.session_id + "-view.json")).write_text(
+            json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def command_view(args):
@@ -3043,21 +3148,54 @@ def command_view(args):
             "asset_convergence", "asset limits must be 1..100 rounds and 0..1800 seconds (exclusive zero)")
     convergence_deadline = time.monotonic() + convergence_seconds
     scan_supported = cell_view is not None and args.game == "starfield" and b"--collect-missing" in exporter.read_bytes()
-    scan_deadline = convergence_deadline - min(75.0, convergence_seconds * 0.35)
+    profile = STARFIELD_CELL_BUDGET if scan_supported and getattr(args, "bounded_starfield_cell", False) else None
+    require(not getattr(args, "bounded_starfield_cell", False) or profile, "asset_scan",
+            "The bounded Starfield cell route requires a dependency-scan-capable exporter")
+    stage_times = {}
+
+    def run_stage(name, task, *pos, **kw):
+        started = time.monotonic()
+        try:
+            return task(*pos, **kw)
+        except subprocess.TimeoutExpired as error:
+            raise view_stage_timeout(name, started, float(error.timeout)) from None
+        except WorkerError as error:
+            if profile and error.code == "timeout":
+                raise view_stage_timeout(name, started, profile[name]) from error
+            raise
+        finally:
+            stage_times[name] = stage_times.get(name, 0.0) + time.monotonic() - started
+
+    def remaining(stage):
+        return max(0.0, profile[stage] - stage_times.get(stage, 0.0))
+
+    def freeze_deadline():
+        return min(extraction_deadline, time.monotonic() + remaining("freeze")) if profile else extraction_deadline
+
+    def freeze_paths(target, paths):
+        indexed = all(archive in freezer.searched for archive in freezer.archives)
+        extract = freezer.ensure_grouped if args.game == "starfield" and indexed else freezer.ensure
+        return run_stage("freeze", extract, target, [p for p in paths if not indexed or p.lower() in freezer.found],
+                         workers=6 if args.game == "starfield" else 1, deadline=freeze_deadline())
+
+    # A scan publishes names, not a package. In the bounded route, publication
+    # receives its own budget irrespective of the time archive reads consumed.
+    scan_deadline = (time.monotonic() + sum(profile[key] for key in ("archive_index", "freeze", "scan"))
+                     if profile else convergence_deadline - min(35.0, convergence_seconds * 0.20))
     extraction_deadline = scan_deadline if scan_supported else convergence_deadline
     if cell_view is not None and args.asset_archive:
         import scene_asset_freeze
         freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, args.asset_archive)
-        freezer.prefill()
+        if profile:
+            run_stage("archive_index", freezer.prefill, deadline=time.monotonic() + remaining("archive_index"))
+        else:
+            run_stage("archive_index", freezer.prefill)
         assets_root = layout["work_root"] / (args.session_id + "-assets")
         assets_root.mkdir(parents=True, exist_ok=True)
-        needed = [nif for nif in models]
-        indexed = all(archive in freezer.searched for archive in freezer.archives)
-        freezer.ensure(assets_root, [p for p in needed if not indexed or p.lower() in freezer.found],
-                       workers=6 if args.game == "starfield" else 1, deadline=extraction_deadline)
+        freeze_paths(assets_root, models)
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
-    if cell_view is not None and args.asset_source:
+    if cell_view is not None and args.asset_source and args.root is None and not args.asset_source.startswith("data:"):
         root = layout["work_root"] / (args.session_id + "-assets")
         root.mkdir(parents=True, exist_ok=True)
     if cell_view is not None:
@@ -3088,7 +3226,7 @@ def command_view(args):
             angle_mode = os.environ.get("BGS_SCENE_REFR_LIST_ANGLES", "radians")
             write_cell_refr_list(refr_list, instances, aliases, angle_mode)
             argv.extend(["--refr-list", str(refr_list)])
-        if getattr(args, "asset_source", None):
+        if args.asset_source and args.root is None and not args.asset_source.startswith("data:"):
             roster_digest = _file_digest(refr_list)
             source_key = _cache_key("materialize", args.asset_source, roster_digest)
             materialized = cache_root / "materialized" / source_key
@@ -3112,7 +3250,8 @@ def command_view(args):
             root = materialized
             export_root = root
             argv[argv.index("--root") + 1] = str(export_root)
-            cell_view["asset_source"] = str(root)
+        if args.asset_source:
+            cell_view["asset_source"] = args.asset_source
     for row in read:
         if row["nif"] not in model_ids:
             model_ids[row["nif"]] = _model_id(row["nif"])
@@ -3128,7 +3267,7 @@ def command_view(args):
                  "--dataset-id", args.session_id[:48], "--revision", "1",
                  "--source-manifest", str(manifest), "--json",
                  "--max-scene-models", str(args.max_models),
-                 "--max-scene-instances", str(getattr(args, "max_instances", None) or args.max_models),
+                 "--max-scene-instances", str(getattr(args, "max_instances", None) or 4096),
                  "--max-scene-draws", str(args.max_draws)])
     degraded = []
     if cell_view is not None:
@@ -3162,11 +3301,10 @@ def command_view(args):
                 if freezer is not None:
                     # A missing member in a fully indexed archive set is an asset gap,
                     # not permission to abort a package with otherwise usable models.
-                    indexed = all(archive in freezer.searched for archive in freezer.archives)
-                    freezer.ensure(export_root, [p for p in paths if not indexed or p.lower() in freezer.found],
-                                   workers=6 if args.game == "starfield" else 1, deadline=extraction_deadline)
+                    freeze_paths(export_root, paths)
                 elif args.asset_source:
-                    materialize_mo2_paths(args.asset_source, paths, export_root)
+                    # Use the call-owned cache, never the resolver's game-root default.
+                    materialize_mo2_paths(args.asset_source, paths, export_root, cache_dir=cache_root / "dependency-index")
                 else:
                     raise WorkerError("export",
                                       "the cell needs %s but no --asset-archive/--asset-source was "
@@ -3178,8 +3316,8 @@ def command_view(args):
                 if candidate.exists():
                     shutil.rmtree(candidate)
                 argv[out_slot] = str(candidate)
-                timeout = max(0.001, convergence_deadline - time.monotonic())
-                payload = _exporter_payload(exporter, argv, timeout=timeout)
+                timeout = remaining("export") if profile else convergence_deadline - time.monotonic()
+                payload = run_stage("export", _exporter_payload, exporter, argv, timeout=max(0.001, timeout))
                 if payload.get("ok") is True:
                     require((candidate / "scene.json").is_file(), "export",
                             "exporter reported success without scene.json")
@@ -3194,8 +3332,11 @@ def command_view(args):
                     scans += 1
                     report = layout["work_root"] / f"{args.session_id}.asset-scan-{scans}.json"
                     require(not report.exists(), "asset_scan", "missing-assets report must be fresh")
-                    reply = _exporter_payload(exporter, argv + ["--collect-missing", str(report)],
-                                              timeout=max(0.001, scan_deadline - time.monotonic()))
+                    timeout = scan_deadline - time.monotonic()
+                    if profile:
+                        timeout = min(timeout, remaining("scan"))
+                    reply = run_stage("scan", _exporter_payload, exporter,
+                                      argv + ["--collect-missing", str(report)], timeout=max(0.001, timeout))
                     return _checked_missing_report(reply, read_json(report) if report.is_file() else None)
 
                 try:
@@ -3203,9 +3344,10 @@ def command_view(args):
                         run_scan, export_root, ensure_missing, attempts=convergence_rounds,
                         deadline=scan_deadline)
                 except WorkerError as error:
-                    if error.code != "asset_convergence_cap":
+                    if error.code not in {"asset_convergence_cap", "scan_budget"}:
                         raise
-                    scan = {"asset_convergence": {"degraded": "asset_convergence_cap", "assets": {"unresolved": []}}}
+                    scan = {"asset_convergence": {"degraded": "asset_convergence_cap", "assets": {"unresolved": []},
+                                                        "asset_budget_reason": str(error)}}
                     frozen_paths = set()
                 convergence = scan.get("asset_convergence") or {}
                 # A scan cannot publish a package. Even on a scan cap try the current
@@ -3236,8 +3378,7 @@ def command_view(args):
                                  "instances": sum(1 for item in instances
                                                   if item["logical"] == logical)})
             cell_view["degraded"] = degraded
-            cell_view["frozen_dependencies"] = sorted(frozen)
-            package_dir = cached_package
+            cell_view["frozen_dependencies"] = sorted(frozen_paths)
     else:
         _run_exporter(exporter, argv)
     timings["export"] = round(time.time() - clock0, 2)
@@ -3254,7 +3395,10 @@ def command_view(args):
     cell_bounds = cell_bounds_from_instances(instances) if cell_view is not None else None
     floors = floor_levels(instances) if cell_view is not None else []
     if camera is None and cell_view is not None:
-        camera = cached_camera(cache_root, package_dir.name, frame)
+        if args.game == "starfield" and frame == "interior":
+            camera = starfield_cell_camera(instances, rows)
+        else:
+            camera = cached_camera(cache_root, package_dir.name, frame)
     if camera is None:
         timings["camera_start"] = round(time.time() - clock0, 2)
         inside = cell_view is not None and frame == "interior"
@@ -3275,7 +3419,7 @@ def command_view(args):
     timings["camera"] = round(time.time() - clock0, 2)
     interior_frame = cell_view is not None and args.frame == "interior"
     projection = args.projection or ("perspective" if interior_frame else "orthogonal")
-    default_fov = 90.0 if frame == "cell" else 75.0
+    default_fov = 90.0 if frame == "cell" else (70.0 if args.game == "starfield" else 75.0)
     fov = args.fov if args.fov is not None else (default_fov if projection == "perspective" else None)
     if cell_view is not None:
         scene_document = read_json(scene)
@@ -3337,27 +3481,32 @@ def command_view(args):
                        "view_hint": (view_hint or {}).get("view_hint") if view_hint else None,
                        "diagnostic": shot.get("diagnostic"), **convergence,
                        "timings": dict(timings, total=round(time.time() - clock0, 2))}
-            (out_dir / (args.session_id + "-view.json")).write_text(
-                json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            write_view_receipt(args, out_dir, receipt)
             return receipt
-    started = command_start(start_args)
+    if profile:
+        start_args.ready_timeout = min(start_args.ready_timeout, profile["godot_ready"])
+    started = run_stage("godot_ready", command_start, start_args)
     timings["worker_start"] = round(time.time() - clock0, 2)
     if getattr(args, "reuse_worker", False):
         remember_worker(cache_root, worker_key, started)
     shot = None
     closed = None
     try:
-        if camera is not None:
+        if camera is not None and not profile:
             command_camera(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
                                               timeout=args.timeout, camera=json.dumps(camera),
                                               eye=None, look_at=None, up=None, span=None))
-        shot = command_capture(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
-                                                  timeout=args.timeout))
+        shot = run_stage("capture", command_capture, argparse.Namespace(
+            work_root=args.work_root, session_id=args.session_id,
+            timeout=min(args.timeout, profile["capture"]) if profile else args.timeout))
         timings["capture"] = round(time.time() - clock0, 2)
     finally:
         if not args.keep_session and not getattr(args, "reuse_worker", False):
-            closed = command_close(argparse.Namespace(work_root=args.work_root, session_id=args.session_id,
-                                                      timeout=args.timeout, exit_timeout=args.exit_timeout))
+            close_part = profile["close"] / 2 if profile else None
+            closed = run_stage("close", command_close, argparse.Namespace(
+                work_root=args.work_root, session_id=args.session_id,
+                timeout=min(args.timeout, close_part) if close_part else args.timeout,
+                exit_timeout=min(args.exit_timeout, close_part) if close_part else args.exit_timeout))
     out_dir = Path(godot_session.ordinary_path(str(args.out)))
     out_dir.mkdir(parents=True, exist_ok=True)
     source = layout["worker"] / shot["png"]
@@ -3376,7 +3525,7 @@ def command_view(args):
                      "bits": {field["path"]: field["bits"] for field in row["fields"]}} for row in read],
         "cell": cell_view,
         "package": {"path": str(scene), "sha256": pin(scene)["sha256"], "bytes": scene.stat().st_size,
-                    "exporter": pin(exporter)["sha256"]},
+                    "exporter": pin(exporter)["sha256"], "counts": _scene_document.get("counts")},
         "manifest": pin(manifest),
         "root_blocks": {nif: block for nif, block in model_blocks.items()},
         "refr_list": pin(refr_list) if refr_list is not None else None,
@@ -3386,10 +3535,11 @@ def command_view(args):
         "diagnostic": shot.get("diagnostic"),
         "worker": {"start": started, "capture": shot, "close": closed},
         **convergence,
+        **({"budget_seconds": profile, "stage_seconds": {k: round(v, 3) for k, v in stage_times.items()}}
+           if profile else {}),
         "timings": dict(timings, total=round(time.time() - clock0, 2)),
     }
-    (out_dir / (args.session_id + "-view.json")).write_text(
-        json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    write_view_receipt(args, out_dir, receipt)
     if not args.keep_package:
         # The cached package is shared by every later view of this room; only the session-local
         # export directory may be removed here.
@@ -3817,8 +3967,30 @@ def exterior_package_pins(job):
     return pins
 
 
+def validate_exterior_poses(job):
+    poses = job.get("poses")
+    require(isinstance(poses, list) and 1 <= len(poses) <= world_contract.MAX_POSES,
+            "exterior_poses", f"poses must hold 1..{world_contract.MAX_POSES} entries")
+    seen = set()
+    for pose in poses:
+        pose_id = pose.get("id") if isinstance(pose, dict) else None
+        require(isinstance(pose_id, str) and 1 <= len(pose_id) <= 64 and pose_id.isascii()
+                and all(char.isalnum() or char in "_-" for char in pose_id) and pose_id not in seen, "exterior_poses", "pose identifiers must be safe and unique")
+        seen.add(pose_id)
+        try:
+            normalized = world_contract.normalize_camera(pose.get("camera"))
+        except world_contract.ContractError as error:
+            raise WorkerError("exterior_poses", f"{pose_id}: {error}") from None
+        require(normalized["projection"] == "perspective", "exterior_poses", f"{pose_id}: provide fov")
+        offset = pose.get("ground_offset_bu")
+        if "ground_offset_bu" in pose:
+            require(isinstance(offset, (int, float)) and not isinstance(offset, bool) and 5 < offset <= 5000,
+                    "exterior_poses", f"{pose_id}: ground_offset_bu must be in (5, 5000]")
+
+
 def run_exterior_job(args, job, layout, godot, product_root, *, producer=None):
-    """Stage, launch and verify one exterior job; shared by `exterior-view` and `view --worldspace`."""
+    """Stage and launch one exterior job shared by exterior-view, view and world-capture."""
+    validate_exterior_poses(job)
     exterior_package_pins(job)
     # A worldspace view creates its session directory (and its chain output) before the job
     # reaches this point, so this must not insist on creating it fresh.
@@ -3897,19 +4069,26 @@ def run_exterior_job(args, job, layout, godot, product_root, *, producer=None):
     require(receipt_path.is_file(), "exterior_receipt", "exterior job wrote no capture.json")
     receipt = read_json(receipt_path)
     require(receipt.get("ok") is True, "exterior_receipt", "capture.json is not ok")
-    for frame in receipt.get("frames", []):
+    require(receipt.get("worker_pid") == process.pid, "exterior_receipt", "worker PID differs from the receipt")
+    frames = receipt.get("frames", [])
+    require([frame.get("id") for frame in frames] == [pose["id"] for pose in job["poses"]],
+            "exterior_frame", "frames do not match the requested pose order")
+    expected_size = (job["resolution"]["width"], job["resolution"]["height"])
+    for frame in frames:
         path = Path(str(frame["path"]))
-        require(path.is_file(), "exterior_frame", f"frame {frame.get('id')} missing")
-        require(path.stat().st_size == int(frame["bytes"]), "exterior_frame",
-                f"frame {frame.get('id')} byte count differs from the receipt")
-        require(hashlib.sha256(path.read_bytes()).hexdigest() == str(frame["sha256"]), "exterior_frame",
-                f"frame {frame.get('id')} sha256 differs from the receipt")
+        require(path.resolve() == (output / (frame["id"] + ".png")).resolve() and path.is_file(),
+                "exterior_frame", f"frame {frame['id']} is missing or outside job output")
+        data = path.read_bytes()
+        require(len(data) == int(frame["bytes"]) and hashlib.sha256(data).hexdigest() == frame["sha256"],
+                "exterior_frame", f"frame {frame['id']} does not match its PNG pin")
+        require(world_contract.png_size(data) == expected_size, "exterior_frame", f"frame {frame['id']} has wrong dimensions")
     return {"ok": True, "status": "captured", "session_id": args.session_id, "elapsed_s": round(elapsed, 3),
-            "receipt": str(receipt_path),
-            "frames": [{"id": f["id"], "path": f["path"], "bytes": f["bytes"]} for f in receipt.get("frames", [])],
+            "worker_pid": process.pid, "worker_exit_code": exit_code,
+            "ready_ms": receipt.get("ready_ms"), "viewport": receipt.get("viewport"), "device": receipt.get("device"),
+            "receipt": str(receipt_path), "frames": frames,
             "terrain": receipt.get("terrain"), "objects": receipt.get("objects"), "released_packages": released}
 
-def command_exterior_view(args):
+def command_exterior_view(args, job=None):
     """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
     layout = new_session_layout(args.work_root, args.session_id)
     require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
@@ -3918,8 +4097,9 @@ def command_exterior_view(args):
     require(str(godot) not in ("", ".") and godot.is_file(), "godot",
             "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
     product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
-    job = read_json(Path(godot_session.ordinary_path(args.config)))
-    require(str(job.get("schema")) == "bgs-scene-exterior-view/v1", "exterior_schema",
+    if job is None:
+        job = read_json(Path(godot_session.ordinary_path(args.config)))
+    require(isinstance(job, dict) and job.get("schema") == "bgs-scene-exterior-view/v1", "exterior_schema",
             "config schema must be bgs-scene-exterior-view/v1")
     require(str(job.get("device_name")) == args.device_name, "exterior_device",
             f"config device_name != --device-name {args.device_name!r}")
@@ -3930,7 +4110,7 @@ def command_exterior_view(args):
         require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
                 "exterior_pin", f"{label} pin does not match the file bytes")
 
-    for key in ("land", "terrain_page", "terrain_pages"):
+    for key in ("land", "terrain_page", "terrain_pages", "water_planes"):
         pin = job.get(key)
         if pin is not None:
             check_pin(key, pin)
@@ -4056,9 +4236,9 @@ def build_parser():
     lod_tiles.add_argument("--json", action="store_true", help="machine-readable summary")
 
     world = commands.add_parser("world-capture",
-                                help="run the finite portable-world capture job and verify its receipt")
+                                help="capture up to 16 poses of one pinned portable world or native exterior")
     _add_session_arguments(world)
-    world.add_argument("--config", required=True, type=Path, help="bgs-scene-world-capture/v1 job config")
+    world.add_argument("--config", required=True, type=Path, help="bgs-scene-world-capture/v1 or bgs-scene-exterior-view/v1 job config")
     world.add_argument("--device-name", required=True, help="exact qualified adapter name")
     world.add_argument("--adapter-index", required=True, type=int,
                        help="qualified GPU ordinal from a fresh adapter inventory")
@@ -4066,6 +4246,27 @@ def build_parser():
     world.add_argument("--product-root", type=Path)
     world.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT, help="whole-job budget (s)")
     world.add_argument("--dry-run", action="store_true", help="validate config/world/stage only; launch nothing")
+
+    stream = commands.add_parser("stream-exterior", help="capture from one resident native exterior with a moving near window")
+    _add_session_arguments(stream)
+    stream.add_argument("--config", type=Path, required=True)
+    stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")
+    stream.add_argument("--game", choices=("fallout4", "skyrim-se-classic", "skyrim-ng"), default="fallout4")
+    stream.add_argument("--file")
+    stream.add_argument("--worldspace", default="0000003C", help="WRLD FormID, optionally FILE:FORMID")
+    stream.add_argument("--worldspace-name", help="BTR asset stem; defaults to the WRLD EditorID")
+    stream.add_argument("--asset-source", help="Use MO2 profile assets (mo2:<instance-root>:<profile>)")
+    stream.add_argument("--xedit-pid", type=int, required=True)
+    stream.add_argument("--data-dir", type=Path, required=True)
+    stream.add_argument("--bgs-archive", type=Path, required=True)
+    stream.add_argument("--exporter", type=Path, required=True)
+    stream.add_argument("--terrain", type=Path, required=True)
+    stream.add_argument("--godot", type=Path, required=True)
+    stream.add_argument("--product-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    stream.add_argument("--device-name", required=True)
+    stream.add_argument("--adapter-index", type=int, required=True)
+    stream.add_argument("--width", type=int, default=1280)
+    stream.add_argument("--height", type=int, default=720)
 
     status = commands.add_parser("status", help="read session state without changing it")
     _add_session_arguments(status)
@@ -4078,6 +4279,7 @@ def build_parser():
     roster.add_argument("--game", required=True, choices=VIEW_GAMES)
     roster.add_argument("--xedit-pid", required=True, type=int, help="automation daemon process id")
     roster.add_argument("--record", action="append", metavar="FILE:FORMID")
+    roster.add_argument("--winning", action="store_true", help="read placement leaves from winning overrides")
     roster.add_argument("--cell", help="CELL form id; the command reads that cell's own REFR roster")
     view = commands.add_parser("view", help="read xEdit records, export their package and render one frame")
     _add_session_arguments(view)
@@ -4111,12 +4313,14 @@ def build_parser():
                       help="bgs-scene-terrain executable (else next to --exporter)")
     view.add_argument("--max-models", type=int, default=512,
                       help="model ceiling handed to the exporter (default 512)")
-    view.add_argument("--max-instances", type=int, default=None,
-                      help="instance ceiling handed to the exporter (defaults to --max-models)")
+    view.add_argument("--max-instances", type=int, default=4096,
+                      help="instance ceiling handed to the exporter (default: 4096)")
     view.add_argument("--max-draws", type=int, default=8192,
                       help="draw ceiling handed to the exporter (default 8192)")
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
+    view.add_argument("--bounded-starfield-cell", action="store_true",
+                      help="apply the stock Starfield MCP phase budgets")
     view.add_argument("--asset-max-rounds", type=int, default=24,
                       help="maximum interior asset export rounds (default: 24)")
     view.add_argument("--asset-time-budget", type=float, default=240.0,
@@ -4166,6 +4370,7 @@ def build_parser():
     view.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
     view.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
     view.add_argument("--keep-session", action="store_true", help="leave the worker running")
+    view.add_argument("--inline-receipt", action="store_true", help="return the view receipt without writing a JSON sidecar to --out")
     view.add_argument("--keep-package", action="store_true", help="keep the exported package and manifest")
 
     demo = commands.add_parser("demo", help="start, capture two cameras and close in one run")
@@ -4177,7 +4382,16 @@ def build_parser():
     return parser
 
 
+def command_stream_exterior(args):
+    from exterior_stream import run
+    try:
+        return run(args)
+    except (ValueError, RuntimeError) as error:
+        raise WorkerError("exterior_stream", str(error)) from None
+
+
 HANDLERS = {
+    "stream-exterior": command_stream_exterior,
     "start": command_start,
     "camera": command_camera,
     "capture": command_capture,
@@ -4211,5 +4425,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-

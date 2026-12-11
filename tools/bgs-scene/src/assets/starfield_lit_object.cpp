@@ -1,4 +1,5 @@
 #include "lit_assembly_internal.hpp"
+#include "../export/export_profile.hpp"
 #include "bgs_scene/lit_export_view.hpp"
 #include "bgs_scene/starfield_diagnostic_geometry.hpp"
 #include "detail.hpp"
@@ -140,6 +141,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
     try {
         resources.charge_file(cdb); // caller allocation; never copy the CDB
         nif=resources.required(logical);base.nif=nif->source;resources.add_source(cdb.source);
+        export_profile::Scope phase(export_profile::Phase::nif);
         retained=read_starfield_diagnostic_binding(*nif,root_block);
         if(retained.root_block!=root_block)throw Error("binding_mismatch","Diagnostic binding returned another root");
         if(retained.geometries.empty())throw Error("missing_geometry","Explicit retained root has no drawable geometry");
@@ -156,6 +158,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
     for(size_t i=0;i<retained.geometries.size();++i) {
         const auto& g=retained.geometries[i];
         try {
+            export_profile::Scope phase(export_profile::Phase::nif);
             if(i&&retained.geometries[i-1].block>=g.block)
                 throw Error("binding_mismatch","Retained geometry is not in unique raw block order");
             auto b=read_starfield_geometry_binding(*nif,g.block,0);qualify(g,b);
@@ -196,6 +199,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
     for(size_t i=0;i<bindings.size();++i) {
         const auto& g=retained.geometries[i];const auto& b=bindings[i];
         try {
+            export_profile::Scope phase(export_profile::Phase::geometry);
             const auto path=normalize_logical_path(g.mesh_slots[0].logical_mesh);
             auto found=mesh_cache.find(path);
             if(found==mesh_cache.end()) {
@@ -252,6 +256,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         // One database/batch. Do not turn per-request Json evidence into runtime
         // state; the projector's error cause carries its request ordinal, mapped
         // to the complete typed request roster below without decoding that Json.
+        export_profile::Scope phase(export_profile::Phase::material);
         projections=budget?detail::project_starfield_object_surface_materials_cached(cdb,requests,budget->material_database):
             project_starfield_object_surface_materials(cdb,requests);
         if(projections.size()!=ordinals.size())throw Error("invalid_lit_binding","Batch projection must match drawable members one-to-one");
@@ -287,6 +292,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         const auto checkpoint=base.surfaces.size();
         const auto bounds=base.world_bounds;
         try {
+            export_profile::Scope phase(export_profile::Phase::assembly);
             std::shared_ptr<const LitVertexStreams> saved;
             if(budget&&std::holds_alternative<StarfieldLitMaterial>(projections[j])) {
                 budget->observe();
@@ -348,6 +354,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         "Reference material interpretation, not Starfield game lighting or full CE2 shader semantics",
         "NIF-root coordinates include the serialized root once, not REFR placement or validated game-world units",
         "Reference-viewer-unconsumed curvature constants remain in material evidence; no game curvature semantics are claimed"};
+    export_profile::Scope evidence_phase(export_profile::Phase::object_evidence);
     result.evidence=Json::Object{{"mode","reference-studio-ggx-v1"},{"authority","reference-not-game"},
         {"scene_scope","normal-membership-retained-object"},{"root_block",root_block},
         {"surface_count",base.surfaces.size()},{"draw_sources",std::move(sources)},

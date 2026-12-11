@@ -47,6 +47,25 @@ describe("xedit_read_record tool", () => {
     });
   });
 
+  it.each([true, false])("reports REFR rotation in degrees (native details: %s)", async (details) => {
+    const adapter = makeMockAdapter({
+      "records.get": () => ({ object: { signature: "REFR" } }),
+      "records.winning_override": () => ({}),
+      "records.base_record": () => ({}),
+      "records.conflict_status": () => ({}),
+      "elements.get": (args) => {
+        const angle = String(args?.path).includes("Rotation");
+        return { object: { value: angle ? "90" : "10" },
+          ...(details ? { valueDetails: { roundTripText: angle ? String(Math.PI / 2) : "10" } } : {}) };
+      },
+    });
+    const env = await makeReadRecordHandler({ adapter, registry: defaultRegistry(), audit, getContext: () => ctx })
+      ({ file: "Patch.esp", formId: "0x012345" });
+    expect(env.ok).toBe(true);
+    if (!env.ok) throw new Error("expected ok");
+    expect(env.data).toMatchObject({ placement: { unit: { rotation: "degrees" }, rotation: { z: 90 } } });
+  });
+
   it("LOAD001 fires when file not loaded", async () => {
     const adapter = makeMockAdapter({});
     const handler = makeReadRecordHandler({

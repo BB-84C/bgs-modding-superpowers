@@ -22,6 +22,8 @@ extends RefCounted
 const SCHEMA := "bgs-scene-fo4-lod-rings/v3"
 const MAX_ALPHA_LAYERS := 8
 const NEAR_WEIGHT_SIDE := 17
+# LCWDefault01Grass01 and Grass02 refer to the same LandscapeCommonWealthDefault01 TXST.
+const FO4_DEFAULT_LAND_LTEX := "000AB07D"
 const LOD4_GRID_STEP_BU := 384.0
 const SKIRT_NORMAL_Y := 0.25
 ## The ring boundary is sunk this far below the near heights so the near surface wins the depth
@@ -87,6 +89,8 @@ uniform vec4 neighbor_right;
 uniform vec4 neighbor_down;
 uniform vec4 neighbor_up;
 uniform float page_fade_bu = 0.0;
+uniform sampler2D resident_land : filter_nearest, repeat_disable;
+uniform vec3 resident_rect = vec3(0.0);
 uniform vec4 debug_color = vec4(0.0);
 uniform bool flat_normal = false;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
@@ -104,6 +108,14 @@ void vertex() {
 		: normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
+	if (resident_rect.z > 0.0) {
+		vec2 cell = floor(vec2(world_xz.x, -world_xz.y) / 4096.0) - resident_rect.xy;
+		if (all(greaterThanEqual(cell, vec2(0.0))) && all(lessThan(cell, vec2(resident_rect.z)))) {
+			if (texture(resident_land, (cell + vec2(0.5)) / resident_rect.z).r > 0.5) {
+				discard;
+			}
+		}
+	}
 	vec3 albedo = texture(diffuse_tex, UV).rgb;
 	// A neighbour's (0,0) is not this tile's (0,0). Project into the sampled page's
 	// own origin and span, and clamp to its shared edge rather than wrapping to the far edge.
@@ -243,11 +255,13 @@ static func decode_vhgt(rows: Array, offset: float) -> Array:
 
 
 ## Build near-cell dictionaries from a `terrain.land_layers` document.
-## `ltex_pages` maps LTEX formId -> diffuse page name already resolved by the caller; a
-## quadrant without an authored base falls back to the cell's first base (7,7 lacks Bottom Right).
+## `ltex_pages` maps LTEX formId -> resolved diffuse page name. FO4 quadrants without
+## BTXT use the Commonwealth default LTEX, never a different quadrant's authored base.
 static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 		ltex_normals: Dictionary = {}, blend_quadrant_bases: bool = false) -> Dictionary:
 	var cells: Dictionary = {}
+	var world: Dictionary = doc.get("worldspace", {})
+	var fo4 := str(world.get("file", "")).to_lower() == "fallout4.esm"
 	for cell in doc.get("cells", []):
 		var grid: Array = cell.grid
 		var gx := int(grid[0])
@@ -273,13 +287,24 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 				if position >= 0 and position < 289:
 					grid_values[position] = float(item.opacity)
 			dense[int(entry.layerIndex)] = grid_values
-		var fallback: Variant = base_by_quadrant[base_by_quadrant.keys()[0]]
+		var fallback_id := FO4_DEFAULT_LAND_LTEX if fo4 else ""
+		if not fo4 and not base_by_quadrant.is_empty():
+			fallback_id = str(base_by_quadrant[base_by_quadrant.keys()[0]].texture.formId)
+		var base_ids: Array[String] = []
+		for quadrant in 4:
+			var base: Dictionary = base_by_quadrant.get(quadrant, {})
+			base_ids.append(str(base.get("texture", {}).get("formId", fallback_id)))
+		# A single authored normal source across the cell, or one consistent geometric
+		# fallback. Per-quadrant normal on/off (or different maps) causes hard lighting cuts.
+		var cell_normal := str(ltex_normals.get(base_ids[0], ""))
+		for base_id in base_ids:
+			if str(ltex_normals.get(base_id, "")) != cell_normal:
+				cell_normal = ""
+				break
+		var fallback_page := str(ltex_pages.get(fallback_id, "exterior_neutral_ground"))
 		var surfaces: Array = []
 		for quadrant in 4:
-			if not base_by_quadrant.has(quadrant):
-				base_by_quadrant[quadrant] = fallback
-			var base_page := str(ltex_pages.get(str(base_by_quadrant[quadrant].texture.formId),
-				"commonwealthdefault01_d.dds"))
+			var base_page := str(ltex_pages.get(base_ids[quadrant], fallback_page))
 			var alpha_layers: Array = alpha_by_quadrant.get(quadrant, [])
 			var layer_pages: Array = []
 			for index in MAX_ALPHA_LAYERS:
@@ -292,16 +317,12 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 			var neighbour_pages: Array = []
 			if blend_quadrant_bases:
 				for other in [quadrant ^ 1, quadrant ^ 2]:
-					if not base_by_quadrant.has(other):
-						continue
-					var other_page := str(ltex_pages.get(
-						str(base_by_quadrant[other].texture.formId), base_page))
+					var other_page := str(ltex_pages.get(base_ids[other], fallback_page))
 					if other_page == base_page:
 						continue
 					neighbour_pages.append({"quadrant": other, "page": other_page})
 			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
-				alpha_layers, dense, str(ltex_normals.get(
-					str(base_by_quadrant[quadrant].texture.formId), "")), neighbour_pages))
+				alpha_layers, dense, cell_normal, neighbour_pages))
 		cells["%d,%d" % [gx, gy]] = {"grid": [gx, gy], "heights": heights, "surfaces": surfaces}
 	return cells
 
@@ -394,40 +415,49 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 	var report: Array = []
 	for key in cells.keys():
 		var cell: Dictionary = cells[key]
+		# Compute area-weighted geometric normals on the whole cell, not independently
+		# per material draw. Coincident vertices receive both sides' incident faces;
+		# positions, UVs, materials and cell-to-cell boundaries stay separate.
+		var cell_vertices := PackedVector3Array()
+		var cell_indices := PackedInt32Array()
+		var draws: Array = []
 		for surface in cell.get("surfaces", []):
 			var positions: Array = surface.get("positions", [])
 			var indices: Array = surface.get("indices", [])
-			var weights: Array = surface.get("weights", [])
 			if positions.is_empty() or indices.is_empty():
 				continue
-			var vertices := PackedVector3Array()
-			vertices.resize(positions.size())
-			for i in positions.size():
-				var p: Array = positions[i]
-				vertices[i] = Vector3(float(p[0]), float(p[1]), float(p[2]))
+			var start := cell_vertices.size()
+			for p in positions:
+				cell_vertices.append(Vector3(float(p[0]), float(p[1]), float(p[2])))
+			var index_array := PackedInt32Array(indices)
+			for index in index_array:
+				cell_indices.append(start + index)
+			draws.append([surface, start, cell_vertices.size(), index_array])
+		var cell_normals := smooth_normals(cell_vertices, cell_indices, true, true)
+		for draw in draws:
+			var surface: Dictionary = draw[0]
+			var vertices := cell_vertices.slice(draw[1], draw[2])
+			var index_array: PackedInt32Array = draw[3]
+			var weights: Array = surface.get("weights", [])
 			var weight_uv := PackedVector2Array()
-			weight_uv.resize(positions.size())
-			for i in positions.size():
+			weight_uv.resize(vertices.size())
+			for i in vertices.size():
 				@warning_ignore("integer_division")
 				var row := i / NEAR_WEIGHT_SIDE
 				weight_uv[i] = (Vector2(i % NEAR_WEIGHT_SIDE, row) + Vector2(0.5, 0.5)) / NEAR_WEIGHT_SIDE
-			var index_array := PackedInt32Array()
-			index_array.resize(indices.size())
-			for i in indices.size():
-				index_array[i] = int(indices[i])
 			var arrays: Array = []
 			arrays.resize(Mesh.ARRAY_MAX)
 			var ramp: Array = surface.get("base2_weights", [])
 			var ramp_second: Array = surface.get("base3_weights", [])
 			var base2_uv := PackedVector2Array()
-			base2_uv.resize(positions.size())
-			for i in positions.size():
+			base2_uv.resize(vertices.size())
+			for i in vertices.size():
 				base2_uv[i] = Vector2(float(ramp[i]) if i < ramp.size() else 0.0,
 					float(ramp_second[i]) if i < ramp_second.size() else 0.0)
 			arrays[Mesh.ARRAY_VERTEX] = vertices
 			arrays[Mesh.ARRAY_TEX_UV] = base2_uv
 			arrays[Mesh.ARRAY_TEX_UV2] = weight_uv
-			var near_normals := smooth_normals(vertices, index_array, true)
+			var near_normals := cell_normals.slice(draw[1], draw[2])
 			if not block_rect.is_empty() and near_normals.size() == vertices.size():
 				# The rim of the near block only has triangles on the inside, so its averaged
 				# normal tilts away from the slope exactly like the ring rim's did. Pull both rims
@@ -734,10 +764,46 @@ static func page_uv_transform(bounds: Array) -> Vector4:
 		1.0 / (float(bounds[1]) - float(bounds[0])), 1.0 / (float(bounds[3]) - float(bounds[2])))
 
 
+# Native BTR skirts are vertical at the tile perimeter, including faces with
+# normal.y == 0 that the downward-underside check alone cannot catch.
+static func native_tile_skirt(a: Vector3, b: Vector3, c: Vector3, rect: Array) -> bool:
+	if rect.size() != 4:
+		return false
+	for axis in [0, 2]:
+		for side in 2:
+			var limit := float(rect[axis + side])
+			if absf(a[axis] - limit) < 0.01 and absf(b[axis] - limit) < 0.01 and absf(c[axis] - limit) < 0.01:
+				return true
+	return false
+
+
+static func tile_rectangles(tiles: Dictionary) -> Array:
+	_attach_tile_bounds(tiles)
+	var rectangles := []
+	for tile in tiles.values():
+		var bounds: Array = tile.get("bounds", [])
+		if bounds.size() == 4:
+			rectangles.append(bounds)
+	return rectangles
+
+
+static func _subtract_rect(poly: Array, rect: Array) -> Array:
+	var result := []
+	var inside := poly
+	for plane in 4:
+		var outside := _clip_polygon(inside, plane, rect, true)
+		if outside.size() >= 3:
+			result.append(outside)
+		inside = _clip_polygon(inside, plane, rect, false)
+		if inside.size() < 3:
+			break
+	return result
+
+
 ## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
 ## the near heights (bilinear sample of the 33x33 grids).
 static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {},
-		stitch_profiles: Array = [], feather_bu: float = 0.0) -> ArrayMesh:
+		stitch_profiles: Array = [], feather_bu: float = 0.0, occupied: Array = []) -> ArrayMesh:
 	var positions: Array = tile.get("positions", [])
 	var tile_uvs: Array = tile.get("uvs", [])
 	var indices: Array = tile.get("indices", [])
@@ -755,21 +821,22 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			poly.append({"pos": Vector3(float(p[0]), float(p[1]), float(p[2])),
 				"uv": Vector2(float(u[0]), float(u[1]))})
 		var normal: Vector3 = (poly[1].pos - poly[0].pos).cross(poly[2].pos - poly[0].pos)
-		# Only downward faces are BTR undersides/skirts; vertical triangles are real cliffs.
-		if normal.length() > 0.0 and normal.normalized().y < -SKIRT_NORMAL_Y:
+		if native_tile_skirt(poly[0].pos, poly[1].pos, poly[2].pos, tile.get("bounds", [])) \
+				or (normal.length() > 0.0 and normal.normalized().y < -SKIRT_NORMAL_Y):
 			continue
-		if footprint.is_empty():
-			_fan(poly, vertices, uvs, kept)
-			continue
-		for plane in 4:
-			var piece: Array = poly
-			for earlier in plane:
-				piece = _clip_polygon(piece, earlier, footprint, false)
-				if piece.is_empty():
+		var parts := [poly]
+		# For coarse fallback subtract the actual finer tiles, not their bounding box.
+		if not occupied.is_empty():
+			for rect in occupied:
+				var next := []
+				for piece in parts:
+					next.append_array(_subtract_rect(piece, rect))
+				parts = next
+				if parts.is_empty():
 					break
-			if piece.is_empty():
-				continue
-			piece = _clip_polygon(piece, plane, footprint, true)
+		elif not footprint.is_empty():
+			parts = _subtract_rect(poly, footprint)
+		for piece in parts:
 			_fan(piece, vertices, uvs, kept)
 	if kept.is_empty():
 		return null
@@ -913,15 +980,14 @@ static func inner_skirt_mesh(mesh: ArrayMesh, rect: Array, depth: float) -> Arra
 static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		textures: Dictionary, near_heights: Dictionary = {}, use_normals: bool = true,
 		stitch_profiles: Array = [], feather_bu: float = 0.0,
-		fade_bu: float = 256.0, skirt_depth: float = 0.0) -> Array:
+		fade_bu: float = 256.0, skirt_depth: float = 0.0, occupied: Array = []) -> Array:
 	var report: Array = []
-	if fade_bu > 0.0:
-		_attach_tile_bounds(tiles)
+	_attach_tile_bounds(tiles)
 	for name in tiles.keys():
 		var tile: Dictionary = tiles[name]
 		var bounds: Array = tile.get("bounds", [])
 		var neighbour_pages := _neighbour_pages(tiles, bounds) if fade_bu > 0.0 else {}
-		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu)
+		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu, occupied)
 		if mesh == null:
 			continue
 		var node := MeshInstance3D.new()
@@ -953,8 +1019,11 @@ static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 			wall.material_override = material
 			wall.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			node.add_child(wall)
+		var overlap := 0
+		for rect in ([footprint] if occupied.is_empty() else occupied):
+			overlap += triangles_inside(mesh, rect)
 		report.append({"name": str(name), "triangles_in": int(tile.get("triangle_count", 0)),
-			"triangles_drawn": triangles(mesh), "triangles_inside": triangles_inside(mesh, footprint),
+			"triangles_drawn": triangles(mesh), "triangles_inside": overlap,
 			"skirt_triangles": triangles(skirt), "normal": normal != null})
 	return report
 
@@ -1019,7 +1088,8 @@ static func _height_bounds(near_heights: Dictionary) -> Array:
 ## Downward wall along the near block's outer boundary. The LOD ring is a coarser heightfield and
 ## even a stitched edge can leave a sliver where the two polylines disagree; a skirt hides it.
 ## `depth` is in BU below the near edge height.
-static func add_near_skirt(parent: Node3D, near_cells: Dictionary, texture: Texture2D = null, depth: float = 160.0) -> int:
+static func add_near_skirt(parent: Node3D, near_cells: Dictionary, texture: Texture2D = null,
+		depth: float = 160.0, reach: float = 256.0) -> int:
 	var vertices := PackedVector3Array()
 	var indices := PackedInt32Array()
 	for key in near_cells.keys():
@@ -1048,7 +1118,6 @@ static func add_near_skirt(parent: Node3D, near_cells: Dictionary, texture: Text
 				1: outward = Vector3(1, 0, 0)
 				2: outward = Vector3(0, 0, 1)
 				_: outward = Vector3(0, 0, -1)
-			var reach := 256.0
 			for step in 32:
 				var a_pos := _edge_point(gx, gy, heights, side, step)
 				var b_pos := _edge_point(gx, gy, heights, side, step + 1)

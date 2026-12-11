@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, existsSync }
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import { frozenCacheKey, frozenCacheRoot, leaseExteriorMembers, pruneFrozenCache, tryLeaseCacheEntry } from "../../src/zero-config.js";
+import { frozenCacheKey, frozenCacheRoot, leaseExteriorMembers, materializeAssetRoot, pruneFrozenCache, tryLeaseCacheEntry } from "../../src/zero-config.js";
 
 const sessionRecord = (overrides: Record<string, unknown> = {}) => ({
   schema: "xedit-session-registry/v1",
@@ -52,6 +52,13 @@ describe("frozen asset cache", () => {
     utimesSync(join(dir, ".complete.json"), 0, accessMs / 1000);
     return dir;
   };
+
+  it("refuses to silently render a modded session with Stock assets", async () => {
+    const work = setup();
+    await expect(materializeAssetRoot({ python: "must-not-launch", assetsEngineSrc: work, workRoot: work,
+      sessionKey: "sc_1234", game: "skyrim-se-classic", nifs: ["meshes/a.nif"],
+      session: sessionRecord({ launchMode: "mo2", moRoot: work }) })).rejects.toThrow(/publish its instance root and profile/);
+  });
 
   it("gives newly missing sessions an hour, but expires old orphans even below capacity", () => {
     const work = setup();

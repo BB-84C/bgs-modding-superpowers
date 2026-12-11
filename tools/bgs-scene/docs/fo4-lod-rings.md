@@ -39,7 +39,13 @@ never guesses world placement.
    the triangles interpolate the weights, including position 288. The base receives the
    remaining weight after accounting for all eight slots. The legacy cross-quadrant BTXT
    ramp is off by default; set `terrain.blend_quadrant_bases: true` in an exterior job to
-   opt in. The exterior receipt reports the selected value.
+   opt in. The exterior receipt reports the selected value. Material draws remain separate,
+   but coincident vertices within a LAND cell share one area-weighted geometric normal from
+   the faces in all incident quadrants. If a Fallout 4 quadrant has no authored BTXT, use
+   the resolved `LandscapeCommonWealthDefault01` material rather than borrowing another
+   quadrant's authored BTXT. All four draws use the same resolved normal map only when they
+   agree on its identity; otherwise the cell uses its shared geometric normals. The receipt
+   reports `normal_mapped_cells` separately from normal pages loaded.
 
 ## Evidence
 

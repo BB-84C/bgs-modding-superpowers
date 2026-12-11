@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { createAuditLogger } from "./audit.js";
 import { SessionTable, sessionRefusalSummary, withSessionSelector } from "./session-table.js";
 import { adoptOrphanedOwnedSessions } from "./adoption.js";
-import { reclaimOrphanedOwnedDaemons } from "./reclaim.js";
+import { reclaimOrphanedOwnedDaemons, sweepStaleXeditSessions } from "./reclaim.js";
 import { jsonResult, XeditSessionRuntime } from "./runtime.js";
 export { buildServerToolset, statusFields } from "./runtime.js";
 // Zod schemas in `src/tools/*.ts`. Tools with no inputs use the explicit empty
@@ -112,10 +112,14 @@ export const TOOL_DEFINITIONS = [
     },
     {
         name: "xedit_stop",
-        description: "Refreshes authoritative dirty/pending state when ready, then stops the xEdit daemon and clears MCP state. Refuses unsaved or pending state unless force=true, which explicitly abandons it and emits an auditable risk field.",
+        description: "Refreshes authoritative dirty/pending state, then stops xEdit. Use discard:true to abandon only verified new unsaved plugins in the named MO2 session; existing dirty files and pending saves still block this. force:true explicitly accepts broader loss risk.",
         inputSchema: {
             type: "object",
             properties: {
+                discard: {
+                    type: "boolean",
+                    description: "Discard only new unsaved plugins created through this MO2 session. Requires an explicit session ID, no pending saves, and cannot be combined with force:true.",
+                },
                 force: {
                     type: "boolean",
                     description: "If true, stop even when xEdit has unsaved changes or pending-shutdown saves. This explicitly abandons the state and returns an auditable risk field. Default false.",
@@ -497,9 +501,7 @@ export async function main() {
     }
     const toolsWithSession = withSessionSelector(TOOL_DEFINITIONS);
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolsWithSession }));
-    server.setRequestHandler(CallToolRequestSchema, async (req) => {
-        const name = req.params.name;
-        const args = (req.params.arguments ?? {});
+    async function callTool(name, args) {
         if (name === "xedit_start") {
             const runtime = createSession();
             const result = await runtime.handleTool(name, args);
@@ -571,6 +573,29 @@ export async function main() {
                 sessions.delete(runtime.id);
         }
         return annotateSessionId(result, runtime.id);
+    }
+    const staleAtStartup = sweepStaleXeditSessions();
+    server.setRequestHandler(CallToolRequestSchema, async (req) => {
+        const { name } = req.params;
+        const args = (req.params.arguments ?? {});
+        if (name !== "xedit_status" && name !== "xedit_start")
+            return callTool(name, args);
+        const stale = [...staleAtStartup.splice(0), ...sweepStaleXeditSessions()];
+        for (const row of stale)
+            sessions.delete(row.id);
+        const requested = stale.find(row => row.id === args.session);
+        if (name === "xedit_status" && requested) {
+            return jsonResult({ ok: false, tool: name, code: "session_dead", sessionId: requested.id,
+                summary: `Session ${requested.id}: xEdit daemon is stale (${requested.reason}); the session is retired.`,
+                data: { ...requested, reclaimed: stale } }, true);
+        }
+        const result = await callTool(name, args);
+        const text = result?.content?.find((row) => row.type === "text");
+        if (text && stale.length) {
+            const body = JSON.parse(text.text);
+            text.text = JSON.stringify({ ...body, data: { ...body.data, reclaimed: stale } });
+        }
+        return result;
     });
     const shutdown = async (signal) => {
         process.stderr.write(`xedit-mcp received ${signal}, shutting down...\n`);

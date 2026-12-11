@@ -84,6 +84,7 @@ export interface LaunchOptions {
 
 export interface LaunchedDaemon {
   pid: number;
+  createdUtcTicks?: string;
   readOnly?: boolean;
   /** Owned-edit session: in-memory edits are discarded on close, never saved. */
   discardEdits?: boolean;
@@ -321,7 +322,7 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
     // appropriate assertion with the empty envelope captured as semantic-RED evidence.
 
     return {
-      pid: launchedPid,
+      pid: launchedPid, createdUtcTicks: ticks,
       adapter,
       waitForExit: (timeoutMs: number) => waitForManagedProcessExit({ ...original, timeoutMs }),
       stop: (force) => stopManagedProcess(original, force),

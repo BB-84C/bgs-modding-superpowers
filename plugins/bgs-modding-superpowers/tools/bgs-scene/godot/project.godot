@@ -1,0 +1,20 @@
+; Development consumer. Frozen 4.7.2 API profile; qualify a replacement before upgrading.
+config_version=5
+
+[application]
+config/name="BGS Scene CPU Package Consumer"
+config/use_custom_user_dir=true
+config/custom_user_dir_name="bgs-scene-godot"
+
+[display]
+window/size/viewport_width=256
+window/size/viewport_height=256
+window/size/no_focus=true
+
+[rendering]
+renderer/rendering_method="mobile"
+renderer/rendering_method.mobile="mobile"
+rendering_device/driver.windows="d3d12"
+rendering_device/fallback_to_d3d12=false
+rendering_device/fallback_to_vulkan=false
+rendering_device/fallback_to_opengl3=false

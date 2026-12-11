@@ -96,4 +96,25 @@ LocalMaterial read_material(const FileData& file,std::vector<std::string>& unsup
         {"policy","valid local BGSM supplies UV, alpha, tile and depth state; no NIF-state fallback"},{"source_bytes_consumed",f.r.offset()}};
     return m;
 }
+std::vector<std::string> read_fo4_material_texture_slots(const FileData& file) {
+    // Dependency-only prefix of the BGSM/BGEM wire format. BodySlide's
+    // MaterialFile::Read corroborates the versioned shared header and slot count.
+    // This does not opt these versions or BGEM into rendering.
+    Fields f(file.bytes);const auto magic=f.r.string(4);const auto version=f.r.u32();
+    if((magic!="BGSM"&&magic!="BGEM")||version>22)
+        fail("unsupported_format","material header",0,"Unknown BGSM/BGEM dependency layout");
+    if((file.source.logical_path.ends_with(".bgsm")&&magic!="BGSM")||
+       (file.source.logical_path.ends_with(".bgem")&&magic!="BGEM"))
+        fail("malformed_input","material magic",0,"Material signature does not match its extension");
+    // Remaining common header: tile/UV/alpha, blending, depth, refraction;
+    // environment mapping occupies 5 bytes before v10, then depth bias is 1.
+    f.r.skip(49+(version<10?5:1)+1+(version>=6?1:0));
+    const unsigned count=magic=="BGSM" ? (version>=17?10:9) : (version>=21?10:version>=11?8:5);
+    std::vector<std::string> result;result.reserve(count);
+    for(unsigned i=0;i<count;++i) {
+        auto path=f.text("texture["+std::to_string(i)+"]");
+        if(!path.empty())result.push_back(std::move(path));
+    }
+    return result;
+}
 } // namespace bgs::scene::assets

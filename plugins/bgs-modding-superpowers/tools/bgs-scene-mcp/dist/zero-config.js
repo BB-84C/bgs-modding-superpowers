@@ -1,0 +1,528 @@
+/**
+ * Zero-configuration scene rendering.
+ *
+ * A caller should not have to know the daemon pid, the Data directory, the game
+ * code, the exporter path or the frozen asset root. Given a live xEdit session id
+ * (`xs_...`) this module resolves all of them:
+ *
+ *  - session facts come from the shared registry the xedit MCP publishes;
+ *  - the exporter defaults to the same release build as the product
+ *    (`<tools>/bgs-scene/bin/bgs-scene-export.exe`);
+ *  - the asset root is materialized on demand through the team's asset resolver
+ *    (MO2 priority for an MO2 session, the game's own BSA/BA2 set for a stock
+ *    session), into a scratch directory owned by the scene work root.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+export const VIEW_GAMES = ["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"];
+export function xeditRegistryRoot(env = process.env) {
+    const configured = env.BGS_XEDIT_SESSION_REGISTRY?.trim();
+    return configured && configured.length > 0 ? configured : join(tmpdir(), "xedit-mcp-sessions");
+}
+export function readXeditSession(sessionId, env = process.env) {
+    const target = join(xeditRegistryRoot(env), `${sessionId}.json`);
+    if (!existsSync(target))
+        return undefined;
+    try {
+        const value = JSON.parse(readFileSync(target, "utf8"));
+        if (value?.sessionId !== sessionId)
+            return undefined;
+        return value;
+    }
+    catch {
+        return undefined;
+    }
+}
+export function isPidAlive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        return error.code === "EPERM";
+    }
+}
+/** Map an xEdit daemon's game mode (and its Data root) onto the scene product's game code. */
+export function resolveViewGame(record) {
+    const mode = (record.gameMode ?? "").toLowerCase();
+    const data = (record.dataPath ?? "").toLowerCase().replace(/\\/g, "/");
+    if (mode.includes("starfield"))
+        return "starfield";
+    if (mode.includes("fallout4") || mode.includes("fallout 4") || mode === "fo4")
+        return "fallout4";
+    if (mode.includes("skyrim") || mode.includes("tes5") || mode.includes("sse")) {
+        // Skyrim SE exists as two data generations with different record formats; the
+        // NG tree keeps its own game folder, the classic stock tree keeps 1.5.97.
+        if (/(^|\/)skyrim ng|steamlibrary\/steamapps\/common\/skyrim special edition/.test(data))
+            return "skyrim-ng";
+        return "skyrim-se-classic";
+    }
+    return undefined;
+}
+export function xeditSourceIdentity(record) {
+    const game = resolveViewGame(record);
+    if (!game || !record.dataPath || !isAbsolute(record.dataPath))
+        return undefined;
+    const key = (path) => resolve(path).toLowerCase();
+    const stock = record.launchMode === "stock-owned-edit" || record.launchMode === "stock-read-only";
+    if (!stock && (!record.moRoot || !isAbsolute(record.moRoot)))
+        return undefined;
+    return JSON.stringify([game, key(record.dataPath), stock ? "stock" : key(record.moRoot),
+        stock ? "" : (record.moProfile ?? "Default").toLowerCase()]);
+}
+const DEFAULT_INI = {
+    starfield: "Starfield.ini",
+    fallout4: "Fallout4_Default.ini",
+    "skyrim-se-classic": "Skyrim_Default.ini",
+    "skyrim-ng": "Skyrim_Default.ini",
+};
+const ARCHIVE_KEY = {
+    starfield: ["sResourceArchiveList", "sResourceArchiveList2", "sResourceIndexFileList"],
+    fallout4: ["sResourceArchiveList", "sResourceArchiveList2", "sResourceStartUpArchiveList"],
+    "skyrim-se-classic": ["sResourceArchiveList", "sResourceArchiveList2", "SArchiveList"],
+    "skyrim-ng": ["sResourceArchiveList", "sResourceArchiveList2", "SArchiveList"],
+};
+const GAME_NAME = {
+    starfield: "Starfield",
+    fallout4: "Fallout 4",
+    "skyrim-se-classic": "Skyrim Special Edition",
+    "skyrim-ng": "Skyrim Special Edition",
+};
+const PROFILE_INI = {
+    starfield: "StarfieldCustom.ini",
+    fallout4: "Fallout4Custom.ini",
+    "skyrim-se-classic": "Skyrim.ini",
+    "skyrim-ng": "Skyrim.ini",
+};
+function archiveSection(game, gameRoot) {
+    const iniPath = join(gameRoot, DEFAULT_INI[game]);
+    if (!existsSync(iniPath))
+        return undefined;
+    const lines = readFileSync(iniPath, "utf8").split(/\r?\n/);
+    const collected = [];
+    let inArchive = false;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("[")) {
+            inArchive = trimmed.toLowerCase() === "[archive]";
+            continue;
+        }
+        if (!inArchive || trimmed === "" || trimmed.startsWith(";"))
+            continue;
+        const key = trimmed.split("=")[0]?.trim().toLowerCase() ?? "";
+        if (ARCHIVE_KEY[game].some((candidate) => candidate.toLowerCase() === key))
+            collected.push(trimmed);
+    }
+    return collected.length > 0 ? collected.join("\n") : undefined;
+}
+function synthesizeArchiveList(game, dataPath) {
+    const suffixes = game === "fallout4" || game === "starfield" ? [".ba2"] : [".bsa"];
+    let names;
+    try {
+        names = readdirSync(dataPath)
+            .filter((name) => suffixes.some((suffix) => name.toLowerCase().endsWith(suffix)))
+            .sort((left, right) => left.localeCompare(right));
+    }
+    catch {
+        return undefined;
+    }
+    if (names.length === 0)
+        return undefined;
+    const key = game === "fallout4" || game === "starfield" ? "sResourceArchiveList" : "SArchiveList";
+    return `${key}=${names.join(", ")}`;
+}
+/**
+ * Build a config-only MO2 instance that has no mods and points at one game Data
+ * directory, so the shared resolver can answer "which BSA/BA2 carries this path"
+ * for a stock session (which has no MO2 instance of its own).
+ */
+export function buildStockInstance(options) {
+    const { instanceDir, game, dataPath, pluginsFile } = options;
+    const gameRoot = join(dataPath, "..");
+    rmSync(instanceDir, { recursive: true, force: true });
+    mkdirSync(join(instanceDir, "profiles", "Default"), { recursive: true });
+    mkdirSync(join(instanceDir, "mods"), { recursive: true });
+    writeFileSync(join(instanceDir, "ModOrganizer.ini"), [
+        "[General]",
+        `gameName=${GAME_NAME[game]}`,
+        `gamePath=${gameRoot}`,
+        "selected_profile=Default",
+        "modDirectory=mods",
+        "",
+    ].join("\r\n"), "utf8");
+    writeFileSync(join(instanceDir, "profiles", "Default", "modlist.txt"), "", "utf8");
+    writeFileSync(join(instanceDir, "profiles", "Default", "plugins.txt"), pluginsFile && existsSync(pluginsFile) ? readFileSync(pluginsFile, "utf8") : "", "utf8");
+    const archive = archiveSection(game, gameRoot) ?? synthesizeArchiveList(game, dataPath);
+    writeFileSync(join(instanceDir, "profiles", "Default", PROFILE_INI[game]), archive ? `[Archive]\r\n${archive}\r\n` : "[Archive]\r\n", "utf8");
+    return instanceDir;
+}
+/** Directory holding materialized asset roots, shared by every view of one work root. */
+export function frozenCacheRoot(workRoot) {
+    return join(workRoot, "frozen-cache");
+}
+/**
+ * Stable identity of one materialized asset set: the same xEdit session, game, Data
+ * directory and logical asset list resolve to the same bytes, so a second view reuses
+ * the first one's root instead of re-reading hundreds of megabytes of archives.
+ */
+export function frozenCacheKey(game, session, nifs) {
+    const material = JSON.stringify({
+        game,
+        dataPath: (session.dataPath ?? "").toLowerCase(),
+        launchMode: session.launchMode,
+        moRoot: (session.moRoot ?? "").toLowerCase(),
+        moProfile: session.moProfile ?? "",
+        nifs: [...nifs].map((entry) => entry.toLowerCase()).sort(),
+    });
+    return createHash("sha256").update(material).digest("hex").slice(0, 20);
+}
+export const FROZEN_CACHE_MAX_BYTES = 2 * 1024 ** 3;
+const ORPHAN_GRACE_MS = 60 * 60 * 1000;
+const CACHE_ENTRY = /^(xs_[0-9a-f]+)-[0-9a-f]{20}$/;
+const CDB_ENTRY = /^cdb-[0-9a-f]{64}$/;
+const CDB_ARCHIVE = "Starfield - Materials.ba2";
+const CDB_MEMBER = "materials/materialsbeta.cdb";
+async function sha256File(path) {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(path))
+        hash.update(chunk);
+    return hash.digest("hex");
+}
+/** Stock Starfield cell inputs, in the freezer's first-provider-wins order. */
+export function stockStarfieldCellArchives(dataPath) {
+    const priority = /patch/i;
+    return readdirSync(dataPath, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && /^starfield - (?:meshes|materials|misc|generatedtextures|textures)[\w ]*\.ba2$/i.test(entry.name))
+        .map((entry) => entry.name)
+        .sort((a, b) => Number(priority.test(b)) - Number(priority.test(a)) || a.localeCompare(b))
+        .map((name) => join(dataPath, name));
+}
+export async function resolveViewCdb(options) {
+    const { explicit, game, dataPath } = options;
+    if (explicit?.trim())
+        return { source: "explicit", path: explicit };
+    // Lacking a session Data path is the existing manual CLI route, not auto mode.
+    if (game !== "starfield" || !dataPath)
+        return undefined;
+    if (!isAbsolute(dataPath))
+        throw new Error("Starfield session Data directory must be absolute");
+    const archive = join(dataPath, CDB_ARCHIVE);
+    if (!existsSync(archive) || !lstatSync(archive).isFile())
+        throw new Error(`Missing ${CDB_ARCHIVE} in session Data: ${dataPath}`);
+    const archiveSha = await sha256File(archive);
+    const cache = frozenCacheRoot(options.workRoot);
+    mkdirSync(cache, { recursive: true });
+    if (!lstatSync(cache).isDirectory())
+        throw new Error("Frozen cache root must be an ordinary directory");
+    const entry = join(cache, `cdb-${archiveSha}`);
+    const path = join(entry, CDB_MEMBER);
+    const cached = existsSync(path);
+    if (!cached) {
+        const stage = mkdtempSync(join(cache, ".cdb-stage-"));
+        try {
+            const extract = options.extract ?? (async (exe, input, out) => {
+                const r = await run(exe, ["--json", "extract", input, "--filter", CDB_MEMBER, "--out", out,
+                    "--allow-game-data"], process.env, 30000);
+                if (r.code !== 0 || JSON.parse(r.stdout)?.ok !== true) {
+                    throw new Error(`bgs-archive could not extract ${CDB_MEMBER}: ${(r.stderr || r.stdout).slice(-600)}`);
+                }
+            });
+            await extract(options.archiveTool, archive, stage);
+            const stagedPath = join(stage, CDB_MEMBER);
+            if (!existsSync(stagedPath) || !lstatSync(stagedPath).isFile() || lstatSync(stagedPath).size < 8) {
+                throw new Error(`Archive did not yield ${CDB_MEMBER}`);
+            }
+            if (await sha256File(archive) !== archiveSha)
+                throw new Error(`${CDB_ARCHIVE} changed during extraction`);
+            try {
+                renameSync(stage, entry);
+            }
+            catch (error) {
+                if (!existsSync(path))
+                    throw error;
+            }
+        }
+        finally {
+            rmSync(stage, { recursive: true, force: true });
+        }
+    }
+    if (!lstatSync(path).isFile())
+        throw new Error("Cached CDB must be an ordinary file");
+    const now = new Date();
+    utimesSync(entry, now, now);
+    return { source: "auto", path, archive, sha256: await sha256File(path), cached };
+}
+/** The same per-entry lease protects materialization/export and eviction, even
+ * with separate MCP processes. Publish a nonempty claim atomically by rename. */
+export function tryLeaseCacheEntry(path) {
+    const lock = `${path}.lock`;
+    try {
+        if (lstatSync(lock).isDirectory()) {
+            for (const file of readdirSync(lock)) {
+                const holder = /^owner-([1-9]\d*)-[0-9a-f-]+$/.exec(file);
+                if (!holder || isPidAlive(Number(holder[1])))
+                    continue;
+                const marker = join(lock, file);
+                // An orphan child may still finish reading after its MCP host dies.
+                if (Date.now() - lstatSync(marker).mtimeMs < ORPHAN_GRACE_MS)
+                    continue;
+                unlinkSync(marker);
+            }
+            try {
+                rmdirSync(lock);
+            }
+            catch { /* still claimed */ }
+        }
+    }
+    catch { /* absent or another process already retired it */ }
+    const token = `owner-${process.pid}-${randomUUID()}`;
+    const staging = `${lock}.${token}`;
+    try {
+        mkdirSync(staging);
+        writeFileSync(join(staging, token), "", { flag: "wx" });
+        renameSync(staging, lock);
+    }
+    catch {
+        rmSync(staging, { recursive: true, force: true });
+        return undefined;
+    }
+    return () => {
+        try {
+            unlinkSync(join(lock, token));
+        }
+        catch { /* already gone */ }
+        try {
+            rmdirSync(lock);
+        }
+        catch { /* absent or claimed by the next owner */ }
+    };
+}
+function directoryBytes(path) {
+    return readdirSync(path, { withFileTypes: true }).reduce((sum, entry) => {
+        const child = join(path, entry.name);
+        if (entry.isDirectory())
+            return sum + directoryBytes(child);
+        return sum + (entry.isFile() ? lstatSync(child).size : 0);
+    }, 0);
+}
+/** Sweep confirmed orphans after an hour, then trim idle entries by last use. */
+export function pruneFrozenCache(workRoot, liveSessionIds, { now = Date.now(), maxBytes = FROZEN_CACHE_MAX_BYTES } = {}) {
+    const root = frozenCacheRoot(workRoot);
+    if (!existsSync(root) || !lstatSync(root).isDirectory())
+        return [];
+    const removed = [];
+    const entries = [];
+    const access = (path) => {
+        const marker = join(path, ".complete.json");
+        return existsSync(marker) ? lstatSync(marker).mtimeMs : lstatSync(path).mtimeMs;
+    };
+    const drop = (name, path) => {
+        rmSync(path, { recursive: true, force: true });
+        removed.push(name);
+    };
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+        const match = CACHE_ENTRY.exec(entry.name);
+        if (!entry.isDirectory() || (!match && !CDB_ENTRY.test(entry.name)))
+            continue;
+        const path = join(root, entry.name);
+        try {
+            const orphan = join(path, ".orphaned");
+            const marked = existsSync(orphan);
+            if (match && liveSessionIds && (marked || !liveSessionIds.has(match[1]))) {
+                const release = tryLeaseCacheEntry(path);
+                if (release) {
+                    try {
+                        if (liveSessionIds.has(match[1]))
+                            rmSync(orphan, { force: true });
+                        else if (!existsSync(orphan))
+                            writeFileSync(orphan, String(now), { flag: "wx" });
+                        else if (now - Number(readFileSync(orphan, "utf8")) >= ORPHAN_GRACE_MS) {
+                            drop(entry.name, path);
+                            continue;
+                        }
+                    }
+                    finally {
+                        release();
+                    }
+                }
+            }
+            entries.push({ name: entry.name, path, at: access(path), size: directoryBytes(path) });
+        }
+        catch { /* raced another sweep, a writer, or a filesystem error */ }
+    }
+    let total = entries.reduce((sum, row) => sum + row.size, 0);
+    for (const entry of entries.sort((a, b) => a.at - b.at || a.name.localeCompare(b.name))) {
+        if (total <= maxBytes)
+            break;
+        const release = tryLeaseCacheEntry(entry.path);
+        if (!release)
+            continue;
+        try {
+            // Someone may have reused/refreshed it between inventory and eviction.
+            if (lstatSync(entry.path).isDirectory() && access(entry.path) === entry.at)
+                drop(entry.name, entry.path);
+            else
+                continue;
+            total -= entry.size;
+        }
+        catch { /* retry next sweep */ }
+        finally {
+            release();
+        }
+    }
+    return removed;
+}
+function run(command, args, env, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, args, { env, windowsHide: true });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error(`asset resolution timed out after ${timeoutMs} ms`));
+        }, timeoutMs);
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => { stdout += chunk; });
+        child.stderr.on("data", (chunk) => { stderr += chunk; });
+        child.on("error", (error) => { clearTimeout(timer); reject(error); });
+        child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? -1, stdout, stderr }); });
+    });
+}
+/**
+ * Materialize the winning bytes for every logical NIF (and the textures each NIF
+ * references) into `<workRoot>/<sessionKey>-root`, which is what the exporter
+ * consumes as its frozen root.
+ */
+export async function materializeAssetRoot(options) {
+    const { workRoot, game, session, nifs } = options;
+    const key = frozenCacheKey(game, session, nifs);
+    const name = `${session.sessionId}-${key}`;
+    if (!CACHE_ENTRY.test(name))
+        throw new Error("Invalid xEdit cache session id");
+    const shared = frozenCacheRoot(options.cacheRoot ?? workRoot);
+    mkdirSync(shared, { recursive: true });
+    if (!lstatSync(shared).isDirectory())
+        throw new Error("Frozen cache root must be an ordinary directory");
+    const path = join(shared, name);
+    const release = tryLeaseCacheEntry(path);
+    // A parallel view can still render without waiting on or writing into the
+    // first one's leased cache entry. Its own work root is already disposable.
+    const cacheEntry = release ? path : join(workRoot, `private-${name}`);
+    try {
+        return { ...(await materializeInto(options, key, cacheEntry)), release: release ?? (() => { }) };
+    }
+    catch (error) {
+        release?.();
+        throw error;
+    }
+}
+async function materializeInto(options, key, cacheEntry) {
+    const { python, assetsEngineSrc, workRoot, sessionKey, game, session, nifs } = options;
+    const marker = join(cacheEntry, ".complete.json");
+    if (existsSync(marker) && nifs.every((nif) => existsSync(join(cacheEntry, nif)))) {
+        const now = new Date();
+        utimesSync(marker, now, now);
+        return { root: cacheEntry, cached: true, cacheEntry, report: "", stats: undefined, missing: [] };
+    }
+    const instanceDir = join(workRoot, `${sessionKey}-instance`);
+    const root = cacheEntry;
+    const pathsFile = join(workRoot, `${sessionKey}-frozen-paths.txt`);
+    const reportPath = join(workRoot, `${sessionKey}-frozen-resolve.json`);
+    const useRealInstance = session.launchMode === "mo2";
+    if (useRealInstance && (!session.moRoot || !session.moProfile || !existsSync(join(session.moRoot, "ModOrganizer.ini")))) {
+        throw new Error(`MO2 session ${session.sessionId} must publish its instance root and profile; refusing to render with Stock assets`);
+    }
+    if (!useRealInstance) {
+        if (!session.dataPath)
+            throw new Error(`session ${session.sessionId} has no Data directory to resolve assets from`);
+        buildStockInstance({ instanceDir, game, dataPath: session.dataPath, pluginsFile: session.pluginsFile });
+    }
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root, { recursive: true });
+    writeFileSync(pathsFile, `${nifs.join("\n")}\n`, { encoding: "utf8" });
+    const shared = [
+        "--paths-file", pathsFile,
+        "--include-nif-textures",
+        "--materialize", root,
+        "--json-out", reportPath,
+        "--cache-dir", join(workRoot, "assets-cache"),
+    ];
+    const env = { ...process.env, PYTHONPATH: assetsEngineSrc, PYTHONUTF8: "1" };
+    const resolve = async (source) => {
+        const args = ["-B", "-m", "mo2_assets_engine.cli.app", "resolve-assets", ...source, ...shared];
+        return run(python, args, env, options.timeoutMs ?? 1_800_000);
+    };
+    let result;
+    if (useRealInstance) {
+        const profile = session.moProfile;
+        result = await resolve(["--root", session.moRoot, ...(profile ? ["--profile", profile] : [])]);
+    }
+    else {
+        // Preferred: the resolver's own Data-only mode (the game's Data directory is the
+        // whole virtual file system). Older engin builds lack it, so fall back to a
+        // config-only MO2 instance that points at the same Data directory.
+        result = await resolve([
+            "--data-dir", session.dataPath,
+            ...(session.pluginsFile && existsSync(session.pluginsFile) ? ["--plugins", session.pluginsFile] : []),
+        ]);
+        if (result.code !== 0) {
+            const message = `${result.stderr}\n${result.stdout}`;
+            if (/no such option|unexpected argument|unknown option|invalid value|Usage:/i.test(message)) {
+                if (!session.dataPath)
+                    throw new Error(`session ${session.sessionId} has no Data directory to resolve assets from`);
+                buildStockInstance({ instanceDir, game, dataPath: session.dataPath, pluginsFile: session.pluginsFile });
+                result = await resolve(["--root", instanceDir, "--profile", "Default"]);
+            }
+        }
+    }
+    if (result.code !== 0) {
+        throw new Error(`asset resolution failed (${result.code}): ${(result.stderr || result.stdout).slice(-600)}`);
+    }
+    let stats;
+    const missing = [];
+    if (existsSync(reportPath)) {
+        try {
+            const report = JSON.parse(readFileSync(reportPath, "utf8"));
+            stats = report.stats ?? undefined;
+            const rows = Array.isArray(report.missing) ? report.missing : [];
+            for (const row of rows) {
+                const logical = typeof row === "string" ? row : row?.logical;
+                if (typeof logical === "string")
+                    missing.push(logical);
+            }
+        }
+        catch {
+            // The materialized root is still usable when only the report is unreadable.
+        }
+    }
+    writeFileSync(marker, JSON.stringify({ key, sessionId: session.sessionId, game, nifs, stats }, null, 1), "utf8");
+    // The synthetic instance only exists to answer the resolver once.
+    rmSync(instanceDir, { recursive: true, force: true });
+    return { root, cached: false, cacheEntry, report: reportPath, stats, missing };
+}
+/** Ask the worker module for the logical NIFs a record or a whole cell needs. */
+export async function readRoster(options) {
+    const args = ["-B", options.script, "roster", "--game", options.game, "--xedit-pid", String(options.xeditPid)];
+    for (const record of options.record ?? [])
+        args.push("--record", record);
+    if (options.cell)
+        args.push("--cell", options.cell);
+    if (options.winning)
+        args.push("--winning");
+    const result = await run(options.python, args, { ...process.env, PYTHONUTF8: "1" }, options.timeoutMs ?? 300_000);
+    if (result.code !== 0) {
+        throw new Error(`roster failed (${result.code}): ${(result.stderr || result.stdout).slice(-400)}`);
+    }
+    const line = result.stdout.trim().split(/\r?\n/).filter((entry) => entry.startsWith("{")).pop();
+    if (!line)
+        throw new Error("roster printed no JSON line");
+    const payload = JSON.parse(line);
+    if (!Array.isArray(payload.nifs))
+        throw new Error("roster output has no nifs list");
+    return payload;
+}
+//# sourceMappingURL=zero-config.js.map

@@ -89,7 +89,20 @@ describe("buildWorkerArgv", () => {
     expect(flagValue(world, "--adapter-index")).toBe("1");
     expect(flagValue(world, "--job-timeout")).toBe("3600");
     expect(world).toContain("--dry-run");
-    expect(world).not.toContain("--session-id");
+    expect(flagValue(world, "--session-id")).toBe("sc_abc");
+    expect(flagValue(world, "--work-root")).toBe("D:\\work\\sc_abc");
+  });
+
+  test("Starfield stock cell launch takes the resolved CDB and archives without a frozen root", () => {
+    const argv = buildWorkerArgv(config(), "view", { game: "starfield", xeditPid: 20,
+      cell: "00000025", exporter: "D:\\tools\\export.exe", cdb: "D:\\cache\\materialsbeta.cdb",
+      assetArchives: ["D:\\Data\\Starfield - Meshes01.ba2", "D:\\Data\\Starfield - Materials.ba2"],
+      bgsArchive: "D:\\tools\\bgs-archive.exe" });
+    expect(flagValue(argv, "--cdb")).toBe("D:\\cache\\materialsbeta.cdb");
+    expect(flagValue(argv, "--bgs-archive")).toBe("D:\\tools\\bgs-archive.exe");
+    expect(argv).toContain("--bounded-starfield-cell");
+    expect(argv.filter(arg => arg === "--asset-archive")).toHaveLength(2);
+    expect(argv).not.toContain("--root");
   });
 
   test("missing required extras fail before spawning", () => {
@@ -219,6 +232,25 @@ describe("buildWorkerArgv view", () => {
     expect(argv).toContain("--keep-package");
     expect(flagValue(argv, "--width")).toBe("1280");
     expect(flagValue(argv, "--height")).toBe("720");
+  });
+
+  test("passes Stock Data for dependencies missing from a frozen cell roster root", () => {
+    const assetSource = "data:D:\\Fallout 4\\Data|D:\\session\\plugins.txt";
+    const argv = buildWorkerArgv({ ...config(), width: 640, height: 360 }, "view", {
+      ...extras, game: "fallout4", records: [], cell: "00001E44", assetSource,
+    });
+    expect(flagValue(argv, "--root")).toBe("D:\\frozen-root");
+    expect(flagValue(argv, "--asset-source")).toBe(assetSource);
+    expect(flagValue(argv, "--width")).toBe("640");
+    expect(flagValue(argv, "--height")).toBe("360");
+  });
+
+  test("inline receipts use the same worker contract for an interior and an exterior", () => {
+    const interior = { ...extras, inlineReceipt: true };
+    const exterior = { ...interior, records: [], worldspace: "0000003C", grid: [6, 6, 8, 8], dataDir: "D:\\Game\\Data" };
+    expect(buildWorkerArgv(config(), "view", interior)).toContain("--inline-receipt");
+    expect(buildWorkerArgv(config(), "view", exterior)).toContain("--inline-receipt");
+    expect(buildWorkerArgv(config(), "view", extras)).not.toContain("--inline-receipt");
   });
 
   test("accepts a cdb file for starfield only when provided", () => {

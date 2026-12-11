@@ -422,8 +422,7 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 func _mesh(s: Dictionary) -> ArrayMesh:
 	var g = s.geometry
 	var vertices: PackedByteArray = _v.buffers[g.vertices.file_id]
-	# A native dialect without a frame stream gets flat geometric normals (de-indexed below);
-	# the indexed Starfield path is byte-identical.
+	# A native dialect without a frame stream gets flat geometric normals (de-indexed below).
 	var frames: PackedByteArray = _v.buffers[g.frames.file_id] if int(g.frames.count)>0 else PackedByteArray()
 	var positions = PackedVector3Array(); var normals = PackedVector3Array(); var tangents = PackedFloat32Array()
 	var uv1 = PackedVector2Array(); var uv2 = PackedVector2Array(); var colors = PackedColorArray(); var indices = PackedInt32Array()
@@ -442,6 +441,14 @@ func _mesh(s: Dictionary) -> ArrayMesh:
 			colors.append(Color(data[i*4]/255.0,data[i*4+1]/255.0,data[i*4+2]/255.0,data[i*4+3]/255.0))
 	var data: PackedByteArray = _v.buffers[g.indices.file_id]
 	for i in range(int(s.index_count)): indices.append(data.decode_u32(i*4))
+	# Starfield package triangles are counterclockwise as seen from their
+	# authored normal. P is a proper rotation: the index order must change
+	# for Godot's clockwise front face. Keep the authored tangent frame.
+	if bool(_args.get("starfield_resident_winding",false)) and not frames.is_empty():
+		for tri in range(0,indices.size(),3):
+			var tail: int = indices[tri+1]
+			indices[tri+1] = indices[tri+2]
+			indices[tri+2] = tail
 	var arrays: Array = []; arrays.resize(Mesh.ARRAY_MAX)
 	var flat: bool = frames.is_empty()
 	if flat:
