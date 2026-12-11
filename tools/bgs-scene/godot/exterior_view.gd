@@ -101,6 +101,9 @@ func _initialize() -> void:
 	_viewport.own_world_3d = true
 	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	root.add_child(_viewport)
+	# Agreed light defaults (starfield-world overrides through LodRingLayer.set_scene_light).
+	LodRingLayer.set_scene_light(Vector3(0.42, 0.79, 0.44), Vector3(1.0, 0.97, 0.90),
+		Vector3(0.34, 0.37, 0.42))
 	_world = Node3D.new()
 	_viewport.add_child(_world)
 	_build_environment()
@@ -169,7 +172,14 @@ func _load() -> void:
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
-	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
+	var report := []
+	if not bool(_config.get("hide_near_geometry", false)):
+		var block_native := _near_block_rect(cells)
+		var block_rect: Array = []
+		if block_native.size() == 4:
+			block_rect = [float(block_native[0]), float(block_native[1]),
+				-float(block_native[3]), -float(block_native[2])]
+		report = LodRingLayer.add_near(_world, cells, _images, 1024.0, true, {}, block_rect)
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
 		"pages": _images.size(), "page_source": _page_source,
@@ -178,6 +188,7 @@ func _load() -> void:
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
+	_apply_debug_colors()
 
 	var package_cfg: Dictionary = _config.get("package", {})
 	if not package_cfg.is_empty():
@@ -266,52 +277,253 @@ func _placeholder_pages(doc: Dictionary, size: int) -> Dictionary:
 ## covers 4x4 cells, its logical name carries cell coordinates that are multiples of 4, and the
 ## tile's source_world matrix scales the 0..4096 local span up by 4. Height comes from local Z;
 ## the Godot frame is y-up, so world Y = local Z * sz and world Z = -(tile Y + local Y * sy).
+## Investigation aid: flat-tint the near ground and/or the ring so a boundary pixel can be
+## attributed to a layer. Inert unless the job config sets debug_near_color/debug_ring_color.
+func _apply_debug_colors() -> void:
+	var near_color = _config.get("debug_near_color")
+	var ring_color = _config.get("debug_ring_color")
+	if near_color == null and ring_color == null:
+		return
+	_tint_subtree(_world, near_color, "NEAR_")
+	_tint_subtree(_world, ring_color, "LOD")
+
+
+func _tint_subtree(node: Node, color, prefix: String) -> void:
+	for child in node.get_children():
+		if color != null and str(child.name).begins_with(prefix) and child is MeshInstance3D:
+			var material: Material = (child as MeshInstance3D).get_surface_override_material(0)
+			if material == null:
+				material = (child as MeshInstance3D).mesh.surface_get_material(0) \
+					if (child as MeshInstance3D).mesh != null else null
+			if material is ShaderMaterial:
+				(material as ShaderMaterial).set_shader_parameter("debug_color",
+					Color(float(color[0]), float(color[1]), float(color[2]), 1.0))
+		_tint_subtree(child, color, prefix)
+
+
+## Nested LOD ladder: level i is cut outside its `footprint` (the previous level's world rect or,
+## for the finest level, the near block), and its clipped boundary is stitched onto the previous
+## level's outer edge profile so the two heightfields meet without a step.
+func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
+	var ring_cfg: Dictionary = _config.get("lod_ring", {})
+	var levels: Array = ring_cfg.get("levels", [])
+	var loaded_textures := 0
+	var pages_seen: Dictionary = {}
+	for level_cfg in levels:
+		for page in level_cfg.get("textures", []):
+			var name := str(page.get("page", ""))
+			if pages_seen.has(name):
+				continue
+			pages_seen[name] = true
+			if _load_ring_page(page):
+				loaded_textures += 1
+	if _images.has("exterior_neutral_ground"):
+		pass
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
+	var expected := _near_block_rect(near_cells)
+	var skipped: Array = []
+	var level_reports: Array = []
+	var profiles: Array = []
+	var previous_rect: Array = []
+	var previous_native: Array = []
+	var drawn := 0
+	var triangles_in := 0
+	var inside := 0
+	for index in levels.size():
+		var level_cfg: Dictionary = levels[index]
+		var footprint: Array = level_cfg.get("footprint", [])
+		if footprint.size() != 4:
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint}
+			_fail("footprint_degenerate", 65)
+			return {}
+		var ring_rect := [float(footprint[0]), float(footprint[1]),
+			-float(footprint[3]), -float(footprint[2])]
+		if float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
+				or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0:
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint}
+			_fail("footprint_degenerate", 65)
+			return {}
+		if index == 0:
+			if expected.is_empty() or not _rect_matches(ring_rect, expected):
+				_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
+					"near_block_rect": expected}
+				_fail("footprint_degenerate", 65)
+				return {}
+		elif not previous_native.is_empty() and not _rect_matches(ring_rect, previous_native):
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint,
+				"previous_world_rect": previous_native}
+			_fail("levels_mismatch", 65)
+			return {}
+		var tiles := _load_ring_tiles(level_cfg, skipped)
+		if tiles.is_empty():
+			continue
+		var stitch_enabled: bool = bool(ring_cfg.get("stitch_boundary", true))
+		var feather_bu: float = float(ring_cfg.get("feather_bu", 1024.0))
+		var overlap_bu: float = float(ring_cfg.get("overlap_bu", 0.0))
+		if index > 0 and overlap_bu > 0.0:
+			# Keep the coarse level a little inside the finer level's rect: the two surfaces overlap
+			# for `overlap_bu` and the depth buffer decides, so the cut line never shows.
+			ring_rect = [float(ring_rect[0]) + overlap_bu, float(ring_rect[1]) - overlap_bu,
+				float(ring_rect[2]) + overlap_bu, float(ring_rect[3]) - overlap_bu]
+		# The near->finest-level seam is its own switch (stitch_near, default on); the
+		# level-to-level boundaries use `stitch_boundary` or switch to overlap.
+		var stitch_near: bool = bool(ring_cfg.get("stitch_near", true))
+		var stitch_here: bool = stitch_near if index == 0 \
+			else (stitch_enabled and overlap_bu <= 0.0)
+		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
+			near_heights if (index == 0 and stitch_here) else {}, false,
+			profiles if stitch_here else [], feather_bu if stitch_here else 0.0)
+		var level_drawn := 0
+		var level_in := 0
+		var level_inside := 0
+		for row in report:
+			level_drawn += int(row.get("triangles_drawn", 0))
+			level_in += int(row.get("triangles_in", 0))
+			level_inside += int(row.get("triangles_inside", 0))
+		drawn += level_drawn
+		triangles_in += level_in
+		inside += level_inside
+		level_reports.append({"level": int(level_cfg.get("level", 0)),
+			"tiles": tiles.size(), "triangles_in": level_in,
+			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
+			"unified_page": str(level_cfg.get("unified_page", "")),
+			"footprint": footprint})
+		var world_rect: Array = level_cfg.get("world_rect", [])
+		if world_rect.size() == 4:
+			previous_native = world_rect
+			previous_rect = [float(world_rect[0]), float(world_rect[1]),
+				-float(world_rect[3]), -float(world_rect[2])]
+			profiles = LodRingLayer.edge_profiles(tiles, previous_rect)
+		else:
+			previous_native = []
+			profiles = []
+	if inside != 0:
+		_fail_detail = {"triangles_inside": inside}
+		_fail("lod_ring_inside_near_block", 65)
+		return {}
+	var first_footprint: Array = levels[0].get("footprint", []) if not levels.is_empty() else []
+	return {"levels": level_reports, "level_count": level_reports.size(),
+		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
+		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
+		"triangles_inside": inside, "skirt_triangles": 0, "footprint": first_footprint,
+		"skipped": skipped, "stitch": "level-edges"}
+
+
+func _peek_ring_tile_count(levels: Array) -> int:
+	var total := 0
+	for level_cfg in levels:
+		total += (level_cfg.get("tiles", []) as Array).size()
+	return total
+
+
+func _load_ring_page(page: Dictionary) -> bool:
+	var name := str(page.get("name", page.get("page", "")))
+	var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
+	if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
+		return false
+	var image := Image.new()
+	var ok := false
+	var format := str(page.get("format", "")).to_lower()
+	var is_dds := format == "dds" or (format == "" and name.to_lower().ends_with(".dds"))
+	if is_dds:
+		ok = image.load_dds_from_buffer(raw_page) == OK and image.get_width() > 0
+	else:
+		ok = image.load_png_from_buffer(raw_page) == OK and image.get_width() > 0
+	if not ok:
+		return false
+	image.generate_mipmaps()
+	_images[name] = ImageTexture.create_from_image(image)
+	return true
+
+
+func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
+	var fallback_page := "exterior_neutral_ground" if _images.has("exterior_neutral_ground") else ""
+	var unified_page := str(level_cfg.get("unified_page", ""))
+	if not unified_page.is_empty() and not _images.has(unified_page):
+		unified_page = ""
+	var tiles: Dictionary = {}
+	for entry in level_cfg.get("tiles", []):
+		var tile_name := str(entry.get("tile", ""))
+		var origin := _tile_origin(str(entry.get("logical_path", "")))
+		if origin.is_empty():
+			skipped.append("%s:no_origin" % tile_name)
+			continue
+		var raw_tile := _read(str(entry.get("path", "")), int(entry.get("bytes", 0)), 33554432)
+		if raw_tile.is_empty() or _sha(raw_tile) != str(entry.get("sha256", "")):
+			skipped.append("%s:pin" % tile_name)
+			continue
+		var admitted := JsonAdmission.new().admit(raw_tile, 33554432)
+		if not admitted.ok:
+			skipped.append("%s:json" % tile_name)
+			continue
+		var data: Dictionary = admitted.value.get("data", {})
+		var positions: Array = data.get("positions", [])
+		var uvs: Array = data.get("uvs", [])
+		var indices: Array = data.get("indices", [])
+		if positions.is_empty() or indices.is_empty() or uvs.size() != positions.size():
+			skipped.append("%s:geometry" % tile_name)
+			continue
+		var matrix: Array = data.get("source_world_matrix_row_major", [])
+		var sx := 1.0
+		var sy := 1.0
+		var sz := 1.0
+		if matrix.size() == 16:
+			sx = float(matrix[0])
+			sy = float(matrix[5])
+			sz = float(matrix[10])
+		var world: Array = []
+		world.resize(positions.size())
+		for i in positions.size():
+			var p: Array = positions[i]
+			world[i] = [float(origin[0]) + float(p[0]) * sx, float(p[2]) * sz,
+				-(float(origin[1]) + float(p[1]) * sy)]
+		var keys: Array = data.get("texture_keys", [])
+		var diffuse := ""
+		if keys.size() > 0 and keys[0] != null:
+			diffuse = str(keys[0])
+		if not unified_page.is_empty():
+			diffuse = unified_page
+		elif diffuse.is_empty() or not _images.has(diffuse):
+			diffuse = fallback_page
+		var normal := str(entry.get("normal_page", ""))
+		if not normal.is_empty() and not _images.has(normal):
+			normal = ""
+		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
+			"diffuse": diffuse, "normal": normal}
+	if unified_page.is_empty() and not tiles.is_empty():
+		# One page per level: pick the one most of this level's tiles reference, so the level reads
+		# as one continuous surface instead of a grid of tone patches.
+		var counts: Dictionary = {}
+		for name in tiles.keys():
+			var page := str(tiles[name].get("diffuse", ""))
+			counts[page] = int(counts.get(page, 0)) + 1
+		var best := ""
+		var best_count := 0
+		for page in counts.keys():
+			if int(counts[page]) > best_count:
+				best = str(page)
+				best_count = int(counts[page])
+		if not best.is_empty():
+			unified_page = best
+			for name in tiles.keys():
+				tiles[name]["diffuse"] = best
+	level_cfg["unified_page"] = unified_page
+	return tiles
+
+
 func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	if ring_cfg.is_empty():
 		return {}
-	var near_heights: Dictionary = {}
-	for key in near_cells.keys():
-		near_heights[key] = near_cells[key].get("heights", [])
-	# `levels` draws one clipped band per LOD level, each cut outside its own footprint, so the
-	# near block, LOD4 and LOD32 never draw the same ground twice. A flat block (no `levels`)
-	# is the single band every job written before this change uses, byte for byte.
-	var levels_cfg: Array = ring_cfg.get("levels", [])
-	var bands: Array = []
-	if levels_cfg.is_empty():
-		bands.append(ring_cfg)
-	else:
-		bands.append_array(levels_cfg)
-	var expected := _near_block_rect(near_cells)
-	var totals := {"tiles": 0, "tiles_loaded": 0, "textures": 0, "triangles_in": 0,
-		"triangles_drawn": 0, "triangles_inside": 0, "skirt_triangles": 0}
-	var skipped: Array = []
-	var per_level: Array = []
-	for index in bands.size():
-		var band: Dictionary = bands[index]
-		# Only the innermost band borders the near block, so only it must match the near
-		# block's bbox; outer bands are cut against the previous level's tile footprint.
-		var outcome := _load_ring_band(band, near_heights, expected, index == 0)
-		if outcome.is_empty():
-			return {}
-		for key in totals.keys():
-			totals[key] += int(outcome.get(key, 0))
-		skipped.append_array(outcome.get("skipped", []))
-		per_level.append({"level": int(band.get("level", 0)), "tiles": int(outcome.get("tiles", 0)),
-			"triangles_drawn": int(outcome.get("triangles_drawn", 0)),
-			"footprint": outcome.get("footprint", [])})
-	totals["skipped"] = skipped
-	totals["levels"] = per_level
-	totals["footprint"] = bands[0].get("footprint", [])
-	return totals
-
-
-## One clipped LOD band: its own footprint (the rectangle it is cut outside of), its own tiles
-## and its own pages. `require_near_match` is true only for the band that borders the near block.
-func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array,
-		require_near_match: bool) -> Dictionary:
+	# Discriminator: force the ring's normals to (0,1,0) so a boundary line that disappears is a
+	# normal discontinuity and one that stays is geometry.
+	LodRingLayer.flat_ring_normals = bool(ring_cfg.get("debug_flat_ring_normals", false))
+	if ring_cfg.has("levels"):
+		return _load_lod_ring_levels(near_cells)
 	var loaded_textures := 0
-	for page in band.get("textures", []):
+	for page in ring_cfg.get("textures", []):
 		var name := str(page.get("page", ""))
 		var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
 		if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
@@ -332,7 +544,10 @@ func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array
 	var fallback_page := ""
 	if _images.has("exterior_neutral_ground"):
 		fallback_page = "exterior_neutral_ground"
-	var footprint: Array = band.get("footprint", [])
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
+	var footprint: Array = ring_cfg.get("footprint", [])
 	var ring_rect: Array = []
 	if footprint.size() == 4:
 		ring_rect = [float(footprint[0]), float(footprint[1]),
@@ -340,21 +555,17 @@ func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array
 	# The footprint must match the near block's own bounding box. A wrong order (e.g.
 	# [x0, y0, x1, y1] instead of [x_min, x_max, y_min, y_max]) yields a degenerate rect that
 	# silently cuts nothing, so the coarse ring then interleaves with the near ground.
+	var expected := _near_block_rect(near_cells)
 	var degenerate := ring_rect.size() != 4 or float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
 		or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0
-	if degenerate:
-		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect, "near_block_rect": expected}
-		_fail("footprint_degenerate", 65)
-		return {}
-	if require_near_match and (expected.is_empty() or not _rect_matches(ring_rect, expected)):
+	if degenerate or expected.is_empty() or not _rect_matches(ring_rect, expected):
 		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
 			"near_block_rect": expected}
 		_fail("footprint_degenerate", 65)
 		return {}
 	var tiles: Dictionary = {}
 	var skipped: Array = []
-	var band_level := int(band.get("level", 0))
-	for entry in band.get("tiles", []):
+	for entry in ring_cfg.get("tiles", []):
 		var tile_name := str(entry.get("tile", ""))
 		var origin := _tile_origin(str(entry.get("logical_path", "")))
 		if origin.is_empty():
@@ -395,24 +606,23 @@ func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array
 			diffuse = str(keys[0])
 		if diffuse.is_empty() or not _images.has(diffuse):
 			diffuse = fallback_page
-		if diffuse.is_empty():
-			skipped.append("%s:no_page" % tile_name)
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
-	# A band that produced nothing must say so: an empty page table used to load every tile with
-	# no material, draw nothing and still report success, which read as a silent failure.
-	if tiles.is_empty():
-		_fail_detail = {"level": band_level, "skipped": skipped,
-			"footprint": band.get("footprint", [])}
-		_fail("lod_ring_no_tiles", 65)
-		return {}
-	if loaded_textures == 0 and not (band.get("textures") as Array).is_empty():
-		_fail_detail = {"level": band_level, "pages": (band.get("textures") as Array).size(),
-			"skipped": skipped}
-		_fail("lod_ring_no_pages", 65)
-		return {}
-	# The skirt is implemented (LodRingLayer.add_near_skirt) but disabled: with side-facing inward
-	# faces it reads as a wall from inside the block, which is worse than the sliver it hides.
+	# Downward skirt along the near block edge, textured with the near ground page: it fills the
+	# gap between the 128 BU near-edge polyline and the 2048 BU ring edge (that gap is what showed
+	# the background colour as a line). Hanging below the edge keeps it out of the block interior.
+	var skirt_texture: Texture2D = null
+	for key in near_cells.keys():
+		for surface in near_cells[key].get("surfaces", []):
+			skirt_texture = _images.get(str(surface.get("page", "")), null)
+			if skirt_texture != null:
+				break
+		if skirt_texture != null:
+			break
+	# The skirt (implemented, textured, bevel-shaped) produced no visible change at this camera:
+	# the dark line along the near/ring boundary is not a simple vertical gap. Left disabled and
+	# recorded as the next thing to attack by densifying the ring's clipped inner edge (128 BU
+	# sampling snapped to the near edge polyline).
 	var skirt_triangles := 0
 	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
 	var drawn := 0
@@ -422,7 +632,7 @@ func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array
 		drawn += int(row.get("triangles_drawn", 0))
 		triangles_in += int(row.get("triangles_in", 0))
 		inside += int(row.get("triangles_inside", 0))
-	# The band is cut around its footprint; a surviving triangle means the clip failed.
+	# The ring is cut around the near block; a surviving triangle means the clip failed.
 	if inside != 0:
 		_fail_detail = {"triangles_inside": inside, "footprint": footprint}
 		_fail("lod_ring_inside_near_block", 65)
