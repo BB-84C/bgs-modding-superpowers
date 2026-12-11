@@ -21,7 +21,8 @@ void fragment() {
 	vec2 p = world_pos.xz;
 	vec2 ripple = vec2(sin(dot(p, vec2(0.028, 0.049))), cos(dot(p, vec2(0.043, -0.023))));
 	vec3 n = normalize(vec3(0.028 * ripple.x, 1.0, 0.028 * ripple.y));
-	float reflectance = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 3.0);
+	float cosine = clamp(abs(dot(n, v)), 0.0, 1.0);
+	float reflectance = pow(1.0 - cosine, 3.0);
 	float depth = texture(scene_depth, SCREEN_UV).r;
 	vec4 solid = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, depth, 1.0);
 	float distance_bu = depth <= 0.0 ? depth_bu : max(0.0, -solid.z / solid.w + VERTEX.z);
@@ -30,8 +31,12 @@ void fragment() {
 	vec4 body = mix(shallow, deep, absorption);
 	float mirrored = clamp(reflectivity * mix(fresnel_base, 1.0, reflectance), 0.0, 1.0);
 	float shimmer = 0.002 * (ripple.x + ripple.y);
-	ALBEDO = mix(body.rgb, reflection.rgb, mirrored) + shimmer;
-	ALPHA = body.a + (1.0 - body.a) * mirrored;
+	vec3 transmitted = mix(body.rgb, reflection.rgb, mirrored);
+	vec3 sky = mix(reflection.rgb, vec3(0.23,0.34,0.46),0.70);
+	float surface = mix(0.12,0.96,1.0-smoothstep(0.02,0.60,cosine));
+	float volume = body.a + (1.0-body.a)*mirrored;
+	ALPHA = surface + (1.0-surface)*volume;
+	ALBEDO = (sky*surface + transmitted*(1.0-surface)*volume)/ALPHA + shimmer;
 }
 """
 
