@@ -1692,7 +1692,7 @@ def _raster_degradations(scene):
     return rows
 
 
-MO2_ASSETS_ENGINE = Path(r"D:\awesome-bgs-mod-master\tools\mo2-assets-engine\src")
+MO2_ASSETS_ENGINE = Path(__file__).resolve().parents[2] / "mo2-assets-engine" / "src"
 
 
 CACHE_SCHEMA = "bgs-scene-view-cache/v1"
@@ -4240,8 +4240,8 @@ def build_parser():
     view.add_argument("--asset-time-budget", type=float, default=240.0,
                       help="interior freeze/export time budget in seconds (default: 240)")
     view.add_argument("--bgs-archive", type=Path,
-                      default=Path(r"D:\RE\.dsh\tools\bgs-archive\bgs-archive.exe"),
-                      help="bgs-archive executable for --asset-archive")
+                      default=os.environ.get("BGS_ARCHIVE_EXE", "").strip() or "bgs-archive",
+                      help="bgs-archive executable for --asset-archive (default: BGS_ARCHIVE_EXE or PATH)")
     view.add_argument("--preset", choices=("auto", "interior", "overview"),
                       help="camera preset; overview == --frame cell (whole room, oblique top-down)")
     view.add_argument("--frame", choices=("auto", "interior", "cell"), default="interior",

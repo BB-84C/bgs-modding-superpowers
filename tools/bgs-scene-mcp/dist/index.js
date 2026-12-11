@@ -48,8 +48,7 @@ const settings = (() => {
         // Same release build as the product, so the exporter contract and the Godot
         // budget validator can never drift apart (toolchain ships it with -BuildSceneExporter).
         exporter: env.BGS_SCENE_EXPORTER?.trim() || join(productRoot, "bin", "bgs-scene-export.exe"),
-        bgsArchive: env.BGS_SCENE_BGS_ARCHIVE?.trim() || (existsSync("D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe")
-            ? "D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe" : "bgs-archive"),
+        bgsArchive: env.BGS_SCENE_BGS_ARCHIVE?.trim() || env.BGS_ARCHIVE_EXE?.trim() || "bgs-archive",
         assetsEngineSrc: env.BGS_SCENE_ASSETS_ENGINE_SRC?.trim()
             || join(productRoot, "..", "mo2-assets-engine", "src"),
         assetsTimeoutSeconds: number(env.BGS_SCENE_ASSETS_TIMEOUT_SECONDS, 1800),
@@ -686,7 +685,7 @@ async function main() {
                         }
                         stream = new ExteriorStream(config, { worldspace, game, assetSource, grid, size, camera, dataDir: xsession.dataPath,
                             xeditPid: xsession.daemonPid, exporter: settings.exporter, terrain: process.env.BGS_SCENE_TERRAIN,
-                            archive: process.env.BGS_SCENE_BGS_ARCHIVE || process.env.BGS_ARCHIVE_EXE || "D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe" });
+                            archive: settings.bgsArchive });
                         const ready = await stream.ready;
                         if (typeof ready.pid !== "number" || !isPidAlive(ready.pid))
                             throw new Error("stream renderer PID is not live");

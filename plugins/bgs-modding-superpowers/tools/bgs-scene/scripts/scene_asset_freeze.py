@@ -20,6 +20,7 @@ Usage from the command line:
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -27,8 +28,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
+def resolve_archive_executable(executable=None):
+    requested = str(executable or "").strip() or os.environ.get("BGS_ARCHIVE_EXE", "").strip() or "bgs-archive"
+    resolved = shutil.which(requested)
+    if not resolved:
+        raise ValueError("bgs-archive executable not found; set BGS_ARCHIVE_EXE to the executable path or put bgs-archive on PATH")
+    return resolved
+
+
 def _run(argv, timeout=1800):
-    completed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+    completed = subprocess.run([resolve_archive_executable(argv[0]), *argv[1:]], capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=timeout)
     return completed
 

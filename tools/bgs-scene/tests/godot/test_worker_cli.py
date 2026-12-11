@@ -16,6 +16,21 @@ sys.path.insert(0, str(SCRIPTS))
 
 import bgs_scene_worker as worker  # noqa: E402
 from resident_guard import owner_lost  # noqa: E402
+from unittest.mock import patch
+
+
+class ArchiveExecutableTests(unittest.TestCase):
+    def test_archive_resolution_uses_config_then_path_and_explains_failure(self):
+        from scene_asset_freeze import resolve_archive_executable
+        with patch.dict('os.environ', {'BGS_ARCHIVE_EXE': 'configured-bgs-archive'}, clear=True):
+            with patch('shutil.which', return_value='resolved-archive') as which:
+                self.assertEqual(resolve_archive_executable(), 'resolved-archive')
+                which.assert_called_once_with('configured-bgs-archive')
+        with patch.dict('os.environ', {}, clear=True):
+            with patch('shutil.which', return_value=None) as which:
+                with self.assertRaisesRegex(ValueError, 'BGS_ARCHIVE_EXE.*PATH'):
+                    resolve_archive_executable()
+                which.assert_called_once_with('bgs-archive')
 
 
 def png_bytes(width, height):
