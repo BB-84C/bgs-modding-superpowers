@@ -240,6 +240,15 @@ void tests() {
               s0.emissive_texture&&s0.emissive_texture->file->source.logical_path=="textures/synthetic/actual_g.dds",
               "Glow_Map binds slot 2, and carries authored RGB and strength");
     }
+    for(bool own:{false,true})for(bool glow:{false,true})for(bool page:{false,true}) {
+        Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags1"],0x80000000u|(own?(1u<<22):0));
+        s.patch(s.at["flags2"],1u|(glow?(1u<<6):0));s.patch(s.at["emissive"],std::bit_cast<uint32_t>(.5f));
+        Wire tex;tex.u32(3);tex.text("textures/synthetic/classic.dds");tex.text("");tex.text(page?"textures/synthetic/actual_g.dds":"");
+        f.blocks[3]=std::move(tex);f.rebuild();Memory p(f);p.put("textures/synthetic/actual_g.dds",dds());
+        const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");const auto& surface=a.surfaces.at(0);
+        check(bool(surface.material.emissive)==(own||(glow&&page)),"nonzero emissive RGB alone never enables emission; glow flag needs its actual slot");
+        check(bool(surface.emissive_texture)==(page&&(own||glow)),"Own_Emit must sample a real authored _g mask even when Glow_Map bit is absent");
+    }
     decal_projection();
     glass_projection();
     refraction_projection();
