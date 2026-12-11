@@ -1,150 +1,111 @@
-/**
- * mo2_switch_profile — T3 cold-restart MO2 under a different profile.
- *
- * Sequence: broker shutdown ACK → wait for old PID to disappear → launch
- * ModOrganizer.exe -p <profile> → wait for fresh endpoint.json + status.json
- * with matching PID → reconnect PipeClient → invalidate sidecar world cache.
- */
-import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+/** T3: cold-restart through the shared canonical desktop profile transaction. */
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { z } from "zod";
-import { detectMo2Running } from "../detection.js";
 import { PipeClient } from "../pipe-client.js";
 import { routeToPlanApply, type PlanApplyHandler } from "../plan-apply.js";
 import { resolveProfileDir } from "../path-helpers.js";
 import { registerTool } from "../tool-registry.js";
-import type { ToolContext } from "../types.js";
-import { requireBoundContext, bindingSnapshot } from "../binding.js";
+import { requireBoundContext } from "../binding.js";
 import { logApplyEvent } from "../log-apply.js";
 
-// BUG-10 fix (2026-06-17): new_profile + plan_id + lease_token gain .min(1).
 const inputSchema = z.discriminatedUnion("mode", [
-  z.object({ mode: z.literal("plan"), new_profile: z.string().min(1) }),
+  z.object({ mode: z.literal("plan"), new_profile: z.string().min(1), restore_on_exit: z.boolean().default(true) }),
   z.object({ mode: z.literal("apply"), plan_id: z.string().min(1), lease_token: z.string().min(1) }),
 ]);
 
-interface EndpointInfo {
-  endpoint?: unknown;
+interface ProfileReceipt {
+  ok: boolean;
+  pid?: number;
+  previousProfile?: string;
+  slotHolder?: string;
+  leaseToken?: string;
+  error?: string;
+  restoration?: string;
+  launch?: { state?: string; dialogs?: unknown[]; startupErrors?: unknown[] };
 }
 
-interface StatusInfo {
-  state?: unknown;
-  mo2Pid?: unknown;
-}
-
-function _delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function _waitForMo2Gone(mo2Root: string): Promise<void> {
-  for (let i = 0; i < 30; i++) {
-    const det = await detectMo2Running({ mo2Root });
-    if (!det.processRunning) return;
-    await _delay(1000);
+const profileLauncher = fileURLToPath(new URL("../../../mo2-vfs-launcher/mo2-profile-launch.ps1", import.meta.url));
+const invoke = promisify(execFile);
+async function runProfileLauncher(args: string[]): Promise<ProfileReceipt> {
+  const options = { encoding: "utf8" as const, windowsHide: true, timeout: 210_000, maxBuffer: 1024 * 1024 };
+  let output: string;
+  try { output = (await invoke("pwsh", ["-NoProfile", "-NonInteractive", "-File", profileLauncher, ...args], options)).stdout; }
+  catch (error) {
+    const detail = error as Error & { stdout?: string; stderr?: string };
+    if (!detail.stdout) throw new Error(`Canonical MO2 launcher failed: ${detail.stderr || detail.message}`);
+    output = detail.stdout;
   }
-  throw new Error("mo2_shutdown_timeout_30s");
-}
-
-async function _waitForFreshEndpoint(mo2Root: string): Promise<string> {
-  const runtimeDir = join(
-    mo2Root,
-    "plugins",
-    "Mo2AgentControl",
-    "bootstrap",
-    "runtime",
-  );
-  const endpointPath = join(runtimeDir, "endpoint.json");
-  const statusPath = join(runtimeDir, "status.json");
-  for (let i = 0; i < 60; i++) {
-    try {
-      const info = JSON.parse(await readFile(endpointPath, "utf8")) as EndpointInfo;
-      const status = JSON.parse(await readFile(statusPath, "utf8")) as StatusInfo;
-      const det = await detectMo2Running({ mo2Root });
-      if (
-        typeof info.endpoint === "string" &&
-        status.state === "ok" &&
-        typeof status.mo2Pid === "number" &&
-        det.processRunning &&
-        det.pid === status.mo2Pid
-      ) {
-        return info.endpoint;
-      }
-    } catch {
-      // Not ready yet; keep polling until timeout.
-    }
-    await _delay(2000);
-  }
-  throw new Error("mo2_ready_timeout_120s");
-}
-
-async function _shutdownCurrentPipe(ctx: ToolContext): Promise<void> {
-  const bound = requireBoundContext(ctx);
-  if (!bound.pipeClient) return;
-  const resp = await bound.pipeClient.call("system.shutdown", {}, 10000);
-  if (!resp.ok) throw new Error(`shutdown_failed: ${resp.error?.message ?? "broker error"}`);
-  bound.pipeClient.close();
+  return JSON.parse(output) as ProfileReceipt;
 }
 
 const handler: PlanApplyHandler = {
   toolName: "mo2_switch_profile",
   async buildPlan(args, ctx) {
     const bound = requireBoundContext(ctx);
-    const newProfile = args.new_profile as string;
-    const newProfileDir = resolveProfileDir(ctx, newProfile);
-    if (!existsSync(newProfileDir)) throw new Error(`profile_not_found: ${newProfile}`);
-    if (!bound.config.allowedProfiles.includes(newProfile)) {
-      throw new Error(`profile_not_allowed: ${newProfile}`);
-    }
+    const profile = args.new_profile as string;
+    if (!bound.config.allowedProfiles.includes(profile)) throw new Error(`profile_not_allowed: ${profile}`);
+    if (!existsSync(resolveProfileDir(ctx, profile))) throw new Error(`profile_not_found: ${profile}`);
+    const restore = args.restore_on_exit !== false;
     return {
-      diff: `Cold-restart MO2 with -p ${newProfile}: shutdown → wait_dead → launch → wait_ready → sidecar_invalidate`,
-      affectedFiles: [],
-      targets: [],
+      diff: `Cold-restart MO2 into ${profile} using the host desktop shortcut; change only ModOrganizer.ini selected_profile; ${restore ? "restore the previous value after exit" : "keep the new value if startup succeeds"}.`,
+      // The supervisor does a field-scoped restore of the current bytes. Do not
+      // put a whole live INI in the generic rollback surface.
+      affectedFiles: [], targets: [],
     };
   },
   async applyMutation(plan, ctx) {
     const bound = requireBoundContext(ctx);
-    const oldProfile = bound.config.allowedProfiles[0] ?? "";
-    const newProfile = plan.args.new_profile as string;
-    await _shutdownCurrentPipe(ctx);
-    await _waitForMo2Gone(bound.config.mo2Root);
-
-    const child = spawn(
-      join(bound.config.mo2Root, "ModOrganizer.exe"),
-      ["-p", newProfile],
-      { detached: true, stdio: "ignore" },
-    );
-    child.unref();
-
-    const newPipe = await _waitForFreshEndpoint(bound.config.mo2Root);
-    const newClient = new PipeClient();
-    await newClient.discoverAndConnect(bound.config.mo2Root);
-    bound.pipeClient = newClient;
-
-    if (bound.sidecar) {
-      await bound.sidecar.call("world.invalidate", {
-        profile_dir: resolveProfileDir(ctx, newProfile),
-      });
+    const profile = plan.args.new_profile as string;
+    const restore = plan.args.restore_on_exit !== false;
+    if (!bound.config.allowedProfiles.includes(profile)) throw new Error(`profile_not_allowed: ${profile}`);
+    const profileDir = resolveProfileDir(ctx, profile);
+    if (!existsSync(profileDir)) throw new Error(`profile_not_found: ${profile}`);
+    const result = await runProfileLauncher(["-Action", "Switch", "-Mo2Root", bound.mo2Root,
+      "-Profile", profile, "-Restore", restore ? "yes" : "no"]);
+    if (!result.ok || !result.pid || !result.leaseToken) {
+      throw new Error(`mo2_profile_start_failed: ${result.error ?? "missing launch identity"}; restore=${result.restoration ?? "not_started"}; slot=${result.slotHolder ?? "none"}`);
     }
-    await logApplyEvent(
-      handler.toolName,
-      `switched profile "${oldProfile}" → "${newProfile}"`,
-      bound,
-      plan.planId,
-      newProfile,
-    );
-
-    return { new_profile: newProfile, new_pipe: newPipe };
+    const client = new PipeClient();
+    try {
+      // Endpoint publication and window readiness are independent. Use the
+      // launch PID when connecting, then attest the actual organizer profile.
+      const deadline = Date.now() + 15_000;
+      for (;;) {
+        try { await client.discoverAndConnect(bound.mo2Root, 1500, { expectedPid: result.pid }); break; }
+        catch (error) {
+          if (Date.now() >= deadline) throw error;
+          await new Promise((done) => setTimeout(done, 250));
+        }
+      }
+      const active = await client.call("profile.active", {}, 3000);
+      if (!active.ok || (active.result as { name?: unknown } | undefined)?.name !== profile) {
+        throw new Error(`broker did not attest requested MO2 profile ${profile}`);
+      }
+      if (bound.sidecar) await bound.sidecar.call("world.invalidate", { profile_dir: profileDir });
+      if (!restore) {
+        const commit = await runProfileLauncher(["-Action", "Commit", "-Token", result.leaseToken]);
+        if (!commit.ok) throw new Error(commit.error ?? "could not commit MO2 profile selection");
+      }
+      bound.pipeClient?.close();
+      bound.pipeClient = client;
+      await logApplyEvent(handler.toolName, `switched profile "${result.previousProfile ?? ""}" → "${profile}"`, bound, plan.planId, profile);
+      return { new_profile: profile, old_profile: result.previousProfile, new_pipe: client.connectedEndpoint(),
+        mo2_pid: result.pid, slot_holder: result.slotHolder, restore_on_exit: restore, launch_state: result.launch?.state };
+    } catch (error) {
+      client.close();
+      const rollback = await runProfileLauncher(["-Action", "Abort", "-Token", result.leaseToken]).catch((cause: unknown) => ({ restoration: `unconfirmed: ${String(cause)}` }));
+      throw new Error(`${String(error)}; selected_profile recovery: ${rollback.restoration ?? "unconfirmed"}`);
+    }
   },
 };
 
 registerTool({
   name: "mo2_switch_profile",
   tier: "T3",
-  description:
-    "Cold-restart MO2 with a different profile. Shutdown → wait_dead → relaunch → wait_ready → sidecar_invalidate. Refuses profiles outside allowedProfiles.",
+  description: "Cold-restart through the host MO2 desktop shortcut and attest the new live profile. Default: restore only selected_profile after MO2 exits; set restore_on_exit:false when planning to keep the new selection. Refuses profiles outside allowedProfiles and an occupied MO2 slot.",
   inputSchema,
-  handler: (args, ctx) =>
-    routeToPlanApply(handler, args, ctx, ctx.plans, ctx.snapshots) as Promise<unknown>,
+  handler: (args, ctx) => routeToPlanApply(handler, args, ctx, ctx.plans, ctx.snapshots),
 });

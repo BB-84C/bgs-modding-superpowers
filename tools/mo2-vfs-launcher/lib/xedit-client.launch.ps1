@@ -407,6 +407,8 @@ function Invoke-XeditClientProcessLaunch {
 
     $processId = $null
     $pin = $null
+    $managedOrganizer = $null
+    $profileLauncher = Join-Path (Split-Path -Parent $PSScriptRoot) 'mo2-profile-launch.ps1'
     try {
         $options = ConvertTo-XeditClientOptionMap -Arguments $Arguments -AllowedNames @('--launcher-path', '--game-mode', '--plugins-file', '--mo-profile', '--load-mode', '--plugin', '--data-path', '--mo2-root', '--i-know-what-im-doing', '--no-starfield-redpill', '--build-refs')
         if ($null -eq (Get-XeditClientRequiredOptionValues -Options $options -Names @('--launcher-path', '--game-mode'))) { return 1 }
@@ -497,6 +499,10 @@ function Invoke-XeditClientProcessLaunch {
         }
 
         if ($null -ne $mo2LaunchRequest) {
+            if ($env:BGS_MO2_DESKTOP_LAUNCHER -or $env:BGS_MO2_PROFILE_STATE_DIR) {
+                $managedOrganizer = (& pwsh -NoProfile -NonInteractive -File $profileLauncher -Action Ensure -Mo2Root $resolvedSandboxRoot -Profile $moProfile -Restore yes) | ConvertFrom-Json
+                if (!$managedOrganizer.ok) { throw "Canonical MO2 profile startup failed: $($managedOrganizer.error); recovery=$($managedOrganizer.restoration)" }
+            }
             $mo2LaunchResult = Invoke-XeditClientMo2LaunchStart -LaunchRequest $mo2LaunchRequest
             $processId = $mo2LaunchResult.ProcessId
         }
@@ -550,7 +556,14 @@ function Invoke-XeditClientProcessLaunch {
             Write-Host "xedit-created-utc-ticks: $($pin.CreatedTicks)"
             Write-Host "xedit-pid: $processId"
         }
-        Write-Host $_.Exception.Message
+        $launchFailure = $_.Exception.Message
+        if ($managedOrganizer.ok -and $managedOrganizer.leaseToken -and (!$processId -or ($pin -and $pin.Process.HasExited))) {
+            try {
+                $recovery = (& pwsh -NoProfile -NonInteractive -File $profileLauncher -Action Abort -Token $managedOrganizer.leaseToken) | ConvertFrom-Json
+                $launchFailure += "; selected_profile recovery: $($recovery.restoration)"
+            } catch { $launchFailure += '; selected_profile recovery unconfirmed; close the managed MO2 to restore' }
+        }
+        Write-Host $launchFailure
         return 1
     } finally { if ($null -ne $pin) { $pin.Process.Dispose() } }
 }
