@@ -510,6 +510,19 @@ func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
 			for name in tiles.keys():
 				tiles[name]["diffuse"] = best
 	level_cfg["unified_page"] = unified_page
+	# A level that produced no tile must say so: an empty page table used to load every tile
+	# with no material, draw nothing and still report success (silent failure).
+	if tiles.is_empty():
+		_fail_detail = {"level": int(level_cfg.get("level", 0)), "skipped": skipped,
+			"footprint": level_cfg.get("footprint", [])}
+		_fail("lod_ring_no_tiles", 65)
+		return {}
+	var pages_declared: Array = level_cfg.get("textures", [])
+	if not pages_declared.is_empty() and unified_page.is_empty():
+		_fail_detail = {"level": int(level_cfg.get("level", 0)), "pages": pages_declared.size(),
+			"skipped": skipped}
+		_fail("lod_ring_no_pages", 65)
+		return {}
 	return tiles
 
 
