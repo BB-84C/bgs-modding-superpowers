@@ -3176,11 +3176,16 @@ def command_lod_tiles(args):
         if page_format == "dds" and args.page_format == "png":
             converted = _png_from_uncompressed_dds(source.read_bytes())
             if converted is None:
-                skipped.append({"tile": name, "reason": "page_convert_failed", "page": page})
-                continue
-            target_page = pages_dir / (Path(page).stem + ".png")
-            target_page.write_bytes(converted)
-            page_format = "png"
+                # Not an uncompressed surface: a shipped BC1/BC3 page is something Godot's own
+                # `load_dds_from_buffer` reads, so ship the DDS rather than dropping the band's
+                # texture (FO4 LOD atlases are compressed; TES5's are not).
+                target_page = pages_dir / (Path(page).stem + Path(source).suffix)
+                shutil.copyfile(source, target_page)
+                page_format = "dds"
+            else:
+                target_page = pages_dir / (Path(page).stem + ".png")
+                target_page.write_bytes(converted)
+                page_format = "png"
         else:
             target_page = pages_dir / (Path(page).stem + Path(source).suffix)
             shutil.copyfile(source, target_page)
