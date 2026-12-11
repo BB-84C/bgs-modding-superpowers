@@ -4050,6 +4050,26 @@ def build_parser():
     world.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT, help="whole-job budget (s)")
     world.add_argument("--dry-run", action="store_true", help="validate config/world/stage only; launch nothing")
 
+    stream = commands.add_parser("stream-exterior", help="capture from one resident native exterior with a moving near window")
+    _add_session_arguments(stream)
+    stream.add_argument("--config", type=Path, required=True)
+    stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")
+    stream.add_argument("--game", choices=("fallout4",), default="fallout4")
+    stream.add_argument("--file", default="Fallout4.esm")
+    stream.add_argument("--worldspace", default="0000003C")
+    stream.add_argument("--worldspace-name", default="commonwealth")
+    stream.add_argument("--xedit-pid", type=int, required=True)
+    stream.add_argument("--data-dir", type=Path, required=True)
+    stream.add_argument("--bgs-archive", type=Path, required=True)
+    stream.add_argument("--exporter", type=Path, required=True)
+    stream.add_argument("--terrain", type=Path, required=True)
+    stream.add_argument("--godot", type=Path, required=True)
+    stream.add_argument("--product-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    stream.add_argument("--device-name", required=True)
+    stream.add_argument("--adapter-index", type=int, required=True)
+    stream.add_argument("--width", type=int, default=1280)
+    stream.add_argument("--height", type=int, default=720)
+
     status = commands.add_parser("status", help="read session state without changing it")
     _add_session_arguments(status)
 
@@ -4161,7 +4181,16 @@ def build_parser():
     return parser
 
 
+def command_stream_exterior(args):
+    from exterior_stream import run
+    try:
+        return run(args)
+    except (ValueError, RuntimeError) as error:
+        raise WorkerError("exterior_stream", str(error)) from None
+
+
 HANDLERS = {
+    "stream-exterior": command_stream_exterior,
     "start": command_start,
     "camera": command_camera,
     "capture": command_capture,

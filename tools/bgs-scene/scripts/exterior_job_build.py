@@ -280,7 +280,7 @@ def partition_classic_placements(instances):
     return batches
 
 
-def export_package(args, out, work, root, mirror, refr_list, manifest):
+def export_package(args, out, work, root, mirror, refr_list, manifest, timings=None):
     """Export the block, widening the frozen root until the export stops asking for new files.
 
     The first rounds usually end refused: the exporter reports `Every model in the roster was
@@ -301,7 +301,11 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
                 "--refr-list", str(refr_list),
                 "--max-scene-models", "512", "--max-scene-instances", "4096",
                 "--max-scene-draws", "8192"]
+        started = time.perf_counter()
         done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if timings is not None:
+            timings['exporter_ms'] += (time.perf_counter() - started) * 1000
+            timings['exporter_calls'] += 1
         payload = {}
         for line in (done.stdout or "").splitlines():
             line = line.strip()
@@ -328,11 +332,18 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
             raise SystemExit("export failed (%d): %s\n%s\n%s"
                              % (done.returncode, (error.get("message") or "")[:400],
                                 done.stdout[-2500:], done.stderr[-1500:]))
+        started = time.perf_counter()
         created, blocked = freeze_paths(args, FREEZE_INDEX, root, sorted(wanted))
+        if timings is not None:
+            timings['dependency_freeze_ms'] += (time.perf_counter() - started) * 1000
+            timings['dependency_files'] += len(created)
         frozen |= set(created)
         stuck |= set(blocked)
         if created:
+            started = time.perf_counter()
             W.cell_asset_mirror(root, mirror)
+            if timings is not None:
+                timings['mirror_ms'] += (time.perf_counter() - started) * 1000
         print("freeze round %d: +%d files, %d unfreezable, %d still skipped"
               % (attempt + 1, len(created), len(blocked), len(skipped)), flush=True)
         if not created and payload.get("ok") is not True:
