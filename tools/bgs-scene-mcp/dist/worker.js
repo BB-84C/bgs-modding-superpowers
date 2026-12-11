@@ -84,6 +84,8 @@ export function buildWorkerArgv(config, command, extras = {}) {
             const hasCell = typeof extras.cell === "string" && extras.cell.trim() !== "";
             if (!hasRecords && !hasCell && !hasWorldspace)
                 throw new Error("view requires records, cell or worldspace+grid");
+            if (extras.inlineReceipt)
+                argv.push("--inline-receipt");
             if (hasWorldspace) {
                 const grid = extras.grid ?? [];
                 if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {

@@ -42,9 +42,12 @@ async function readPlacement(adapter: DaemonAdapter, baseArgs: Record<string, un
     if (!reply.ok) return undefined;
     const details = (reply.result as { valueDetails?: { roundTripText?: unknown } } | undefined)?.valueDetails;
     const shown = (reply.result as { object?: { value?: unknown } } | undefined)?.object?.value;
-    const numeric = Number(details?.roundTripText ?? shown);
+    const raw = details?.roundTripText;
+    const numeric = Number(raw ?? shown);
     if (!Number.isFinite(numeric)) return undefined;
-    values.push(numeric);
+    // Native float details round-trip the stored bytes (radians). Without
+    // those details, xEdit displays angles in degrees; keep this block uniform.
+    values.push(path.startsWith("DATA\\Rotation\\") && raw == null ? numeric * Math.PI / 180 : numeric);
   }
   const scaleReply = await adapter.call({ command: "elements.get", args: { ...baseArgs, path: "XSCL", includeValueDetails: true } });
   if (scaleReply.ok) {
@@ -56,10 +59,7 @@ async function readPlacement(adapter: DaemonAdapter, baseArgs: Record<string, un
     position: { x: values[0], y: values[1], z: values[2] },
     rotation: { x: values[3], y: values[4], z: values[5] },
     scale,
-    // xEdit's angle type converts the stored radians on read, so the daemon reports degrees
-    // (contract 0.33 makes that explicit as rotationUnit). Scene pipelines need radians and must
-    // convert exactly once; this label says what the numbers below actually are.
-    unit: { position: "game units", rotation: "degrees" },
+    unit: { position: "game units", rotation: "radians" },
   };
 }
 

@@ -233,6 +233,14 @@ describe("buildWorkerArgv view", () => {
     expect(flagValue(argv, "--height")).toBe("360");
   });
 
+  test("inline receipts use the same worker contract for an interior and an exterior", () => {
+    const interior = { ...extras, inlineReceipt: true };
+    const exterior = { ...interior, records: [], worldspace: "0000003C", grid: [6, 6, 8, 8], dataDir: "D:\\Game\\Data" };
+    expect(buildWorkerArgv(config(), "view", interior)).toContain("--inline-receipt");
+    expect(buildWorkerArgv(config(), "view", exterior)).toContain("--inline-receipt");
+    expect(buildWorkerArgv(config(), "view", extras)).not.toContain("--inline-receipt");
+  });
+
   test("accepts a cdb file for starfield only when provided", () => {
     const argv = buildWorkerArgv(config(), "view", { ...extras, game: "starfield", cdb: "D:\\cdb.json" });
     expect(flagValue(argv, "--cdb")).toBe("D:\\cdb.json");

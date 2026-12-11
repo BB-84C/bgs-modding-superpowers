@@ -121,7 +121,8 @@ The PNG comes back inline (1280×720 by default). Check `data.cell.lights` for t
 ```json
 xedit_find_record({ "session": "xs_…", "editorId": "WhiterunBanneredMare" })          // gets the CELL
 xedit_find_record({ "session": "xs_…", "editorId": "CommonTableRound01", "signature": "STAT" })  // or a base object
-xedit_find_records_by_pattern({ "session": "xs_…", "signatures": ["REFR"], "file": "Skyrim.esm", "limit": 50 })
+xedit_find_records_by_pattern({ "session": "xs_…", "parentFormId": "000133C6",
+  "signatures": ["REFR"], "baseEditorIdRegex": "[Tt]able", "limit": 50 }) // table placements in this CELL
 ```
 
 A REFR placed in a cell is not the same form id as its base object: `scene_view` wants the **REFR** (`FILE:FORMID` of the placed reference). `xedit_read_record` on a REFR returns the record plus a `placement` block (`position` in game units, `rotation` in radians, `scale`) — use it instead of hand-reading the seven DATA leaves; pass a `cell` when you do not care which individual reference you want.
@@ -194,7 +195,7 @@ scene_camera({ "session": "sc_…", "move": { "right": 40, "forward": 60, "up": 
 scene_camera({ "session": "sc_…", "preset": "interior" })                // the hall camera computed for this session
 ```
 
-Absolute form still works when you need an exact rig: `{ "camera": { "eye": [x,y,z], "look_at": [x,y,z], "up": [0,0,1], "span": 180 } }`, or the flat `eye` / `look_at` (array) / `up` / `span` arguments.
+For an exact rig, use the nested object: `{ "camera": { "eye": [x,y,z], "look_at": [x,y,z], "up": [0,0,1], "span": 180 } }`. The top-level `scene_camera.look_at` is a record selector, not a coordinate array. Resident camera moves do not collide with walls or props; inspect the next frame and reset to `preset: "interior"` if a move takes you inside a mesh.
 
 Notes that save a round trip:
 
@@ -213,7 +214,7 @@ scene_capture({ "session": "sc_…", "out": "D:\\RE\\.dsh\\artifacts\\my-task" }
 
 Returns the PNG inline. Hot captures are fast (about 0.6–1.5 s on this host); a **5 s per-frame budget** is the acceptance bar, so a capture that takes tens of seconds means something is wrong (see Errors).
 
-Pass an absolute `out` directory to keep images. A live-cell `scene_start` writes its first frame as `<sc_id>-view.png` and returns the path in `data.png.path`. Later `scene_capture` copies use `<sc_id>-<timestamp>.png` and return `data.outFile`. One-shot `scene_view` returns `data.png.path` (temporary without `out`). Set `width` and `height` on `scene_view` or `scene_start`, e.g. `640` and `360`; the default is 1280×720.
+Pass an absolute `out` directory to keep images. A live-cell `scene_start` writes its first frame as `<sc_id>-view.png` and returns `data.png.path`. One-shot `scene_view` also returns `data.png.path` (temporary without `out`). Both write a JSON sidecar by default; pass `receipt: "inline"` to save only the PNG while retaining the receipt in the tool response. Later `scene_capture` copies use `<sc_id>-<timestamp>.png` and return `data.outFile`; they already write only PNG to `out`. Set `width` and `height` on `scene_view` or `scene_start`, e.g. `640` and `360`; the default is 1280×720. Measure whole-call time separately from `draw_to_capture_us`, which measures rendering and readback inside the worker.
 
 ### 5. Edit a record, then push only that record
 
@@ -295,7 +296,8 @@ A normal one-shot `scene_view` removes its private `sv_…` work directory after
 | `unknown_session` / `session_dead` on a scene call | The xEdit session was stopped, or its daemon died | `xedit_status({})`; start a new session; the scene session must be restarted too. |
 | First frame takes 20–140 s | Materialization + package export + Godot cold start. Normal | Do not lower timeouts; wait for the receipt. Hot captures afterwards are sub-second to a couple of seconds. If it is slow on every new session, the materialization cache is not being reused (same session + same asset list should hit). |
 | `cell.references` is refused on `stock-read-only`, or a cell view falls back to a script | The installed daemon or Stock launcher is older than the native read-only scene path | Verify the updated installation and run the native read again. Do not grant edit consent just to view a cell. |
-| `unsupported_raster*` / material notes in the receipt | The renderer degraded an unsupported material instead of failing | Keep the frame; report the annotation. Do not reject the whole scene over one material. |
+| `unsupported_raster*` / material notes in the receipt | The renderer downgraded or skipped a material or model | Keep the frame and report the annotation; the preview may differ from the game. |
+| `No strings file for lstring ID …` on a CELL display name | The session could not resolve localized text; this does not determine whether the cell can render | Confirm the CELL's FormID and EditorID, then check the render receipt and image. |
 
 If a frame is entirely black or filled with a single material, first suspect that the eye is inside a wall, floor or another mesh. Reset to `preset: "interior"` or set an absolute eye in clear space and capture again before diagnosing assets or lighting. `look_at: "FILE:FORMID"` does not avoid collisions.
 

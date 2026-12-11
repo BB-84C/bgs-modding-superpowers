@@ -287,7 +287,8 @@ export class XeditSessionRuntime {
         };
     }
     statusFields() {
-        return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields() };
+        return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields(),
+            ...(this.target ? { launchMode: this.target.launchMode ?? "mo2" } : {}) };
     }
     /**
      * Reference-table facts for status/session receipts. `buildRefs` is what this

@@ -420,7 +420,8 @@ export class XeditSessionRuntime {
   }
 
   statusFields(): Record<string, unknown> {
-    return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields() };
+    return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields(),
+      ...(this.target ? { launchMode: this.target.launchMode ?? "mo2" } : {}) };
   }
 
   /**
