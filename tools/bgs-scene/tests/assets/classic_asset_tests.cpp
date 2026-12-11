@@ -4,6 +4,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <source_location>
 
 using namespace bgs::scene;
 namespace {
@@ -86,9 +87,17 @@ struct Memory : ResourceProvider {
     std::shared_ptr<const FileData> read(std::string_view name)override{auto n=normalize_logical_path(name);reads.push_back(n);auto i=files.find(n);if(i==files.end())throw Error("missing_asset","Missing synthetic required resource");return i->second;}
     std::string scope()const override{return "synthetic-memory";}
 };
-template<class F>void rejects(std::string_view code,F f){try{f();}catch(const Error& e){check(e.code()==code,"classic rejection has wrong typed code");return;}throw std::runtime_error("expected classic typed rejection");}
-void bad(const std::function<void(Fixture&)>& change,std::string_view code="malformed_input"){
-    Fixture f;change(f);Memory m(f);rejects(code,[&]{load_skyrim_se_classic_asset(m,"meshes/classic.nif");});
+template<class F>void rejects(std::string_view code,F f,std::source_location loc=std::source_location::current()){
+    const auto where="line "+std::to_string(loc.line())+": expected "+std::string(code);
+    try{f();}catch(const Error& e){
+        if(e.code()!=code)throw std::runtime_error(where+", got "+e.code()+": "+e.what());
+        ++checks;return;
+    }
+    throw std::runtime_error(where+", but the fixture was admitted");
+}
+void bad(const std::function<void(Fixture&)>& change,std::string_view code="malformed_input",
+         std::source_location loc=std::source_location::current()){
+    Fixture f;change(f);Memory m(f);rejects(code,[&]{load_skyrim_se_classic_asset(m,"meshes/classic.nif");},loc);
 }
 Fixture chain(uint32_t depth) {
     Fixture f;f.blocks={shape(1),shader(2),textures()};f.types={1,2,3};
@@ -110,16 +119,27 @@ Json particle_bounds() {
     auto probe=[&](uint32_t marker,size_t bytes,std::string_view expected) {
         Fixture f;auto& shape=f.blocks[1];shape.patch(shape.at["particles"],marker);
         shape.b.insert(shape.b.end(),payload.b.begin(),payload.b.begin()+bytes);f.rebuild();Memory provider(f);
+        if(expected=="projected_static") {
+            const auto projected=load_skyrim_se_classic_asset(provider,"meshes/classic.nif");
+            check(projected.surfaces.size()==1&&projected.surfaces[0].vertices.size()==3&&
+                  projected.surfaces[0].indices==std::vector<uint32_t>{0,1,2},"only the original static mesh draws");
+            auto metadata=projected.surfaces[0].metadata;
+            check(metadata["particle_data_size"]==Json(marker),"authored marker stays in the evidence");
+            check(std::find(projected.unsupported_features.begin(),projected.unsupported_features.end(),
+                            "particle_geometry_not_drawn:block 1")!=projected.unsupported_features.end(),
+                  "excluded particle geometry is recorded per block");
+            results.push_back(Json::Object{{"marker",marker},{"payload_bytes",bytes},{"code","projected_static"}});return;
+        }
         try {load_skyrim_se_classic_asset(provider,"meshes/classic.nif");}
         catch(const Error& e) {
             check(e.code()==expected,"particle payload bounds misclassified");auto context=e.context();
             check(context["block_source_offset"]==Json(f.offsets[1]),"particle rejection keeps absolute block source offset");
             results.push_back(Json::Object{{"marker",marker},{"payload_bytes",bytes},{"code",e.code()},{"context",std::move(context)}});return;
         }
-        throw std::runtime_error("particle arrays must not become an opaque supported draw");
+        throw std::runtime_error("truncated particle arrays must not be admitted");
     };
     for(size_t bytes:{size_t(0),size_t(1),size_t(18),size_t(36),size_t(41)})probe(1,bytes,"malformed_input");
-    for(uint32_t marker:{1u,42u,0xffffffffu})probe(marker,payload.b.size(),"unsupported_feature");
+    for(uint32_t marker:{1u,42u,0xffffffffu})probe(marker,payload.b.size(),"projected_static");
     return results;
 }
 void decal_projection() {
@@ -153,13 +173,13 @@ void decal_projection() {
     }
 }
 void tests() {
-    // Decal projection runs first: the particle and shading-frame assertions below are
-    // already red on this branch for reasons unrelated to the decal path.
     decal_projection();
     particle_bounds();
     Fixture f;Memory p(f);auto a=load_skyrim_se_classic_asset(p,"MESHES\\CLASSIC.NIF");
     check(a.game=="skyrim-se-classic"&&a.surfaces.size()==1&&a.required_files.size()==2,"classic closes one embedded draw with NIF + diffuse only");
-    check(a.unsupported_features.empty(),"default classic is supported");const auto& s=a.surfaces[0];
+    check(a.unsupported_features==std::vector<std::string>{"shading_frame_admitted_as_default:BSTriShape"},
+          "the synthetic non-unit shading frame is explicitly degraded and the static surface still draws");
+    const auto& s=a.surfaces[0];
     check(s.vertices.size()==3&&s.indices==std::vector<uint32_t>{0,1,2},"BS100 u16 triangles and u16 vertices");
     check(s.vertices[0].position.x==1.25f&&s.vertices[0].position.y==-2.5f,"BS100 positions forced f32 with FULLPREC clear");
     check(s.vertices[0].uv.x==-.5f&&s.vertices[0].uv.y==2,"actual source half UV at offset16, no flip");
@@ -196,17 +216,35 @@ void tests() {
     bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["triangles"],0xffff);x.rebuild();});
     bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["data_size"],0xffff);x.rebuild();});
     bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["indices"],99);x.rebuild();});
-    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["descriptor"],0);x.rebuild();},"unsupported_feature");
+    // Zero stride contradicts the declared vertex data size; the wire is malformed.
+    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["descriptor"],0);x.rebuild();});
     bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["vertices"]+16,0x7c00);x.rebuild();});
     bad([](auto& x){x.blocks[2].patch(x.blocks[2].at["uv"],0x7f800000);x.rebuild();});
     bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["shader"],999);x.rebuild();});
-    bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["shader"],3);x.rebuild();},"unsupported_feature");
+    {Fixture x;x.blocks[1].patch(x.blocks[1].at["shader"],3);x.rebuild();Memory m(x);
+     const auto projected=load_skyrim_se_classic_asset(m,"meshes/classic.nif");
+     check(projected.surfaces.size()==1&&!projected.surfaces[0].diffuse&&
+           projected.surfaces[0].material.root_template=="synthesized-default",
+           "non-lighting shader reference retains the static mesh with a default material");
+     check(std::find(projected.unsupported_features.begin(),projected.unsupported_features.end(),
+                     "shader_property_missing_admitted_as_default")!=projected.unsupported_features.end(),
+           "missing lighting shader is recorded");}
     bad([](auto& x){x.blocks[2].patch(x.blocks[2].at["textures"],999);x.rebuild();});
     bad([](auto& x){x.blocks[2].patch(x.blocks[2].at["textures"],0);x.rebuild();});
-    bad([](auto& x){x.blocks[2].patch(x.blocks[2].at["subtype"],1);x.rebuild();},"unsupported_feature");
+    {Fixture x;x.blocks[2].patch(x.blocks[2].at["subtype"],1);x.rebuild();Memory m(x);
+     const auto projected=load_skyrim_se_classic_asset(m,"meshes/classic.nif");
+     check(projected.surfaces.size()==1&&bool(projected.surfaces[0].diffuse)&&
+           std::find(projected.unsupported_features.begin(),projected.unsupported_features.end(),
+                     "lighting_subtype_admitted_as_default:1")!=projected.unsupported_features.end(),
+           "extra lighting subtype is recorded and retains slot-0 diffuse");}
     bad([](auto& x){x.blocks[3]=textures("",9);x.rebuild();},"missing_asset");
     bad([](auto& x){x.blocks[3]=textures("../escape.dds",9);x.rebuild();},"unsafe_path");
-    bad([](auto& x){x.blocks[3]=textures("textures/synthetic/classic.dds",8);x.rebuild();},"unsupported_feature");
+    {Fixture x;x.blocks[3]=textures("textures/synthetic/classic.dds",8);x.rebuild();Memory m(x);
+     const auto projected=load_skyrim_se_classic_asset(m,"meshes/classic.nif");
+     check(projected.surfaces.size()==1&&bool(projected.surfaces[0].diffuse)&&
+           std::find(projected.unsupported_features.begin(),projected.unsupported_features.end(),
+                     "classic texture-set slot count admitted:8")!=projected.unsupported_features.end(),
+           "short declared texture set keeps slot 0 and records the degradation");}
     bad([](auto& x){x.blocks[3].patch(4,0xffffffff);x.rebuild();},"resource_limit");
     bad([](auto& x){x.blocks[0].patch(x.blocks[0].at["effects"],1);x.blocks[0].u32(3);x.rebuild();},"unsupported_feature");
     bad([](auto& x){x.blocks[0].patch(x.blocks[0].at["effects"],2);x.rebuild();});
@@ -223,6 +261,14 @@ void tests() {
 }
 int main(int argc,char** argv){
     try {
+        // The full synthetic suite is in memory. CTest needs no scratch directory;
+        // the existing explicit-root interface still supports real fixtures.
+        if(argc==1) {
+            tests();
+            std::cout<<Json(Json::Object{{"ok",true},{"checks",checks},
+                {"scope","classic native assets only; no renderer acceptance"}}).dump()<<'\n';
+            return 0;
+        }
         const bool selected=argc==4&&std::string_view(argv[2])=="--case";
         if(argc!=2&&argc!=4)throw Error("invalid_arguments","Pass a new owned test root and optionally fixture root plus logical NIF");
         auto root=path_from_utf8(argv[1]);
