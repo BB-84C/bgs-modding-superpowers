@@ -197,13 +197,15 @@ scene 三字段必须与已载包完全对应。每次明确填写实际下一�
 | op | payload 精确形状 | 采用与绘制 |
 |---|---|---|
 | `state.get` | `{}` | 返回当前采用值和实际 runtime members，不修改或绘制 |
-| `state.apply` | `expected_state_revision`，以及 `camera`、`placements` 至少一个 | 先验证完整候选，再应用绝对状态；成功 revision+1，不自动截图 |
-| `capture` | 只有 `expected_state_revision` | 捕获当前实际状态，不修改相机/实例、不重新上传 |
+| `state.apply` | `expected_state_revision`，以及 `camera`、`placements` 至少一个；可选 `compact` 布尔 | 验证后应用绝对状态；只移动相机时复用已验证的 placement；成功 revision+1，不自动截图 |
+| `capture` | `expected_state_revision`；可选 `compact` 布尔 | 捕获当前实际状态，不修改相机/实例、不重新上传 |
 | `session.close` | `{}` | 发布响应及 closed，随后请求正常退出 |
 
 camera 必须完整包含 `eye/look_at/up` 三分量数组及正 `span`。它是 source preview
 坐标中的绝对正交相机，span 是垂直范围，水平范围由画幅比决定；eye 与 look_at 不重合，
 up 非零且不平行视线。placements 是已知 `instance_id` 到 16 分量矩阵数组的非空对象。
+新 worker 在 ready 的 `setup.compact_interaction_receipts` 声明支持精简回执。交互式镜头及截图用此能力：仅返回相机、状态版本、画质、校验的 draw 数和截图钉，不重复序列化整份网格/实例列表。`state.get`、默认协议以及记录更新仍可读完整状态。两种截图都保留诊断/彩色双绘制和 PNG 解码逐字节核对。截图回执的 `render_performance` 记录 viewport CPU/GPU 渲染时间、draw calls 和 Godot 进程显存；手动绘制模式下 `engine_fps` 是引擎循环计数，**不是画面帧率**，也不等同于 MCP 往返耗时。
+
 矩阵为 row-major、column-vector、有限 f32、仿射末行 `[0,0,0,1]`、正行列式。
 平移位于索引 3/7/11，不是 Euler 或增量命令。
 

@@ -137,7 +137,7 @@ func setup_receipt() -> Dictionary:
 	return receipt
 
 
-func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
+func apply_absolute(camera: Dictionary, placements: Dictionary, camera_only: bool = false) -> bool:
 	if not _main_thread() or not _v.error.is_empty(): return false
 	if not _assembled or _busy: return _v.fail("$runtime","state_busy","Apply requires an assembled runtime without an in-flight draw")
 	# This is a full merged state, not a patch. Prepare every matrix before any
@@ -159,21 +159,22 @@ func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
 	if forward.is_empty(): return _v.fail("$runtime/camera/eye","camera","Eye must differ from look_at in f32")
 	var cross=[forward[1]*up[2]-forward[2]*up[1],forward[2]*up[0]-forward[0]*up[2],forward[0]*up[1]-forward[1]*up[0]]
 	if cross[0]==0.0 and cross[1]==0.0 and cross[2]==0.0: return _v.fail("$runtime/camera/eye","camera","Eye-target direction and up must not be parallel")
-	if not _v.keys(placements,_tables.instances.keys(),"$runtime/placements"): return false
-	for id in placements:
-		if not _v.matrix(placements[id],"$runtime/placements/"+str(id)): return false
 	var products: Dictionary = {}
-	for id in _nodes:
-		var d=_nodes[id].source
-		var product=_v.mul_f32(placements[d.instance_id],_tables.surfaces[d.surface_id].source_world)
-		if not _v.matrix(product,"$runtime/draws/"+str(id)): return false
-		products[id]=product
+	if not camera_only:
+		if not _v.keys(placements,_tables.instances.keys(),"$runtime/placements"): return false
+		for id in placements:
+			if not _v.matrix(placements[id],"$runtime/placements/"+str(id)): return false
+		for id in _nodes:
+			var d=_nodes[id].source
+			var product=_v.mul_f32(placements[d.instance_id],_tables.surfaces[d.surface_id].source_world)
+			if not _v.matrix(product,"$runtime/draws/"+str(id)): return false
+			products[id]=product
 	_camera.position=P*_vec(c.eye)
 	_camera.size=float(c.span); _camera.look_at(P*_vec(c.look_at),P*_vec(c.up)); _camera.force_update_transform()
 	_place_cell_lights(_camera.position)
 	if _fill_light != null:
 		_fill_light.look_at(P*_vec(c.look_at),P*_vec(c.up)); _fill_light.force_update_transform()
-	for id in _nodes:
+	for id in products:
 		_nodes[id].node.transform=_convert(products[id]); _nodes[id].node.force_update_transform()
 		_nodes[id].applied_source_world=products[id]
 	return true
@@ -232,13 +233,25 @@ func _readback() -> Dictionary:
 	if quality_after!=_draw_quality:
 		_v.fail("$quality","quality_readback","Quality changed during draw/readback"); return _draw_failure()
 	var members_after=members()
-	if _members_hash(members_after)!=_members_hash(_draw_members):
+	# These dictionaries come from the same in-process typed readback, not wire
+	# JSON. Deep equality keeps the same invariant without serializing the scene.
+	if members_after != _draw_members:
 		_v.fail("$frame","members_changed","Viewport/camera/node/resource state changed during draw/readback"); return _draw_failure()
 	var original=image.get_format(); image.convert(Image.FORMAT_RGBA8); var data=image.get_data()
 	if data.size()!=int(_args.width)*int(_args.height)*4:
 		_v.fail("$frame","raw_bytes","Actual RGBA8 image length differs"); return _draw_failure()
+	var rid := _viewport.get_viewport_rid()
+	var timing := {"viewport_cpu_ms": RenderingServer.viewport_get_measured_render_time_cpu(rid),
+		"viewport_gpu_ms": RenderingServer.viewport_get_measured_render_time_gpu(rid),
+		"engine_fps": Performance.get_monitor(Performance.TIME_FPS),
+		"engine_draw_calls": Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME),
+		"viewport_visible_draw_calls": _viewport.get_render_info(Viewport.RENDER_INFO_TYPE_VISIBLE, Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME),
+		"viewport_shadow_draw_calls": _viewport.get_render_info(Viewport.RENDER_INFO_TYPE_SHADOW, Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME),
+		"video_memory_bytes": Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED),
+		"capture_mode":"manual_draw", "shadow_lights":_shadow_casters.size()}
 	return {"ok":true,"image":image,"raw":data,"original_format":original,"quality_before":_draw_quality.duplicate(true),
-		"quality_after":quality_after,"members":members_after,"draw_to_capture_us":Time.get_ticks_usec()-_draw_started}
+		"quality_after":quality_after,"members":members_after,"draw_to_capture_us":Time.get_ticks_usec()-_draw_started,
+		"render_performance":timing}
 
 
 func _draw_failure() -> Dictionary:
@@ -633,6 +646,7 @@ func _assemble() -> bool:
 	_viewport.scaling_3d_mode=Viewport.SCALING_3D_MODE_BILINEAR; _viewport.scaling_3d_scale=1.0
 	_viewport.use_hdr_2d=false; _viewport.use_taa=false; _viewport.screen_space_aa=Viewport.SCREEN_SPACE_AA_DISABLED
 	_viewport.own_world_3d=true; _viewport.render_target_update_mode=SubViewport.UPDATE_ALWAYS; _tree.root.add_child(_viewport)
+	RenderingServer.viewport_set_measure_render_time(_viewport.get_viewport_rid(),true)
 	if not set_msaa(int(_capture_effective.msaa_samples)): return false
 	_world = Node3D.new(); _world.name="Scene"; _viewport.add_child(_world)
 	# Native-dialect scenes (Classic/NG/FO4) are lit only by their NIF shader state and carry no

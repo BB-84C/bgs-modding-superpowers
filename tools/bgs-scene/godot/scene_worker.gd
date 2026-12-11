@@ -89,6 +89,7 @@ func _start_session() -> void:
 		var length=file.get_length(); file.close()
 		pins[name]={"bytes":length,"sha256":FileAccess.get_sha256(path)}
 	var setup=_runtime.setup_receipt()
+	setup["compact_interaction_receipts"] = true
 	var ready={"schema":"bgs-scene-godot-ready/v1","session_id":_io.startup.session_id,"worker_pid":OS.get_process_id(),
 		"engine":Engine.get_version_info(),"scene":_scene,"scene_pin":_v.scene_pin,"dataset_id":_scene.dataset_id,"package_revision":_scene.revision,
 		"state_revision":_revision,"next_sequence":_sequence,"initial_state":_adopted,"members":_runtime.members(),
@@ -143,26 +144,30 @@ func _process(delta: float) -> bool:
 		return false
 	var admission=_io.admit_operation()
 	if not admission.ok: _complete("rejected",admission.error,{}); return false
-	_members_before=_runtime.members().duplicate(true)
+	if _prepared.compact and int(_io.limits.max_response_bytes) < 16384:
+		_complete("rejected",_error("max_response_bytes","Compact interactive response needs a 16 KiB reserve"),{}); return false
+	_members_before=_runtime.members()
 	if not _stable(_members_before): _terminal("members_changed",_error("members_changed","Viewport/world/node/resource identity drifted between commands"),79); return false
 	match _prepared.action:
 		"state.get":
 			_complete_read_only(false)
 		"state.apply":
-			if _response_bound(_prepared.candidate_state)>int(_io.limits.max_response_bytes):
+			if not _prepared.compact and _response_bound(_prepared.candidate_state)>int(_io.limits.max_response_bytes):
 				_complete("rejected",_error("max_response_bytes","Complete post-apply response cannot fit conservative bound"),{}); return false
 			var candidate=_prepared.candidate_state
 			_runtime_state_consistent=false
-			if not _runtime.apply_absolute(candidate.camera,candidate.placements): _terminal("runtime_apply",_v.error,79); return false
+			var camera_only: bool = candidate.placements == _adopted.placements
+			if not _runtime.apply_absolute(candidate.camera,candidate.placements,camera_only): _terminal("runtime_apply",_v.error,79); return false
 			var actual=_runtime.members()
-			if not _stable(actual) or not _source_products_match(actual,candidate): _terminal("runtime_apply_readback",_error("adoption","Actual source matrices/resources differ after runtime apply; no rollback claimed"),79); return false
+			var transforms_match: bool = _same_placements(actual,_members_before) if camera_only else _source_products_match(actual,candidate)
+			if not _stable(actual) or not transforms_match: _terminal("runtime_apply_readback",_error("adoption","Actual source matrices/resources differ after runtime apply; no rollback claimed"),79); return false
 			_adopted=candidate.duplicate(true)
-			_complete("applied",{},_state_result())
+			_complete("applied",{},_interactive_state(actual))
 		"capture":
 			# Capture does not modify placement state. Its two additional member
 			# snapshots must equal the current readback; bound their actual bytes
 			# instead of charging for hypothetical per-draw matrix mutations.
-			if _capture_response_bound()>int(_io.limits.max_response_bytes):
+			if not _prepared.compact and _capture_response_bound()>int(_io.limits.max_response_bytes):
 				_complete("rejected",_error("max_response_bytes","Complete capture response cannot fit conservative bound"),{}); return false
 			var capture_admission=_io.begin_capture()
 			if not capture_admission.ok: _complete("rejected",capture_admission.error,{}); return false
@@ -219,6 +224,20 @@ func _state_result() -> Dictionary:
 		"scope":"adopted source values plus actual runtime member readback; source values are not reverse-derived from camera pixels"}
 
 
+func _interactive_state(actual: Dictionary) -> Dictionary:
+	if not _prepared.compact: return _state_result()
+	return {"adopted_state":{"camera":_adopted.camera.duplicate(true)}, "device":_runtime.device_facts(),
+		"quality":_runtime.quality_snapshot(),"captures":_io.capture_count,
+		"receipt_detail":"compact","checked_draw_members":actual.nodes.size()}
+
+
+func _same_placements(left: Dictionary, right: Dictionary) -> bool:
+	if left.nodes.size() != right.nodes.size(): return false
+	for id in left.nodes:
+		if left.nodes[id] != right.nodes.get(id): return false
+	return true
+
+
 func _resource_identity(members: Dictionary) -> Dictionary:
 	var nodes: Dictionary = {}
 	for id in members.get("nodes",{}):
@@ -234,7 +253,7 @@ func _same(left: Dictionary, right: Dictionary) -> bool:
 
 
 func _stable(members: Dictionary) -> bool:
-	return _same(_resource_identity(members),_stable_members)
+	return _resource_identity(members) == _stable_members
 
 
 func _source_products_match(members: Dictionary, candidate: Dictionary) -> bool:
@@ -249,7 +268,7 @@ func _source_products_match(members: Dictionary, candidate: Dictionary) -> bool:
 
 func _draw_ok(value: Dictionary) -> bool:
 	if not value.get("ok",false): _terminal("runtime_draw",value.get("error",_v.error),79); return false
-	if _revision!=_capture_revision or not _same(value.members,_members_before) or not _stable(value.members):
+	if _revision!=_capture_revision or value.members != _members_before or not _stable(value.members):
 		_terminal("capture_members",_error("members_changed","Actual revision/members changed during capture"),79); return false
 	if not value.image is Image or value.image.is_empty() or value.image.get_format()!=Image.FORMAT_RGBA8 or value.image.get_size()!=Vector2i(int(_io.capture.width),int(_io.capture.height)) or value.raw!=value.image.get_data() or value.raw.size()!=int(_io.capture.width)*int(_io.capture.height)*4:
 		_terminal("capture_raw",_error("capture_raw","Actual image/RGBA8 dimensions/bytes differ"),74); return false
@@ -302,9 +321,9 @@ func _on_colour(value: Dictionary) -> void:
 	if raw.size()+png.size()>bound: _terminal("capture_output_bound",_error("image_bound","Actual encoded images exceed conservative preflight"),73); return
 	if not _io.publish(_capture_dir+"/colour.rgba8",raw) or not _io.publish(_capture_dir+"/colour.png",png):
 		_terminal("capture_publication",_io.error,73); return
-	var result=_state_result()
+	var result=_interactive_state(value.members)
 	result["capture"]={"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,"request_id":_prepared.request_id,
-		"state_revision":_revision,"scene":_scene,"members_before":_members_before,"members_after":value.members,
+		"state_revision":_revision,"scene":_scene,
 		"diagnostic":_diagnostic,"diagnostic_raw_sha256":_diagnostic_raw_sha256,
 		"diagnostic_degraded":bool(_diagnostic.get("degraded",false)),"manual_draw_count":2,
 		"raw":{"path":_capture_dir+"/colour.rgba8","bytes":raw.size(),"sha256":_v.sha(raw)},
@@ -312,9 +331,13 @@ func _on_colour(value: Dictionary) -> void:
 		"png_decoded_raw_sha256":_v.sha(decoded.get_data()),"png_decoded_size":[decoded.get_width(),decoded.get_height()],
 		"size":[value.image.get_width(),value.image.get_height()],"original_format_enum":value.original_format,"stored_format_enum":Image.FORMAT_RGBA8,
 		"quality_before":value.quality_before,"quality_after":value.quality_after,"draw_to_capture_us":value.draw_to_capture_us,
+		"render_performance":value.render_performance,
 		"image_domain":"actual viewport converted to RGBA8; not linear HDR",
 		"budget":{"image_actual_bytes":raw.size()+png.size(),"per_capture_limit":_io.capture.max_output_bytes,
 			"per_capture_limit_origin":_io.capture_origins.max_output_bytes,"conservative_preflight":_io.capture_preflight}}
+	if not _prepared.compact:
+		result.capture["members_before"] = _members_before
+		result.capture["members_after"] = value.members
 	_complete("completed",{},result)
 
 

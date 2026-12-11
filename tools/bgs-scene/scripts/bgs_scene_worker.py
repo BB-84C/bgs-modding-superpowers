@@ -796,7 +796,7 @@ def exchange(control, layout, op, payload, timeout):
             raise WorkerError("process_exited", f"worker pid {control['pid']} is gone before response {sequence}", exit_code=EXIT_PROCESS)
         if time.monotonic() > deadline:
             raise WorkerError("timeout", f"no response for {op} sequence {sequence} within {timeout:.0f}s", exit_code=EXIT_TIMEOUT)
-        time.sleep(0.1)
+        time.sleep(0.02 if payload.get("compact") else 0.1)
     control["next_sequence"] = int(response["next_sequence"])
     control["state_revision"] = int(response["state_revision"])
     control["last"] = {"sequence": sequence, "op": op, "ok": response["ok"], "status": response["status"]}
@@ -831,6 +831,9 @@ def verify_capture(response, layout, expected_size):
     raw_pin = capture.get("raw") or {}
     shot = {"png": str(path), "bytes": len(raw), "sha256": sha256(raw), "size": list(size),
             "raw_sha256": raw_pin.get("sha256")}
+    if isinstance(capture.get("render_performance"), dict):
+        shot["render_performance"] = {**capture["render_performance"],
+                                       "draw_to_capture_us": capture.get("draw_to_capture_us")}
     # An empty frame is published as a degraded capture, never as a session failure; surface the
     # coverage numbers so callers can distinguish "nothing in frame" from "renderer broke".
     if isinstance(capture.get("diagnostic"), dict):
@@ -929,6 +932,7 @@ def command_start(args):
         "startup_pin": startup_pin,
         "capture_config_pin": config_pin,
         "capture_size": list(expected_size) if expected_size else None,
+        "compact_interaction_receipts": (ready.get("setup") or {}).get("compact_interaction_receipts") is True,
         "protected_paths": [str(Path(loaded["pin"]["path"]).parent), str(product_root)],
         "ready_pin": pin(layout["worker"] / "ready.json"),
         "ready_device": ready["device"],
@@ -1088,7 +1092,10 @@ def command_camera(args):
     control = load_control(layout)
     camera = camera_from_arguments(args)
     require(camera is not None, "camera_arguments", "camera command needs --camera or --eye/--look-at/--span")
-    response = exchange(control, layout, "state.apply", {"expected_state_revision": int(control["state_revision"]), "camera": camera}, args.timeout)
+    payload = {"expected_state_revision": int(control["state_revision"]), "camera": camera}
+    if control.get("compact_interaction_receipts"):
+        payload["compact"] = True
+    response = exchange(control, layout, "state.apply", payload, args.timeout)
     return {
         "ok": True,
         "status": "applied",
@@ -1109,7 +1116,10 @@ def remember_shot(layout, label, shot):
 def command_capture(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
-    response = exchange(control, layout, "capture", {"expected_state_revision": int(control["state_revision"])}, args.timeout)
+    payload = {"expected_state_revision": int(control["state_revision"])}
+    if control.get("compact_interaction_receipts"):
+        payload["compact"] = True
+    response = exchange(control, layout, "capture", payload, args.timeout)
     shot = verify_capture(response, layout, control.get("capture_size"))
     control["last_capture"] = shot
     save_control(layout, control)
