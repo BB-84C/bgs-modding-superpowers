@@ -294,9 +294,11 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
     base.surfaces.reserve(ordinals.size());result.inputs.reserve(ordinals.size());
     auto sources=Json::array();
     uint64_t published_geometry=0,published_streams=0;
+    resources.texture_degradations=budget?&unsupported_features:nullptr;
     for(size_t j=0;j<ordinals.size();++j) {
         const auto i=ordinals[j];
         const auto& g=retained.geometries[i];
+        resources.texture_geometry_block=g.block;
         const auto checkpoint=base.surfaces.size();
         const auto bounds=base.world_bounds;
         try {
