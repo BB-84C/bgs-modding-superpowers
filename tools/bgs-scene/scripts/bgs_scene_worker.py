@@ -2493,6 +2493,200 @@ def command_view(args):
     return receipt
 
 
+def _png_from_uncompressed_dds(raw):
+    """Re-encode an uncompressed DDS surface as PNG bytes, or return None.
+
+    Godot's `load_dds_from_buffer` decodes the block-compressed variants only, and the TES5 LOD
+    atlases are plain A8R8G8B8, so the ring loader cannot bind them as DDS. The header tells us
+    the channel order; only mip 0 is needed because the renderer regenerates its own chain.
+    """
+    import struct
+    import zlib
+
+    if len(raw) < 128 or not raw.startswith(b"DDS "):
+        return None
+    height, width = struct.unpack_from("<II", raw, 12)
+    mip_count = struct.unpack_from("<I", raw, 28)[0]
+    fourcc = raw[84:88]
+    rgb_bits = struct.unpack_from("<I", raw, 88)[0]
+    if height == 0 or width == 0 or fourcc != b"\x00\x00\x00\x00" or rgb_bits != 32:
+        return None
+    payload = raw[128:]
+    stride = width * 4
+    if len(payload) < stride * height:
+        return None
+    rows = []
+    for y in range(height):
+        row = bytearray(payload[y * stride:(y + 1) * stride])
+        for x in range(width):
+            offset = x * 4
+            blue, green, red, alpha = row[offset:offset + 4]
+            row[offset] = red
+            row[offset + 1] = green
+            row[offset + 2] = blue
+            row[offset + 3] = alpha
+        rows.append(bytes([0]) + bytes(row))
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b""))
+
+
+def _terrain_cli(explicit=None):
+    """Resolve the native terrain CLI the way the exporter is resolved."""
+
+    candidates = []
+    if explicit is not None:
+        candidates.append(Path(godot_session.ordinary_path(explicit)))
+    if os.environ.get("BGS_SCENE_TERRAIN"):
+        candidates.append(Path(os.environ["BGS_SCENE_TERRAIN"]))
+    exporter = os.environ.get("BGS_SCENE_EXPORTER")
+    if exporter:
+        candidates.append(Path(exporter).with_name("bgs-scene-terrain.exe"))
+    product = os.environ.get("BGS_SCENE_PRODUCT_ROOT")
+    if product:
+        candidates.append(Path(product) / "bin" / "bgs-scene-terrain.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    require(False, "lod_tiles", "no bgs-scene-terrain executable; pass --terrain or set BGS_SCENE_TERRAIN")
+
+
+def command_lod_tiles(args):
+    """BTR -> flagged LOD ring tile envelopes (`bgs-scene-lod-tiles/v1`) plus their pages.
+
+    One subcommand covers every game and level: TES5 levels 4/8/16/32 and the FO4 rings all read
+    a frozen BTR through `inspect-land`, pin the envelope the ring loader consumes, and pin the
+    diffuse page that envelope names. A tile's logical path keeps the `<level>.<x>.<y>` cell
+    coordinates, which is what the loader's origin parser reads, so producing the tile here is
+    what keeps a ring block from failing with `:no_origin` at render time.
+    """
+    level = int(args.level)
+    require(level in (4, 8, 16, 32), "lod_tiles", "level must be 4, 8, 16 or 32")
+    coords = []
+    if args.tile:
+        for row in args.tile:
+            parts = str(row).split(":")
+            require(len(parts) == 2, "lod_tiles", "--tile expects X:Y")
+            coords.append((int(parts[0]), int(parts[1])))
+    else:
+        require(args.x0 is not None and args.y0 is not None, "lod_tiles",
+                "give --tile X:Y (repeatable) or --x0/--y0")
+        x1 = int(args.x1 if args.x1 is not None else args.x0)
+        y1 = int(args.y1 if args.y1 is not None else args.y0)
+        require(x1 >= args.x0 and y1 >= args.y0, "lod_tiles", "x1/y1 must not precede x0/y0")
+        coords = [(gx, gy) for gx in range(int(args.x0), x1 + 1, level)
+                  for gy in range(int(args.y0), y1 + 1, level)]
+    for gx, gy in coords:
+        require(gx % level == 0 and gy % level == 0, "lod_tiles",
+            "tile coordinates must be multiples of the level")
+    x1 = max(gx for gx, _ in coords)
+    y1 = max(gy for _, gy in coords)
+    x0 = min(gx for gx, _ in coords)
+    y0 = min(gy for _, gy in coords)
+    root = Path(godot_session.ordinary_path(args.root))
+    require(root.is_dir(), "lod_tiles", "--root must be a frozen root directory")
+    out = Path(godot_session.ordinary_path(args.out))
+    require(not out.exists(), "lod_tiles", "--out must not exist; one job owns one fresh directory")
+    tiles_dir = out / "tiles"
+    pages_dir = out / "pages"
+    tiles_dir.mkdir(parents=True)
+    pages_dir.mkdir(parents=True)
+    terrain = _terrain_cli(args.terrain)
+    tiles = []
+    textures = {}
+    skipped = []
+    for gx, gy in coords:
+        name = "%s.%d.%d.%d" % (args.worldspace, level, gx, gy)
+        logical = "meshes/terrain/%s/%s.btr" % (args.worldspace, name)
+        proc = subprocess.run([str(terrain), "inspect-land", "--game", args.game,
+                               "--root", str(root), "--input", logical],
+                              capture_output=True, timeout=1800)
+        text = proc.stdout.decode("utf-8", "replace").strip()
+        document = None
+        try:
+            document = json.loads(text) if text else None
+        except ValueError:
+            document = None
+        if proc.returncode != 0 or not document or not document.get("ok"):
+            skipped.append({"tile": name, "logical_path": logical, "reason": "inspect_failed",
+                            "detail": text[-300:]})
+            continue
+        target = tiles_dir / (name + ".json")
+        target.write_text(json.dumps(document, separators=(",", ":")) + "\n", encoding="utf-8")
+        tiles.append({"tile": name, "logical_path": logical, **pin(target)})
+        data = document.get("data") or {}
+        keys = data.get("texture_keys") or []
+        page = str(keys[0]) if keys and keys[0] else ""
+        if not page:
+            skipped.append({"tile": name, "reason": "no_page"})
+            continue
+        if page in textures:
+            continue
+        source = root / page
+        page_format = "dds"
+        if not source.is_file() and page.lower().endswith(".dds"):
+            # A page that Godot cannot decode straight from DDS (uncompressed surfaces) is
+            # shipped as its PNG sibling by the terrain-pages step; accept either form.
+            sibling = root / (page[:-4] + ".png")
+            if sibling.is_file():
+                source = sibling
+                page_format = "png"
+        if not source.is_file() and args.bgs_archive and args.archive:
+            # The frozen root often carries the BTRs but not their atlases. Pull the page out
+            # of the stock archives here so the ring is self-contained either way.
+            for archive in args.archive:
+                proc = subprocess.run([str(args.bgs_archive), "extract", str(archive),
+                                       "--out", str(out / "extracted"), "--filter", page,
+                                       "--allow-game-data", "--json"],
+                                      capture_output=True, timeout=1800)
+                try:
+                    payload = json.loads(proc.stdout.decode("utf-8", "replace"))
+                except ValueError:
+                    payload = {}
+                if (payload.get("data") or {}).get("extracted_count"):
+                    source = out / "extracted" / page
+                    page_format = "dds"
+                    break
+        if not source.is_file():
+            skipped.append({"tile": name, "reason": "page_missing", "page": page})
+            continue
+        if page_format == "dds" and args.page_format == "png":
+            converted = _png_from_uncompressed_dds(source.read_bytes())
+            if converted is None:
+                skipped.append({"tile": name, "reason": "page_convert_failed", "page": page})
+                continue
+            target_page = pages_dir / (Path(page).stem + ".png")
+            target_page.write_bytes(converted)
+            page_format = "png"
+        else:
+            target_page = pages_dir / (Path(page).stem + Path(source).suffix)
+            shutil.copyfile(source, target_page)
+        textures[page] = {"page": page, "format": page_format, **pin(target_page)}
+    require(tiles, "lod_tiles", "no tile could be produced; the frozen root has no matching BTRs",
+            {"skipped": skipped[:5]})
+    manifest = {
+        "schema": "bgs-scene-lod-tiles/v1",
+        "game": args.game,
+        "worldspace": args.worldspace,
+        "level": level,
+        "cell_rect": [x0, x1 + level, y0, y1 + level],
+        "world_rect": [x0 * 4096, (x1 + level) * 4096, y0 * 4096, (y1 + level) * 4096],
+        "tiles": tiles,
+        "textures": [textures[key] for key in sorted(textures)],
+        "skipped": skipped,
+    }
+    manifest_path = out / "lod-tiles.json"
+    write_new_json(manifest_path, manifest)
+    return {"ok": True, "schema": manifest["schema"], "game": args.game,
+            "worldspace": args.worldspace, "level": level,
+            "tiles": len(tiles), "textures": len(textures), "skipped": len(skipped),
+            "cell_rect": manifest["cell_rect"], "world_rect": manifest["world_rect"],
+            "manifest": str(manifest_path), "pin": pin(manifest_path)}
+
+
 def command_terrain_pages(args):
     """Resolve the document's LTEX ids to pinned DDS pages (the exterior job's page pin)."""
     import terrain_pages
@@ -2825,6 +3019,37 @@ def build_parser():
     pages.add_argument("--asset-archive", action="append", type=Path,
                        help="archive searched for the resolved DDS pages (repeatable)")
 
+    lod_tiles = commands.add_parser(
+        "lod-tiles",
+        help="turn BTR tiles into flagged LOD ring tile envelopes plus their pinned pages")
+    lod_tiles.add_argument("--game", required=True,
+                           choices=["fallout4", "skyrim-se-classic", "skyrim-ng"])
+    lod_tiles.add_argument("--worldspace", required=True,
+                           help="terrain directory name, e.g. tamriel or commonwealth")
+    lod_tiles.add_argument("--level", required=True, type=int,
+                           help="LOD level; a tile covers level x level cells")
+    lod_tiles.add_argument("--x0", type=int, help="first tile column (with --y0)")
+    lod_tiles.add_argument("--y0", type=int, help="first tile row (with --x0)")
+    lod_tiles.add_argument("--x1", type=int, help="last tile column (default: --x0)")
+    lod_tiles.add_argument("--y1", type=int, help="last tile row (default: --y0)")
+    lod_tiles.add_argument("--tile", action="append", metavar="X:Y",
+                           help="explicit tile instead of a range (repeatable)")
+    lod_tiles.add_argument("--root", required=True, type=Path,
+                           help="frozen root holding the terrain BTRs and their pages")
+    lod_tiles.add_argument("--out", required=True, type=Path,
+                           help="new directory for tile envelopes, pages and the manifest")
+    lod_tiles.add_argument("--terrain", type=Path,
+                           help="bgs-scene-terrain executable (else BGS_SCENE_TERRAIN, else next to "
+                                "the exporter)")
+    lod_tiles.add_argument("--bgs-archive", type=Path,
+                           help="bgs-archive executable used to pull pages that are missing from --root")
+    lod_tiles.add_argument("--archive", action="append", type=Path,
+                           help="archive searched for a missing page (repeatable)")
+    lod_tiles.add_argument("--page-format", choices=("png", "dds"), default="png",
+                           help="png re-encodes an uncompressed DDS page because Godot cannot "
+                                "decode one; dds copies the page unchanged (default png)")
+    lod_tiles.add_argument("--json", action="store_true", help="machine-readable summary")
+
     world = commands.add_parser("world-capture",
                                 help="run the finite portable-world capture job and verify its receipt")
     _add_session_arguments(world)
@@ -2923,6 +3148,7 @@ HANDLERS = {
     "reconnect": command_reconnect,
     "world-capture": command_world_capture,
     "exterior-view": command_exterior_view,
+    "lod-tiles": command_lod_tiles,
     "terrain-pages": command_terrain_pages,
     "status": command_status,
     "close": command_close,
