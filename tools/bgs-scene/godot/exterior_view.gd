@@ -1252,17 +1252,32 @@ vec3 pick(float idx, vec2 uv) {
 	return c;
 }
 void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+// One BTD sample's two-layer colour: base material from R, secondary from G, cross-fade by the
+// separately filtered weight page. `uv_index` names a sample centre.
+vec3 sample_layers(vec2 uv_index, vec2 uv_tile) {
+	vec4 layers = texture(index_tex, uv_index);
+	float weight = texture(weight_tex, uv_index).r;
+	return mix(pick(floor(layers.r * 255.0 + 0.5), uv_tile),
+		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), weight);
+}
 void fragment() {
 	// Godot Z = -native Y, so the native ground plane is (wp.x, -wp.z).
 	vec2 native = vec2(wp.x, -wp.z);
 	vec2 idx_uv = (native - vec2(world_origin)) / (sample_step * grid_size);
-	vec4 layers = texture(index_tex, idx_uv);
-	// Layer indices stay per-sample, but the blend weight is read from its own linearly filtered
-	// page so the two materials cross-fade between samples instead of stepping between squares.
-	float weight = texture(weight_tex, idx_uv).r;
 	vec2 uv_tile = native / tiling;
-	vec3 albedo = mix(pick(floor(layers.r * 255.0 + 0.5), uv_tile),
-		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), weight);
+	// Layer indices are per BTD sample (0.78 m), so nearest sampling paints a staircase wherever
+	// the secondary layer changes -- the weight page cannot hide that, it only ramps between the
+	// two layers of *one* sample. Read the four neighbouring samples and blend their layer
+	// colours bilinearly: a material boundary becomes a one-sample ramp instead of a block edge.
+	vec2 size = vec2(grid_size);
+	vec2 g = idx_uv * size - 0.5;
+	vec2 cell = floor(g);
+	vec2 f = clamp(g - cell, 0.0, 1.0);
+	vec3 north = mix(sample_layers((cell + vec2(0.5, 0.5)) / size, uv_tile),
+		sample_layers((cell + vec2(1.5, 0.5)) / size, uv_tile), f.x);
+	vec3 south = mix(sample_layers((cell + vec2(0.5, 1.5)) / size, uv_tile),
+		sample_layers((cell + vec2(1.5, 1.5)) / size, uv_tile), f.x);
+	vec3 albedo = mix(north, south, f.y);
 	// Lit by the scene's sun like the objects: the terrain no longer carries its own light
 	// direction, so shadows and brightness stay consistent across both inputs.
 	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
