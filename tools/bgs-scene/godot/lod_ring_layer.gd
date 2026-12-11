@@ -29,6 +29,7 @@ const STITCH_SINK_BU := 1.5
 
 ## Agreed light interface (with starfield-world): sun direction is a world-space unit vector that
 ## points from the surface toward the sun; sun colour and ambient are linear RGB in 0..1.
+static var flat_ring_normals := false
 static var scene_sun_direction := Vector3(0.42, 0.79, 0.44).normalized()
 static var scene_sun_color := Vector3(1.0, 0.97, 0.90)
 static var scene_ambient_light := Vector3(0.34, 0.37, 0.42)
@@ -75,6 +76,7 @@ const RING_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform vec4 debug_color = vec4(0.0);
+uniform bool flat_normal = false;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_normal = false;
 uniform vec3 scene_sun_direction = vec3(0.42, 0.79, 0.44);
@@ -84,7 +86,8 @@ varying vec3 vertex_normal;
 void vertex() {
 	// Smooth area-weighted vertex normals from the tile loader; the LOD mesh is decimated, so a
 	// derivative-based normal would facet the mountains.
-	vertex_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	vertex_normal = flat_normal ? vec3(0.0, 1.0, 0.0) \
+		: normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
 	vec3 albedo = texture(diffuse_tex, UV).rgb;
@@ -107,6 +110,7 @@ render_mode cull_disabled, unshaded;
 uniform sampler2D base_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform vec4 debug_color = vec4(0.0);
 uniform sampler2D base2_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D base3_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_normal = false;
 uniform vec3 scene_sun_direction = vec3(0.42, 0.79, 0.44);
@@ -121,12 +125,14 @@ uniform float tiling_bu = 1024.0;
 varying vec3 world_pos;
 varying vec4 layer_weights;
 varying float base2_weight;
+varying float base3_weight;
 varying vec3 vertex_normal;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	layer_weights = COLOR;
 	// UV is unused by LAND; it carries the neighbour-quadrant base blend.
 	base2_weight = UV.x;
+	base3_weight = UV.y;
 	vertex_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
@@ -136,6 +142,9 @@ void fragment() {
 	vec3 base = texture(base_tex, uv).rgb;
 	if (base2_weight > 0.001) {
 		base = mix(base, texture(base2_tex, uv).rgb, clamp(base2_weight, 0.0, 1.0));
+	}
+	if (base3_weight > 0.001) {
+		base = mix(base, texture(base3_tex, uv).rgb, clamp(base3_weight, 0.0, 1.0));
 	}
 	vec3 col = base;
 	if (use_layers) {
@@ -231,17 +240,18 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 				else:
 					layer_pages.append(base_page)
 			var span := _quadrant_span(quadrant)
-			var neighbour_base := ""
+			var neighbour_pages: Array = []
 			for other in [quadrant ^ 1, quadrant ^ 2]:
-				if base_by_quadrant.has(other):
-					var other_page := str(ltex_pages.get(
-						str(base_by_quadrant[other].texture.formId), base_page))
-					if other_page != base_page:
-						neighbour_base = other_page
-						break
+				if not base_by_quadrant.has(other):
+					continue
+				var other_page := str(ltex_pages.get(
+					str(base_by_quadrant[other].texture.formId), base_page))
+				if other_page == base_page:
+					continue
+				neighbour_pages.append({"quadrant": other, "page": other_page})
 			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
 				alpha_layers, dense, str(ltex_normals.get(
-					str(base_by_quadrant[quadrant].texture.formId), "")), neighbour_base))
+					str(base_by_quadrant[quadrant].texture.formId), "")), neighbour_pages))
 		cells["%d,%d" % [gx, gy]] = {"grid": [gx, gy], "heights": heights, "surfaces": surfaces}
 	return cells
 
@@ -256,32 +266,37 @@ static func _quadrant_span(quadrant: int) -> Array:
 
 static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Array,
 		base_page: String, layer_pages: Array, alpha_layers: Array, dense: Dictionary,
-		normal_page: String = "", neighbour_base: String = "") -> Dictionary:
+		normal_page: String = "", neighbour_pages: Array = []) -> Dictionary:
 	var r0 := int(span[0]); var r1 := int(span[1])
 	var c0 := int(span[2]); var c1 := int(span[3])
 	var stride := c1 - c0
 	var positions: Array = []
 	var weights: Array = []
 	var base2_weights: Array = []
-	var blend_page := neighbour_base if not neighbour_base.is_empty() and neighbour_base != base_page else ""
+	var base3_weights: Array = []
+	var blend_page := ""
+	var second_page := ""
+	if not neighbour_pages.is_empty():
+		blend_page = str(neighbour_pages[0].get("page", ""))
+	if neighbour_pages.size() > 1:
+		second_page = str(neighbour_pages[1].get("page", ""))
 	for row in range(r0, r1 + 1):
 		for col in range(c0, c1 + 1):
 			positions.append([gx * 4096.0 + col * 128.0, float(heights[row][col]),
 				-(gy * 4096.0 + row * 128.0)])
-			# Ramp toward the shared boundary of the blending neighbour (512 BU fade).
+			# Ramp toward the boundary shared with each differing neighbour (512 BU fade). The
+			# first neighbour differs across the vertical split (col 16), the second across the
+			# horizontal split (row 16) - quadrant ^ 1 / quadrant ^ 2.
 			var blend := 0.0
 			if not blend_page.is_empty():
-				var edge_distance := 9999.0
-				if r0 > 0:
-					edge_distance = minf(edge_distance, (row - r0) * 128.0)
-				if r1 < 32:
-					edge_distance = minf(edge_distance, (r1 - row) * 128.0)
-				if c0 > 0:
-					edge_distance = minf(edge_distance, (col - c0) * 128.0)
-				if c1 < 32:
-					edge_distance = minf(edge_distance, (c1 - col) * 128.0)
+				var edge_distance := absf(float(col) - 16.0) * 128.0
 				blend = clampf(1.0 - edge_distance / 512.0, 0.0, 1.0)
+			var blend_second := 0.0
+			if not second_page.is_empty():
+				var edge_distance_2 := absf(float(row) - 16.0) * 128.0
+				blend_second = clampf(1.0 - edge_distance_2 / 512.0, 0.0, 1.0)
 			base2_weights.append(blend)
+			base3_weights.append(blend_second)
 			var sample := (row - r0) * 17 + (col - c0)
 			var vector: Array = []
 			for index in MAX_ALPHA_LAYERS:
@@ -302,7 +317,8 @@ static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Arra
 			indices.append(a + (stride + 1))
 			indices.append(a + (stride + 1) + 1)
 	return {"quadrant": quadrant, "page": base_page, "base2_page": blend_page,
-		"base2_weights": base2_weights, "normal_page": normal_page, "layer_pages": layer_pages,
+		"base3_page": second_page, "base2_weights": base2_weights,
+		"base3_weights": base3_weights, "normal_page": normal_page, "layer_pages": layer_pages,
 		"positions": positions, "indices": indices, "weights": weights}
 
 
@@ -335,10 +351,12 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			var arrays: Array = []
 			arrays.resize(Mesh.ARRAY_MAX)
 			var ramp: Array = surface.get("base2_weights", [])
+			var ramp_second: Array = surface.get("base3_weights", [])
 			var base2_uv := PackedVector2Array()
 			base2_uv.resize(positions.size())
 			for i in positions.size():
-				base2_uv[i] = Vector2(float(ramp[i]) if i < ramp.size() else 0.0, 0.0)
+				base2_uv[i] = Vector2(float(ramp[i]) if i < ramp.size() else 0.0,
+					float(ramp_second[i]) if i < ramp_second.size() else 0.0)
 			arrays[Mesh.ARRAY_VERTEX] = vertices
 			arrays[Mesh.ARRAY_COLOR] = colors
 			arrays[Mesh.ARRAY_TEX_UV] = base2_uv
@@ -358,6 +376,10 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			var base2_texture: Texture2D = textures.get(base2_page, null) \
 				if not base2_page.is_empty() else null
 			material.set_shader_parameter("base2_tex", base2_texture if base2_texture != null else textures.get(base_page, null))
+			var base3_page := str(surface.get("base3_page", ""))
+			var base3_texture: Texture2D = textures.get(base3_page, null) \
+				if not base3_page.is_empty() else null
+			material.set_shader_parameter("base3_tex", base3_texture if base3_texture != null else textures.get(base_page, null))
 			var normal_page := str(surface.get("normal_page", ""))
 			var normal_texture: Texture2D = textures.get(normal_page, null) \
 				if not normal_page.is_empty() else null
@@ -482,6 +504,26 @@ static func _delta_at(rows: Array, point: Vector3, plane: int) -> float:
 	if span <= 0.0:
 		return float(a[1])
 	return lerpf(float(a[1]), float(b[1]), (param - float(a[0])) / span)
+
+
+## Near LAND normal at a world position from the 33x33 grid (finite differences of the bilinear
+## sample). Returns an empty Vector3 when the position is outside the near cells.
+static func _near_normal(point: Vector3, near_heights: Dictionary, step_bu: float = 64.0) -> Vector3:
+	var left := sample_near_height(point.x - step_bu, point.z, near_heights)
+	var right := sample_near_height(point.x + step_bu, point.z, near_heights)
+	var back := sample_near_height(point.x, point.z - step_bu, near_heights)
+	var front := sample_near_height(point.x, point.z + step_bu, near_heights)
+	if is_nan(left) or is_nan(right) or is_nan(back) or is_nan(front):
+		return Vector3()
+	var tangent_x := Vector3(step_bu * 2.0, right - left, 0.0)
+	var tangent_z := Vector3(0.0, front - back, step_bu * 2.0)
+	var normal := tangent_z.cross(tangent_x)
+	if normal.length() <= 0.0:
+		return Vector3()
+	normal = normal.normalized()
+	if normal.y < 0.0:
+		normal = -normal
+	return normal
 
 
 ## Split every triangle edge that lies on the clip rectangle into <=128 BU steps. The original
@@ -644,7 +686,27 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 				var weight := 1.0 - distance / feather_bu
 				vertex.y += delta * weight * weight
 				vertices[i] = vertex
-	return _mesh_from(vertices, kept, uvs)
+	var normals := smooth_normals(vertices, kept)
+	if not near_heights.is_empty() and not footprint.is_empty():
+		for i in vertices.size():
+			var vertex := vertices[i]
+			if _boundary_plane(vertex, footprint, STITCH_DISTANCE_BU * 2.0) < 0:
+				continue
+			var near_normal := _near_normal(vertex, near_heights)
+			if near_normal == Vector3():
+				# The rim sits exactly on the near block edge, so the +/-64 BU samples fall
+				# outside the grid; fall back to an up-facing normal there.
+				near_normal = Vector3.UP
+			# The clipped rim only has triangles on one side, so its averaged normal tilts away
+			# from the slope and shades a dark rim. Force the rim to the up-facing normal: the
+			# discriminator showed a flat rim removes the dashed line entirely.
+			var blended := normals[i].normalized().lerp(near_normal, 0.35)
+			if blended.length() > 0.0:
+				blended = blended.normalized()
+			normals[i] = (blended * 0.25 + Vector3.UP).normalized()
+			if normals[i].y < 0.0:
+				normals[i] = -normals[i]
+	return _mesh_from(vertices, kept, uvs, normals)
 
 
 static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
@@ -862,6 +924,8 @@ static func _material(code: String) -> ShaderMaterial:
 	var shader := Shader.new()
 	shader.code = code
 	material.shader = shader
+	if code == RING_SHADER:
+		material.set_shader_parameter("flat_normal", flat_ring_normals)
 	if code == RING_SHADER or code == NEAR_SHADER:
 		_apply_scene_light(material)
 		_light_materials.append(weakref(material))
@@ -932,13 +996,15 @@ static func smooth_normals(vertices: PackedVector3Array, indices: PackedInt32Arr
 
 
 static func _mesh_from(vertices: PackedVector3Array, indices: PackedInt32Array,
-		uvs: PackedVector2Array = PackedVector2Array()) -> ArrayMesh:
+		uvs: PackedVector2Array = PackedVector2Array(),
+		normals: PackedVector3Array = PackedVector3Array()) -> ArrayMesh:
 	var arrays: Array = []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = vertices
 	if uvs.size() == vertices.size():
 		arrays[Mesh.ARRAY_TEX_UV] = uvs
-	var normals := smooth_normals(vertices, indices)
+	if normals.size() != vertices.size():
+		normals = smooth_normals(vertices, indices)
 	if normals.size() == vertices.size():
 		arrays[Mesh.ARRAY_NORMAL] = normals
 	arrays[Mesh.ARRAY_INDEX] = indices

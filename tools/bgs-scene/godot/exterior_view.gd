@@ -512,6 +512,9 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	if ring_cfg.is_empty():
 		return {}
+	# Discriminator: force the ring's normals to (0,1,0) so a boundary line that disappears is a
+	# normal discontinuity and one that stays is geometry.
+	LodRingLayer.flat_ring_normals = bool(ring_cfg.get("debug_flat_ring_normals", false))
 	if ring_cfg.has("levels"):
 		return _load_lod_ring_levels(near_cells)
 	var loaded_textures := 0
