@@ -324,7 +324,8 @@ static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Arra
 
 ## Near LAND block: one mesh per cell quadrant, weights as vertex colours.
 static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
-		tiling_bu: float = 1024.0, use_layers: bool = true, normals: Dictionary = {}) -> Array:
+		tiling_bu: float = 1024.0, use_layers: bool = true, normals: Dictionary = {},
+		block_rect: Array = []) -> Array:
 	var report: Array = []
 	for key in cells.keys():
 		var cell: Dictionary = cells[key]
@@ -361,6 +362,19 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			arrays[Mesh.ARRAY_COLOR] = colors
 			arrays[Mesh.ARRAY_TEX_UV] = base2_uv
 			var near_normals := smooth_normals(vertices, index_array)
+			if not block_rect.is_empty() and near_normals.size() == vertices.size():
+				# The rim of the near block only has triangles on the inside, so its averaged
+				# normal tilts away from the slope exactly like the ring rim's did. Pull both rims
+				# to the same up-facing normal so the seam shades continuously.
+				for i in vertices.size():
+					var point := vertices[i]
+					var on_rim := absf(point.x - float(block_rect[0])) < 1.5 \
+						or absf(point.x - float(block_rect[1])) < 1.5 \
+						or absf(point.z - float(block_rect[2])) < 1.5 \
+						or absf(point.z - float(block_rect[3])) < 1.5
+					if not on_rim:
+						continue
+					near_normals[i] = Vector3.UP
 			if near_normals.size() == vertices.size():
 				arrays[Mesh.ARRAY_NORMAL] = near_normals
 			arrays[Mesh.ARRAY_INDEX] = index_array
@@ -700,12 +714,7 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			# The clipped rim only has triangles on one side, so its averaged normal tilts away
 			# from the slope and shades a dark rim. Force the rim to the up-facing normal: the
 			# discriminator showed a flat rim removes the dashed line entirely.
-			var blended := normals[i].normalized().lerp(near_normal, 0.35)
-			if blended.length() > 0.0:
-				blended = blended.normalized()
-			normals[i] = (blended * 0.25 + Vector3.UP).normalized()
-			if normals[i].y < 0.0:
-				normals[i] = -normals[i]
+			normals[i] = Vector3.UP
 	return _mesh_from(vertices, kept, uvs, normals)
 
 

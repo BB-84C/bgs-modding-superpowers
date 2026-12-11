@@ -174,7 +174,12 @@ func _load() -> void:
 		return
 	var report := []
 	if not bool(_config.get("hide_near_geometry", false)):
-		report = LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
+		var block_native := _near_block_rect(cells)
+		var block_rect: Array = []
+		if block_native.size() == 4:
+			block_rect = [float(block_native[0]), float(block_native[1]),
+				-float(block_native[3]), -float(block_native[2])]
+		report = LodRingLayer.add_near(_world, cells, _images, 1024.0, true, {}, block_rect)
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
 		"pages": _images.size(), "page_source": _page_source,
