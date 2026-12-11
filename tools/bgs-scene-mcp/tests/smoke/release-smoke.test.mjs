@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { deflateSync } from "node:zlib";
+import { checkPng, checkReceipt } from "../../scripts/release-smoke.mjs";
+
+function chunk(name, data) {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(data.length);
+  header.write(name, 4);
+  return Buffer.concat([header, data, Buffer.alloc(4)]);
+}
+function frame(rows) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1280, 0);
+  header.writeUInt32BE(720, 4);
+  header[8] = 8;
+  header[9] = 6;
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header),
+    chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
+}
+const image = data => ({ mimeType: "image/png", data: data.toString("base64") });
+
+test("requires an inline 720p PNG with complete scanlines, not just an image block", () => {
+  const rgba = frame(Buffer.alloc((1280 * 4 + 1) * 720));
+  assert.equal(checkPng(image(rgba)).pin.width, 1280);
+  assert.throws(() => checkPng(image(rgba.subarray(0, rgba.length - 2))), /truncated|complete IEND/);
+  assert.throws(() => checkPng(image(frame(Buffer.alloc(4)))), /image data length/);
+});
+
+test("does not pass an unlit or wrong interior even if the MCP reports success", () => {
+  const spec = { mode: "Fallout4", file: "Fallout4.esm", cell: "00001E44" };
+  const cell = { file: spec.file, formId: spec.cell, rows: 316, lights: 14, rosterSource: "cell.references", cell_lighting: "package" };
+  const data = { game: "fallout4", cell, camera: { eye: [0, 0, 1] } };
+  assert.equal(checkReceipt(spec, data).lights, 14);
+  assert.throws(() => checkReceipt(spec, { ...data, cell: { ...cell, lights: 0 } }), /cell.lights/);
+  assert.throws(() => checkReceipt(spec, { ...data, cell: { ...cell, rosterSource: "script" } }), /native read-only/);
+});
+
+test("fails a single-band ring, wrong grid, or cold export with no object draws", () => {
+  const spec = { mode: "SkyrimSE", file: "Skyrim.esm", grid: [4, -12, 6, -10] };
+  const ring = { textures: 18, triangles_inside: 0, triangles_drawn: 31903, levels: [{ level: 4, triangles_drawn: 100 }, { level: 16, triangles_drawn: 100 }] };
+  const data = { game: "skyrim-se-classic", worldspace: { file: spec.file, formId: "0000003C", grid: { min: [4, -12], max: [6, -10] } },
+    camera: { eye: [0, 0, 1], source: "grid-centre-overview" }, land: { cells: 9, layers: 50 }, pages: { resolved: 10 },
+    roster: { instances: 10 }, package: { instances: 10 }, objects: { instances: 10 }, terrain: { ring } };
+  assert.equal(checkReceipt(spec, data).ringTextures, 18);
+  assert.throws(() => checkReceipt(spec, { ...data, terrain: { ring: { ...ring, levels: ring.levels.slice(0, 1) } } }), /LOD16/);
+  assert.throws(() => checkReceipt(spec, { ...data, objects: { instances: 0 } }), /no placed objects/);
+  assert.throws(() => checkReceipt({ ...spec, grid: [6, 6, 8, 8] }, data), /wrong exterior grid/);
+});

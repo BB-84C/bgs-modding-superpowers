@@ -17,6 +17,7 @@
   "files": [
     "dist",
     "src",
+    "scripts",
     "README.md",
     "package.json",
     "tsconfig.json"
