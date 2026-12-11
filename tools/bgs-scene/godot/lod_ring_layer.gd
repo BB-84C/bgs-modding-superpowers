@@ -22,6 +22,8 @@ extends RefCounted
 const SCHEMA := "bgs-scene-fo4-lod-rings/v3"
 const MAX_ALPHA_LAYERS := 8
 const NEAR_WEIGHT_SIDE := 17
+# LCWDefault01Grass01 and Grass02 refer to the same LandscapeCommonWealthDefault01 TXST.
+const FO4_DEFAULT_LAND_LTEX := "000AB07D"
 const LOD4_GRID_STEP_BU := 384.0
 const SKIRT_NORMAL_Y := 0.25
 ## The ring boundary is sunk this far below the near heights so the near surface wins the depth
@@ -243,11 +245,13 @@ static func decode_vhgt(rows: Array, offset: float) -> Array:
 
 
 ## Build near-cell dictionaries from a `terrain.land_layers` document.
-## `ltex_pages` maps LTEX formId -> diffuse page name already resolved by the caller; a
-## quadrant without an authored base falls back to the cell's first base (7,7 lacks Bottom Right).
+## `ltex_pages` maps LTEX formId -> resolved diffuse page name. FO4 quadrants without
+## BTXT use the Commonwealth default LTEX, never a different quadrant's authored base.
 static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 		ltex_normals: Dictionary = {}, blend_quadrant_bases: bool = false) -> Dictionary:
 	var cells: Dictionary = {}
+	var world: Dictionary = doc.get("worldspace", {})
+	var fo4 := str(world.get("file", "")).to_lower() == "fallout4.esm"
 	for cell in doc.get("cells", []):
 		var grid: Array = cell.grid
 		var gx := int(grid[0])
@@ -273,13 +277,24 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 				if position >= 0 and position < 289:
 					grid_values[position] = float(item.opacity)
 			dense[int(entry.layerIndex)] = grid_values
-		var fallback: Variant = base_by_quadrant[base_by_quadrant.keys()[0]]
+		var fallback_id := FO4_DEFAULT_LAND_LTEX if fo4 else ""
+		if not fo4 and not base_by_quadrant.is_empty():
+			fallback_id = str(base_by_quadrant[base_by_quadrant.keys()[0]].texture.formId)
+		var base_ids: Array[String] = []
+		for quadrant in 4:
+			var base: Dictionary = base_by_quadrant.get(quadrant, {})
+			base_ids.append(str(base.get("texture", {}).get("formId", fallback_id)))
+		# A single authored normal source across the cell, or one consistent geometric
+		# fallback. Per-quadrant normal on/off (or different maps) causes hard lighting cuts.
+		var cell_normal := str(ltex_normals.get(base_ids[0], ""))
+		for base_id in base_ids:
+			if str(ltex_normals.get(base_id, "")) != cell_normal:
+				cell_normal = ""
+				break
+		var fallback_page := str(ltex_pages.get(fallback_id, "exterior_neutral_ground"))
 		var surfaces: Array = []
 		for quadrant in 4:
-			if not base_by_quadrant.has(quadrant):
-				base_by_quadrant[quadrant] = fallback
-			var base_page := str(ltex_pages.get(str(base_by_quadrant[quadrant].texture.formId),
-				"commonwealthdefault01_d.dds"))
+			var base_page := str(ltex_pages.get(base_ids[quadrant], fallback_page))
 			var alpha_layers: Array = alpha_by_quadrant.get(quadrant, [])
 			var layer_pages: Array = []
 			for index in MAX_ALPHA_LAYERS:
@@ -292,16 +307,12 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 			var neighbour_pages: Array = []
 			if blend_quadrant_bases:
 				for other in [quadrant ^ 1, quadrant ^ 2]:
-					if not base_by_quadrant.has(other):
-						continue
-					var other_page := str(ltex_pages.get(
-						str(base_by_quadrant[other].texture.formId), base_page))
+					var other_page := str(ltex_pages.get(base_ids[other], fallback_page))
 					if other_page == base_page:
 						continue
 					neighbour_pages.append({"quadrant": other, "page": other_page})
 			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
-				alpha_layers, dense, str(ltex_normals.get(
-					str(base_by_quadrant[quadrant].texture.formId), "")), neighbour_pages))
+				alpha_layers, dense, cell_normal, neighbour_pages))
 		cells["%d,%d" % [gx, gy]] = {"grid": [gx, gy], "heights": heights, "surfaces": surfaces}
 	return cells
 
