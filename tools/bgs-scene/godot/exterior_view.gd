@@ -1312,6 +1312,7 @@ uniform sampler2D tex3 : source_color, filter_linear_mipmap_anisotropic, repeat_
 uniform sampler2D tex4 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex5 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex6 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex7 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform vec2 grid_size = vec2(640.0);
 uniform vec2 world_origin = vec2(-200.0);
 uniform float sample_step = 0.78125;
@@ -1325,6 +1326,7 @@ vec3 pick(float idx, vec2 uv) {
 	if (idx > 3.5) { c = texture(tex4, uv).rgb; }
 	if (idx > 4.5) { c = texture(tex5, uv).rgb; }
 	if (idx > 5.5) { c = texture(tex6, uv).rgb; }
+	if (idx > 6.5) { c = texture(tex7, uv).rgb; }
 	return c;
 }
 void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
@@ -1466,7 +1468,7 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	material.set_shader_parameter("weight_tex",
 		ImageTexture.create_from_image(weight_image))
 	var pages: Array = cfg.get("materials", [])
-	for slot in mini(pages.size(), 7):
+	for slot in mini(pages.size(), 8):
 		var page_raw := _pinned(pages[slot], "btd_material")
 		if page_raw.is_empty():
 			return {}

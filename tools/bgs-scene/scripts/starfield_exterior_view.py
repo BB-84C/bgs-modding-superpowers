@@ -138,8 +138,8 @@ def surface_texels(ltex, codes, slots):
 def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FULL_GRID):
     """Read the admitted BTDB height plane without making a mesh."""
     x0, y0, x1, y1 = grid
-    if not (-2 <= x0 <= x1 <= 2 and -2 <= y0 <= y1 <= 2):
-        raise ValueError('BTDB v6 coverage is the centered 5x5 grid [-2,-2,2,2]')
+    if not (x0 <= x1 and y0 <= y1 and x1-x0 < 32 and y1-y0 < 32):
+        raise ValueError("invalid fixed-world BTDB sample grid")
     samples = BTD_SAMPLES
     width, height = samples * (x1 - x0 + 1), samples * (y1 - y0 + 1)
     heights = [0.0] * (width * height)

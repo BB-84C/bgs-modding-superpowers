@@ -86,13 +86,16 @@ def texture_for_ltex(pipe, file_for_id, diagnostic, cdb, value):
 def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, freeze):
     started = time.monotonic()
     x0, y0, x1, y1 = grid
-    if not (-2 <= x0 <= x1 <= 2 and -2 <= y0 <= y1 <= 2):
-        raise ValueError('BTDB v6 coverage is the centered 5x5 grid [-2,-2,2,2]')
     logical = overlay_path(pipe, file, form, file_for_id)
     freeze([logical, CDB])
     samples = BTD.BTD_SAMPLES
-    tx0, ty0, tx1, ty1 = BTD.BTD_FULL_GRID
-    width, height = samples * (tx1 - tx0 + 1), samples * (ty1 - ty0 + 1)
+    layout = inspect(btd_exe, 'inspect-btd-layout', '--root', root, '--input', logical)
+    tx0, ty0 = layout['file_cell_origin_xy']
+    nx, ny = layout['cell_shape']
+    tx1, ty1 = tx0 + nx - 1, ty0 + ny - 1
+    if not (tx0 <= x0 <= x1 <= tx1 and ty0 <= y0 <= y1 <= ty1):
+        raise ValueError(f'Grid {grid} is outside authored BTDB bounds {(tx0, ty0, tx1, ty1)}')
+    width, height = layout['sample_shape']
     docs = {}
     ids = set()
     for y in range(ty0, ty1 + 1):
@@ -105,8 +108,8 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
             used = {code & 7 for code in data['surface_codes'] if code >> 3}
             ids.update(ltex[i] for i in used if i < len(ltex))
     order = sorted(ids)
-    if len(order) > 7:
-        raise ValueError('This BTD renderer supports 7 material pages; grid uses %d' % len(order))
+    if len(order) > 8:
+        raise ValueError("The BTD compatibility projection supports 8 material slots")
     textures = [texture_for_ltex(pipe, file_for_id, diagnostic, root / CDB, value) for value in order]
     freeze(textures)
     slots = {value: i for i, value in enumerate(order)}
@@ -120,7 +123,7 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
             start = row * samples * 4
             index[dst:dst + samples * 4] = tile[start:start + samples * 4]
     mesh, heights = out / 'terrain_mesh.bin', out / 'terrain_heights.bin'
-    full_heights, _, _ = BTD.terrain_height_samples(btd_exe, root, logical)
+    full_heights, _, _ = BTD.terrain_height_samples(btd_exe, root, logical, grid=(tx0,ty0,tx1,ty1))
     heights.write_bytes(struct.pack("<%df" % len(full_heights), *full_heights))
     near = ((x0-tx0)*samples, (y0-ty0)*samples,
             min(width-1,(x1-tx0+1)*samples), min(height-1,(y1-ty0+1)*samples))
@@ -146,5 +149,5 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
     return terrain, {'logical': logical, 'cells': len(docs), 'triangles': near_tris+ring_tris,
                      'nearTriangles': near_tris, 'ringTriangles': ring_tris,
                      'nearCenterHeight': full_heights[cy*width+cx], 'far_field': 'procedural_backdrop',
-                     'pages': len(textures), 'outOfTableSamples': unresolved,
+                     'pages': len(textures), 'authoredCellShape': [nx,ny], 'outOfTableSamples': unresolved,
                      'elapsed_s': round(time.monotonic() - started, 2)}

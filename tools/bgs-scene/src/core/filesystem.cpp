@@ -232,6 +232,37 @@ std::shared_ptr<const FileData> FrozenRootProvider::read(std::string_view logica
     result->source={normalized,opened,size,sha256(result->bytes)};
     return result;
 }
+void FrozenRootProvider::with_mapped_resource(std::string_view logical,
+    const std::function<void(const SourceFile&, std::span<const uint8_t>)>& visit) const {
+    const auto normalized=normalize_logical_path(logical);
+    const auto path=root_ / path_from_utf8(normalized);
+    if (!exists_any(path)) throw Error("missing_asset","Required resource is missing",Json::Object{{"logical_path",normalized}});
+    no_reparse(path);
+    const auto canonical=canonical_existing(path);
+    if (!path_is_within(canonical,root_)) fail("unsafe_path","Resource escaped frozen root",path,0);
+    // Deny writers/deleters for the lifetime of the read and hash. The final
+    // handle path is authoritative after opening (not just the earlier check).
+    Handle file(CreateFileW(api_path(canonical).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) fail("io_error","Cannot open required resource",canonical);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file.value,&info)) fail("io_error","Cannot inspect opened resource",canonical);
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) fail("unsafe_path","Required resource is not a plain file",canonical,0);
+    const auto opened=handle_path(file.value);
+    if (!path_is_within(opened,root_) || !path_is_within(opened,canonical) || !path_is_within(canonical,opened))
+        fail("unsafe_path","Opened resource path changed",canonical,0);
+    const uint64_t size=(uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    if (size > max_file_bytes_ || size > SIZE_MAX) throw Error("resource_limit","Resource exceeds byte limit",Json::Object{{"logical_path",normalized},{"size",size},{"limit",max_file_bytes_}});
+    if (!size) {visit({normalized,opened,0,sha256({})},{});return;}
+    const auto mapping=CreateFileMappingW(file.value,nullptr,PAGE_READONLY,0,0,nullptr);
+    if (!mapping) fail("io_error","Cannot map frozen resource",opened);
+    Handle section(mapping);
+    const auto data=MapViewOfFile(section.value,FILE_MAP_READ,0,0,0);
+    if(!data) fail("io_error","Cannot view frozen resource",opened);
+    struct View { const void* p; ~View(){UnmapViewOfFile(p);} } view{data};
+    const std::span<const uint8_t> span(static_cast<const uint8_t*>(data),static_cast<size_t>(size));
+    visit({normalized,opened,size,sha256(span)},span);
+}
 OwnedOutput::OwnedOutput(const fs::path& destination, std::span<const fs::path> protected_inputs) {
     if (destination.empty()) throw Error("unsafe_path","Output path is empty");
     const auto absolute=absolute_physical(destination);
