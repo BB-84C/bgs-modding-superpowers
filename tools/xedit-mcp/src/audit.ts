@@ -16,6 +16,7 @@ export interface AuditRecord {
   /** Pending-save snapshot at lifecycle or flush decision boundaries. */
   pendingShutdownSave?: { count: number; files: unknown[] };
   force?: boolean;
+  discardedFiles?: string[];
   flushed?: { attempted: number; renamed: number; failed: number };
   pendingRemaining?: number;
   daemonExited?: boolean;
