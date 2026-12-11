@@ -43,7 +43,7 @@ Everything is zero-configuration once you pass the xEdit **session id** (`xs_…
 
 ## Prerequisites
 
-1. **The `bgs-xedit` MCP must be up.** `xedit_status({})` must answer (it launches nothing). DSH normally exposes `mcp__bgs-xedit__xedit_status` and the other tools under `mcp__bgs-xedit__*`. Some running Hosts temporarily expose `mcp__bgs-xedit2__*` instead: use the prefix present in your tool list, with the same argument names. The normal prefix returns after a Host restart and the canonical registration is restored; do not restart the shared Host just to rename tools.
+1. **The `bgs-xedit` MCP must be up.** `xedit_status({})` must answer (it launches nothing). DSH exposes `mcp__bgs-xedit__xedit_status` and the other xEdit tools under `mcp__bgs-xedit__*`.
 2. **The scene MCP must be up.** In DSH the tools appear as `mcp__bgs-scene__scene_view`, `mcp__bgs-scene__scene_start`, …; in OpenCode they are the bare names used below. Same tool, same arguments.
 3. **If `scene_view` / `scene_start` are missing from your tool list**, do not hand-roll the worker CLI and do not assume the renderer is absent. The `bgs-scene` MCP server is not registered in this profile's plugin tree. Diagnose in this order:
    - `dsh --profile <profile> --dump-config | Select-String 'bgs-scene'`: if the row is missing or the dump prints `patch: entry "bgs-scene-mcp" not found`, the overlay bundle is not inserting the server (an overlay may only override rows the base bundle already declares; a new server needs an `insert` entry).
