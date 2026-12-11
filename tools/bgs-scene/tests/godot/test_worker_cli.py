@@ -203,13 +203,21 @@ class AssetConvergenceTests(unittest.TestCase):
 
 
 class StarfieldCellBudgetTests(unittest.TestCase):
-    def test_starfield_cell_default_camera_uses_native_room_scale(self):
-        room = [{"translation": xyz} for xyz in [(-3.5, -2.7, 1), (3.5, 12.7, 1), (0, 4, 6.5)]]
-        pose = worker.starfield_cell_camera(room)
-        self.assertAlmostEqual(pose["eye"][2], 2.3)
-        self.assertLess(pose["eye"][1], -2.7)
-        self.assertGreater(pose["look_at"][1], -2.7)
+    def test_starfield_cell_camera_uses_walkable_storey_and_faces_objects(self):
+        room = [{"logical": "meshes/items/chair.nif", "translation": [0, y, 2.1]} for y in (1, 2, 3)]
+        room.append({"logical": "meshes/floor.nif", "translation": [0, -20, 7]})
+        anchors = [{"model": "meshes/markers/navmeshseedmarker01.nif", "translation": xyz}
+                   for xyz in [(-1, -1, 2), (1, 1, 2), (0, 0, 2.1), (9, 9, 20)]]
+        pose = worker.starfield_cell_camera(room, anchors)
+        self.assertAlmostEqual(pose["eye"][2], 3.65)
+        self.assertTrue(-1 <= pose["eye"][1] <= 1)
+        self.assertGreater(pose["look_at"][1], pose["eye"][1])
         self.assertLess(pose["span"], 20.0)
+
+    def test_starfield_single_seed_is_kept_inside_walk_area(self):
+        room = [{"logical": "meshes/furniture/chair01.nif", "translation": [9, 5, 10.4]}]
+        seed = [{"model": "meshes/markers/navmeshseedmarker01.nif", "translation": [6, 6, 10.4]}]
+        self.assertEqual(worker.starfield_cell_camera(room, seed)["eye"], [6, 6, 12.05])
 
     def test_timeout_names_phase_and_measured_overrun(self):
         error = worker.view_stage_timeout("export", 110.0, 135.0, clock=lambda: 247.25)

@@ -2066,20 +2066,46 @@ def interior_camera(bounds, instances, floor_z=0.0, fov_degrees=75.0):
             "span": max(span, 120.0)}
 
 
-def starfield_cell_camera(instances):
-    """Aim across the leading end of the longest room axis in native Starfield units."""
-    bounds = cell_bounds_from_instances(instances, pad=0.0)
-    lo, size = bounds["min"], bounds["size"]
-    major = 0 if size[0] > size[1] else 1
-    cross = 1 - major
-    floor = room_floor_z(instances)
-    eye, aim = list(bounds["center"]), list(bounds["center"])
-    eye[major] = lo[major] - max(1.0, size[major] * 0.30)
-    aim[major] = lo[major] + max(1.0, size[major] * 0.27)
-    eye[cross] = aim[cross] = lo[cross] + size[cross] * 0.80
-    eye[2], aim[2] = floor + 1.3, floor + 0.2
+def starfield_cell_camera(instances, roster):
+    """Choose a same-storey aisle and face the densest cone of placed props.
+
+    These are authored navmesh seed REFRs, not decoded NAVM triangles. Keep
+    them as pose evidence even though the exporter deliberately omits them.
+    """
+    seeds = sorted({tuple(row["translation"]) for row in roster
+                    if "navmeshseedmarker" in row["model"].lower()})
+    furniture = [item["translation"] for item in instances
+                 if any(key in item["logical"] for key in ("/furniture/", "bench", "counter", "table", "stool"))]
+    doors = [row["translation"] for row in roster
+             if any(key in row["model"].lower() for key in ("doormarker", "teleportmarker"))]
+    anchors = seeds or furniture or doors or [item["translation"] for item in instances]
+    # Never average the height of two decks. Prefer the plane supported by the
+    # most seeds (within 25 cm), and use its median height as the floor proxy.
+    plane = max(anchors, key=lambda point: sum(abs(a[2] - point[2]) <= 0.25 for a in anchors))[2]
+    level = [a for a in anchors if abs(a[2] - plane) <= 0.25]
+    floor = _median([a[2] for a in level])
+    centre = [(min(a[i] for a in level) + max(a[i] for a in level)) * 0.5 for i in (0, 1)]
+    # With multiple anchors use the bounding-box centre; a single observed
+    # seed is stronger evidence than a guessed offset into the nearest wall.
+    eye = [*centre, floor + 1.65]
+    def nearby_props():
+        for item in instances:
+            if not item["logical"].startswith(("meshes/items/", "meshes/furniture/", "meshes/setdressing/")):
+                continue
+            x, y, z = item["translation"]
+            dx, dy = x - eye[0], y - eye[1]
+            distance = math.hypot(dx, dy)
+            if 0.8 <= distance <= 12 and floor - 0.25 <= z <= floor + 2.7:
+                yield dx / distance, dy / distance, distance
+    points = list(nearby_props())
+    headings = [(math.cos(i * math.pi / 16), math.sin(i * math.pi / 16)) for i in range(32)]
+    def sector(heading):
+        return [distance for x, y, distance in points if heading[0] * x + heading[1] * y >= 0.69]
+    heading = max(headings, key=lambda h: (len(sector(h)), sum(sector(h))))
+    distance = min(7.0, max(2.5, _median(sector(heading)) if points else 4.0))
+    aim = [eye[0] + heading[0] * distance, eye[1] + heading[1] * distance, floor + 0.95]
     return {"eye": eye, "look_at": aim, "up": [0.0, 0.0, 1.0],
-            "span": max(1.0, 2.0 * math.dist(eye, aim) * math.tan(math.radians(35.0)))}
+            "span": 2.0 * math.dist(eye, aim) * math.tan(math.radians(35.0))}
 
 
 def frame_camera(bounds, target_fill=1.0):
@@ -3088,6 +3114,12 @@ def command_view(args):
     def freeze_deadline():
         return min(extraction_deadline, time.monotonic() + remaining("freeze")) if profile else extraction_deadline
 
+    def freeze_paths(target, paths):
+        indexed = all(archive in freezer.searched for archive in freezer.archives)
+        extract = freezer.ensure_grouped if args.game == "starfield" and indexed else freezer.ensure
+        return run_stage("freeze", extract, target, [p for p in paths if not indexed or p.lower() in freezer.found],
+                         workers=6 if args.game == "starfield" else 1, deadline=freeze_deadline())
+
     # A scan publishes names, not a package. In the bounded route, publication
     # receives its own budget irrespective of the time archive reads consumed.
     scan_deadline = (time.monotonic() + sum(profile[key] for key in ("archive_index", "freeze", "scan"))
@@ -3102,11 +3134,7 @@ def command_view(args):
             run_stage("archive_index", freezer.prefill)
         assets_root = layout["work_root"] / (args.session_id + "-assets")
         assets_root.mkdir(parents=True, exist_ok=True)
-        needed = [nif for nif in models]
-        indexed = all(archive in freezer.searched for archive in freezer.archives)
-        run_stage("freeze", freezer.ensure, assets_root,
-                  [p for p in needed if not indexed or p.lower() in freezer.found],
-                  workers=6 if args.game == "starfield" else 1, deadline=freeze_deadline())
+        freeze_paths(assets_root, models)
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
     if cell_view is not None and args.asset_source and args.root is None and not args.asset_source.startswith("data:"):
@@ -3215,10 +3243,7 @@ def command_view(args):
                 if freezer is not None:
                     # A missing member in a fully indexed archive set is an asset gap,
                     # not permission to abort a package with otherwise usable models.
-                    indexed = all(archive in freezer.searched for archive in freezer.archives)
-                    run_stage("freeze", freezer.ensure, export_root,
-                              [p for p in paths if not indexed or p.lower() in freezer.found],
-                              workers=6 if args.game == "starfield" else 1, deadline=freeze_deadline())
+                    freeze_paths(export_root, paths)
                 elif args.asset_source:
                     # Use the call-owned cache, never the resolver's game-root default.
                     materialize_mo2_paths(args.asset_source, paths, export_root, cache_dir=cache_root / "dependency-index")
@@ -3313,7 +3338,7 @@ def command_view(args):
     floors = floor_levels(instances) if cell_view is not None else []
     if camera is None and cell_view is not None:
         if args.game == "starfield" and frame == "interior":
-            camera = starfield_cell_camera(instances)
+            camera = starfield_cell_camera(instances, rows)
         else:
             camera = cached_camera(cache_root, package_dir.name, frame)
     if camera is None:

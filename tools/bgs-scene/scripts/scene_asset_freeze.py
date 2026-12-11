@@ -18,6 +18,7 @@ Usage from the command line:
         --path meshes/...nif [--path ...]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -178,8 +179,9 @@ class ArchiveIndex:
             if remaining <= 0:
                 return []
             try:
-                result = _run([self.bgs_archive, '--json', 'extract', archive, '--filter', pattern,
-                               '--out', str(root), '--allow-game-data'], timeout=remaining)
+                argv = [self.bgs_archive, '--json', 'extract', archive, '--filter', pattern,
+                        '--out', str(root), '--allow-game-data']
+                result = _run(argv) if deadline is None else _run(argv, timeout=remaining)
             except subprocess.TimeoutExpired:
                 # Groups are disjoint and these members were absent at admission.
                 for key, _ in members:
