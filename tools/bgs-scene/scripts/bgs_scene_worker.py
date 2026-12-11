@@ -8,10 +8,9 @@ that `scene_session_io.gd` / `scene_control.gd` already own; this module never
 re-implements the wire, the ready/closed schemas or the rejection rules of
 `godot_session.SessionClient`.
 
-The launcher is deliberately thin: it does not claim a Job object, a private
-desktop or a global device qualification, and it never guesses the GPU ordinal
-or adapter name; the caller supplies both and a wrong device is rejected by the
-worker at ready time. Contract: docs/godot-worker-control-contract.md.
+The resident launcher uses an owned Windows Job for parent loss. It does not
+claim a private desktop or global device qualification, and it never guesses
+the GPU ordinal or adapter name. Contract: docs/godot-worker-control-contract.md.
 """
 import argparse
 import ctypes
@@ -419,6 +418,22 @@ def load_scene(scene_path):
     }
 
 
+def resident_lifecycle(launcher_pid, owner_pid=None, idle_seconds=None, env=None):
+    """A one-shot start CLI hands ownership off; a supplied host remains mandatory."""
+    env = os.environ if env is None else env
+    raw_pid = owner_pid if owner_pid is not None else env.get("BGS_SCENE_OWNER_PID", "0")
+    raw_idle = idle_seconds if idle_seconds is not None else env.get("BGS_SCENE_IDLE_TIMEOUT_SECONDS", "1800")
+    try:
+        owner = int(str(raw_pid))
+        idle = float(raw_idle)
+    except (TypeError, ValueError):
+        raise WorkerError("lifecycle", "expected a host PID and a finite idle timeout in seconds") from None
+    require(0 <= owner <= 0xFFFFFFFF and owner != launcher_pid,
+            "lifecycle", "host PID must differ from the one-shot launcher PID")
+    require(0.1 <= idle <= 86400 * 7, "lifecycle", "idle timeout must be 0.1..604800 seconds")
+    return {"launcher_pid": launcher_pid, "owner_pid": owner, "idle_ms": math.ceil(idle * 1000)}
+
+
 def build_startup(layout, scene, capture_pin, device_name, session_id):
     return {
         "schema": SCHEMA_SESSION,
@@ -507,6 +522,65 @@ def spawn_worker(argv, cwd, env, stdout_path, stderr_path):
             startupinfo=startupinfo,
         )
     return process
+
+
+class ResidentProcess:
+    def __init__(self, process):
+        self.process = process
+        self.pid = process.pid
+
+    def poll(self):
+        return self.process.exit_code()
+
+    def kill(self):
+        if self.poll() is None:
+            self.process._api.terminate_process(self.process._live_handle(), 73)
+
+    def close(self):
+        self.process.close()
+
+
+def spawn_resident_worker(argv, layout, lifecycle, detachable=True):
+    """Assign the suspended Godot child to an owned Job before it can render."""
+    import godot_win32
+
+    api = godot_win32._api()
+    k = _kernel32()
+    job, port = api.create_job()
+    worker = None
+    handles = []
+    try:
+        with layout["stdout"].open("wb") as stdout, layout["stderr"].open("wb") as stderr:
+            worker = api.create_suspended(argv, cwd=layout["session_dir"], stdin=None,
+                                          stdout=stdout, stderr=stderr, environment=child_environment(layout))
+        api.assign(job, worker._live_handle())
+        job_ref = api._duplicate(job, 0, True, 2)  # DUPLICATE_SAME_ACCESS
+        handles.append(job_ref)
+        launcher = api.duplicate_query(api.k.GetCurrentProcess())
+        handles.append(launcher)
+        owner = None
+        if lifecycle["owner_pid"]:
+            owner = k.OpenProcess(0x101000, 1, lifecycle["owner_pid"])
+            require(bool(owner), "lifecycle", "cannot retain a handle to the resident owner")
+            handles.append(owner)
+        worker_ref = api.duplicate_query(worker._live_handle())
+        handles.append(worker_ref)
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
+        guardian = Path(__file__).with_name("resident_guard.py")
+        subprocess.Popen([sys.executable, "-B", str(guardian), str(layout["session_dir"]),
+                          str(job_ref), str(launcher), str(owner or 0), str(worker_ref), str(int(detachable))],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         startupinfo=startup, close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        worker._resume()
+        return ResidentProcess(worker)
+    except BaseException:
+        if worker is not None:
+            worker._abort_suspended()
+            worker.close()
+        raise
+    finally:
+        for handle in (*handles, job, port):
+            api.close(handle)
 
 
 def hide_process_windows(pid, timeout=5.0):
@@ -732,6 +806,10 @@ def command_start(args):
     product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
     loaded = load_scene(args.scene)
     camera = camera_from_arguments(args)
+    lifecycle = resident_lifecycle(os.getpid(), getattr(args, "owner_pid", None),
+                                   getattr(args, "idle_timeout_seconds", None))
+    if lifecycle["owner_pid"]:
+        require(pid_alive(lifecycle["owner_pid"]), "lifecycle", "resident owner is not running")
     layout["session_dir"].mkdir(parents=True)
     if args.capture_config:
         config_path = Path(godot_session.ordinary_path(args.capture_config))
@@ -747,17 +825,20 @@ def command_start(args):
     write_preview_settings(layout["stage"], getattr(args, "projection", None),
                            getattr(args, "fov", None), getattr(args, "near", None))
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
+    startup["lifecycle"] = lifecycle
     startup_pin = write_new_json(layout["startup"], startup)
     prepare_profile(layout)
     argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin)
     started = time.time()
-    process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
-    hidden = hide_process_windows(process.pid)
+    process = spawn_resident_worker(argv, layout, lifecycle, getattr(args, "detachable", True))
     try:
+        hidden = hide_process_windows(process.pid)
         ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin, args.ready_timeout)
-    except WorkerError:
+    except BaseException:
         process.kill()
         raise
+    finally:
+        process.close()
     nodes = (ready.get("members") or {}).get("nodes") or {}
     instances = sorted({node.get("instance_id") for node in nodes.values()
                         if isinstance(node, dict) and isinstance(node.get("instance_id"), str) and node.get("instance_id")})
@@ -2881,6 +2962,7 @@ def command_view(args):
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
         projection=projection, fov=fov, near=overview_near_value,
+        detachable=args.keep_session or getattr(args, "reuse_worker", False),
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)
     view_hint = camera_view_hint(camera, instances, cell_bounds)
@@ -3239,6 +3321,7 @@ def command_status(args):
         "device": control["ready_device"],
         "ready_state_revision": int(status["ready"]["state_revision"]),
         "closed": status["closed"] is not None,
+        "close_reason": (status["closed"] or {}).get("reason"),
         "last": control.get("last"),
         "last_capture": control.get("last_capture"),
         "reconnect": None if reconnect_state is None else {
@@ -3333,6 +3416,9 @@ def _add_launch_arguments(sub):
     sub.add_argument("--msaa", type=int)
     sub.add_argument("--capture-config", type=Path, help="existing capture settings file instead of generating one")
     sub.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
+    sub.add_argument("--owner-pid", type=int, help="long-lived resident owner (else BGS_SCENE_OWNER_PID)")
+    sub.add_argument("--idle-timeout-seconds", type=float,
+                     help="resident inactivity limit (else BGS_SCENE_IDLE_TIMEOUT_SECONDS, default 1800)")
 
 
 def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config_pin):

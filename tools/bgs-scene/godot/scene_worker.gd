@@ -21,6 +21,8 @@ var _poll_elapsed=0.0
 var _running=false
 var _busy=false
 var _finished=false
+var _owner_probe_at_ms := 0
+var _last_command_ms := 0
 var _prepared: Dictionary = {}
 var _members_before: Dictionary = {}
 var _stable_members: Dictionary = {}
@@ -68,6 +70,7 @@ func _start_session() -> void:
 	var protected_paths: Array = [entry.path.replace("\\","/").get_base_dir(),_v.scene.provider.root]
 	for source in _v.scene.sources: protected_paths.append(source.physical_path)
 	if not _io.claim(protected_paths): _terminal("output_claim",_io.error,73); return
+	if _owner_lost(Time.get_ticks_msec()): _terminal("parent_exited",{},0); return
 	var arguments={"width":int(_io.capture.width),"height":int(_io.capture.height),"eye":_io.capture.eye,
 		"target":_io.capture.look_at,"up":_io.capture.up,"span":_io.capture.span,
 		"--expected-device-name":_io.startup.expected_device_name}
@@ -94,24 +97,40 @@ func _start_session() -> void:
 		"capture_settings":{"effective":_io.capture,"origins":_io.capture_origins},
 		"capture_preflight":_io.capture_preflight,"capture_preflight_scope":"unchanged four-image CONSERVATIVE bound; each capture publishes ONE colour PNG/raw and two draw callbacks",
 		"package_budget_report":_v.budget_report,"control_limits":_io.limits,"control_limit_origins":_io.origins,
-		"lifecycle_authority":"parent retained process/Job; no idle autoexit or cross-restart replay"}
+		"lifecycle_authority":"resident owner watchdog and idle timeout; terminal intent is not OS exit proof",
+		"lifecycle":_io.startup.get("lifecycle",{})}
 	var admission=_io.admit_operation()
 	if not admission.ok: _terminal("ready_budget",admission.error,73); return
 	if not _io.publish_json("ready.json",ready): _terminal("ready_publication",_io.error,73); return
+	_last_command_ms=Time.get_ticks_msec()
 	_running=true
+
+
+func _owner_lost(now_ms: int) -> bool:
+	if not _io.startup.has("lifecycle") or now_ms < _owner_probe_at_ms: return false
+	_owner_probe_at_ms=now_ms+500
+	# The native process HANDLE watcher marks this before closing the Job.
+	return FileAccess.file_exists(_io.startup.work_root.path_join("parent-exited"))
 
 
 func _process(delta: float) -> bool:
 	if _residency_capture!=null:
 		_residency_capture.process(delta)
 		return false
-	if not _running or _finished or _busy: return false
+	if not _running or _finished: return false
+	var now_ms := Time.get_ticks_msec()
+	if _owner_lost(now_ms): _terminal("parent_exited",{},0); return false
+	if _busy: return false
 	_poll_elapsed+=delta*1000.0
 	if _poll_elapsed<float(_io.limits.poll_ms): return false
 	_poll_elapsed=0.0
 	var found=_io.next_file(_sequence)
 	if found.get("terminal",false): _terminal("request_io",found.error,73); return false
-	if not found.found: return false
+	if not found.found:
+		var idle_ms := int(_io.startup.get("lifecycle",{}).get("idle_ms",1800000))
+		if now_ms-_last_command_ms>=idle_ms: _terminal("idle_timeout",{},0)
+		return false
+	_last_command_ms=now_ms
 	_busy=true
 	_prepared=_model.prepare(found.raw,_sequence)
 	# A formally consumed oversize/read-rejected file still commits once. Never
@@ -310,6 +329,7 @@ func _complete(status: String, problem: Dictionary, result: Dictionary, close: b
 	_prepared={}
 	if close: _terminal("closed",{},0); return
 	if _last_sequence>=int(_io.limits.max_requests): _terminal("request_limit",_error("request_limit","Last permitted request consumed and responded; no next file consumed"),75); return
+	_last_command_ms=Time.get_ticks_msec()
 	_busy=false
 
 
