@@ -47,10 +47,10 @@ export function resolveSelection(o, env, defaultClient) {
     const moRoot = o.moRoot ?? (!explicit ? env.BGS_MO2_ROOT : undefined);
     let dataPath = o.dataPath ?? (!explicit ? env.BGS_XEDIT_DATA_PATH : undefined);
     const stock = launchMode !== "mo2";
-    // Stock routes default to the host's trusted xEdit runtime; the caller only names a
-    // different executable when it deliberately wants one.
+    // The trusted host executable is shared across launch routes. MO2 still chooses
+    // the game, profile and VFS independently of the executable's location.
     const launcherPath = o.launcherPath
-        ?? (stock ? env.BGS_XEDIT_STOCK_EXECUTABLE : undefined)
+        ?? env.BGS_XEDIT_STOCK_EXECUTABLE
         ?? (!explicit ? env.BGS_XEDIT_LAUNCHER_PATH : undefined)
         ?? (moRoot ? win32.join(moRoot, "tools/xEdit/xEdit.exe") : undefined);
     let pluginsFile = o.pluginsFile ?? (!explicit ? env.BGS_XEDIT_PLUGINS_FILE : undefined);

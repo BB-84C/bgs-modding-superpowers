@@ -147,7 +147,7 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
     },
     launcherPath: {
         type: "string",
-        description: "Absolute path to xEdit.exe. Override the default <moRoot>/tools/xEdit/xEdit.exe.",
+        description: "Absolute path to xEdit.exe. Omit to use the host-configured shared runtime when available; MO2 can fall back to its local tools/xEdit/xEdit.exe.",
     },
     gameMode: {
         type: "string",
