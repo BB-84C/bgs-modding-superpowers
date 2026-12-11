@@ -34,6 +34,7 @@ import world_capture_contract as world_contract  # noqa: E402
 from scene_asset_freeze import missing_logical_paths  # noqa: E402
 from starfield_ref_math import package_placement_matrix, placement_matrix  # noqa: E402
 import xedit_pipe  # noqa: E402
+from xedit_form_ids import file_slots, owner_slot  # noqa: E402
 
 SCHEMA_CONTROL = "bgs-scene-worker-control/v1"
 SCHEMA_SESSION = "bgs-scene-godot-session/v1"
@@ -1243,12 +1244,19 @@ def _model_id(nif):
     return (text or "model")[:32]
 
 
-def _file_for_form_id(files, form_id):
-    prefix = form_id[:2].upper()
-    for row in files:
-        if str(row.get("loadOrderFileId", "")).upper() == prefix:
-            return str(row["fileName"])
-    raise WorkerError("xedit_base", "no loaded file owns form prefix %s" % prefix)
+def _file_for_form_id(files, form_id, game=None):
+    slots = file_slots(files)
+    prefix = owner_slot(form_id, slots, game)
+    if prefix in slots:
+        return slots[prefix]
+    raise WorkerError("xedit_base", "no loaded file owns form prefix %s for %s" % (prefix, form_id))
+
+
+def _resident_instance_id(form_id, full=False):
+    form = form_id.upper().zfill(8)
+    # The six-character legacy key drops the namespace byte: FE and FD can
+    # collide with each other and with a large full plugin's object ID.
+    return "refr-" + (form if full or form.startswith(("FE", "FD")) else form[-6:])
 
 
 def read_view_record(pipe, files, file_name, form_id, game, *, winning=False):
@@ -1267,7 +1275,7 @@ def read_view_record(pipe, files, file_name, form_id, game, *, winning=False):
                 and str(locator.get("formId", "")).upper() == text and bool(locator.get("file")),
                 "record_rebind", "Cannot refresh deleted or replaced placement %s:%s" % (file_name, text))
         file_name = locator["file"]
-        record_file = _file_for_form_id(files, text)
+        record_file = _file_for_form_id(files, text, game)
     fields = []
     bit_source = "payload-bits"
     for path in REFR_FIELDS:
@@ -1302,7 +1310,7 @@ def read_view_record(pipe, files, file_name, form_id, game, *, winning=False):
     if not match:
         raise WorkerError("xedit_base", "%s:%s carries no base reference: %s" % (file_name, text, display[:120]))
     signature, base_id = match.group(1), match.group(2).upper()
-    base_file = _file_for_form_id(files, base_id)
+    base_file = _file_for_form_id(files, base_id, game)
     nif = _logical_nif(_xedit_model_path(pipe, base_file, base_id))
     return {
         "record": {"file": record_file, "formId": text},
@@ -1651,7 +1659,7 @@ def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
             models[logical] = "m%03d_%s" % (len(models), _model_id(logical))
         radians = row["angles"]
         form = row["refr"].upper().zfill(8)
-        instances.append({"refr": "refr-" + (form if full_form_ids else form[-6:]),
+        instances.append({"refr": _resident_instance_id(form, full=full_form_ids),
                           "logical": logical, "model": models[logical],
                           "translation": row["translation"], "angles": row["angles"],
                           "scale": row["scale"],
@@ -2440,7 +2448,7 @@ def command_roster(args):
                 records.append({"file": row["record"]["file"], "formId": row["record"]["formId"],
                                 "sourceFile": row["sourceFile"],
                                 "signature": row["signature"], "nif": row["nif"],
-                                "instance_id": "refr-" + row["record"]["formId"][-6:],
+                                "instance_id": _resident_instance_id(row["record"]["formId"]),
                                 "fields": [{"path": field["path"], "bits": field["bits"]}
                                            for field in row["fields"]]})
                 if row["nif"] not in nifs:
@@ -3202,7 +3210,7 @@ def command_view(args):
             if bounds is not None:
                 model_bounds[model_ids[row["nif"]]] = bounds  # reported only
             argv.extend(["--model", model_ids[row["nif"]], row["nif"], str(block)])
-        instance_id = "refr-" + row["record"]["formId"][-6:]
+        instance_id = _resident_instance_id(row["record"]["formId"])
         argv.extend(["--place-matrix", instance_id, model_ids[row["nif"]]])
         argv.extend("%.17g" % value for value in row["placement"])
     argv.extend(["--out", str(package_dir), "--work-root", str(layout["work_root"]),

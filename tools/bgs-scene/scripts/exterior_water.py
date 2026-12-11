@@ -3,6 +3,8 @@ import math
 import re
 import struct
 
+from xedit_form_ids import file_slots, owner_slot
+
 SCHEMA = 'bgs-scene-water-planes/v1'
 CELL_BU = 4096
 ALLOWED_ABS_BU = 1_000_000
@@ -138,7 +140,7 @@ def _read_watr(pipe, game, form_id, files):
     # xEdit supplies load-order FormIDs in waterType and linked-element labels.
     if not re.fullmatch('[A-Fa-f0-9]{8}', form_id):
         return None
-    prefix = form_id[:5] if form_id.startswith('FE') else form_id[:2]
+    prefix = owner_slot(form_id, files, game)
     plugin = files.get(prefix)
     if not plugin:
         return None
@@ -190,8 +192,7 @@ def collect_water(pipe, land, extent_min, extent_max, lod, game):
                 halo.update({tuple(c['grid']):c for c in ext['cells'] if c.get('cell')})
     planes, observations = [], []
     world_type = _ref_id(_field(fields, 'NAM2').get('value'), 'WATR')
-    files = {str(f.get('loadOrderFileId', '')).replace(':', '').upper():f['fileName']
-             for f in _get(pipe, 'files.list', {}).get('files', []) if 'fileName' in f}
+    files = file_slots(_get(pipe, 'files.list', {}).get('files', []))
     materials = {}
 
     for scope, mapping in (('near',near), ('lod',halo)):

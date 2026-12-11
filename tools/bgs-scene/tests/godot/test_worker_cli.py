@@ -231,6 +231,27 @@ class StarfieldCellBudgetTests(unittest.TestCase):
         self.assertLessEqual(phases["preflight"] + 510, 600)
 
 
+class XeditFileSlotTests(unittest.TestCase):
+    def test_full_light_and_medium_file_ids(self):
+        files = [{"loadOrderFileId": "00", "fileName": "Base.esm"},
+                 {"loadOrderFileId": "FE 0F5", "fileName": "Light.esp"},
+                 {"loadOrderFileId": "FE:0F6", "fileName": "Other.esl"},
+                 {"loadOrderFileId": "FD 23", "fileName": "Medium.esm"}]
+        self.assertEqual(worker._file_for_form_id(files, "000133C6"), "Base.esm")
+        self.assertEqual(worker._file_for_form_id(files, "FE0F50A8"), "Light.esp")
+        self.assertEqual(worker._file_for_form_id(files, "0xfe0f60a8"), "Other.esl")
+        self.assertEqual(worker._file_for_form_id(files, "FD2300A8", "starfield"), "Medium.esm")
+        self.assertEqual(worker._file_for_form_id([{"loadOrderFileId":"FD","fileName":"Full.esp"}],
+                                                  "FD2300A8", "fallout4"), "Full.esp")
+        with self.assertRaisesRegex(worker.WorkerError, "FE0F7"):
+            worker._file_for_form_id(files, "FE0F70A8")
+
+    def test_light_and_medium_instance_ids_retain_the_namespace(self):
+        self.assertEqual(worker._resident_instance_id("FE023ABC"), "refr-FE023ABC")
+        self.assertEqual(worker._resident_instance_id("FD023ABC"), "refr-FD023ABC")
+        self.assertEqual(worker._resident_instance_id("000133C6"), "refr-0133C6")
+
+
 class CellLightingRoutingTests(unittest.TestCase):
     def test_starfield_never_calls_tes5_fo4_auto_lighting_collector(self):
         from argparse import Namespace
