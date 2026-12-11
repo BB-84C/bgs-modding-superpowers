@@ -74,6 +74,6 @@ CLI 侧校验：`check_receipt(receipt, job, verify_files=True)` 复核设备名
 
 ## 5. 原生外景输入（`scene_world_capture`）
 
-也可传 `exterior_job_build.py` 输出的 `bgs-scene-exterior-view/v1` job。保留现有地形、物件包、LOD 页 pin，将 `poses` 换成 1..16 个透视机位。每个 pose 可选 `ground_offset_bu`（大于 5、至多 5000）：从实际 LAND/已裁切与缝合的 LOD 网格求地面高度，垂直平移 eye 与 look-at，保持航向和俯仰；没有地面命中则拒绝该机位。裙边、物件不充当地面。
+也可传 `exterior_job_build.py` 输出的 `bgs-scene-exterior-view/v1` job。保留现有地形、物件包、LOD 页 pin，将 `poses` 换成 1..16 个透视机位。每个 pose 可选 `ground_offset_bu`（大于 5、至多 5000）：从实际 LAND/已裁切与缝合的 LOD 网格求地面高度，垂直平移 eye 与 look-at，保持航向和俯仰；没有地面命中则拒绝该机位。裙边、物件不充当地面。FO4/TES5 请求超过单个原生对象包上限（512 个不同模型或 4096 条放置）时，builder 按空间顺序拆完整的 REFR，冻结根、地形与 LOD 页仍只装配一次。
 
 一次 `scene_world_capture {configPath}` 只起一个 Godot 进程，全部机位复用同一视口和相机，不重复装配。回执含进程号和退出码、首机位前装配耗时 `ready_ms`、逐帧实际相机、需求设置时的地面来源与高度，以及从该机位设置到 PNG 写完的 `elapsed_ms`（含暖帧、读回、编码，不含首装配）。输出帧顺序、字节数、SHA-256 与分辨率由 CLI 读回验证。

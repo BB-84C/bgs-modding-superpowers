@@ -17,6 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import world_capture_contract as contract  # noqa: E402
 import bgs_scene_worker as worker  # noqa: E402
+from exterior_job_build import partition_classic_placements  # noqa: E402
 
 FIXTURE_GLB = Path(__file__).resolve().parent / "fixtures" / "world" / "triangle.glb"
 
@@ -82,6 +83,17 @@ class ValidateJobTests(unittest.TestCase):
         self.assertEqual(value["poses"][0]["camera"]["projection"], "perspective")
         self.assertEqual(value["poses"][1]["camera"]["projection"], "orthogonal")
         self.assertEqual(value["poses"][1]["camera"]["span"], 4096.0)
+
+    def test_large_classic_roster_keeps_every_reference_under_native_caps(self):
+        rows = [{"refr": f"refr-{i:08x}", "logical": f"meshes/{i % 699}.nif",
+                 "translation": [4096 * (i % 5), 4096 * ((i // 5) % 5), 0]} for i in range(3500)]
+        batches = partition_classic_placements(rows)
+        self.assertGreater(len(batches), 1)
+        self.assertCountEqual([r["refr"] for batch in batches for r in batch], [r["refr"] for r in rows])
+        for batch in batches:
+            self.assertLessEqual(len(batch), 4096)
+            self.assertLessEqual(len({r["logical"] for r in batch}), 512)
+        self.assertEqual(partition_classic_placements(rows[:9]), [rows[:9]])
 
     def test_routes_native_world_capture_to_exterior_worker(self):
         value = {"schema": "bgs-scene-exterior-view/v1"}
