@@ -250,9 +250,8 @@ export function buildServerToolset(opts: ServerToolsetOptions): ServerToolset {
 //                              Drives the launcher default + plugins.txt
 //                              lookup. REQUIRED for end-user installs.
 //     BGS_XEDIT_CLIENT_SCRIPT  absolute path to tools/mo2-vfs-launcher/xedit-client.ps1
-//     BGS_XEDIT_LAUNCHER_PATH  absolute path to xEdit.exe. If unset and
-//                              BGS_MO2_ROOT is set, defaults to
-//                              <BGS_MO2_ROOT>/tools/xEdit/xEdit.exe.
+//     BGS_XEDIT_STOCK_EXECUTABLE  host-configured shared executable for Stock and MO2.
+//     BGS_XEDIT_LAUNCHER_PATH     legacy implicit-target default when no shared executable is set.
 //     BGS_XEDIT_GAME_MODE      xEdit game mode string, e.g. "Fallout4"
 //     BGS_MO2_PROFILE          optional, defaults to "Default"
 //   Per-call overrides (xedit_start args, win over env vars):
@@ -296,7 +295,7 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
   launcherPath: {
     type: "string" as const,
     description:
-      "Absolute path to xEdit.exe. Override the default <moRoot>/tools/xEdit/xEdit.exe.",
+      "Absolute path to xEdit.exe. Omit to use the host-configured shared runtime when available; MO2 can fall back to its local tools/xEdit/xEdit.exe.",
   },
   gameMode: {
     type: "string" as const,
