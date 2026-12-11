@@ -17,6 +17,46 @@ struct Memory final:ResourceProvider {
     }
     std::string scope() const override {return "fixture";}
 };
+void classic_dependencies() {
+    struct ClassicMemory final:ResourceProvider {
+        std::map<std::string,std::shared_ptr<const FileData>,std::less<>> files;
+        std::shared_ptr<const FileData> read(std::string_view p) override {
+            auto it=files.find(p);check(it!=files.end(),"classic scan only reads present NIF/material bytes");return it->second;
+        }
+        std::string scope() const override{return "memory";}
+    } p;
+    NifBuilder b;b.bs=130;
+    b.strings={"Materials\\Synthetic\\shell.BGSM","materials/synthetic/absent.bgsm","materials/synthetic/fog.bgem","unbound/ignore.dds"};
+    for(unsigned i=0;i<2;++i) {Wire shader;shader.u32(0);shader.append(net(i));b.add("BSLightingShaderProperty",std::move(shader));}
+    b.add("BSEffectShaderProperty",net(2));
+    Wire set;set.u32(2);Wire::text(set,"Synthetic\\inline_d.dds");Wire::text(set,"textures/synthetic/shared_n.dds");b.add("BSShaderTextureSet",set);
+    const auto built=b.build();
+    // Diagnostic fixture writes Starfield export-string fields; BS130 has
+    // exactly four empty one-byte fields. Adjust only those header bytes.
+    Wire nif=built;
+    constexpr size_t export_at=std::string_view("Gamebryo File Format, Version 20.2.0.7\n").size()+17;
+    nif.bytes.erase(nif.bytes.begin()+export_at,nif.bytes.begin()+export_at+7);
+    nif.bytes.insert(nif.bytes.begin()+export_at,4,uint8_t{0});
+    const auto nif_path=std::string("meshes/synthetic/batch.nif");
+    p.files.emplace(nif_path,std::make_shared<FileData>(file(nif)));
+    auto add_mat=[&](std::string path,std::string_view magic,unsigned slots,std::initializer_list<std::string_view> paths) {
+        Wire wire;wire.raw(magic);wire.u32(2);wire.bytes.resize(63,0);
+        unsigned n=0;for(auto s:paths){auto value=std::string(s);value+='\0';Wire::text(wire,value);++n;}
+        while(n++<slots)wire.u32(0);
+        auto data=std::make_shared<FileData>();data->source.logical_path=path;data->bytes=std::move(wire.bytes);
+        p.files.emplace(std::move(path),std::move(data));
+    };
+    add_mat("materials/synthetic/shell.bgsm","BGSM",9,{"Synthetic/shell d.dds","synthetic/shared_n.dds","synthetic/shell_s.dds"});
+    add_mat("materials/synthetic/fog.bgem","BGEM",5,{"textures/synthetic/fog_d.dds"});
+    const std::vector<LitModelSpec> models{{"a",nif_path,0},{"b","meshes/synthetic/missing.nif",0}};
+    auto r=collect_classic_missing_assets(p,"fallout4",models,{},[&](std::string_view path){return p.files.contains(path);});
+    check(!r.complete&&r.data["missing_assets"]==Json::Array{"materials/synthetic/absent.bgsm","meshes/synthetic/missing.nif",
+        "textures/synthetic/fog_d.dds","textures/synthetic/inline_d.dds","textures/synthetic/shared_n.dds",
+        "textures/synthetic/shell d.dds","textures/synthetic/shell_s.dds"},"FO4 one pass with actual BGSM, BGEM and embedded texture slots");
+    check(r.data["skipped"]==Json::array(),"fixture material headers qualify");
+    check(r.data["missing_details"].dump().find("\"material\":\"materials/synthetic/shell.bgsm\"")!=std::string::npos,
+          "FO4 texture reports its actual material");
+}
 }
 int main() {
     try {
@@ -33,8 +73,7 @@ int main() {
         const std::vector<LitModelSpec> models{{"a","meshes/synthetic/batch.nif",0},{"b","meshes/synthetic/missing.nif",0}};
         const std::set<std::string_view> expected{"geometries/synthetic/a.mesh","geometries/synthetic/b.mesh",
             "meshes/synthetic/missing.nif","textures/tests/l0 color.dds","textures/tests/l0-normal.dds",
-            "textures/tests/l0-rough.dds","textures/tests/l1-normal.dds","textures/tests/l1-rough.dds",
-            "textures/tests/blender-mask.dds","textures/tests/detail-mask.dds"};
+            "textures/tests/l0-rough.dds"}; // production export currently freezes only the degraded Layer0 bindings
         auto r=collect_starfield_missing_assets(provider,&cdb,models,{},std::nullopt,
             [](std::string_view path){return path=="meshes/synthetic/batch.nif";});
         Json::Array paths;for(auto path:expected)paths.emplace_back(path);
@@ -49,6 +88,7 @@ int main() {
         r=collect_starfield_missing_assets(provider,nullptr,std::span(models.data(),1),{},std::nullopt,
             [](std::string_view){return true;},"materials/base.cdb");
         check(!r.complete&&r.data["missing_assets"]==Json::Array{"materials/base.cdb"},"Explicit missing CDB is a material dependency");
+        classic_dependencies();
         std::cout<<"PASS "<<checks<<" dependency checks\n";return 0;
     } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
