@@ -506,6 +506,13 @@ def run(args):
         raise ValueError('worldspace has no safe BTR asset stem')
     layout = W.new_session_layout(args.work_root, args.session_id)
     layout['session_dir'].mkdir(parents=True)
+    # Assets, cell packages, IPC and process scratch are siblings under the one
+    # session root. DSH may set inherited TEMP to the *parent* of work_root;
+    # passing that through makes the native writer reject every cell work path.
+    scratch = layout['temp']
+    scratch.mkdir(parents=True, exist_ok=False)
+    for key in ('TEMP', 'TMP', 'TMPDIR'):
+        os.environ[key] = str(scratch)
     builder = StockBuilder(args, layout['session_dir'])
     lod = builder.lod(lo, hi)
     renderer = Renderer(args, layout, lod, args.product_root)
