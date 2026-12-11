@@ -42,8 +42,27 @@ func _initialize() -> void:
 			or Ring.profile_height(profiles, 2, Vector3(0, 0, -8)) != 4.0:
 		_fail("boundary profile must interpolate along the edge and include both corners")
 		return
-	print("PASS exact cut, textured inner skirt and sloped boundary profiles")
+	if Ring.ring_mesh(tile, [-5.0, 5.0, -9.0, 9.0]) != null:
+		_fail("fully clipped tiles should not create an empty surface or skirt")
+		return
+	# Riverwood L4 and L8 map the same point to different page coordinates.
+	var point := Vector2(24576, 53248)
+	var fine := Ring.page_uv_transform([16384.0, 32768.0, 49152.0, 65536.0])
+	var coarse := Ring.page_uv_transform([0.0, 32768.0, 32768.0, 65536.0])
+	if _page_uv(point, fine) != Vector2(0.5, 0.25) or _page_uv(point, coarse) != Vector2(0.75, 0.625):
+		_fail("page UV must use the sampled tile's world origin and its own level span")
+		return
+	var right := Ring.page_uv_transform([32768.0, 49152.0, 49152.0, 65536.0])
+	var edge := Vector2(32768, 53248)
+	if _page_uv(edge, fine) != Vector2(1.0, 0.25) or _page_uv(edge, right) != Vector2(0.0, 0.25):
+		_fail("shared point must use opposite U edges of adjacent tiles")
+		return
+	print("PASS exact cut, textured inner skirt, sloped boundary profiles and world page UVs")
 	quit()
+
+
+func _page_uv(point: Vector2, transform: Vector4) -> Vector2:
+	return (point - Vector2(transform.x, transform.y)) * Vector2(transform.z, transform.w)
 
 
 func _fail(message: String) -> void:

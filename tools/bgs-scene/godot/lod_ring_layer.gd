@@ -75,12 +75,17 @@ void fragment() {
 
 const RING_SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
-uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D page_left : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D page_right : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D page_down : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D page_up : source_color, filter_linear_mipmap, repeat_enable;
-uniform float page_fade = 1.0;
+uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_disable;
+uniform sampler2D page_left : source_color, filter_linear_mipmap, repeat_disable;
+uniform sampler2D page_right : source_color, filter_linear_mipmap, repeat_disable;
+uniform sampler2D page_down : source_color, filter_linear_mipmap, repeat_disable;
+uniform sampler2D page_up : source_color, filter_linear_mipmap, repeat_disable;
+uniform vec4 tile_bounds;
+uniform vec4 neighbor_left;
+uniform vec4 neighbor_right;
+uniform vec4 neighbor_down;
+uniform vec4 neighbor_up;
+uniform float page_fade_bu = 0.0;
 uniform vec4 debug_color = vec4(0.0);
 uniform bool flat_normal = false;
 uniform sampler2D normal_tex : source_color, filter_linear_mipmap, repeat_enable;
@@ -89,9 +94,9 @@ uniform vec3 scene_sun_direction = vec3(0.42, 0.79, 0.44);
 uniform vec3 scene_sun_color = vec3(1.0, 0.97, 0.90);
 uniform vec3 scene_ambient_light = vec3(0.34, 0.37, 0.42);
 varying vec3 vertex_normal;
-varying vec4 edge_weights;
+varying vec2 world_xz;
 void vertex() {
-	edge_weights = COLOR * page_fade;
+	world_xz = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xz;
 	// Smooth area-weighted vertex normals from the tile loader; the LOD mesh is decimated, so a
 	// derivative-based normal would facet the mountains.
 	vertex_normal = flat_normal ? vec3(0.0, 1.0, 0.0) \
@@ -99,19 +104,24 @@ void vertex() {
 }
 void fragment() {
 	vec3 albedo = texture(diffuse_tex, UV).rgb;
-	// Cross-fade to the neighbouring tile's page inside a narrow strip at tile borders (COLOR
-	// carries the four per-edge weights); this softens page changes without losing per-tile detail.
-	if (edge_weights.r > 0.001) {
-		albedo = mix(albedo, texture(page_left, UV).rgb, edge_weights.r);
-	}
-	if (edge_weights.g > 0.001) {
-		albedo = mix(albedo, texture(page_right, UV).rgb, edge_weights.g);
-	}
-	if (edge_weights.b > 0.001) {
-		albedo = mix(albedo, texture(page_down, UV).rgb, edge_weights.b);
-	}
-	if (edge_weights.a > 0.001) {
-		albedo = mix(albedo, texture(page_up, UV).rgb, edge_weights.a);
+	// A neighbour's (0,0) is not this tile's (0,0). Project into the sampled page's
+	// own origin and span, and clamp to its shared edge rather than wrapping to the far edge.
+	if (page_fade_bu > 0.0) {
+		vec4 d = max(vec4(world_xz.x - tile_bounds.x, tile_bounds.y - world_xz.x,
+			world_xz.y - tile_bounds.z, tile_bounds.w - world_xz.y), vec4(0.0));
+		vec4 w = 0.5 * (vec4(1.0) - smoothstep(vec4(0.0), vec4(page_fade_bu), d));
+		if (neighbor_left.z > 0.0 && w.x > 0.0) {
+			albedo = mix(albedo, texture(page_left, (world_xz - neighbor_left.xy) * neighbor_left.zw).rgb, w.x);
+		}
+		if (neighbor_right.z > 0.0 && w.y > 0.0) {
+			albedo = mix(albedo, texture(page_right, (world_xz - neighbor_right.xy) * neighbor_right.zw).rgb, w.y);
+		}
+		if (neighbor_down.z > 0.0 && w.z > 0.0) {
+			albedo = mix(albedo, texture(page_down, (world_xz - neighbor_down.xy) * neighbor_down.zw).rgb, w.z);
+		}
+		if (neighbor_up.z > 0.0 && w.w > 0.0) {
+			albedo = mix(albedo, texture(page_up, (world_xz - neighbor_up.xy) * neighbor_up.zw).rgb, w.w);
+		}
 	}
 	// The cut mesh supplies smooth, clockwise-facing normals before interpolation.
 	vec3 n = normalize(vertex_normal);
@@ -667,22 +677,30 @@ static func _neighbour_pages(tiles: Dictionary, bounds: Array) -> Dictionary:
 		var page := str(tiles[name].get("diffuse", ""))
 		if page.is_empty():
 			continue
+		var source := {"page": page, "transform": page_uv_transform(other)}
 		if absf(float(other[1]) - float(bounds[0])) < 1.0 and absf(float(other[2]) - float(bounds[2])) < 1.0:
-			out["left"] = page
+			out["left"] = source
 		elif absf(float(other[0]) - float(bounds[1])) < 1.0 and absf(float(other[2]) - float(bounds[2])) < 1.0:
-			out["right"] = page
+			out["right"] = source
 		elif absf(float(other[3]) - float(bounds[2])) < 1.0 and absf(float(other[0]) - float(bounds[0])) < 1.0:
-			out["down"] = page
+			out["down"] = source
 		elif absf(float(other[2]) - float(bounds[3])) < 1.0 and absf(float(other[0]) - float(bounds[0])) < 1.0:
-			out["up"] = page
+			out["up"] = source
 	return out
+
+
+## Project world X/Z onto the sampled tile. Godot's -native-Y axis supplies the V flip.
+static func page_uv_transform(bounds: Array) -> Vector4:
+	if bounds.size() != 4 or float(bounds[1]) <= float(bounds[0]) or float(bounds[3]) <= float(bounds[2]):
+		return Vector4.ZERO
+	return Vector4(float(bounds[0]), float(bounds[2]),
+		1.0 / (float(bounds[1]) - float(bounds[0])), 1.0 / (float(bounds[3]) - float(bounds[2])))
 
 
 ## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
 ## the near heights (bilinear sample of the 33x33 grids).
 static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {},
-		stitch_profiles: Array = [], feather_bu: float = 0.0,
-		neighbour_pages: Dictionary = {}, fade_bu: float = 256.0) -> ArrayMesh:
+		stitch_profiles: Array = [], feather_bu: float = 0.0) -> ArrayMesh:
 	var positions: Array = tile.get("positions", [])
 	var tile_uvs: Array = tile.get("uvs", [])
 	var indices: Array = tile.get("indices", [])
@@ -716,6 +734,8 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 				continue
 			piece = _clip_polygon(piece, plane, footprint, true)
 			_fan(piece, vertices, uvs, kept)
+	if kept.is_empty():
+		return null
 	var stitched: bool = not near_heights.is_empty() or not stitch_profiles.is_empty()
 	if stitched and not footprint.is_empty():
 		var height_fn := func(point: Vector3) -> float:
@@ -783,22 +803,7 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			# from the slope and shades a dark rim. Force the rim to the up-facing normal: the
 			# discriminator showed a flat rim removes the dashed line entirely.
 			normals[i] = Vector3.UP
-	var colors := PackedColorArray()
-	if not neighbour_pages.is_empty():
-		colors.resize(vertices.size())
-		for i in vertices.size():
-			var point := vertices[i]
-			var weights := Color(0.0, 0.0, 0.0, 0.0)
-			if neighbour_pages.has("left"):
-				weights.r = clampf(1.0 - (point.x - float(tile["bounds"][0])) / fade_bu, 0.0, 0.5)
-			if neighbour_pages.has("right"):
-				weights.g = clampf(1.0 - (float(tile["bounds"][1]) - point.x) / fade_bu, 0.0, 0.5)
-			if neighbour_pages.has("down"):
-				weights.b = clampf(1.0 - (point.z - float(tile["bounds"][2])) / fade_bu, 0.0, 0.5)
-			if neighbour_pages.has("up"):
-				weights.a = clampf(1.0 - (float(tile["bounds"][3]) - point.z) / fade_bu, 0.0, 0.5)
-			colors[i] = weights
-	return _mesh_from(vertices, kept, uvs, normals, colors)
+	return _mesh_from(vertices, kept, uvs, normals)
 
 
 ## Extrude only the finite cut edges. The CPU clip splits by infinite planes, so a
@@ -877,13 +882,9 @@ static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		_attach_tile_bounds(tiles)
 	for name in tiles.keys():
 		var tile: Dictionary = tiles[name]
-		var neighbour_pages := _neighbour_pages(tiles, tile.get("bounds", [])) if fade_bu > 0.0 else {}
-		tile["page_left"] = str(neighbour_pages.get("left", ""))
-		tile["page_right"] = str(neighbour_pages.get("right", ""))
-		tile["page_down"] = str(neighbour_pages.get("down", ""))
-		tile["page_up"] = str(neighbour_pages.get("up", ""))
-		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu,
-			neighbour_pages, fade_bu)
+		var bounds: Array = tile.get("bounds", [])
+		var neighbour_pages := _neighbour_pages(tiles, bounds) if fade_bu > 0.0 else {}
+		var mesh := ring_mesh(tile, footprint, near_heights, stitch_profiles, feather_bu)
 		if mesh == null:
 			continue
 		var node := MeshInstance3D.new()
@@ -893,14 +894,16 @@ static func add_ring(parent: Node3D, tiles: Dictionary, footprint: Array,
 		var diffuse: Texture2D = textures.get(str(tile.get("diffuse", "")), null)
 		var normal: Texture2D = textures.get(str(tile.get("normal", "")), null)
 		material.set_shader_parameter("diffuse_tex", diffuse)
-		material.set_shader_parameter("page_left",
-			textures.get(str(tile.get("page_left", "")), diffuse))
-		material.set_shader_parameter("page_right",
-			textures.get(str(tile.get("page_right", "")), diffuse))
-		material.set_shader_parameter("page_down",
-			textures.get(str(tile.get("page_down", "")), diffuse))
-		material.set_shader_parameter("page_up",
-			textures.get(str(tile.get("page_up", "")), diffuse))
+		if bounds.size() == 4:
+			material.set_shader_parameter("tile_bounds", Vector4(bounds[0], bounds[1], bounds[2], bounds[3]))
+			material.set_shader_parameter("page_fade_bu", fade_bu)
+		for direction in neighbour_pages:
+			var neighbour: Dictionary = neighbour_pages[direction]
+			var page := str(neighbour["page"])
+			if page == str(tile.get("diffuse", "")) or not textures.has(page):
+				continue
+			material.set_shader_parameter("page_" + direction, textures[page])
+			material.set_shader_parameter("neighbor_" + direction, neighbour["transform"])
 		material.set_shader_parameter("normal_tex", normal if normal != null else diffuse)
 		material.set_shader_parameter("use_normal", false)
 		node.material_override = material
