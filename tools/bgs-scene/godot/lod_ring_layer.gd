@@ -394,40 +394,49 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 	var report: Array = []
 	for key in cells.keys():
 		var cell: Dictionary = cells[key]
+		# Compute area-weighted geometric normals on the whole cell, not independently
+		# per material draw. Coincident vertices receive both sides' incident faces;
+		# positions, UVs, materials and cell-to-cell boundaries stay separate.
+		var cell_vertices := PackedVector3Array()
+		var cell_indices := PackedInt32Array()
+		var draws: Array = []
 		for surface in cell.get("surfaces", []):
 			var positions: Array = surface.get("positions", [])
 			var indices: Array = surface.get("indices", [])
-			var weights: Array = surface.get("weights", [])
 			if positions.is_empty() or indices.is_empty():
 				continue
-			var vertices := PackedVector3Array()
-			vertices.resize(positions.size())
-			for i in positions.size():
-				var p: Array = positions[i]
-				vertices[i] = Vector3(float(p[0]), float(p[1]), float(p[2]))
+			var start := cell_vertices.size()
+			for p in positions:
+				cell_vertices.append(Vector3(float(p[0]), float(p[1]), float(p[2])))
+			var index_array := PackedInt32Array(indices)
+			for index in index_array:
+				cell_indices.append(start + index)
+			draws.append([surface, start, cell_vertices.size(), index_array])
+		var cell_normals := smooth_normals(cell_vertices, cell_indices, true, true)
+		for draw in draws:
+			var surface: Dictionary = draw[0]
+			var vertices := cell_vertices.slice(draw[1], draw[2])
+			var index_array: PackedInt32Array = draw[3]
+			var weights: Array = surface.get("weights", [])
 			var weight_uv := PackedVector2Array()
-			weight_uv.resize(positions.size())
-			for i in positions.size():
+			weight_uv.resize(vertices.size())
+			for i in vertices.size():
 				@warning_ignore("integer_division")
 				var row := i / NEAR_WEIGHT_SIDE
 				weight_uv[i] = (Vector2(i % NEAR_WEIGHT_SIDE, row) + Vector2(0.5, 0.5)) / NEAR_WEIGHT_SIDE
-			var index_array := PackedInt32Array()
-			index_array.resize(indices.size())
-			for i in indices.size():
-				index_array[i] = int(indices[i])
 			var arrays: Array = []
 			arrays.resize(Mesh.ARRAY_MAX)
 			var ramp: Array = surface.get("base2_weights", [])
 			var ramp_second: Array = surface.get("base3_weights", [])
 			var base2_uv := PackedVector2Array()
-			base2_uv.resize(positions.size())
-			for i in positions.size():
+			base2_uv.resize(vertices.size())
+			for i in vertices.size():
 				base2_uv[i] = Vector2(float(ramp[i]) if i < ramp.size() else 0.0,
 					float(ramp_second[i]) if i < ramp_second.size() else 0.0)
 			arrays[Mesh.ARRAY_VERTEX] = vertices
 			arrays[Mesh.ARRAY_TEX_UV] = base2_uv
 			arrays[Mesh.ARRAY_TEX_UV2] = weight_uv
-			var near_normals := smooth_normals(vertices, index_array, true)
+			var near_normals := cell_normals.slice(draw[1], draw[2])
 			if not block_rect.is_empty() and near_normals.size() == vertices.size():
 				# The rim of the near block only has triangles on the inside, so its averaged
 				# normal tilts away from the slope exactly like the ring rim's did. Pull both rims

@@ -59,7 +59,9 @@ func _initialize() -> void:
 		return
 	if not _check_land_layers():
 		return
-	print("PASS exact cut, textured inner skirt, world page UVs and eight authored LAND layers")
+	if not _check_cell_normals():
+		return
+	print("PASS exact cut, inner skirt, world page UVs, eight LAND layers and shared quadrant normals")
 	quit()
 
 
@@ -119,6 +121,32 @@ func _check_land_layers() -> bool:
 	if not bound or not uv2[288].is_equal_approx(Vector2(16.5, 16.5) / 17.0) \
 			or not uv2[17].is_equal_approx(Vector2(0.5, 1.5) / 17.0):
 		_fail("the live material and UV2 must address both weight maps at texel centers")
+		return false
+	return true
+
+
+func _check_cell_normals() -> bool:
+	# Two separate material draws share a ridge, not vertex indices. The steeper face has
+	# the larger (un-normalized) area vector; both draws need the same sum at the ridge.
+	var south := {"quadrant": 0, "positions": [[0,0,0], [0,0,1], [1,0,0]], "indices": [0,2,1]}
+	var north := {"quadrant": 2, "positions": [[0,0,0], [1,0,0], [0,2,-2]], "indices": [0,2,1]}
+	var other := {"quadrant": 0, "positions": [[0,0,0], [0,1,1], [1,0,0]], "indices": [0,2,1]}
+	var parent := Node3D.new()
+	Ring.add_near(parent, {"0,0": {"surfaces": [south, north]}, "0,1": {"surfaces": [other]}}, {})
+	var arrays: Array = []
+	for n in parent.get_children():
+		arrays.append(n.mesh.surface_get_arrays(0)[Mesh.ARRAY_NORMAL])
+	parent.free()
+	var expected := Vector3(0, 3, 2).normalized()
+	var edge_a: Vector3 = arrays[0][0]
+	var edge_b: Vector3 = arrays[1][0]
+	# Godot octahedral mesh-normal storage quantizes the recovered components.
+	if edge_a.distance_to(expected) > 0.0001 or edge_b != edge_a:
+		_fail("LAND quadrant edge normals must use both faces: %s / %s" % [edge_a, edge_b])
+		return false
+	if (arrays[0][1] as Vector3).distance_to(Vector3.UP) > 0.0001 \
+			or (arrays[2][0] as Vector3).distance_to(Vector3(0, 1, -1).normalized()) > 0.0001:
+		_fail("interior and other-cell normals must remain independent")
 		return false
 	return true
 

@@ -39,7 +39,9 @@ never guesses world placement.
    the triangles interpolate the weights, including position 288. The base receives the
    remaining weight after accounting for all eight slots. The legacy cross-quadrant BTXT
    ramp is off by default; set `terrain.blend_quadrant_bases: true` in an exterior job to
-   opt in. The exterior receipt reports the selected value.
+   opt in. The exterior receipt reports the selected value. Material draws remain separate,
+   but coincident vertices within a LAND cell share one area-weighted geometric normal from
+   the faces in all incident quadrants.
 
 ## Evidence
 
