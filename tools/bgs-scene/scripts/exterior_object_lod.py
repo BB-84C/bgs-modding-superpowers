@@ -61,6 +61,9 @@ def build(args, out, root, index, plan, map_bounds):
                     skipped.append(dict(tile=logical,reason='budget_or_no_visible_parts',triangles=count))
                     continue
                 keys = atlas_keys(data)
+                alpha_keys = keys if args.game != 'fallout4' else [key for key in keys if any(
+                    part.get('texture_keys', [None])[0] == key and (part.get('alpha') or {}).get('test_enabled')
+                    for part in data['parts'])]
                 for key in keys:
                     if key in textures or key in missing_textures:
                         continue
@@ -79,7 +82,7 @@ def build(args, out, root, index, plan, map_bounds):
                         missing_textures.add(key)
                 packet = layer/(Path(logical).stem+'.json')
                 packet.write_bytes(proc.stdout)
-                admitted.append(dict(tile=logical,level=level,x=x,y=y,packet=W.pin(packet),atlas=keys,
+                admitted.append(dict(tile=logical,level=level,x=x,y=y,packet=W.pin(packet),atlas=keys,alpha_atlas=alpha_keys,
                                      triangles=count,command=op,omitted=len(data.get('omitted_parts',[]))))
                 triangles += count
                 total_bytes += len(proc.stdout)

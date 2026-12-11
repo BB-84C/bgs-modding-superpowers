@@ -80,7 +80,7 @@ WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
                     "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd", "exterior_overview_color.gd",
                     "exterior_object_lod.gd", "fo4_object_lod_import.gd", "skyrim_object_lod_import.gd",
-                    "skyrim_terrain_import.gd")
+                    "skyrim_terrain_import.gd", "scene_texture_upload.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0

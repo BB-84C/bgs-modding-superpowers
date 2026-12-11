@@ -5,6 +5,7 @@ const FO4 = preload("res://fo4_object_lod_import.gd")
 const TES5 = preload("res://skyrim_object_lod_import.gd")
 const Terrain = preload("res://lod_ring_layer.gd")
 const Admit = preload("res://scene_json_admission.gd")
+const TextureUpload = preload("res://scene_texture_upload.gd")
 const SCHEMA := "bgs-scene-object-lod-layer/v1"
 const SHADER := """shader_type spatial;
 render_mode cull_disabled, unshaded;
@@ -106,14 +107,22 @@ static func attach(root: Node3D, bytes: PackedByteArray) -> Dictionary:
 	var fallback := ImageTexture.create_from_image(gray)
 	var textures := {}
 	var texture_gaps := {}
+	var alpha_atlases := {}
+	for row in layer.tiles:
+		# v1 jobs without the explicit alpha list are old frozen BTO jobs;
+		# conservatively preserve alpha on their diffuse atlases.
+		for key in row.get("alpha_atlas", row.atlas):
+			alpha_atlases[key] = true
 	for key in layer.textures:
 		var row: Dictionary = layer.textures[key]
 		var data := _pin(row,33554432)
 		var image := Image.new()
 		var rc := image.load_png_from_buffer(data) if row.path.ends_with(".png") else image.load_dds_from_buffer(data)
 		if rc == OK and image.get_width() <= 8192 and image.get_height() <= 8192:
-			textures[key] = ImageTexture.create_from_image(image)
-		else:
+			var uploaded := TextureUpload.create(image, alpha_atlases.has(key))
+			if uploaded != null:
+				textures[key] = uploaded
+		if not textures.has(key):
 			texture_gaps[key] = true
 	var accepted := []
 	var nodes := []

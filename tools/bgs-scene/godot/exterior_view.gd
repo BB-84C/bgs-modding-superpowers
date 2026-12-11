@@ -12,6 +12,7 @@ const LodRingLayer = preload("res://lod_ring_layer.gd")
 const WaterLayer = preload("res://exterior_water_layer.gd")
 const OverviewColor = preload("res://exterior_overview_color.gd")
 const ObjectLOD = preload("res://exterior_object_lod.gd")
+const TextureUpload = preload("res://scene_texture_upload.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
@@ -951,8 +952,25 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 	var files: Dictionary = {}
 	for row in scene.get("files", []):
 		files[str(row.file_id)] = {"path": str(row.path), "bytes": int(row.get("bytes", 0))}
+	var alpha_images := {}
+	for surface in scene.get("surfaces", []):
+		var material: Dictionary = surface.get("material", {})
+		var raster: Dictionary = material.get("raster", {})
+		if not bool(raster.get("alpha_test", false)) and not bool(raster.get("alpha_blend", false)):
+			continue
+		var color := ""
+		var independent_opacity := false
+		for binding in material.get("bindings", []):
+			if binding.get("texture_id") == null:
+				continue
+			if binding.get("role") == "color":
+				color = str(binding.texture_id)
+			elif binding.get("role") == "opacity":
+				independent_opacity = true
+		if not independent_opacity and not color.is_empty():
+			alpha_images[color] = true
 	for row in scene.get("textures", []):
-		_load_package_texture(row, files)
+		_load_package_texture(row, files, alpha_images.has(str(row.get("texture_id", ""))))
 	var local_instances: Dictionary = {}
 	for draw in scene.get("draws", []):
 		var identity := str(draw.instance_id).to_lower()
@@ -1263,7 +1281,7 @@ func _read_whole(relative: String) -> PackedByteArray:
 	return bytes
 
 
-func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
+func _load_package_texture(row: Dictionary, files: Dictionary, needs_alpha: bool) -> void:
 	var key := str(row.get("texture_id", ""))
 	if key.is_empty() or _package_images.has(key):
 		return
@@ -1284,7 +1302,9 @@ func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
 		bytes.slice(0, level_zero))
 	if image == null or image.is_empty():
 		return
-	_package_images[key] = ImageTexture.create_from_image(image)
+	var uploaded := TextureUpload.create(image, needs_alpha)
+	if uploaded != null:
+		_package_images[key] = uploaded
 
 
 func _transform(matrix: Array, point: Vector3) -> Vector3:
