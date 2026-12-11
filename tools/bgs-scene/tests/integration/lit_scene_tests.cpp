@@ -82,11 +82,11 @@ void request_cases(const FileData& cdb) {
     for(unsigned which=0;which<10;++which) {
         LitSceneLimits limits;
         if(which==0)limits.max_models=0;
-        if(which==1)limits.max_models=65;
+        if(which==1)limits.max_models=controlled_instance_budget+1;
         if(which==2)limits.max_instances=0;
-        if(which==3)limits.max_instances=65;
+        if(which==3)limits.max_instances=controlled_instance_budget+1;
         if(which==4)limits.max_draws=0;
-        if(which==5)limits.max_draws=4097;
+        if(which==5)limits.max_draws=draw_capacity_budget+1;
         if(which==6)limits.max_unique_input_bytes=0;
         if(which==7)limits.max_unique_geometry_bytes=0;
         if(which==8)limits.object_limits.max_surfaces=4097;

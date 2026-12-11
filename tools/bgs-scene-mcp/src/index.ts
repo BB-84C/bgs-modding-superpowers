@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ExteriorStream, streamCamera } from "./exterior-stream.js";
+import { ExteriorStream, streamCamera, streamStderrTail } from "./exterior-stream.js";
 
 import {
   buildWorkerArgv,
@@ -29,7 +29,9 @@ import {
   pruneFrozenCache,
   readRoster,
   readXeditSession,
+  resolveViewCdb,
   resolveViewGame,
+  stockStarfieldCellArchives,
   xeditSourceIdentity,
   xeditRegistryRoot,
   type ViewGame,
@@ -93,6 +95,7 @@ const settings = (() => {
     // Same release build as the product, so the exporter contract and the Godot
     // budget validator can never drift apart (toolchain ships it with -BuildSceneExporter).
     exporter: env.BGS_SCENE_EXPORTER?.trim() || join(productRoot, "bin", "bgs-scene-export.exe"),
+    bgsArchive: env.BGS_SCENE_BGS_ARCHIVE?.trim() || env.BGS_ARCHIVE_EXE?.trim() || "bgs-archive",
     assetsEngineSrc: env.BGS_SCENE_ASSETS_ENGINE_SRC?.trim()
       || join(productRoot, "..", "mo2-assets-engine", "src"),
     assetsTimeoutSeconds: number(env.BGS_SCENE_ASSETS_TIMEOUT_SECONDS, 1800),
@@ -257,6 +260,8 @@ function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Paramet
       // A worldspace view is a whole pipeline (roster, terrain, pages, export, a Godot job),
       // not one worker request: it needs the job budget, not the per-request budget.
       : command === "view" && extras.worldspace ? config.jobTimeoutSeconds + 300
+      // 490 s of worker phases + 20 s host cleanup, separate from CDB resolution.
+      : command === "view" && extras.game === "starfield" && extras.cell && extras.assetArchives?.length ? 510
       : command === "close" ? config.exitTimeoutSeconds + 20
         : command === "world-capture" ? config.jobTimeoutSeconds + 60
           : config.timeoutSeconds + 30;
@@ -358,7 +363,7 @@ const TOOL_DEFINITIONS = [
         out: { type: "string", description: "Absolute directory that receives captured PNGs. Default: a folder inside the session work root, which scene_close deletes — pass this when the image must outlive the session." },
         receipt: { type: "string", enum: ["file", "inline"], description: "Use inline to write only the first PNG to out. The receipt still appears in the response. Default: file (also writes a JSON sidecar when starting from xEdit)." },
         worldspace: { type: "string", description: "WRLD form id (e.g. \"0000003C\" for Tamriel): render an exterior cell grid of that worldspace in one call. Also accepted by scene_start." },
-        stream: { type: "boolean", description: "FO4 Stock: keep a resident exterior with streaming LAND and objects." },
+        stream: { type: "boolean", description: "FO4 / Skyrim SE (Classic and NG), Stock or MO2: keep a resident exterior streaming LAND and objects." },
         windowSize: { type: "integer", minimum: 1, maximum: 9, description: "Odd near-window side length, default 5 (stream only)." },
         grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace, e.g. [4, -12, 6, -10]." },
         ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document; the chain builds LOD 4 and 16 bands itself when omitted." },
@@ -720,11 +725,18 @@ async function main(): Promise<void> {
         if (args.stream === true) {
           let stream: ExteriorStream | undefined;
           try {
-            if (game !== "fallout4" || xsession.launchMode !== "stock-read-only" || xsession.gameMode !== "Fallout4") {
-              throw new Error("streaming currently requires a Fallout4 stock-read-only xEdit session");
+            if (game !== "fallout4" && game !== "skyrim-se-classic" && game !== "skyrim-ng") {
+              throw new Error("streaming currently supports Fallout 4 and Skyrim SE (Classic and NG)");
             }
-            const worldspace = String(args.worldspace).trim().toUpperCase();
-            if (!/^(FALLOUT4\.ESM:)?0{0,6}3C$/.test(worldspace)) throw new Error("FO4 streaming currently supports Commonwealth (0000003C)");
+            if (game !== resolveViewGame(xsession)) throw new Error("streaming game differs from xEdit session");
+            let assetSource: string | undefined;
+            if (xsession.launchMode === "mo2") {
+              if (!xsession.moRoot || !xsession.moProfile) throw new Error("MO2 streaming requires an identified instance and profile");
+              assetSource = `mo2:${xsession.moRoot}:${xsession.moProfile}`;
+            } else if (xsession.launchMode !== "stock-read-only") {
+              throw new Error("streaming requires an MO2 or stock-read-only xEdit session");
+            }
+            const worldspace = String(args.worldspace).trim();
             if (grid[2] < grid[0] || grid[3] < grid[1] || grid[2] - grid[0] >= 32 || grid[3] - grid[1] >= 32) {
               throw new Error("streaming grid must be ordered and at most 32x32 cells");
             }
@@ -739,9 +751,9 @@ async function main(): Promise<void> {
               if (typeof n !== "number" || !Number.isInteger(n) || n < 64 || n > 4096) throw new Error(`${key} must be an integer in 64..4096`);
               config[key] = n;
             }
-            stream = new ExteriorStream(config, { worldspace: "0000003C", grid, size, camera, dataDir: xsession.dataPath,
+            stream = new ExteriorStream(config, { worldspace, game, assetSource, grid, size, camera, dataDir: xsession.dataPath,
               xeditPid: xsession.daemonPid, exporter: settings.exporter, terrain: process.env.BGS_SCENE_TERRAIN,
-              archive: process.env.BGS_SCENE_BGS_ARCHIVE || process.env.BGS_ARCHIVE_EXE || "D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe" });
+              archive: settings.bgsArchive });
             const ready = await stream.ready;
             if (typeof ready.pid !== "number" || !isPidAlive(ready.pid)) throw new Error("stream renderer PID is not live");
             const session = sessions.add(new SceneSession({ id, workRoot, scenePath: "", pid: ready.pid,
@@ -759,8 +771,11 @@ async function main(): Promise<void> {
             return jsonResult({ ok: true, tool: name, sessionId: id, data: { ...ready, session: session.snapshot() } });
           } catch (error) {
             if (stream) { try { await stream.close(60_000); } catch { /* preserve in-flight diagnostics */ } }
-            if (!stream?.active) removeSessionWorkRoot(settings.workRoot, id);
-            return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: (error as Error).message }, true);
+            const stderrTail = streamStderrTail(workRoot);
+            // The shared finally may clean this only once the controller and its child are down.
+            if (stream?.active) scratch.keep = true;
+            return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: (error as Error).message,
+              ...(stderrTail ? { stderrTail } : {}) }, true);
           }
         }
         const outcome = await runCapture(config, "view", {
@@ -1002,6 +1017,9 @@ async function main(): Promise<void> {
       let resolvedPid = typeof args.xeditPid === "number" ? args.xeditPid : undefined;
       let resolvedRoot = typeof args.root === "string" ? args.root : undefined;
       let assetSource: string | undefined;
+      let assetArchives: string[] | undefined;
+      let cdb: Awaited<ReturnType<typeof resolveViewCdb>> = undefined;
+      const explicitCdb = typeof args.cdb === "string" ? args.cdb : undefined;
       let resolvedExporter = typeof args.exporter === "string" ? args.exporter : settings.exporter;
       let derived: Record<string, unknown> | undefined;
       if (xeditSessionId) {
@@ -1027,7 +1045,20 @@ async function main(): Promise<void> {
         }
         resolvedPid = resolvedPid ?? sessionRecord.daemonPid;
         derived = { session: xeditSessionId, pid: resolvedPid, game: resolvedGame, launchMode: sessionRecord.launchMode };
-        if (!resolvedRoot && !wantsWorldspace) {
+        const stockStarfieldCell = resolvedGame === "starfield" && wantsCell && !wantsWorldspace
+          && !resolvedRoot && cellAssetSource(sessionRecord)?.startsWith("data:");
+        try {
+          cdb = await resolveViewCdb({ game: resolvedGame, explicit: explicitCdb, dataPath: sessionRecord.dataPath,
+            workRoot: settings.workRoot, archiveTool: settings.bgsArchive });
+          if (stockStarfieldCell && sessionRecord.dataPath) {
+            assetArchives = stockStarfieldCellArchives(sessionRecord.dataPath);
+            if (assetArchives.length === 0) throw new Error("No stock Starfield cell archives in session Data");
+          }
+        } catch (error) {
+          return jsonResult({ ok: false, tool: name, code: "assets",
+            summary: `Could not prepare Starfield assets for ${xeditSessionId}: ${(error as Error).message}` }, true);
+        }
+        if (!resolvedRoot && !wantsWorldspace && !assetArchives?.length) {
           try {
             const roster = await readRoster({
               python: settings.python, script: settings.script, game: resolvedGame as ViewGame,
@@ -1088,7 +1119,9 @@ async function main(): Promise<void> {
         cell: wantsCell ? String(args.cell).trim() : undefined,
         root: resolvedRoot,
         assetSource,
-        cdb: typeof args.cdb === "string" ? args.cdb : undefined,
+        assetArchives,
+        bgsArchive: assetArchives?.length ? settings.bgsArchive : undefined,
+        cdb: cdb?.path ?? explicitCdb,
         exporter: resolvedExporter,
         out: typeof args.out === "string" ? args.out : undefined,
         inlineReceipt,
@@ -1107,7 +1140,8 @@ async function main(): Promise<void> {
       });
       if (!outcome.ok) return failure(name, outcome, derived);
       scratch.keep = keepSession || args.keepPackage === true;
-      const data: Record<string, unknown> = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
+      const data: Record<string, unknown> = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}),
+        ...(cdb ? { cdb } : {}) };
       const png = (data.png as { path?: string } | undefined)?.path;
       if (typeof png === "string") {
         try {

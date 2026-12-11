@@ -135,6 +135,43 @@ def surface_texels(ltex, codes, slots):
     return result, unresolved
 
 
+# Source order is topmost first; the five 3-bit fields are opacities,
+# not file-wide texture indices. Quadrant values run backwards from N to 1.
+BTD_PALETTE_LIMIT = 12
+
+
+def btd_quadrant_layers(ltex, row):
+    if len(row) != 8 or not ltex:
+        raise ValueError("invalid BTD quadrant palette")
+    refs = tuple(ltex[len(ltex) - k] if 0 < k <= len(ltex) else None for k in row)
+    return next((ref for ref in reversed(refs) if ref is not None), None), refs[:5]
+
+
+def btd_layer_weights(word, palette, slots):
+    """Ordered linear-alpha preview, not the game's height/material blend."""
+    base, layers = palette
+    mass = [0.0] * (((len(slots) + 3) // 4) * 4)
+    remainder = 1.0
+    invalid = int(base not in slots)
+    for j, form in enumerate(layers):
+        alpha = (word >> (3*j)) & 7
+        if not alpha:
+            continue
+        if form is None or form not in slots:
+            invalid = 1
+            continue
+        weight = remainder * alpha / 7.0
+        mass[slots[form]] += weight
+        remainder -= weight
+    mass[slots.get(base, 0)] += remainder
+    # Preserve total coverage despite UNORM8 quantization.
+    scaled = [w * 255.0 for w in mass]
+    packed = [int(w) for w in scaled]
+    for i in sorted(range(len(mass)), key=lambda j: scaled[j]-packed[j], reverse=True)[:255-sum(packed)]:
+        packed[i] += 1
+    return bytes(packed), invalid
+
+
 def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FULL_GRID):
     """Read the admitted BTDB height plane without making a mesh."""
     x0, y0, x1, y1 = grid

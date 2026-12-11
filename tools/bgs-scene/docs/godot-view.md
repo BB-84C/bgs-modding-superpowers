@@ -120,6 +120,15 @@ usable package can be produced, it still renders and the view receipt carries
 not a claim that all missing assets have been discovered). A capped package is never published
 as a complete package-cache hit. No usable package is still an error, not an empty render.
 
+Stock Starfield cells reuse the exterior freezer's grouped exact-member extraction for NIFs and
+scan-discovered dependencies. The archive index still decides the winning member; batching does
+not widen a filter or allow the same logical asset from a losing archive to overwrite it.
+
+The default Starfield interior camera uses the centre of the dominant same-height cluster of
+navmesh seed markers, with a 1.65 m eye offset, and faces the densest cone of nearby props. It falls
+back to furniture/door locations when no navmesh seeds are available. This is a preview heuristic,
+not decoded NAVM geometry or a collision guarantee; explicit cameras are unchanged.
+
 ## Persistent session and warm path
 
 iew --keep-session is the stable interactive interface: the worker stays alive after the first

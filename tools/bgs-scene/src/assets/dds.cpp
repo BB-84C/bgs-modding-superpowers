@@ -1,5 +1,6 @@
 #include "detail.hpp"
 #include "bgs_scene/lit_asset.hpp"
+#include "../export/export_profile.hpp"
 #include <array>
 
 namespace bgs::scene::assets {
@@ -253,6 +254,7 @@ float probe_scalar_mask_texel(const DdsTexture& t,ScalarMaskPurpose purpose,uint
     return assets::rgtc_texel(block,(y%4)*4+x%4,false);
 }
 DdsTexture read_lit_dds(const FileData& file,LitRole role) {
+    export_profile::Scope phase(export_profile::Phase::texture_verify);
     assets::validate_role(role);
     auto texture=assets::parse_dds(std::make_shared<FileData>(file),true);
     assets::require_role(texture->format,role);

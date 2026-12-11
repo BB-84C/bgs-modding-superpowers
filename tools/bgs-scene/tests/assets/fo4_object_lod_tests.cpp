@@ -101,4 +101,4 @@ void partial_tests(){
     check(held.parts.empty()&&held.omitted_parts.size()==2&&held.omitted_parts[0].toggle_ref.block_index==held.omitted_parts[1].toggle_ref.block_index,"all-held metadata and shared actual attachment");
 }
 }
-int main(){try{tests();partial_tests();std::cout<<"FO4 strict and explicit partial object contracts passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{tests();partial_tests();std::cout<<"FO4 strict and explicit partial object contracts passed\n";return 0;}catch(const Error& e){std::cerr<<e.code()<<": "<<e.what()<<" "<<e.context().dump()<<'\n';return 1;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

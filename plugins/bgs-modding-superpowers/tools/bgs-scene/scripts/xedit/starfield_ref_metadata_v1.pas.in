@@ -1,0 +1,367 @@
+unit StarfieldRefMetadataV1;
+
+uses SysUtils, Variants, JsonDataObjects;
+
+const
+  SceneElemMain = 1;
+  SceneElemGroup = 2;
+  SceneVtMask = 4095;
+  SceneVtSmall = 2;
+  SceneVtInteger = 3;
+  SceneVtOleString = 8;
+  SceneVtShort = 16;
+  SceneVtByte = 17;
+  SceneVtWord = 18;
+  SceneVtLongWord = 19;
+  SceneVtInt64 = 20;
+  SceneVtUInt64 = 21;
+  SceneVtString = 256;
+  SceneVtUString = 258;
+  MaxMembers = @@MAX_MEMBERS@@;
+  PacketPrefix = 'BGS_SCENE_REF_METADATA_V1:';
+
+var
+  Packet: TJsonObject;
+  TargetCell: IInterface;
+  Calls: Integer;
+  StopWalk: Boolean;
+
+procedure PacketError(code: string);
+begin
+  Packet.B['complete'] := False;
+  Packet.S['status'] := 'refused';
+  Packet.A['errors'].Add(code);
+end;
+
+procedure RejectCell(code: string);
+begin
+  PacketError(code);
+  raise Exception.Create(code);
+end;
+
+function Identity(o: TJsonObject; e: IInterface): Boolean;
+var
+  f: IInterface;
+begin
+  Result := False;
+  o.Clear;
+  o.S['status'] := 'unresolved';
+  if not Assigned(e) then Exit;
+  try
+    if ElementType(e) <> SceneElemMain then Exit;
+    f := GetFile(e);
+    if not Assigned(f) then Exit;
+    o.S['file'] := GetFileName(f);
+    o.S['id'] := IntToHex(GetLoadOrderFormID(e), 8);
+    o.S['fileFormId'] := IntToHex(LoadOrderFormIDtoFileFormID(f, GetLoadOrderFormID(e)), 8);
+    o.I['fileLoadOrder'] := GetLoadOrder(f);
+    o.S['signature'] := Signature(e);
+    o.S['editorId'] := EditorID(e);
+    o.B['deleted'] := GetIsDeleted(e);
+    o.S['status'] := 'resolved';
+    Result := True;
+  except
+    // A failed native identity never leaves a half-resolved locator behind.
+    o.Clear;
+    o.S['status'] := 'unresolved';
+  end;
+end;
+
+function SameIdentity(a, b: IInterface): Boolean;
+begin
+  Result := False;
+  if not Assigned(a) then Exit;
+  if not Assigned(b) then Exit;
+  if not Assigned(GetFile(a)) then Exit;
+  if not Assigned(GetFile(b)) then Exit;
+  Result := (GetLoadOrderFormID(a) = GetLoadOrderFormID(b)) and
+    SameText(GetFileName(GetFile(a)), GetFileName(GetFile(b)));
+end;
+
+function CellOf(e: IInterface): IInterface;
+var
+  c, owner: IInterface;
+begin
+  Result := nil;
+  c := GetContainer(e);
+  while Assigned(c) do begin
+    if ElementType(c) = SceneElemGroup then begin
+      owner := ChildrenOf(c);
+      if Assigned(owner) then
+        if Signature(owner) = 'CELL' then begin
+          Result := owner;
+          Exit;
+        end;
+    end;
+    c := GetContainer(c);
+  end;
+end;
+
+procedure MissingField(o: TJsonObject; path: string);
+begin
+  o.Clear;
+  o.S['path'] := path;
+  o.B['present'] := False;
+  o.S['status'] := 'missing';
+end;
+
+procedure UInt32Field(o: TJsonObject; e: IInterface; path: string);
+var
+  v: IInterface;
+  value: Variant;
+  valueType: Integer;
+begin
+  MissingField(o, path);
+  try
+    v := ElementByPath(e, path);
+    if not Assigned(v) then Exit;
+    o.B['present'] := True;
+    value := GetNativeValue(v);
+    valueType := VarType(value) and SceneVtMask;
+    // Reject Empty/Null/bool/string and all floating variants before coercion.
+    case valueType of
+      SceneVtSmall, SceneVtInteger, SceneVtShort, SceneVtByte, SceneVtWord,
+      SceneVtLongWord, SceneVtInt64, SceneVtUInt64: ;
+    else
+      raise Exception.Create('noninteger-native-value');
+    end;
+    if (value < 0) or (value > 4294967295) then
+      raise Exception.Create('native-uint32-range');
+    o.L['value'] := value;
+    o.S['status'] := 'ok';
+  except
+    o.S['status'] := 'native-value-error';
+  end;
+end;
+
+procedure StringField(o: TJsonObject; e: IInterface; path: string);
+var
+  v: IInterface;
+  value: Variant;
+  valueType: Integer;
+begin
+  MissingField(o, path);
+  try
+    v := ElementByPath(e, path);
+    if not Assigned(v) then Exit;
+    o.B['present'] := True;
+    value := GetNativeValue(v);
+    valueType := VarType(value) and SceneVtMask;
+    if (valueType <> SceneVtString) and (valueType <> SceneVtUString) and
+       (valueType <> SceneVtOleString) then
+      raise Exception.Create('nonstring-native-value');
+    o.S['value'] := value;
+    o.S['status'] := 'ok';
+  except
+    o.S['status'] := 'native-value-error';
+  end;
+end;
+
+procedure RowError(row: TJsonObject; code: string);
+begin
+  row.S['status'] := 'refused';
+  row.A['errors'].Add(code);
+end;
+
+procedure Member(e: IInterface);
+var
+  row: TJsonObject;
+  w, owner, wc, nameElement, linked, base, globalBase, xlmsElement: IInterface;
+begin
+  // Every physical main record gets a row, including unsupported signatures.
+  row := Packet.A['rows'].AddObject;
+  row.S['status'] := 'ok';
+  row.A['errors'].Clear;
+  Identity(row.O['member'], nil);
+  Identity(row.O['winner'], nil);
+  Identity(row.O['memberCell'], nil);
+  Identity(row.O['winnerCell'], nil);
+  Identity(row.O['base'], nil);
+  Identity(row.O['globalBase'], nil);
+  Identity(row.O['xlms'], nil);
+  MissingField(row.O['name'], 'NAME');
+  MissingField(row.O['model'], 'Model\MODL');
+  MissingField(row.O['recordFlags'], 'Record Header\Record Flags');
+  row.B['hasXSCL'] := False;
+  row.B['hasXLMS'] := False;
+  try
+    if not Identity(row.O['member'], e) then RowError(row, 'unresolved-member');
+    owner := CellOf(e);
+    if not Identity(row.O['memberCell'], owner) then RowError(row, 'unresolved-member-CELL');
+    if not SameIdentity(owner, TargetCell) then RowError(row, 'wrong-member-CELL');
+    if GetIsDeleted(e) then RowError(row, 'deleted-member');
+    w := WinningOverride(e);
+    if not Identity(row.O['winner'], w) then RowError(row, 'unresolved-winner');
+    if not Assigned(w) then begin
+      RowError(row, 'missing-winner');
+      Exit;
+    end;
+    if GetIsDeleted(w) then RowError(row, 'deleted-winner');
+    wc := CellOf(w);
+    if not Identity(row.O['winnerCell'], wc) then RowError(row, 'unresolved-winner-CELL');
+    if not SameIdentity(wc, TargetCell) then RowError(row, 'winner-outside-CELL');
+    UInt32Field(row.O['recordFlags'], w, 'Record Header\Record Flags');
+    if row.O['recordFlags'].S['status'] <> 'ok' then
+      RowError(row, 'missing-or-invalid-record-flags')
+    else begin
+      if (row.O['recordFlags'].L['value'] and 32) <> 0 then RowError(row, 'deleted-winner');
+      if (row.O['recordFlags'].L['value'] and 2048) <> 0 then RowError(row, 'initially-disabled-winner');
+    end;
+    // Presence only. All seven f32 payloads are read separately by the caller's
+    // elements.get(includeValueDetails=true), never by a Pascal float getter.
+    row.B['hasXSCL'] := Assigned(ElementByPath(w, 'XSCL'));
+    xlmsElement := ElementByPath(w, 'XLMS');
+    row.B['hasXLMS'] := Assigned(xlmsElement);
+    if Assigned(xlmsElement) then begin
+      // Preserve this element's actual LinksTo result. XLMS may be an array;
+      // nil is unresolved, not a guessed first entry or an invented LMSW id.
+      if not Identity(row.O['xlms'], LinksTo(xlmsElement)) then RowError(row, 'unresolved-XLMS');
+    end;
+    if Signature(e) <> 'REFR' then begin
+      RowError(row, 'unsupported-member-signature');
+      Exit;
+    end;
+    if Signature(w) <> 'REFR' then begin
+      RowError(row, 'unsupported-winner-signature');
+      Exit;
+    end;
+    // Observe NAME before BaseRecord, which can materialise lazy content.
+    nameElement := ElementByPath(w, 'NAME');
+    UInt32Field(row.O['name'], w, 'NAME');
+    if row.O['name'].S['status'] <> 'ok' then RowError(row, 'missing-or-invalid-NAME');
+    if not Assigned(nameElement) then begin
+      RowError(row, 'missing-NAME');
+      Exit;
+    end;
+    linked := LinksTo(nameElement);
+    base := BaseRecord(w);
+    if not Identity(row.O['base'], base) then RowError(row, 'unresolved-base');
+    if not Assigned(linked) then RowError(row, 'unresolved-NAME');
+    if not SameIdentity(linked, base) then RowError(row, 'LinksTo-BaseRecord-disagree');
+    if not Assigned(base) then begin
+      RowError(row, 'missing-base');
+      Exit;
+    end;
+    if GetIsDeleted(base) then RowError(row, 'deleted-base');
+    globalBase := WinningOverride(base);
+    if not Identity(row.O['globalBase'], globalBase) then RowError(row, 'unresolved-global-base');
+    if not Assigned(globalBase) then begin
+      RowError(row, 'missing-global-base');
+      Exit;
+    end;
+    if GetIsDeleted(globalBase) then RowError(row, 'deleted-global-base');
+    if Signature(globalBase) <> 'STAT' then RowError(row, 'unsupported-base-signature');
+    StringField(row.O['model'], globalBase, 'Model\MODL');
+    if row.O['model'].S['status'] <> 'ok' then RowError(row, 'missing-or-invalid-model');
+  except
+    RowError(row, 'native-member-exception');
+  end;
+end;
+
+procedure Walk(group: IInterface);
+var
+  i: Integer;
+  child: IInterface;
+begin
+  // Walk actual ChildGroup descendants, not a caller list or References tree.
+  for i := 0 to ElementCount(group) - 1 do begin
+    if StopWalk then Exit;
+    try
+      child := ElementByIndex(group, i);
+      if not Assigned(child) then PacketError('unresolved-childgroup-element')
+      else if ElementType(child) = SceneElemGroup then Walk(child)
+      else if ElementType(child) = SceneElemMain then begin
+        if Packet.A['rows'].Count >= MaxMembers then begin
+          PacketError('member-budget-exceeded');
+          StopWalk := True;
+          Exit;
+        end;
+        Member(child);
+      end else PacketError('unexpected-childgroup-element');
+    except
+      PacketError('childgroup-traversal-exception');
+    end;
+  end;
+end;
+
+function Initialize: Integer;
+begin
+  Calls := 0;
+  StopWalk := False;
+  TargetCell := nil;
+  Packet := TJsonObject.Create;
+  Packet.S['schema'] := 'starfield-ref-metadata-v1';
+  Packet.S['exporter'] := 'bgs-scene/starfield-ref-metadata-v1';
+  Packet.S['scope'] := 'single-interior-cell-physical-members';
+  Packet.S['valueSemantics'] := 'identities-and-presence-only-no-floating-point-getters';
+  Packet.B['atomic'] := False;
+  Packet.B['readOnlyGuaranteed'] := False;
+  Packet.B['complete'] := False;
+  Packet.S['status'] := 'refused';
+  Packet.A['errors'].Clear;
+  Packet.I['memberBudget'] := MaxMembers;
+  Packet.B['childGroupPresent'] := False;
+  Identity(Packet.O['cell'], nil);
+  Identity(Packet.O['cellWinner'], nil);
+  MissingField(Packet.O['cellFlags'], 'DATA');
+  Packet.A['rows'].Clear;
+  if MaxMembers <= 0 then PacketError('invalid-member-budget');
+  Result := 0;
+end;
+
+function Process(e: IInterface): Integer;
+var
+  w, g, owner: IInterface;
+begin
+  Result := 0;
+  Inc(Calls);
+  if Calls <> 1 then begin
+    PacketError('requires-single-CELL-target');
+    Exit;
+  end;
+  if Packet.A['errors'].Count <> 0 then Exit;
+  try
+    if not Assigned(e) then RejectCell('unresolved-target');
+    if ElementType(e) <> SceneElemMain then RejectCell('target-not-CELL');
+    if Signature(e) <> 'CELL' then RejectCell('target-not-CELL');
+    TargetCell := e;
+    if not Identity(Packet.O['cell'], e) then RejectCell('unresolved-CELL');
+    if GetIsDeleted(e) then RejectCell('deleted-CELL');
+    w := WinningOverride(e);
+    if not Identity(Packet.O['cellWinner'], w) then RejectCell('unresolved-CELL-winner');
+    if not SameIdentity(w, e) then RejectCell('foreign-or-unresolved-CELL-winner');
+    UInt32Field(Packet.O['cellFlags'], w, 'DATA');
+    if Packet.O['cellFlags'].S['status'] <> 'ok' then RejectCell('missing-or-invalid-CELL-DATA');
+    if (Packet.O['cellFlags'].L['value'] and 1) <> 1 then RejectCell('not-interior-CELL');
+    g := ChildGroup(w);
+    Packet.B['childGroupPresent'] := Assigned(g);
+    if not Assigned(g) then RejectCell('missing-ChildGroup');
+    owner := ChildrenOf(g);
+    if not SameIdentity(owner, TargetCell) then RejectCell('changed-ChildGroup-owner');
+    Walk(g);
+    owner := ChildrenOf(g);
+    if not SameIdentity(owner, TargetCell) then RejectCell('changed-ChildGroup-owner');
+    if Packet.A['errors'].Count = 0 then begin
+      Packet.B['complete'] := True;
+      Packet.S['status'] := 'ok';
+    end;
+  except
+    PacketError('CELL-export-exception');
+  end;
+end;
+
+function Finalize: Integer;
+begin
+  Result := 0;
+  try
+    if Calls <> 1 then PacketError('processed-target-count');
+    // Row refusal is metadata, not a global render qualification. Only packet
+    // errors/traversal failures invalidate complete. No timestamps are emitted.
+    AddMessage(PacketPrefix + Packet.ToJSON(False));
+  finally
+    TargetCell := nil;
+    Packet.Clear; // Keep the proven legacy root lifecycle; no speculative Free.
+  end;
+end;
+
+end.

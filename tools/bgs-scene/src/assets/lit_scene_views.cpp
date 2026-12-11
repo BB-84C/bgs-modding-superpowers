@@ -1,5 +1,7 @@
 #include "bgs_scene/lit_export_view.hpp"
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 
@@ -32,19 +34,60 @@ Json draw_context(const LitScene& scene,size_t flat,const LitSceneDrawSource& d)
     if(d.instance_index<scene.instances.size())result["instance_id"]=scene.instances[d.instance_index].id;
     return result;
 }
+bool finite_placed_points(const Mat4& world,const Aabb& bounds) {
+    if(!bounds.valid)return true;
+    // Bound every term and partial sum, not just the final endpoints. Use a
+    // factor-of-two margin for binary32 rounding/contraction. If this proof is
+    // inconclusive (e.g. extreme scale with cancellation), use actual points.
+    const auto max_abs=[](float lo,float hi){return std::max(std::abs(double(lo)),std::abs(double(hi)));};
+    const double x=max_abs(bounds.min.x,bounds.max.x),y=max_abs(bounds.min.y,bounds.max.y),z=max_abs(bounds.min.z,bounds.max.z);
+    constexpr double safe=double(std::numeric_limits<float>::max())/2;
+    for(size_t row:{0u,4u,8u}) {
+        const auto& m=world.m;
+        if(std::abs(double(m[row]))*x+std::abs(double(m[row+1]))*y+
+            std::abs(double(m[row+2]))*z+std::abs(double(m[row+3]))>safe)return false;
+    }
+    return true;
+}
+Aabb local_points(const Surface& surface,bool check_uv) {
+    Aabb bounds;
+    for(const auto& v:surface.vertices) {
+        if(check_uv&&(!std::isfinite(v.uv.x)||!std::isfinite(v.uv.y)))
+            throw Error("malformed_input","Lit scene source UV is nonfinite");
+        expand_bounds(bounds,v.position);
+    }
+    return bounds;
+}
+Aabb exact_bounds(const Surface& surface,const Mat4& world,const Aabb& local,bool safe) {
+    Aabb result;
+    if(!local.valid)return result;
+    // An axis-aligned affine row selects only one source coordinate; hence
+    // its extrema are actual vertex extrema. Rotation/shear can make a box
+    // conservative: take actual points instead to preserve tight previews.
+    bool axis_aligned=true;
+    for(size_t r:{0u,4u,8u})if(int(world.m[r]!=0)+int(world.m[r+1]!=0)+int(world.m[r+2]!=0)>1)axis_aligned=false;
+    if(safe&&axis_aligned) {
+        for(unsigned i=0;i<8;++i)expand_bounds(result,transform_point(world,
+            {i&1?local.max.x:local.min.x,i&2?local.max.y:local.min.y,i&4?local.max.z:local.min.z}));
+    } else for(const auto& v:surface.vertices)expand_bounds(result,transform_point(world,v.position));
+    return result;
+}
 }
 
-void detail::validate_export_placed_asset(const LitAsset& asset,const Mat4& placement) {
-    // Native data may be finite in NIF space but fail after this model's
-    // placement. Reject that model before adding its draws to the scene.
+void detail::validate_export_placed_asset(const LitAsset& asset,std::span<const LitInstanceSpec* const> instances) {
+    // Reject a bad composed world before appending its model to the roster.
     for(const auto& surface:asset.base.surfaces) {
         validate_world(surface.world,"source.world");
-        const auto world=multiply(placement,surface.world);
-        validate_world(world,"effective.world");
-        for(const auto& vertex:surface.vertices)(void)transform_point(world,vertex.position);
+        const auto local=local_points(surface,false);
+        for(const auto* instance:instances) {
+            const auto world=multiply(instance->transform,surface.world);
+            validate_world(world,"effective.world");
+            if(!finite_placed_points(world,local))
+                for(const auto& vertex:surface.vertices)(void)transform_point(world,vertex.position);
+        }
     }
 }
-std::vector<LitDrawView> lit_scene_draw_views(const LitScene& scene) {
+static std::vector<LitDrawView> draw_views(const LitScene& scene,Aabb* preview_bounds) {
     if(scene.models.size()>scene.limits.max_models||scene.instances.size()>scene.limits.max_instances)
         throw Error("resource_limit","Lit scene model or instance count exceeds effective limits");
     if(scene.draw_sources.size()>scene.limits.max_draws)
@@ -121,6 +164,9 @@ std::vector<LitDrawView> lit_scene_draw_views(const LitScene& scene) {
 
     std::vector<LitDrawView> views;views.reserve(scene.draw_sources.size());
     std::set<std::pair<uint32_t,uint32_t>> seen;
+    // Per-call proof keyed by an immutable source surface, not by caller IDs
+    // or cached asset bounds. Public hand-built scenes validate from bytes too.
+    std::map<const Surface*,Aabb> source_bounds;
     for(size_t flat=0;flat<scene.draw_sources.size();++flat) {
         const auto& d=scene.draw_sources[flat];
         try {
@@ -139,17 +185,21 @@ std::vector<LitDrawView> lit_scene_draw_views(const LitScene& scene) {
             validate_world(surface.world,"source.world");
             const auto world=multiply(instance.transform,surface.world);
             validate_world(world,"effective.world");
-            if(surface.vertices.empty()||surface.indices.empty()||surface.indices.size()%3||
-                input.frames.size()!=surface.vertices.size())
-                throw Error("malformed_input","Lit scene surface requires complete triangles and one frame per vertex");
-            for(uint32_t index:surface.indices)if(index>=surface.vertices.size())
-                throw Error("index_out_of_range","Lit scene triangle references a missing vertex");
-            // Validate actual points before the loader uses these views for bounds
-            // or a caller forwards them to the renderer. Cached bounds are not input.
-            for(const auto& v:surface.vertices) {
-                if(!std::isfinite(v.uv.x)||!std::isfinite(v.uv.y))
-                    throw Error("malformed_input","Lit scene source UV is nonfinite");
-                (void)transform_point(world,v.position);
+            auto [bounds,fresh]=source_bounds.try_emplace(&surface);
+            if(fresh) {
+                if(surface.vertices.empty()||surface.indices.empty()||surface.indices.size()%3||
+                    input.frames.size()!=surface.vertices.size())
+                    throw Error("malformed_input","Lit scene surface requires complete triangles and one frame per vertex");
+                for(uint32_t index:surface.indices)if(index>=surface.vertices.size())
+                    throw Error("index_out_of_range","Lit scene triangle references a missing vertex");
+                bounds->second=local_points(surface,true);
+            }
+            const bool safe=finite_placed_points(world,bounds->second);
+            if(preview_bounds) {
+                const auto exact=exact_bounds(surface,world,bounds->second,safe);
+                if(exact.valid) {expand_bounds(*preview_bounds,exact.min);expand_bounds(*preview_bounds,exact.max);}
+            } else if(!safe) {
+                for(const auto& v:surface.vertices)(void)transform_point(world,v.position);
             }
             views.push_back({&surface,&input,world});
         } catch(const Error& e) {
@@ -158,5 +208,13 @@ std::vector<LitDrawView> lit_scene_draw_views(const LitScene& scene) {
         }
     }
     return views;
+}
+std::vector<LitDrawView> lit_scene_draw_views(const LitScene& scene) {
+    return draw_views(scene,nullptr);
+}
+void detail::compute_lit_scene_preview_bounds(LitScene& scene) {
+    Aabb bounds;
+    (void)draw_views(scene,&bounds);
+    scene.preview_bounds=bounds;
 }
 } // namespace bgs::scene

@@ -81,8 +81,9 @@ void check(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
 template<class F>void refuses(std::string_view code,F&& call){try{call();}catch(const Error& e){if(e.code()==code)return;throw;}throw std::runtime_error("expected refusal");}
 void legacy(){
     Memory p;refuses("unsupported_format",[&]{load_skyrim_se_classic_asset(p,"meshes/terrain/synthetic/a.btr");});
-    // Even a .nif selector must not admit the terrain subtype in the renderer.
-    refuses("unsupported_feature",[&]{load_skyrim_se_classic_asset(p,"meshes/terrain/synthetic/a.nif");});
+    // A .nif selector no longer rejects by shader subtype (19fb385b); this
+    // particular BTR still contains opaque WATER bytes, not a valid model.
+    refuses("malformed_input",[&]{load_skyrim_se_classic_asset(p,"meshes/terrain/synthetic/a.nif");});
 }
 void terrain(){
     Memory p;const auto a=load_skyrim_terrain_land(p,"skyrim-se-classic","meshes/terrain/synthetic/a.btr");
@@ -211,4 +212,4 @@ void objects(){
     refuses("malformed_input",[&]{inspect_skyrim_object_lod(p,"skyrim-se-classic",key);});
 }
 }
-int main(){try{legacy();terrain();water();objects();std::cout<<"BS100 terrain CPU and legacy refusal tests passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){const char* stage="legacy";try{legacy();stage="terrain";terrain();stage="water";water();stage="objects";objects();std::cout<<"BS100 terrain CPU and legacy refusal tests passed\n";return 0;}catch(const Error& e){std::cerr<<stage<<": "<<e.code()<<": "<<e.what()<<" "<<e.context().dump()<<'\n';return 1;}catch(const std::exception& e){std::cerr<<stage<<": "<<e.what()<<'\n';return 1;}}
