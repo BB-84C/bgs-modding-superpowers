@@ -375,8 +375,13 @@ public:
         // The v1 draw arm is opaque with an authored cutout mask: alpha and two-sided
         // state are projected instead of refused (the asset evidence names the
         // degradation). A surface that cannot be depth-composited at all stays fatal.
-        require(m.z_test&&m.z_write,"Raster outside opaque v1 subdomain","unsupported_feature");
+        require(m.z_test&&(m.preview_alpha_blend?
+            !i.two_layer&&m.alpha_blend&&!m.alpha_test&&!m.z_write:m.z_write),
+            "Raster outside package depth/blend domain","unsupported_feature");
         Json raster=Json::Object{{"alpha",m.alpha},{"alpha_blend",m.alpha_blend},{"alpha_test",m.alpha_test},{"two_sided",m.two_sided},{"z_test",m.z_test},{"z_write",m.z_write}};
+        if(m.preview_alpha_blend) {
+            unit(m.alpha);raster["blend_mode"]="alpha_blend";raster["opacity"]=m.alpha;
+        }
         if(!i.two_layer) {
             require(!i.surface_streams,"Legacy single cannot carry streams","invalid_lit_binding");
             const auto& p=i.material;unit(p.normal_strength);auto bindings=Json::array();

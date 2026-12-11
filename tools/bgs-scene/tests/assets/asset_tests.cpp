@@ -157,6 +157,19 @@ Json run_material_nonzero() {
     }
     return Json::Object{{"two_sided",m.two_sided},{"z_write",m.z_write},{"z_test",m.z_test},{"material",std::move(metadata)}};
 }
+Json run_authored_glass() {
+    Fixture f;f.bgsm.patch(f.bgsm.at["alpha"],std::bit_cast<uint32_t>(.375f));
+    f.bgsm.b[f.bgsm.at["blend"]]=1;f.bgsm.b[f.bgsm.at["z_write"]]=0;
+    Memory p(f);auto a=load_fo4_asset(p,"meshes/test.nif");
+    const auto& m=a.surfaces.at(0).material;
+    check(m.preview_alpha_blend&&m.alpha==.375f&&m.alpha_blend&&!m.alpha_test&&m.z_test&&!m.z_write,
+          "authored BGSM alpha and blend must survive FO4 asset loading");
+    for(const auto& note:a.unsupported_features) {
+        if(note.starts_with("BGSM "))throw std::runtime_error("qualified BGSM alpha left a stale warning: "+note);
+    }
+    ++checks;
+    return Json::Object{{"opacity",m.alpha},{"blend",m.preview_alpha_blend},{"depth_write",m.z_write}};
+}
 Json run_emittance_nonzero() {
     Fixture f;auto at=f.bgsm.at["emit"];f.bgsm.b[at]=2;
     Wire color;color.f(.1f);color.f(.2f);color.f(.3f);
@@ -268,6 +281,7 @@ int main(int argc,char** argv) {
             if(name=="depth-limit")regression=run_depth_limit();
             else if(name=="material-nonzero")regression=run_material_nonzero();
             else if(name=="emittance-nonzero")regression=run_emittance_nonzero();
+            else if(name=="authored-glass")regression=run_authored_glass();
             else throw Error("invalid_arguments","Unknown asset regression case");
         } else run_synthetic(root);
         Json result=Json::Object{{"ok",true},{"synthetic_tests","passed"},{"checks",checks},{"scope","native asset only; no renderer or CLI acceptance"}};

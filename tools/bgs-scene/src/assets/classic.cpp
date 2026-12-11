@@ -53,7 +53,9 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
             material.alpha_test=true;
             feature(result.unsupported_features,"alpha_test_projected_from_nif:block "+std::to_string(shape.block));
         }
-        if(shape.alpha_blend&&!shape.alpha_test) {
+        if(project_authored_alpha(material,shape.alpha_blend,shape.alpha_test)) {
+            feature(result.unconsumed_features,"authored_alpha_blend:block "+std::to_string(shape.block));
+        } else if(shape.alpha_blend&&!shape.alpha_test) {
             // Blended decals (road ribbons, stains) carry no cutout mask in the record.
             // Drawn opaque their soft fringe paints a dark sheet over the ground, so the
             // blend is projected as a 0.5 cutout: dense decal pixels survive, the soft

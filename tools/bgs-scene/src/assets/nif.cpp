@@ -622,6 +622,7 @@ struct Parser {
             // FO4 LOD terrain tiles bind a texture set instead of a local BGSM. Degrade the
             // material to slot0 diffuse + slot1 normal and keep the tile drawable.
             out.inline_materials[index]=LocalMaterial{};
+            out.inline_materials[index]->alpha=alpha;
             inline_texture_refs[index]=textures;
             texture_set_admitted[index]=true;
             j["material_mode"]="texture_set_material_admitted_as_default";

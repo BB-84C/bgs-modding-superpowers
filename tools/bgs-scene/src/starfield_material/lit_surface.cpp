@@ -448,6 +448,12 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
     out.bindings[1].constant={0,0,1,1};out.bindings[4].constant={1,0,0,1};
     std::string color_source="neutral_default";
     const auto logical=normalize_logical_path(request.logical_material);
+    const bool glass_directory=logical.starts_with("materials/common/glass/");
+    const auto configure_glass=[&](float opacity) {
+        out.base.alpha=opacity;out.base.alpha_blend=true;out.base.z_write=false;out.base.preview_alpha_blend=true;
+        out.bindings[0].constant={.24f,.24f,.24f,1};out.bindings[2].constant={.15f,0,0,1};
+        out.degradation_reason="glass_projected_approx";
+    };
     const auto slash=logical.rfind('/');const auto stem=logical.substr(slash+1);
     for(const auto& [name,rgba]:std::initializer_list<std::pair<std::string_view,std::array<float,4>>>{
         {"black",{.03f,.03f,.03f,1}},{"white",{.74f,.74f,.73f,1}},{"grey",{.30f,.30f,.31f,1}},
@@ -464,6 +470,83 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
                 ReplayProfile::export_color_fallback);
             return typed.states.at(id);
         };
+        auto field=[&](const Node& n,std::string_view name) -> Node {
+            if(!n)return {};
+            const auto& fields=db.classes.at(n->name).fields;
+            for(size_t i=0;i<fields.size();++i)if(fields[i].name==name)return child(n,i);
+            return {};
+        };
+        auto root_component=[&](std::string_view name) -> Node {
+            for(const auto& c:get(p.root,{name}).components)if(c.name==name&&c.slot==0)return c.value;
+            return {};
+        };
+        std::string shader;
+        try {shader=p.text(child(root_component("BSMaterial::ShaderModelComponent"),0),{},"fallback.shader_model");}
+        catch(const Error& e){if(e.code()=="resource_limit"||e.code()=="cdb_budget")throw;}
+        const bool glass_shader=named(shader,{"1LayerEffectGlass","1LayerEffectGlassNoFrost","TranslucentThin1Layer","TranslucentTwoSided1Layer"});
+        Node effect;
+        if(glass_shader||glass_directory||(!shader.empty()&&shader.find("Effect")!=std::string::npos)) {
+            try {effect=root_component("BSMaterial::EffectSettingsComponent");}
+            catch(const Error& e){if(e.code()=="resource_limit"||e.code()=="cdb_budget")throw;}
+        }
+        const auto is_glass=field(effect,"IsGlass");
+        const bool authored_glass=is_glass&&std::get_if<bool>(&is_glass->scalar)&&std::get<bool>(is_glass->scalar);
+        if(glass_shader||authored_glass||glass_directory) {
+            auto number=[&](std::string_view name)->std::optional<float> {
+                const auto n=field(effect,name);if(!n||n->ref!=0xffffff11U||!n->nonfinite.empty())return {};
+                const auto* v=std::get_if<double>(&n->scalar);
+                if(!v||!std::isfinite(*v)||*v<0||*v>1)return {};
+                return float(*v);
+            };
+            auto base_alpha=number("MaterialOverallAlpha");
+            const auto falloff=field(effect,"UseFallOff");
+            const auto face_on=falloff&&std::get_if<bool>(&falloff->scalar)&&std::get<bool>(falloff->scalar)
+                ? number("FalloffStartOpacity"):std::optional<float>{};
+            const auto opacity=face_on?base_alpha.value_or(1)*(*face_on):base_alpha.value_or(.35f);
+            configure_glass(opacity);
+            std::string source="neutral_gray";
+            try {
+                uint32_t layer=0,material=0,set=0;
+                for(const auto& c:get(p.root,{"BSMaterial::LayerID"}).components)
+                    if(c.name=="BSMaterial::LayerID"&&c.slot==0)layer=p.link(child(c.value,0),0,"Layer",p.root,"glass.layer0");
+                if(layer)for(const auto& c:get(layer,{"BSMaterial::MaterialID"}).components)
+                    if(c.name=="BSMaterial::MaterialID"&&c.slot==0)material=p.link(child(c.value,0),0,"Material",layer,"glass.material");
+                if(material)for(const auto& c:get(material,{"BSMaterial::Color","BSMaterial::TextureSetID"}).components) {
+                    if(c.slot!=0)continue;
+                    if(c.name=="BSMaterial::TextureSetID")set=p.link(child(c.value,0),0,"TextureSet",material,"glass.texture_set");
+                    if(c.name=="BSMaterial::Color"&&child(c.value,0)) {
+                        std::array<float,4> raw{1,1,1,0};color_vector(p,c.value,raw,"glass.tint");
+                        // Color's alpha is tint weight, not fragment opacity.
+                        if(raw[3]>0) {
+                            out.bindings[0].constant={linear_color(raw[0]),linear_color(raw[1]),linear_color(raw[2]),1};
+                            source="authored_layer0_tint";
+                        }
+                    }
+                }
+                if(set&&source=="neutral_gray") {
+                    TextureState color;
+                    for(const auto& c:get(set,{"BSMaterial::TextureFile","BSMaterial::MRTextureFile"}).components)
+                        if(c.slot==0&&named(c.name,{"BSMaterial::TextureFile","BSMaterial::MRTextureFile"}))
+                            path_write(p,color,child(c.value,0),c.name=="BSMaterial::MRTextureFile");
+                    // Do not borrow a structural page or promote a glass mask/normal to albedo.
+                    const auto& path=color.path;
+                    if(path.starts_with("textures/common/glass/")&&path.ends_with("_color.dds")) {
+                        out.bindings[0].kind=LitBindingKind::texture;
+                        out.bindings[0].logical_path=path;out.base.diffuse_logical=path;
+                        source="authored_layer0_glass_color_texture";
+                    }
+                }
+            } catch(const Error& e){if(e.code()=="resource_limit"||e.code()=="cdb_budget")throw;}
+            out.degradation_reason="glass_projected_approx";
+            out.evidence=Json::Object{{"projection",out.degradation_reason},{"logical_material",logical},{"shader_model",shader},
+                {"authored_is_glass",authored_glass},{"opacity",opacity},
+                {"material_overall_alpha",base_alpha?Json(*base_alpha):Json()},
+                {"face_on_falloff_opacity",face_on?Json(*face_on):Json()},
+                {"color_source",source},
+                {"policy","single-layer source-over; no structural albedo, distortion, angle-dependent refraction or transmission simulation"}};
+            out.bindings[0].evidence=out.evidence;
+            return out;
+        }
         const auto root=get(p.root,{"BSMaterial::LayerID"});
         std::map<unsigned,uint32_t> layer_ids;
         for(const auto& c:root.components)if(c.name=="BSMaterial::LayerID")
@@ -523,6 +606,13 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
     } catch(const Error& error) {
         if(error.code()=="resource_limit"||error.code()=="cdb_budget")throw;
         fallback_error=error.code(); // no assertion that undecoded bytes carried useful bindings
+    }
+    if(glass_directory) {
+        configure_glass(.35f);
+        out.evidence=Json::Object{{"projection",out.degradation_reason},{"logical_material",logical},
+            {"opacity",out.base.alpha},{"color_source","neutral_gray"},{"fallback_error",fallback_error}};
+        out.bindings[0].evidence=out.evidence;
+        return out;
     }
     out.degradation_reason=reason;
     out.evidence=Json::Object{{"authority","export-preview-not-game"},{"logical_material",logical},

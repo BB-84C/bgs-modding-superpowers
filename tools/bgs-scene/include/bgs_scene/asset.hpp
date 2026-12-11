@@ -57,6 +57,8 @@ struct LocalMaterial {
     bool alpha_blend{}, alpha_test{}, two_sided{}, z_write{true}, z_test{true};
     Json metadata;
     std::optional<Tes5Specular> tes5_specular;
+    // Opt-in package blend; old raster flags alone keep legacy semantics.
+    bool preview_alpha_blend{};
 };
 struct Surface {
     uint32_t block_index{}; std::string name; Mat4 world;
