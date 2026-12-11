@@ -21,7 +21,9 @@ Per base (distinct MODL), dual path:
 
 Every base also gets its base colour from the same material projection: a `*_color.dds` when the
 material binds one, or the material's own Layer0 tint when the product admitted it as a
-constant-colour surface, or nothing (counted, drawn with a diagnostic stand-in).
+constant-colour surface, or -- when the product refuses the material twice over and no colour page
+exists in any archive -- a stand-in constant read off the material's own authored file name, which
+the scene package marks as such instead of silently painting white.
 
 Matrix conventions (both verified against the product's own arithmetic):
   placement_matrix  = row-major hybrid: 3x3 TRANSPOSED, translation in the last column
@@ -608,6 +610,72 @@ def guess_color_page(material: str) -> tuple[str | None, str]:
     return None, "texture_name_miss"
 
 
+## Authored file names carry the colour word for the materials the product refuses (machine kits
+## are `...TileGrey01`, `...TrimWhite01`), so a refused base still gets a colour that comes from
+## the data rather than from a viewer default. Linear RGB: these multiply albedo under the sun.
+NAME_TINTS = [
+    ("white", [0.74, 0.74, 0.73]),
+    ("grey", [0.30, 0.30, 0.31]),
+    ("gray", [0.30, 0.30, 0.31]),
+    ("black", [0.03, 0.03, 0.03]),
+    ("red", [0.34, 0.03, 0.03]),
+    ("orange", [0.44, 0.16, 0.02]),
+    ("yellow", [0.52, 0.43, 0.05]),
+    ("green", [0.05, 0.17, 0.05]),
+    ("blue", [0.03, 0.07, 0.28]),
+    ("cyan", [0.05, 0.24, 0.27]),
+    ("brown", [0.15, 0.08, 0.04]),
+    ("rust", [0.28, 0.10, 0.04]),
+    ("chrome", [0.55, 0.56, 0.58]),
+    ("metal", [0.30, 0.30, 0.32]),
+]
+
+
+def material_name_constant(material: str) -> list | None:
+    """Constant colour named by a material's own authored file name.
+
+    Two product refusals stand between these materials and their Layer0 tint: `inspect-material`
+    answers `unsupported_selected_type` ("selected USER/controller semantics are not implemented",
+    src/starfield_material/typed.cpp) and the lit projection refuses the NIF outright when it
+    carries a `BSBind::DirectoryComponent`. No `_color` page exists in any archive either (checked
+    against all twelve `Starfield - TexturesNN.ba2`), so the file name is the last authored
+    evidence. Returning it as a stand-in -- labelled, counted, never silent -- is the honest
+    degradation until the decoder learns the USER/controller path.
+    """
+    stem = os.path.basename(str(material).replace("\\", "/")).rsplit(".", 1)[0].lower()
+    for token, tint in NAME_TINTS:
+        if token in stem:
+            return tint
+    return None
+
+
+## A surface with no colour page and no admitted Layer0 tint still needs a colour: dark neutral
+## metal reads as a stand-in where white reads as a lighting bug.
+STAND_IN_DEFAULT = [0.24, 0.24, 0.25]
+
+
+def stand_in_constant(nif_logical: str) -> tuple[list | None, str]:
+    """`(colour, material)` named by the first material of a NIF that carries a colour word.
+
+    The diagnostic-scene projection that Path A uses reports no `logical_material`, so the NIF's
+    own `.mat` strings are the only per-model material evidence here; the material database route
+    in `resolve_material_color` has already failed by the time this is called. When no material
+    carries a colour word the base still gets `STAND_IN_DEFAULT`, so no surface is left to the
+    viewer's default white.
+    """
+    nif = extract(nif_logical)
+    if nif is None:
+        return None, ""
+    materials = prefer_own_material(nif_logical, nif_material_paths(nif))[:6]
+    for material in materials:
+        tint = material_name_constant(material)
+        if tint is not None:
+            return tint, material
+    if materials:
+        return list(STAND_IN_DEFAULT), materials[0]
+    return None, ""
+
+
 def resolve_material_color(nif_logical: str) -> tuple[str | None, str]:
     """Fallback for materials the lit projection refuses: NIF material scan -> CDB slot 0."""
     cdb = extract(CDB)
@@ -837,6 +905,18 @@ def recolour_scene(bases_path: Path) -> int:
         color, how = resolve_material_color(modl)
         if not color:
             reasons[how] = reasons.get(how, 0) + 1
+            # No page anywhere: name the colour from the NIF's own cited material so the surface
+            # is not left to the viewer's default white. Recorded as a stand-in, never as authored.
+            stand_in, chosen = stand_in_constant(modl)
+            if stand_in is not None:
+                for draw in plain:
+                    row = meshes.get(str(draw.get("mesh")))
+                    if row is None:
+                        continue
+                    row["color"] = stand_in
+                    row["color_source"] = "material_name_constant"
+                    row["color_material"] = chosen
+                recoloured += 1
             continue
         name = copy_texture(color)
         if not name:
@@ -985,6 +1065,7 @@ def main() -> int:
     pathA_failures: dict[str, int] = {}
     bases_with_texture = 0
     bases_with_constant = 0
+    bases_with_stand_in = 0
     bases_with_alpha_cut = 0
     texture_skips: dict[str, int] = {}
     displacement_max = 0.0
@@ -1104,6 +1185,16 @@ def main() -> int:
                         bases_with_constant += 1
                     else:
                         texture_skips[color_how] = texture_skips.get(color_how, 0) + 1
+                        # Neither a page nor an admitted Layer0 tint: name the colour from the
+                        # NIF's own material so the surface does not fall back to the viewer's white.
+                        stand_in, chosen = stand_in_constant(nif)
+                        if stand_in is not None:
+                            for row in draws:
+                                row_meta = mesh_meta[row["mesh"]]
+                                row_meta["color"] = stand_in
+                                row_meta["color_source"] = "material_name_constant"
+                                row_meta["color_material"] = chosen
+                            bases_with_stand_in += 1
                     non_identity = False
                     for row in draws:
                         draws_total += 1
@@ -1179,7 +1270,10 @@ def main() -> int:
         "pathAFailureReasons": pathA_failures,
         "basesWithColorTexture": bases_with_texture,
         "basesWithConstantColor": bases_with_constant,
+        "basesWithMaterialNameConstant": bases_with_stand_in,
         "meshesWithConstantColor": sum(1 for m in mesh_meta.values() if m.get("color")),
+        "meshesWithMaterialNameConstant": sum(1 for m in mesh_meta.values()
+                                              if m.get("color_source") == "material_name_constant"),
 
         "meshesWithColorTexture": sum(1 for m in mesh_meta.values() if m.get("texture")),
         "basesWithAlphaCut": bases_with_alpha_cut,
