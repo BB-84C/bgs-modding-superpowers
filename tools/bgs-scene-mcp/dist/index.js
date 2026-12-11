@@ -396,7 +396,9 @@ function exteriorCamera(args) {
     return value;
 }
 /** The exterior overview knobs, forwarded to the worker's own camera selection. */
-function stockCellAssetSource(record) {
+function cellAssetSource(record) {
+    if (record.launchMode === "mo2" && record.moRoot && record.moProfile)
+        return `mo2:${record.moRoot}:${record.moProfile}`;
     if (!record.dataPath || !["stock-read-only", "stock-owned-edit"].includes(record.launchMode))
         return undefined;
     return `data:${record.dataPath}${record.pluginsFile ? `|${record.pluginsFile}` : ""}`;
@@ -720,7 +722,7 @@ async function main() {
                 const outcome = await runWorker(config, "view", {
                     game, xeditPid, records, cell: wantsCell ? String(args.cell).trim() : undefined,
                     root, exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
-                    assetSource: wantsCell ? stockCellAssetSource(xsession) : undefined,
+                    assetSource: wantsCell ? cellAssetSource(xsession) : undefined,
                     camera: preset, keepSession: true,
                 }).finally(() => {
                     releaseAssets?.();
@@ -935,7 +937,7 @@ async function main() {
                             releaseAssets = materialized.release;
                             resolvedRoot = materialized.root;
                             if (wantsCell)
-                                assetSource = stockCellAssetSource(sessionRecord);
+                                assetSource = cellAssetSource(sessionRecord);
                             derived = {
                                 ...derived,
                                 assets: {
