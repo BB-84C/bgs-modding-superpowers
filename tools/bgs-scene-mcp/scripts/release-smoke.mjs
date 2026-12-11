@@ -123,7 +123,8 @@ export async function run(argv) {
   assert.ok(Number.isSafeInteger(adapter) && adapter >= 0, "--adapter-index must be nonnegative");
   assert.ok(Number.isSafeInteger(ready) && ready > 0 && ready <= 900, "--ready-seconds must be 1–900");
   assert.ok(opt["device-name"]?.trim(), "--device-name must be the exact GPU name");
-  const entries = ["xedit-mcp", "bgs-scene-mcp"].map(name => join(tree, "tools", name, "dist", "index.js"));
+  const entries = ["xedit-mcp", "bgs-scene-mcp"].map(name =>
+    requirePath(join(tree, "tools", name, "dist", "index.js"), `${name} entrypoint`, "isFile"));
   const product = join(tree, "tools", "bgs-scene"), worker = join(product, "scripts", "bgs_scene_worker.py");
   const launcher = join(tree, "tools", "mo2-vfs-launcher", "xedit-client.ps1"), exporter = join(product, "bin", "bgs-scene-export.exe");
   const terrain = join(product, "bin", "bgs-scene-terrain.exe");
