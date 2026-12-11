@@ -66,6 +66,10 @@ struct StarfieldSurfaceMeshCounts {
 using StarfieldSurfaceMeshAdmission=std::function<void(const StarfieldSurfaceMeshCounts&)>;
 // Distinct name preserves decltype(&read_starfield_surface_mesh) for old users.
 StarfieldShadingMesh read_starfield_surface_mesh_admitted(const FileData&,const StarfieldSurfaceMeshAdmission&);
+// Export preview. Exact wire weights are checked; without a locally resolvable
+// palette they are not applied and authored positions remain unchanged.
+StarfieldShadingMesh read_starfield_bind_pose_mesh(const FileData&,const StarfieldSurfaceMeshAdmission&,
+    std::span<const Mat4> palette);
 DdsTexture read_scalar_mask_dds(std::shared_ptr<const FileData>,ScalarMaskPurpose);
 // CPU nearest mip linear-R probe; does not establish GPU filtering equivalence.
 float probe_scalar_mask_texel(const DdsTexture&,ScalarMaskPurpose,

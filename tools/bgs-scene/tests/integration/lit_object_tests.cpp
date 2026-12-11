@@ -227,6 +227,9 @@ StarfieldShadingMesh read_starfield_surface_mesh_admitted(const FileData& f,cons
         static_cast<uint32_t>(out.frames.size()),static_cast<uint32_t>(out.frames.size())});
     return out;
 }
+StarfieldShadingMesh read_starfield_bind_pose_mesh(const FileData&,const StarfieldSurfaceMeshAdmission&,std::span<const Mat4>) {
+    throw std::runtime_error("no bind-pose wire fixture in the object wiring double");
+}
 StarfieldLitMaterial project_starfield_lit_material(const FileData&,std::string_view,const StarfieldBaseMapContext&) {
     throw std::runtime_error("object must never call legacy single-material projector");
 }
