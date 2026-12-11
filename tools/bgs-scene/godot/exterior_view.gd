@@ -1416,10 +1416,13 @@ func _stream_process() -> void:
 				"frame": _frames.pop_back(), "resident_keys": _stream_cell_roots.keys()})
 		_stream_pending = {}
 		return
-	var request := _stream_directory.path_join("request.json")
+	var request := _stream_directory.path_join("request-%d.json" % (_stream_seq + 1))
 	if not FileAccess.file_exists(request):
 		return
-	var message: Variant = JSON.parse_string(FileAccess.get_file_as_string(request))
+	var raw := FileAccess.get_file_as_string(request)
+	if raw.is_empty():
+		return
+	var message: Variant = JSON.parse_string(raw)
 	DirAccess.remove_absolute(request)
 	if not message is Dictionary or int(message.get("seq", -1)) != _stream_seq + 1:
 		_fail("stream_sequence", 65)
@@ -1429,16 +1432,22 @@ func _stream_process() -> void:
 		_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq})
 		quit(_fail_code)
 		return
-	if message.get("op") != "frame":
+	if message.get("op") not in ["frame", "update"]:
 		_fail("stream_operation", 65)
 		return
 	_stream_apply(message)
 	if _fail_code != 0:
 		return
-	_stream_pending = message
 	_poses = [message.pose]
 	_pose_index = 0
 	_begin_pose()
+	if _fail_code != 0:
+		return
+	if message.op == "frame":
+		_stream_pending = message
+	else:
+		_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq,
+			"camera": _applied_camera, "ground": _pose_ground, "resident_keys": _stream_cell_roots.keys()})
 
 
 func _begin_pose() -> void:

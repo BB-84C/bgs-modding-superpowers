@@ -1,6 +1,12 @@
 """Resident native exterior: export cells in the background and mount a moving LAND window."""
+import json
 import math
+import os
+import queue
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import threading
 import time
 
@@ -20,41 +26,58 @@ def window(center, size):
 
 
 class CellCache:
-    """One producer per session; immutable products may be mounted again without export."""
-    def __init__(self, exporter):
+    """Two-way scheduling; finished cells never export twice in one session."""
+    def __init__(self, exporter, *, workers=1, cancel=None):
+        if workers not in (1, 2):
+            raise ValueError('near export concurrency must be 1 or 2')
         self.exporter = exporter
+        self.cancel = cancel
         self.cv = threading.Condition()
         self.desired = set()
+        self.prefetch = []
         self.ready = {}
         self.failed = {}
         self.history = []
-        self.pending = None
+        self.pending = set()
+        self.peak_parallel = 0
         self.center = (0, 0)
         self.stopping = False
-        self.worker = threading.Thread(target=self._produce, name='exterior-cell-export', daemon=False)
-        self.worker.start()
+        self.workers = [threading.Thread(target=self._produce, name=f'exterior-cell-export-{i}', daemon=False)
+                        for i in range(workers)]
+        for worker in self.workers:
+            worker.start()
 
-    def move(self, center, size):
+    def move(self, center, size, direction=None):
         desired = window(center, size)
         with self.cv:
+            if direction is None and center != self.center and self.desired:
+                direction = tuple(b-a for a,b in zip(self.center, center))
+            if direction is not None:
+                step = tuple(int(v>0)-int(v<0) for v in direction)
+                self.prefetch = [(center[0]+step[0]*i, center[1]+step[1]*i) for i in (1,2)] if any(step) else []
+            elif center != self.center:
+                self.prefetch = []
             entered, left = desired - self.desired, self.desired - desired
             hits = entered & self.ready.keys()
             self.center, self.desired = center, desired
             self.cv.notify_all()
-            return dict(center=center, entered=sorted(entered), left=sorted(left), cache_hits=sorted(hits))
+            return dict(center=center, entered=sorted(entered), left=sorted(left), cache_hits=sorted(hits),
+                        prefetch=list(self.prefetch))
+
+    def _eligible(self):
+        return (self.desired | set(self.prefetch)) - self.pending - self.ready.keys() - self.failed.keys()
 
     def _produce(self):
         while True:
             with self.cv:
-                missing = self.desired - self.ready.keys() - self.failed.keys()
-                while not self.stopping and not missing:
-                    self.cv.wait()
-                    missing = self.desired - self.ready.keys() - self.failed.keys()
+                self.cv.wait_for(lambda: self.stopping or self._eligible())
                 if self.stopping:
                     return
                 x, y = self.center
-                cell = min(missing, key=lambda p: (abs(p[0]-x)+abs(p[1]-y), abs(p[1]-y), p))
-                self.pending = cell
+                priority = {cell: i for i, cell in enumerate([self.center, *self.prefetch])}
+                cell = min(self._eligible(), key=lambda p: (priority.get(p, 3), abs(p[0]-x)+abs(p[1]-y), abs(p[1]-y), p))
+                self.pending.add(cell)
+                self.peak_parallel = max(self.peak_parallel, len(self.pending))
             started = time.perf_counter()
             try:
                 data, error = self.exporter(cell), None
@@ -65,9 +88,11 @@ class CellCache:
                     self.ready[cell] = data
                 else:
                     self.failed[cell] = error
+                if error is not None and not self.stopping:
+                    print(f'stream cell {cell} could not build: {error}', file=sys.stderr, flush=True)
                 self.history.append(dict(cell=cell, export_ms=(time.perf_counter()-started)*1000, error=error,
                                          stages=(data or {}).get('timings', {})))
-                self.pending = None
+                self.pending.remove(cell)
                 self.cv.notify_all()
 
     def wait_for(self, cell, timeout):
@@ -79,7 +104,8 @@ class CellCache:
         with self.cv:
             return dict(ready={k: self.ready[k] for k in self.desired & self.ready.keys()},
                         failed={k: self.failed[k] for k in self.desired & self.failed.keys()},
-                        pending=self.pending, history=list(self.history), desired=set(self.desired))
+                        pending=sorted(self.pending), history=list(self.history), desired=set(self.desired),
+                        peak_parallel=self.peak_parallel)
 
     def __enter__(self):
         return self
@@ -87,8 +113,11 @@ class CellCache:
     def __exit__(self, *_):
         with self.cv:
             self.stopping = True
+            if self.cancel is not None:
+                self.cancel.set()
             self.cv.notify_all()
-        self.worker.join()
+        for worker in self.workers:
+            worker.join()
 
 
 class StockBuilder:
@@ -106,6 +135,11 @@ class StockBuilder:
         self.index.prefill()
         classic.FREEZE_INDEX = self.index
         self.page_rows = {}
+        self.input_lock = threading.Lock()  # xEdit and freeze mutation; native reads run outside
+        self.aliases = {}
+        self.cancel = threading.Event()
+        help_reply = worker._exporter_payload(args.exporter, ['--help'], timeout=15)
+        self.can_scan = args.game in (help_reply.get('data') or {}).get('collect_missing_games', [])
 
     def lod(self, grid_min, grid_max):
         self.args.grid_min, self.args.grid_max = grid_min, grid_max
@@ -120,6 +154,108 @@ class StockBuilder:
             previous = rectangle
         return dict(levels=bands)
 
+    def freeze(self, paths):
+        return self.classic.freeze_paths(self.args, self.index, self.root, sorted(paths))
+
+    def extend_mirror(self, paths):
+        for path in paths:
+            source = self.root/path
+            if not source.is_file():
+                continue
+            alias = path.replace(' ', '_')
+            for logical in {path, alias}:
+                target = self.mirror/logical
+                if not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(source, target)
+                elif not os.path.samefile(source, target):
+                    raise ValueError(f'asset alias collision: {logical}')
+            if alias != path:
+                self.aliases[path] = alias
+
+    def export(self, part, work, roster, manifest, timings):
+        W = self.worker
+        argv = ['export-scene-package', '--game', self.args.game, '--root', str(self.mirror),
+                '--work-root', str(work), '--dataset-id', 'stream-cell', '--revision', '1',
+                '--source-manifest', str(manifest), '--refr-list', str(roster), '--max-scene-models',
+                '512', '--max-scene-instances', '4096', '--max-scene-draws', '8192', '--json']
+        package = work/'package'
+        stop = time.monotonic()+360
+        n = 0
+        unavailable = set()
+
+        def timed(extra):
+            started = time.perf_counter()
+            timings['exporter_calls'] += 1
+            try:
+                if self.cancel.is_set():
+                    raise RuntimeError('session closed')
+                with subprocess.Popen([str(self.args.exporter), *argv, *extra], stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, encoding='utf-8', errors='replace',
+                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as child:
+                    while True:
+                        try:
+                            stdout, stderr = child.communicate(timeout=.25)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if self.cancel.is_set() or time.monotonic() >= stop:
+                                child.kill()
+                                child.communicate()
+                                raise RuntimeError('cell exporter cancelled or timed out')
+                    try:
+                        data = json.loads(stdout.strip().splitlines()[-1])
+                    except (ValueError, IndexError):
+                        data = {}
+                    return dict(data, _returncode=child.returncode, _stderr=stderr[-800:])
+            finally:
+                timings['exporter_ms'] += (time.perf_counter()-started)*1000
+
+        def freeze_dependencies(paths):
+            with self.input_lock:
+                started = time.perf_counter()
+                created, blocked = self.freeze([p for p in paths if p not in unavailable])
+                timings['dependency_freeze_ms'] += (time.perf_counter()-started)*1000
+                timings['dependency_files'] += len(created)
+                unavailable.update(blocked)
+                started = time.perf_counter()
+                self.extend_mirror(paths)
+                timings['mirror_ms'] += (time.perf_counter()-started)*1000
+
+        def scan():
+            nonlocal n
+            n += 1
+            report = work/f'missing-{n}.json'
+            payload = timed(['--collect-missing', str(report)])
+            return W._checked_missing_report(payload, W.read_json(report) if report.is_file() else None)
+
+        def emit():
+            if package.exists():
+                shutil.rmtree(package)
+            return timed(['--out', str(package)])
+
+        if self.can_scan:
+            W.materialize_until_complete(scan, self.mirror, freeze_dependencies, attempts=4, deadline=stop)
+            reply = emit()
+        else:
+            # Old binaries cannot do a scan. Preserve only the last successful candidate.
+            def retained_emit():
+                candidate = work/'candidate'
+                if candidate.exists():
+                    shutil.rmtree(candidate)
+                reply = timed(['--out', str(candidate)])
+                if reply.get('ok'):
+                    if package.exists():
+                        shutil.rmtree(package)
+                    candidate.rename(package)
+                return reply
+            reply, _, _ = W.materialize_until_complete(retained_emit, self.mirror, freeze_dependencies,
+                                                        attempts=24, deadline=stop)
+        if reply.get('ok') is not True:
+            if 'Every model in the roster was skipped' in str(reply.get('error')):
+                return None
+            raise ValueError(f'cell export failed: {reply.get("error")}')
+        return package/'scene.json'
+
     def cell(self, cell):
         import terrain_pages
         B, W, a = self.classic, self.worker, self.args
@@ -128,7 +264,7 @@ class StockBuilder:
         stamp = time.perf_counter
         timings = dict(exporter_ms=0.0, exporter_calls=0, dependency_freeze_ms=0.0,
                        dependency_files=0, mirror_ms=0.0, seed_freeze_ms=0.0, seed_files=0)
-        with B.xedit_pipe.XeditPipe(a.xedit_pid) as pipe:
+        with self.input_lock, B.xedit_pipe.XeditPipe(a.xedit_pid) as pipe:
             started = stamp()
             doc = W._xedit_call(pipe, 'terrain.land_layers', dict(file=a.file, formId=a.worldspace,
                        gridMin=list(cell), gridMax=list(cell), maxCells=1, includeHeight=True), 'stream LAND')
@@ -143,7 +279,7 @@ class StockBuilder:
             def extract(logical):
                 found = self.root/logical
                 if not found.is_file():
-                    B.freeze_paths(a, self.index, self.root, [logical])
+                    self.freeze([logical])
                 return str(found) if found.is_file() else None
 
             wanted = terrain_pages.collect_ltex_ids(doc)
@@ -161,14 +297,16 @@ class StockBuilder:
         models, instances, _, _ = W.build_cell_scene(rows, full_form_ids=True)
         pins, count = [], 0
         if instances:
-            started = stamp()
-            created, _ = B.freeze_paths(a, self.index, self.root, sorted(models))
-            timings['seed_freeze_ms'] = (stamp()-started)*1000
-            timings['seed_files'] = len(created)
-            timings['seed_models'] = len(models)
-            started = stamp()
-            aliases = W.cell_asset_mirror(self.root, self.mirror)
-            timings['mirror_ms'] += (stamp()-started)*1000
+            with self.input_lock:
+                started = stamp()
+                created, _ = self.freeze(models)
+                timings['seed_freeze_ms'] = (stamp()-started)*1000
+                timings['seed_files'] = len(created)
+                timings['seed_models'] = len(models)
+                started = stamp()
+                self.extend_mirror(models)
+                aliases = dict(self.aliases)
+                timings['mirror_ms'] += (stamp()-started)*1000
             for offset, batch in enumerate(B.partition_classic_placements(instances)):
                 part = out/f'part-{offset:02}'
                 work = part/'work'
@@ -179,11 +317,8 @@ class StockBuilder:
                     view=dict(root=str(self.root), session_id=out.name, camera={'frame':'exterior'}, asset_source=''),
                     xedit=dict(pid=a.xedit_pid, files=[a.file], identity={'formId': a.worldspace}), records=[],
                     cell=dict(file=a.file, formId=a.worldspace, gridMin=list(cell), gridMax=list(cell), rows=len(rows))))
-                try:
-                    scene, _ = B.export_package(a, part, work, self.root, self.mirror, roster, manifest, timings=timings)
-                except SystemExit as exc:
-                    if 'Every model in the roster was skipped' not in str(exc):
-                        raise
+                scene = self.export(part, work, roster, manifest, timings)
+                if scene is None:
                     continue
                 pins.append(B.pin(scene))
                 count += W.read_json(scene)['counts']['instances']
@@ -230,7 +365,7 @@ class Renderer:
     def request(self, **msg):
         self.seq += 1
         started = time.perf_counter()
-        self.W.write_atomic_json(self.control/'request.json', dict(seq=self.seq, **msg))
+        self.W.write_atomic_json(self.control/f'request-{self.seq}.json', dict(seq=self.seq, **msg))
         out = self._await(self.control/f'{self.seq}.json')
         if not out.get('ok') or out.get('seq') != self.seq:
             raise RuntimeError(f'Godot rejected message: {out}')
@@ -248,17 +383,80 @@ class Renderer:
         return self.process.returncode
 
 
+class LiveWindow:
+    def __init__(self, renderer, cache, size):
+        self.renderer, self.cache, self.size = renderer, cache, size
+        self.mounted = set()
+        self.previous = None
+        self.began = time.perf_counter()
+        self.transitions = []
+        self.pose = None
+
+    def camera(self, pose):
+        self.pose = pose
+        center = camera_cell(pose['camera']['eye'])
+        if self.previous is None:
+            eye, look = pose['camera']['eye'], pose['camera']['look_at']
+            direction = (look[0]-eye[0], eye[2]-look[2])
+        else:
+            direction = None
+        movement = self.cache.move(center, self.size, direction=direction)
+        if self.previous != center:
+            token = dict(frame=pose['id'], **movement, requested_at_ms=(time.perf_counter()-self.began)*1000)
+            self.transitions.append(token)
+        self.previous = center
+        return movement
+
+    def sync(self, op='update', *, force=False):
+        center = self.previous
+        state = self.cache.snapshot()
+        visible = set(state['ready'])
+        if not force and visible == self.mounted:
+            return None, state
+        key = lambda c: f'{c[0]},{c[1]}'
+        reply = self.renderer.request(op=op, pose=self.pose, center=list(center), size=self.size,
+            drop=[key(c) for c in sorted(self.mounted-visible)],
+            mount={key(c):state['ready'][c] for c in sorted(visible-self.mounted)})
+        self.mounted = visible
+        return reply, state
+
+    def frame(self, pose, ready_timeout=0):
+        from world_capture_contract import sha256_file
+        started = time.perf_counter()
+        changed = self.previous != camera_cell(pose['camera']['eye'])
+        self.camera(pose)
+        center = self.previous
+        if ready_timeout:
+            self.cache.wait_for(center, ready_timeout)
+        frame, state = self.sync('frame', force=True)
+        visible = self.mounted
+        key = lambda c: f'{c[0]},{c[1]}'
+        if sha256_file(Path(frame['frame']['path'])) != frame['frame']['sha256']:
+            raise RuntimeError('captured PNG changed after renderer reply')
+        frame.update(near_pending=sorted(state['desired']-visible), camera_cell_near_ready=center in visible,
+                     failed={key(c):err for c,err in state['failed'].items()},
+                     camera_cell=center, camera_cell_placements=state['ready'].get(center,{}).get('placements',0),
+                     pose_wall_ms=(time.perf_counter()-started)*1000)
+        if changed:
+            self.transitions[-1]['frame_near_ready'] = center in visible
+        return frame
+
+
 def run(args):
     import bgs_scene_worker as W
-    from world_capture_contract import normalize_camera, sha256_file
     job = W.read_json(args.config)
     if not isinstance(job, dict) or job.get('schema') != 'bgs-scene-exterior-stream/v1':
         raise ValueError('invalid stream schema')
     size = job.get('window_size', 5)
     poses = job['poses']
     W.validate_exterior_poses({'poses': poses})
-    centers = [camera_cell(normalize_camera(pose['camera'])['eye']) for pose in poses]
+    centers = [camera_cell(pose['camera']['eye']) for pose in poses]
     coverage = set().union(*(window(center, size) for center in centers))
+    if args.interactive:
+        x0,y0,x1,y1 = job['grid']
+        if not (x0 <= x1 < x0+32 and y0 <= y1 < y0+32):
+            raise ValueError('interactive LOD coverage grid must be ordered and at most 32x32')
+        coverage |= window((x0,y0), size) | window((x1,y1), size)
     lo = (min(c[0] for c in coverage), min(c[1] for c in coverage))
     hi = (max(c[0] for c in coverage), max(c[1] for c in coverage))
     layout = W.new_session_layout(args.work_root, args.session_id)
@@ -267,55 +465,80 @@ def run(args):
     lod = builder.lod(lo, hi)
     renderer = Renderer(args, layout, lod, args.product_root)
     result = dict(schema='bgs-scene-exterior-stream-result/v1', window_size=size, pid=renderer.process.pid,
-                  session_id=args.session_id, frames=[], transitions=[], exports=[])
-    mounted = set()
-    key = lambda c: f'{c[0]},{c[1]}'
-    previous = None
+                  session_id=args.session_id, scan=builder.can_scan, frames=[], transitions=[], exports=[])
     try:
-        with CellCache(builder.cell) as cache:
-            def capture(pose, center, ready_timeout):
-                nonlocal previous, mounted
-                started = time.perf_counter()
-                movement = cache.move(center, size)
-                token = None
-                if previous != center:
-                    token = dict(frame=pose['id'], **movement)
-                    token['requested_at_ms'] = (started-began)*1000
-                    result['transitions'].append(token)
-                previous = center
-                if ready_timeout:
-                    cache.wait_for(center, ready_timeout)
-                state = cache.snapshot()
-                visible = set(state['ready'])
-                not_ready = sorted(state['desired']-visible)
-                frame = renderer.request(op='frame', pose=pose, center=list(center), size=size,
-                    drop=[key(c) for c in sorted(mounted-visible)],
-                    mount={key(c):state['ready'][c] for c in sorted(visible-mounted)})
-                mounted = visible
-                absolute = Path(frame['frame']['path'])
-                if sha256_file(absolute) != frame['frame']['sha256']:
-                    raise RuntimeError('captured PNG changed after renderer reply')
-                frame.update(near_pending=not_ready, camera_cell_near_ready=center in visible,
-                             failed={key(c):err for c,err in state['failed'].items()},
-                             camera_cell=center, camera_cell_placements=state['ready'].get(center,{}).get('placements',0),
-                             pose_wall_ms=(time.perf_counter()-started)*1000)
-                if token is not None:
-                    token['frame_near_ready'] = center in visible
-                return frame
-
-            began = time.perf_counter()
-            for i, (pose, center) in enumerate(zip(poses, centers)):
-                delay = 0 if i == 0 and job.get('capture_cold_start') else float(job.get('wait_for_camera_cell_s', 0.0))
-                result['frames'].append(capture(pose, center, delay))
-                print('stream frame', pose['id'], result['frames'][-1]['camera_cell_near_ready'], flush=True)
-                W.write_atomic_json(layout['session_dir']/'stream-progress.json', result)
-            if job.get('verify_return'):
-                first = dict(poses[0], id='return-cache-proof')
-                result['return_probe'] = capture(first, centers[0], 0)
-        # Include the final in-flight cell, even if the camera left before it completed.
-        result['exports'] = cache.snapshot()['history']
+        with CellCache(builder.cell, workers=2, cancel=builder.cancel) as cache:
+            live = LiveWindow(renderer, cache, size)
+            if args.interactive:
+                serve(W, live, poses[0], result, lod['levels'][0]['world_rect'])
+            else:
+                for i, pose in enumerate(poses):
+                    delay = 0 if i == 0 and job.get('capture_cold_start') else float(job.get('wait_for_camera_cell_s', 0.0))
+                    result['frames'].append(live.frame(pose, delay))
+                    print('stream frame', pose['id'], result['frames'][-1]['camera_cell_near_ready'], flush=True)
+                    W.write_atomic_json(layout['session_dir']/'stream-progress.json', result)
+                if job.get('verify_return'):
+                    result['return_probe'] = live.frame(dict(poses[0], id='return-cache-proof'))
+            result['transitions'] = live.transitions
+        report = cache.snapshot()
+        result.update(exports=report['history'], peak_parallel=report['peak_parallel'])
     finally:
         result['worker_exit_code'] = renderer.close()
     result['ok'] = result['worker_exit_code'] == 0
     W.write_new_json(layout['session_dir']/'stream-receipt.json', result)
     return result
+
+
+def serve(W, live, initial, result, bounds):
+    def publish(**row):
+        print(json.dumps(row, ensure_ascii=True, allow_nan=False), flush=True)
+
+    live.camera(initial)
+    live.sync(force=True)
+    publish(ok=True, ready=True, pid=result['pid'], size=live.size, coverage=bounds)
+    x0,x1,y0,y1 = bounds
+    requests = queue.Queue()
+
+    def read_requests():
+        try:
+            for line in sys.stdin:
+                requests.put(line)
+        finally:
+            requests.put(None)
+
+    threading.Thread(target=read_requests, daemon=True, name='exterior-stream-control').start()
+    while True:
+        try:
+            line = requests.get(timeout=.2)
+        except queue.Empty:
+            live.sync()
+            continue
+        if line is None:
+            return
+        seq = None
+        try:
+            msg = json.loads(line)
+            seq = msg['seq']
+            if msg['op'] == 'close':
+                publish(ok=True, seq=seq, closing=True)
+                return
+            if msg['op'] == 'camera':
+                pose = dict(id=f'pose-{seq}', camera=msg['camera'], ground_offset_bu=180)
+                W.validate_exterior_poses({'poses':[pose]})
+                x, _, z = pose['camera']['eye']
+                if not (x0 <= x < x1 and y0 <= -z < y1):
+                    raise ValueError("camera outside this session's fixed LOD coverage")
+                movement = live.camera(pose)
+                camera, _ = live.sync(force=True)
+                publish(ok=True, seq=seq, movement=movement, camera=camera['camera'], ground=camera['ground'])
+            elif msg['op'] == 'capture':
+                frame = live.frame(dict(live.pose, id=f'shot-{seq}'))
+                publish(ok=True, seq=seq, **{k: v for k,v in frame.items() if k not in ('ok','seq')})
+            elif msg['op'] == 'status':
+                state = live.cache.snapshot()
+                publish(ok=True, seq=seq, center=live.previous, ready_cells=sorted(state['ready']),
+                        pending_cells=state['pending'], peak_parallel=state['peak_parallel'])
+            else:
+                raise ValueError('unsupported exterior stream request')
+        except (KeyError, ValueError, RuntimeError, W.WorkerError) as error:
+            publish(ok=False, seq=seq, error=str(error))

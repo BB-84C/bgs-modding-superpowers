@@ -40,11 +40,37 @@ class WindowTests(unittest.TestCase):
             permit.set()
             self.assertTrue(cache.wait_for((7, 7), 5))
             self.assertEqual(first['entered'], [(7, 7)])
-            self.assertEqual(cache.move((8, 7), 1)['left'], [(7, 7)])
+            self.assertEqual(cache.move((8, 7), 1, direction=(0, 0))['left'], [(7, 7)])
             self.assertTrue(cache.wait_for((8, 7), 5))
             self.assertEqual(cache.move((7, 7), 1)['cache_hits'], [(7, 7)])
             self.assertIn((7, 7), cache.snapshot()['ready'])
         self.assertEqual(calls, [(7, 7), (8, 7)])
+
+    def test_prefetch_direction_and_two_job_ceiling(self):
+        started = threading.Event()
+        permit = threading.Event()
+        lock = threading.Lock()
+        calls = []
+
+        def export(cell):
+            with lock:
+                calls.append(cell)
+                if len(calls) == 2:
+                    started.set()
+            if not permit.wait(5):
+                raise RuntimeError('test exporter timeout')
+            return {'cell': cell}
+
+        with CellCache(export, workers=2) as cache:
+            move = cache.move((7, 7), 1, direction=(1, 0))
+            self.assertEqual(move['prefetch'], [(8, 7), (9, 7)])
+            self.assertTrue(started.wait(5))
+            self.assertEqual(set(calls), {(7, 7), (8, 7)})
+            self.assertEqual(cache.snapshot()['peak_parallel'], 2)
+            permit.set()
+            self.assertTrue(cache.wait_for((8, 7), 5))
+            self.assertNotIn((8, 7), cache.snapshot()['ready'])
+            self.assertEqual(cache.move((8, 7), 1, direction=(1, 0))['cache_hits'], [(8, 7)])
 
     def test_failed_cell_is_missing_without_requeue_loop(self):
         def export(_):

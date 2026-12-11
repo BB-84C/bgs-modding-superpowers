@@ -4033,6 +4033,7 @@ def build_parser():
     stream = commands.add_parser("stream-exterior", help="capture from one resident native exterior with a moving near window")
     _add_session_arguments(stream)
     stream.add_argument("--config", type=Path, required=True)
+    stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")
     stream.add_argument("--game", choices=("fallout4",), default="fallout4")
     stream.add_argument("--file", default="Fallout4.esm")
     stream.add_argument("--worldspace", default="0000003C")
