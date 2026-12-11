@@ -16,6 +16,7 @@ import re
 TXST_REF = re.compile(r'\[TXST:([0-9A-Fa-f]+)\]')
 DDS_PATH = re.compile(r'(?i)((?:textures[\\/])?[^\s]+\.dds)')
 BGSM_PATH = re.compile(r'(?i)((?:materials[\\/])?[^\s]+\.bgsm)')
+FO4_DEFAULT_LAND_LTEX = '000AB07D'  # LandscapeCommonWealthDefault01, also used by 000AB07E.
 
 
 def _call(pipe, caller, command, args, label):
@@ -260,6 +261,14 @@ def collect_ltex_ids(document):
             form_id = str(texture.get('formId') or '').upper()
             if form_id and form_id not in ids:
                 ids.append(form_id)
+    if str((document.get('worldspace') or {}).get('file', '')).lower() == 'fallout4.esm':
+        # A cell can lack BTXT in one or more quadrants. Resolve the game's default even
+        # when it is not named by any ATXT in the requested cells.
+        missing_base = any({layer.get('quadrant') for layer in cell.get('layers', [])
+                            if layer.get('kind') == 'base'} != {0, 1, 2, 3}
+                           for cell in document.get('cells', []))
+        if missing_base and FO4_DEFAULT_LAND_LTEX not in ids:
+            ids.append(FO4_DEFAULT_LAND_LTEX)
     return ids
 
 

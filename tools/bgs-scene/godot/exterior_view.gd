@@ -229,6 +229,13 @@ func _load() -> void:
 	var pages := _resolved_pages(doc, int(_config.get("terrain_page_size", 128)))
 	var blend_quadrant_bases := bool(terrain_cfg.get("blend_quadrant_bases", false))
 	var cells := LodRingLayer.near_cells_from_land_layers(doc, pages, _page_normals, blend_quadrant_bases)
+	var normal_mapped_cells := 0
+	for cell in cells.values():
+		if not str(cell.surfaces[0].normal_page).is_empty():
+			normal_mapped_cells += 1
+		if not _images.has("exterior_neutral_ground") and cell.surfaces.any(
+				func(surface): return surface.page == "exterior_neutral_ground"):
+			_placeholder_pages({}, int(_config.get("terrain_page_size", 128)))
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
@@ -244,7 +251,8 @@ func _load() -> void:
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
 		"pages": _images.size(), "page_source": _page_source,
 		"page_mipmaps": _page_mipmaps, "page_mips": _page_mips,
-		"normal_pages": _normal_pages, "blend_quadrant_bases": blend_quadrant_bases}
+		"normal_pages": _normal_pages, "normal_mapped_cells": normal_mapped_cells,
+		"blend_quadrant_bases": blend_quadrant_bases}
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring

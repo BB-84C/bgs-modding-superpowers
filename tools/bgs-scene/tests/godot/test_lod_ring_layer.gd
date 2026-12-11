@@ -59,7 +59,7 @@ func _initialize() -> void:
 		return
 	if not _check_land_layers():
 		return
-	if not _check_cell_normals():
+	if not _check_cell_normals() or not _check_cell_material_fallback():
 		return
 	print("PASS exact cut, inner skirt, world page UVs, eight LAND layers and shared quadrant normals")
 	quit()
@@ -148,6 +148,37 @@ func _check_cell_normals() -> bool:
 			or (arrays[2][0] as Vector3).distance_to(Vector3(0, 1, -1).normalized()) > 0.0001:
 		_fail("interior and other-cell normals must remain independent")
 		return false
+	return true
+
+
+func _check_cell_material_fallback() -> bool:
+	var rows := []
+	var flat := []
+	flat.resize(33)
+	flat.fill(0)
+	for r in 33:
+		rows.append(flat)
+	var height := {"rows": rows, "offset": 0.0}
+	var rock := {"kind": "base", "quadrant": 0, "texture": {"formId": "00021336"}}
+	var grass := {"kind": "base", "quadrant": 2, "texture": {"formId": "000BE9B6"}}
+	var doc := {"worldspace": {"file": "Fallout4.esm"}, "cells": [
+		{"grid": [7,7], "height": height, "layers": [rock, grass]}]}
+	var pages := {"00021336": "rock", "000BE9B6": "grass", "000AB07D": "default"}
+	var normals := {"000AB07D": "default_n", "000BE9B6": "grass_n"}
+	var cells := Ring.near_cells_from_land_layers(doc, pages, normals)
+	var mixed: Array = cells["7,7"].surfaces
+	if mixed[0].page != "rock" or mixed[1].page != "default" or mixed[2].page != "grass":
+		_fail("missing FO4 BTXT must use the independent default LAND page")
+		return false
+	for draw in mixed:
+		if not draw.normal_page.is_empty():
+			_fail("mixed normal sources in one LAND cell must consistently use geometry")
+			return false
+	doc.cells = [{"grid": [7,8], "height": height, "layers": []}]
+	for draw in Ring.near_cells_from_land_layers(doc, pages, normals)["7,8"].surfaces:
+		if draw.page != "default" or draw.normal_page != "default_n":
+			_fail("a whole cell without BTXT can still use its resolved common default normal")
+			return false
 	return true
 
 
