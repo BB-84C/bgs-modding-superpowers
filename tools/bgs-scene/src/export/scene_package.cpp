@@ -1,6 +1,7 @@
 #include "bgs_scene/scene_package.hpp"
 #include "export_profile.hpp"
 #include "bgs_scene/instances.hpp"
+#include "bgs_scene/starfield_geometry.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -521,7 +522,8 @@ void Package::prepare() {
             // Starfield material data lives in the explicit CDB; every other
             // adapter's surface material is the same NIF that carries geometry.
             if(loaded.explicit_cdb)
-                require(mat==cdb_id,"Surface material does not originate in explicit CDB","invalid_lit_binding");
+                require(mat==(r.logical_material==starfield_unnamed_preview_material?nif:cdb_id),
+                    "Surface material does not originate in its qualified NIF or CDB","invalid_lit_binding");
             else if(mat!=nif) {
                 // Fallout 4 is the native adapter whose material is a separate local BGSM
                 // resolved beside the NIF. That file is one of this asset's own required

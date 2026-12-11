@@ -543,6 +543,18 @@ std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& d
     std::vector<StarfieldSurfaceProjection> results;results.reserve(requests.size());
     for(size_t i=0;i<requests.size();++i) {
         const auto& request=requests[i];
+        // Only the export reader can supply an observed absent shader Name.
+        // No fabricated CDB identity, no texture IO, no reason to reject mesh.
+        if(export_degrade&&request.logical_material.empty()) {
+            StarfieldLitMaterial flat;
+            flat.base.root_template="reference-studio-ggx-v1";
+            flat.bindings[0].kind=LitBindingKind::authored_constant;
+            flat.bindings[0].constant={.25f,.25f,.25f,1};
+            flat.bindings[1].constant={0,0,1,1};flat.bindings[4].constant={1,0,0,1};
+            flat.degradation_reason="missing_material_name_projected_neutral";
+            flat.evidence=Json::Object{{"projection",flat.degradation_reason},{"authority","preview-neutral; no authored CDB binding"}};
+            results.emplace_back(std::move(flat));continue;
+        }
         try {
             const auto selection=sfmat::lit_surface::select(db,request);
             if(selection.route==sfmat::lit_surface::Route::legacy_single)results.emplace_back(sfmat::lit_surface::project_legacy_object_request(db,request));

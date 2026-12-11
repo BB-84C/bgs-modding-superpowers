@@ -382,7 +382,8 @@ struct Shader {
     size_t opaque_start{}, opaque_bytes{};
 };
 
-Shader read_shader(Reader& reader, size_t base, const Block& block, const Header& header) {
+Shader read_shader(Reader& reader, size_t base, const Block& block, const Header& header,
+                   bool preview_allow_unnamed_material) {
     Shader shader;
     shader.block = block.index;
     shader.net = read_net(reader, base, header);
@@ -391,10 +392,10 @@ Shader read_shader(Reader& reader, size_t base, const Block& block, const Header
              Json::Object{{"shader_block", block.index}, {"controller", shader.net.controller}});
     }
     if (shader.net.name_index == kNoRef || shader.net.name.empty()) {
-        fail("missing_material", "Selected BSLightingShaderProperty has no material Name",
-             Json::Object{{"shader_block", block.index}});
-    }
-    shader.material = normalize_authored_material_path(shader.net.name);
+        if(!preview_allow_unnamed_material)
+            fail("missing_material", "Selected BSLightingShaderProperty has no material Name",
+                 Json::Object{{"shader_block", block.index}});
+    } else shader.material = normalize_authored_material_path(shader.net.name);
     shader.opaque_start = base + reader.offset();
     shader.opaque_bytes = block.size - reader.offset();
     return shader;
@@ -713,7 +714,8 @@ StarfieldRawGraph read_starfield_raw_graph(const FileData& nif) {
 
 StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
                                                         uint32_t geometry_block,
-                                                        uint32_t mesh_slot) {
+                                                        uint32_t mesh_slot,
+                                                        bool preview_allow_unnamed_material) {
     const Header header = read_header(nif);
     if (header.roots.empty()) {
         fail("unreachable_geometry", "NIF has no roots");
@@ -892,7 +894,8 @@ StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
         std::span<const uint8_t>(nif.bytes).subspan(shader_block_data.offset,
                                                     shader_block_data.size),
         "BSLightingShaderProperty");
-    Shader shader = read_shader(shader_reader, shader_block_data.offset, shader_block_data, header);
+    Shader shader = read_shader(shader_reader, shader_block_data.offset, shader_block_data, header,
+        preview_allow_unnamed_material);
 
     if (!geometry.slots[mesh_slot].present) {
         fail("missing_geometry_slot", "Selected mesh slot is absent",
@@ -1207,12 +1210,13 @@ Json diagnostic_tail_facts(const FileData& nif, const StarfieldGraphBlock& block
 }
 } // namespace
 
-StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif, uint32_t root_block) {
+StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif, uint32_t root_block,
+    bool preview_ignore_root_extras) {
     StarfieldDiagnosticBinding binding;
     binding.source = nif.source; binding.root_block = root_block;
     try {
         binding.raw_graph = read_starfield_raw_graph(nif);
-        binding.membership = build_starfield_normal_membership(binding.raw_graph, root_block);
+        binding.membership = build_starfield_normal_membership(binding.raw_graph, root_block, preview_ignore_root_extras);
     } catch (const Error& error) {
         diagnostic_error(error, nif, root_block, kNoRef, 0, "structure-membership");
     }
