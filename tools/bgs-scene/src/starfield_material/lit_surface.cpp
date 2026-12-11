@@ -436,9 +436,12 @@ OpaqueTwoLayerProjection project_two_layer(Database& db,const StarfieldLitMateri
 } // namespace bgs::scene::sfmat::lit_surface
 
 namespace bgs::scene {
-std::vector<StarfieldSurfaceProjection> project_starfield_object_surface_materials(const FileData& file,std::span<const StarfieldLitMaterialRequest> requests) {
+namespace {
+void admit_batch(std::span<const StarfieldLitMaterialRequest> requests) {
     if(requests.empty()||requests.size()>4096)throw Error("invalid_arguments","Object surface batch requires 1..4096 requests");
-    sfmat::Database db(file);std::vector<StarfieldSurfaceProjection> results;results.reserve(requests.size());
+}
+std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& db,std::span<const StarfieldLitMaterialRequest> requests) {
+    std::vector<StarfieldSurfaceProjection> results;results.reserve(requests.size());
     for(size_t i=0;i<requests.size();++i) {
         const auto& request=requests[i];
         try {
@@ -451,5 +454,18 @@ std::vector<StarfieldSurfaceProjection> project_starfield_object_surface_materia
         }
     }
     return results; // no partial projections escape any later request failure
+}
+} // namespace
+std::vector<StarfieldSurfaceProjection> project_starfield_object_surface_materials(const FileData& file,std::span<const StarfieldLitMaterialRequest> requests) {
+    admit_batch(requests);
+    sfmat::Database db(file);
+    return project_surface_batch(db,requests);
+}
+std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface_materials_cached(
+    const FileData& file,std::span<const StarfieldLitMaterialRequest> requests,std::shared_ptr<sfmat::Database>& db) {
+    admit_batch(requests);
+    if(!db)db=std::make_shared<sfmat::Database>(file);
+    sfmat::check(&db->input==&file,"invalid_arguments","CDB cache is bound to a different source");
+    return project_surface_batch(*db,requests);
 }
 } // namespace bgs::scene

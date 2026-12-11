@@ -12,15 +12,22 @@ const LodRingLayer = preload("res://lod_ring_layer.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
+# Ground contact is a small preview correction, not a replacement for authored Z.
+# The observed FO4 LAND vs LOD seam error reaches 68 BU; allow one 8-BU step past it.
+const FO4_LAND_CONTACT_TOLERANCE_BU := 72.0
 
 const OBJECT_SHADER := """shader_type spatial;
-render_mode cull_disabled, unshaded;
+render_mode cull_disabled;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
-uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float ambient = 0.45;
+uniform sampler2D opacity_tex : filter_linear_mipmap, repeat_enable;
+uniform sampler2D normal_tex : filter_linear_mipmap, repeat_enable;
 uniform vec2 uv_scale = vec2(1.0, 1.0);
 uniform vec2 uv_offset = vec2(0.0, 0.0);
 uniform bool alpha_cut = false;
+uniform float alpha_threshold = 0.5;
+uniform bool has_opacity = false;
+uniform bool has_normal = false;
+uniform float normal_strength = 1.0;
 uniform vec3 tint = vec3(1.0);
 varying vec3 world_pos;
 void vertex() {
@@ -29,15 +36,31 @@ void vertex() {
 void fragment() {
 	vec2 uv = vec2(UV) * uv_scale + uv_offset;
 	vec4 sampled = texture(diffuse_tex, uv);
-	if (alpha_cut && sampled.a < 0.5) {
-		discard;
+	if (alpha_cut) {
+		// Starfield keeps leaf/branch cut-out in its own `_opacity` page rather than in the
+		// colour page's alpha channel, so the cut reads that map when the package provides one.
+		// TES5/FO4 foliage has no separate page: the coverage is the colour page's own alpha.
+		float coverage = has_opacity ? texture(opacity_tex, uv).r : sampled.a;
+		if (coverage < alpha_threshold) {
+			discard;
+		}
 	}
-	vec3 albedo = sampled.rgb;
-	// The package carries an authored shading frame, but the preview lights from the
-	// geometric face normal so a stale frame cannot black a surface out.
-	vec3 n = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
-	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
-	ALBEDO = albedo * tint * light;
+	// Light from the geometric face normal, oriented toward the camera. A package's authored
+	// shading frame is not trustworthy -- stale normals black whole surfaces out -- and with
+	// culling off a foliage card's back face would otherwise receive no light at all.
+	// NORMAL is view space in the fragment stage, so the world-space face is transformed once.
+	vec3 face = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+	if (dot(face, normalize(CAMERA_POSITION_WORLD - world_pos)) < 0.0) {
+		face = -face;
+	}
+	NORMAL = normalize((VIEW_MATRIX * vec4(face, 0.0)).xyz);
+	if (has_normal) {
+		NORMAL_MAP = mix(vec3(0.5, 0.5, 1.0), texture(normal_tex, uv).xyz, normal_strength);
+		NORMAL_MAP_DEPTH = 1.0;
+	}
+	ALBEDO = sampled.rgb * tint;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
 }
 """
 
@@ -52,6 +75,9 @@ var _wait: int = 0
 var _frames: Array = []
 var _terrain: Dictionary = {}
 var _terrain_source: String = "land_layers"
+var _object_shader: Shader
+var _surface_cache: Dictionary = {}
+var _material_cache: Dictionary = {}
 var _terrain_cells: Dictionary = {}
 var _objects: Dictionary = {}
 var _textures: Dictionary = {}
@@ -124,8 +150,16 @@ func _build_environment() -> void:
 	material.ground_horizon_color = Color(0.64, 0.65, 0.62)
 	sky.sky_material = material
 	env.sky = sky
+	# A pure sky ambient paints every shadowed face blue, which is what the first lit exteriors
+	# looked like. Keep most of the sky's colour but blend it toward a neutral daylight grey.
+	var ambient_rgb: Array = _config.get("ambient_color", [0.68, 0.71, 0.76])
+	var ambient_colour := Color(float(ambient_rgb[0]), float(ambient_rgb[1]),
+		float(ambient_rgb[2]))
+	var ambient_energy := float(_config.get("ambient_energy", 0.55))
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = float(_config.get("ambient_energy", 0.8))
+	env.ambient_light_sky_contribution = float(_config.get("ambient_sky_contribution", 0.6))
+	env.ambient_light_color = ambient_colour
+	env.ambient_light_energy = ambient_energy
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_EXPONENTIAL
@@ -134,11 +168,42 @@ func _build_environment() -> void:
 	env.fog_sky_affect = 0.0
 	world_env.environment = env
 	_world.add_child(world_env)
+	# One afternoon sun for every exterior source: objects, near terrain and the LOD ring all
+	# light from this node, so a job cannot drift into a second light rig.
+	var sun_cfg: Dictionary = _config.get("sun", {})
 	var sun := DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-38.0, -128.0, 0.0)
-	sun.light_energy = float(_config.get("sun_energy", 1.5))
-	sun.light_color = Color(1.0, 0.96, 0.88)
+	var angles: Array = sun_cfg.get("angles", [-38.0, -128.0, 0.0])
+	sun.rotation_degrees = Vector3(float(angles[0]), float(angles[1]), float(angles[2]))
+	sun.light_energy = float(sun_cfg.get("energy", _config.get("sun_energy", 1.8)))
+	var colour: Array = sun_cfg.get("color", [1.0, 0.96, 0.88])
+	sun.light_color = Color(float(colour[0]), float(colour[1]), float(colour[2]))
+	# Shadow reach follows the near block: beyond it the cascade would only cost fill rate.
+	# TES5/FO4 world units are ~1.4 cm, Starfield's are metres, so one default cannot serve both:
+	# 420 BU would be a 6 m shadow box in Skyrim (nothing casts), and 15000 would be 15 km on
+	# Eleos (every texel a building). The job can always pin `shadow_distance`.
+	var default_shadow_distance := 420.0
+	if str(_config.get("terrain", {}).get("source", "land_layers")) != "btd_surface":
+		default_shadow_distance = 15000.0
+	sun.shadow_enabled = bool(sun_cfg.get("shadows", true))
+	sun.directional_shadow_max_distance = float(
+		sun_cfg.get("shadow_distance", default_shadow_distance))
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+	sun.directional_shadow_blend_splits = true
 	_world.add_child(sun)
+	# fo4-world's ring/near shaders are self-lit from one shared tuple; hand them the same sun the
+	# objects use so the three layers cannot drift apart. They own those materials, we only set it.
+	# Contract (fo4-world, 2026-12-10): world-space y-up unit vector pointing AT the sun, sun
+	# colour x energy, and the ambient sky colour -- all three linear RGB, at most ~1.5 each.
+	var to_sun := sun.transform.basis.z.normalized()
+	var sun_linear := Vector3(sun.light_color.r, sun.light_color.g, sun.light_color.b) \
+		* sun.light_energy
+	var ambient_linear := Vector3(ambient_colour.r, ambient_colour.g, ambient_colour.b) \
+		* ambient_energy
+	# Dynamic lookup: the setter lives in fo4-world's branch of lod_ring_layer.gd, so this file
+	# must still load against a tree that has not merged it yet.
+	var setter := Callable(LodRingLayer, "set_scene_light")
+	if setter.is_valid():
+		setter.call(to_sun, sun_linear, ambient_linear)
 
 
 func _load() -> void:
@@ -169,7 +234,14 @@ func _load() -> void:
 	if cells.is_empty():
 		_fail("land_cells", 65)
 		return
-	var report := LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
+	var report := []
+	if not bool(_config.get("hide_near_geometry", false)):
+		var block_native := _near_block_rect(cells)
+		var block_rect: Array = []
+		if block_native.size() == 4:
+			block_rect = [float(block_native[0]), float(block_native[1]),
+				-float(block_native[3]), -float(block_native[2])]
+		report = LodRingLayer.add_near(_world, cells, _images, 1024.0, true, {}, block_rect)
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
 		"pages": _images.size(), "page_source": _page_source,
@@ -178,6 +250,7 @@ func _load() -> void:
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
+	_apply_debug_colors()
 
 	var package_cfg: Dictionary = _config.get("package", {})
 	if not package_cfg.is_empty():
@@ -266,49 +339,260 @@ func _placeholder_pages(doc: Dictionary, size: int) -> Dictionary:
 ## covers 4x4 cells, its logical name carries cell coordinates that are multiples of 4, and the
 ## tile's source_world matrix scales the 0..4096 local span up by 4. Height comes from local Z;
 ## the Godot frame is y-up, so world Y = local Z * sz and world Z = -(tile Y + local Y * sy).
+## Investigation aid: flat-tint the near ground and/or the ring so a boundary pixel can be
+## attributed to a layer. Inert unless the job config sets debug_near_color/debug_ring_color.
+func _apply_debug_colors() -> void:
+	var near_color = _config.get("debug_near_color")
+	var ring_color = _config.get("debug_ring_color")
+	if near_color == null and ring_color == null:
+		return
+	_tint_subtree(_world, near_color, "NEAR_")
+	_tint_subtree(_world, ring_color, "LOD")
+
+
+func _tint_subtree(node: Node, color, prefix: String) -> void:
+	for child in node.get_children():
+		if color != null and str(child.name).begins_with(prefix) and child is MeshInstance3D:
+			var material: Material = (child as MeshInstance3D).get_surface_override_material(0)
+			if material == null:
+				material = (child as MeshInstance3D).mesh.surface_get_material(0) \
+					if (child as MeshInstance3D).mesh != null else null
+			if material is ShaderMaterial:
+				(material as ShaderMaterial).set_shader_parameter("debug_color",
+					Color(float(color[0]), float(color[1]), float(color[2]), 1.0))
+		_tint_subtree(child, color, prefix)
+
+
+## Nested LOD ladder: level i is cut outside its `footprint` (the previous level's world rect or,
+## for the finest level, the near block), and its clipped boundary is stitched onto the previous
+## level's outer edge profile so the two heightfields meet without a step.
+#: Levels that declared pages but resolved none, recorded in the ring receipt as page_gaps.
+var _ring_page_gaps: Array = []
+
+
+func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
+	var ring_cfg: Dictionary = _config.get("lod_ring", {})
+	var levels: Array = ring_cfg.get("levels", [])
+	var loaded_textures := 0
+	var pages_seen: Dictionary = {}
+	for level_cfg in levels:
+		for page in level_cfg.get("textures", []):
+			var name := str(page.get("name", page.get("page", "")))
+			if pages_seen.has(name):
+				continue
+			if _load_ring_page(page):
+				pages_seen[name] = true
+				loaded_textures += 1
+	if _images.has("exterior_neutral_ground"):
+		pass
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
+	var expected := _near_block_rect(near_cells)
+	var skipped: Array = []
+	var level_reports: Array = []
+	var ring_page_gaps: Array = _ring_page_gaps
+	var profiles: Array = []
+	var previous_rect: Array = []
+	var previous_native: Array = []
+	var drawn := 0
+	var triangles_in := 0
+	var inside := 0
+	var skirt_triangles := 0
+	for index in levels.size():
+		var level_cfg: Dictionary = levels[index]
+		var footprint: Array = level_cfg.get("footprint", [])
+		if footprint.size() != 4:
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint}
+			_fail("footprint_degenerate", 65)
+			return {}
+		var ring_rect := [float(footprint[0]), float(footprint[1]),
+			-float(footprint[3]), -float(footprint[2])]
+		if float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
+				or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0:
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint}
+			_fail("footprint_degenerate", 65)
+			return {}
+		if index == 0:
+			if expected.is_empty() or not _rect_matches(ring_rect, expected):
+				_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
+					"near_block_rect": expected}
+				_fail("footprint_degenerate", 65)
+				return {}
+		elif not previous_native.is_empty() and not _rect_matches(ring_rect, previous_native):
+			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint,
+				"previous_world_rect": previous_native}
+			_fail("levels_mismatch", 65)
+			return {}
+		var tiles := _load_ring_tiles(level_cfg, skipped)
+		if tiles.is_empty():
+			continue
+		var stitch_enabled: bool = bool(ring_cfg.get("stitch_boundary", true))
+		var feather_bu: float = float(ring_cfg.get("feather_bu", 1024.0))
+		# Never inset this cut: overlapping heightfields can cross even with depth testing.
+		# Cover the vertical gap at coarser joins without expanding their horizontal coverage.
+		var stitch_near: bool = bool(ring_cfg.get("stitch_near", true))
+		var stitch_here: bool = stitch_near if index == 0 else stitch_enabled
+		var report: Array = LodRingLayer.add_ring(_world, tiles, ring_rect, _images,
+			near_heights if (index == 0 and stitch_here) else {}, false,
+			profiles if stitch_here else [], feather_bu if stitch_here else 0.0,
+			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU)
+		var level_drawn := 0
+		var level_in := 0
+		var level_inside := 0
+		var level_skirts := 0
+		for row in report:
+			level_drawn += int(row.get("triangles_drawn", 0))
+			level_in += int(row.get("triangles_in", 0))
+			level_inside += int(row.get("triangles_inside", 0))
+			level_skirts += int(row.get("skirt_triangles", 0))
+		skirt_triangles += level_skirts
+		drawn += level_drawn
+		triangles_in += level_in
+		inside += level_inside
+		level_reports.append({"level": int(level_cfg.get("level", 0)),
+			"tiles": tiles.size(), "triangles_in": level_in,
+			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
+			"skirt_triangles": level_skirts, "unified_page": str(level_cfg.get("unified_page", "")),
+			"footprint": footprint})
+		var world_rect: Array = level_cfg.get("world_rect", [])
+		if world_rect.size() == 4:
+			previous_native = world_rect
+			previous_rect = [float(world_rect[0]), float(world_rect[1]),
+				-float(world_rect[3]), -float(world_rect[2])]
+			profiles = LodRingLayer.edge_profiles(tiles, previous_rect)
+		else:
+			previous_native = []
+			profiles = []
+	if inside != 0:
+		_fail_detail = {"triangles_inside": inside}
+		_fail("lod_ring_inside_near_block", 65)
+		return {}
+	var first_footprint: Array = levels[0].get("footprint", []) if not levels.is_empty() else []
+	return {"levels": level_reports, "page_gaps": _ring_page_gaps,
+		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
+		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
+		"triangles_inside": inside, "skirt_triangles": skirt_triangles, "footprint": first_footprint,
+		"skipped": skipped, "stitch": "exact-cut-with-inner-skirts"}
+
+
+func _peek_ring_tile_count(levels: Array) -> int:
+	var total := 0
+	for level_cfg in levels:
+		total += (level_cfg.get("tiles", []) as Array).size()
+	return total
+
+
+func _load_ring_page(page: Dictionary) -> bool:
+	var name := str(page.get("name", page.get("page", "")))
+	var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
+	if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
+		return false
+	var image := Image.new()
+	var ok := false
+	var format := str(page.get("format", "")).to_lower()
+	var is_dds := format == "dds" or (format == "" and name.to_lower().ends_with(".dds"))
+	if is_dds:
+		ok = image.load_dds_from_buffer(raw_page) == OK and image.get_width() > 0
+	else:
+		ok = image.load_png_from_buffer(raw_page) == OK and image.get_width() > 0
+	if not ok:
+		return false
+	if not image.is_compressed() and not image.has_mipmaps():
+		image.generate_mipmaps()
+	_images[name] = ImageTexture.create_from_image(image)
+	return true
+
+
+func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
+	var fallback_page := "exterior_neutral_ground" if _images.has("exterior_neutral_ground") else ""
+	var unified_page := str(level_cfg.get("unified_page", ""))
+	if not unified_page.is_empty() and not _images.has(unified_page):
+		unified_page = ""
+	var tiles: Dictionary = {}
+	for entry in level_cfg.get("tiles", []):
+		var tile_name := str(entry.get("tile", ""))
+		var origin := _tile_origin(str(entry.get("logical_path", "")))
+		if origin.is_empty():
+			skipped.append("%s:no_origin" % tile_name)
+			continue
+		var raw_tile := _read(str(entry.get("path", "")), int(entry.get("bytes", 0)), 33554432)
+		if raw_tile.is_empty() or _sha(raw_tile) != str(entry.get("sha256", "")):
+			skipped.append("%s:pin" % tile_name)
+			continue
+		var admitted := JsonAdmission.new().admit(raw_tile, 33554432)
+		if not admitted.ok:
+			skipped.append("%s:json" % tile_name)
+			continue
+		var data: Dictionary = admitted.value.get("data", {})
+		var positions: Array = data.get("positions", [])
+		var uvs: Array = data.get("uvs", [])
+		var indices: Array = data.get("indices", [])
+		if positions.is_empty() or indices.is_empty() or uvs.size() != positions.size():
+			skipped.append("%s:geometry" % tile_name)
+			continue
+		var matrix: Array = data.get("source_world_matrix_row_major", [])
+		var sx := 1.0
+		var sy := 1.0
+		var sz := 1.0
+		if matrix.size() == 16:
+			sx = float(matrix[0])
+			sy = float(matrix[5])
+			sz = float(matrix[10])
+		var world: Array = []
+		world.resize(positions.size())
+		for i in positions.size():
+			var p: Array = positions[i]
+			world[i] = [float(origin[0]) + float(p[0]) * sx, float(p[2]) * sz,
+				-(float(origin[1]) + float(p[1]) * sy)]
+		var keys: Array = data.get("texture_keys", [])
+		var diffuse := ""
+		if keys.size() > 0 and keys[0] != null:
+			diffuse = str(keys[0])
+		if not unified_page.is_empty():
+			diffuse = unified_page
+		elif diffuse.is_empty() or not _images.has(diffuse):
+			diffuse = fallback_page
+		var normal := str(entry.get("normal_page", ""))
+		if not normal.is_empty() and not _images.has(normal):
+			normal = ""
+		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
+			"diffuse": diffuse, "normal": normal}
+	# Each tile keeps its own page: TES5/FO4 LOD pages differ a lot per tile (snow / tundra /
+	# water), and a per-level "most common page" wipes those materials out. A job may still pin
+	# unified_page explicitly; the tile borders are cross-faded in add_ring instead.
+	level_cfg["unified_page"] = unified_page
+	if tiles.is_empty():
+		_fail_detail = {"level": int(level_cfg.get("level", 0)), "skipped": skipped,
+			"footprint": level_cfg.get("footprint", [])}
+		_fail("lod_ring_no_tiles", 65)
+		return {}
+	# Per-tile pages are valid without a unified page. If none load, report the degradation
+	# and retain the ring geometry and its fallback material.
+	var pages_declared: Array = level_cfg.get("textures", [])
+	if not pages_declared.is_empty() and not pages_declared.any(func(page):
+			return _images.has(str(page.get("name", page.get("page", ""))))):
+		_ring_page_gaps.append({"level": int(level_cfg.get("level", 0)),
+			"pages_declared": pages_declared.size(), "tiles": tiles.size()})
+	return tiles
+
+
 func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	if ring_cfg.is_empty():
 		return {}
-	var near_heights: Dictionary = {}
-	for key in near_cells.keys():
-		near_heights[key] = near_cells[key].get("heights", [])
-	# `levels` draws one clipped band per LOD level, each cut outside its own footprint, so the
-	# near block, LOD4 and LOD32 never draw the same ground twice. A flat block (no `levels`)
-	# is the single band every job written before this change uses, byte for byte.
-	var levels_cfg: Array = ring_cfg.get("levels", [])
-	var bands: Array = []
-	if levels_cfg.is_empty():
-		bands.append(ring_cfg)
-	else:
-		bands.append_array(levels_cfg)
-	var expected := _near_block_rect(near_cells)
-	var totals := {"tiles": 0, "tiles_loaded": 0, "textures": 0, "triangles_in": 0,
-		"triangles_drawn": 0, "triangles_inside": 0, "skirt_triangles": 0}
-	var skipped: Array = []
-	var per_level: Array = []
-	for index in bands.size():
-		var band: Dictionary = bands[index]
-		# Only the innermost band borders the near block, so only it must match the near
-		# block's bbox; outer bands are cut against the previous level's tile footprint.
-		var outcome := _load_ring_band(band, near_heights, expected, index == 0)
-		if outcome.is_empty():
-			return {}
-		for key in totals.keys():
-			totals[key] += int(outcome.get(key, 0))
-		skipped.append_array(outcome.get("skipped", []))
-		per_level.append({"level": int(band.get("level", 0)), "tiles": int(outcome.get("tiles", 0)),
-			"triangles_drawn": int(outcome.get("triangles_drawn", 0)),
-			"footprint": outcome.get("footprint", [])})
-	totals["skipped"] = skipped
-	totals["levels"] = per_level
-	totals["footprint"] = bands[0].get("footprint", [])
-	return totals
+	# Discriminator: force the ring's normals to (0,1,0) so a boundary line that disappears is a
+	# normal discontinuity and one that stays is geometry.
+	LodRingLayer.flat_ring_normals = bool(ring_cfg.get("debug_flat_ring_normals", false))
+	if ring_cfg.has("levels"):
+		return _load_lod_ring_levels(near_cells)
+	return _load_ring_band(ring_cfg, near_cells, _near_block_rect(near_cells), true)
 
 
 ## One clipped LOD band: its own footprint (the rectangle it is cut outside of), its own tiles
-## and its own pages. `require_near_match` is true only for the band that borders the near block.
-func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array,
+## and pages, and its own triangle accounting. `require_near_match` is true only for the band
+## that borders the near block.
+func _load_ring_band(band: Dictionary, near_cells: Dictionary, expected: Array,
 		require_near_match: bool) -> Dictionary:
 	var loaded_textures := 0
 	for page in band.get("textures", []):
@@ -353,7 +637,6 @@ func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array
 		return {}
 	var tiles: Dictionary = {}
 	var skipped: Array = []
-	var band_level := int(band.get("level", 0))
 	for entry in band.get("tiles", []):
 		var tile_name := str(entry.get("tile", ""))
 		var origin := _tile_origin(str(entry.get("logical_path", "")))
@@ -395,25 +678,39 @@ func _load_ring_band(band: Dictionary, near_heights: Dictionary, expected: Array
 			diffuse = str(keys[0])
 		if diffuse.is_empty() or not _images.has(diffuse):
 			diffuse = fallback_page
-		if diffuse.is_empty():
-			skipped.append("%s:no_page" % tile_name)
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
-	# A band that produced nothing must say so: an empty page table used to load every tile with
-	# no material, draw nothing and still report success, which read as a silent failure.
+	# A band that produced nothing must say so: an empty page table used to load every tile
+	# with no material, draw nothing and still report success.
 	if tiles.is_empty():
-		_fail_detail = {"level": band_level, "skipped": skipped,
+		_fail_detail = {"level": int(band.get("level", 0)), "skipped": skipped,
 			"footprint": band.get("footprint", [])}
 		_fail("lod_ring_no_tiles", 65)
 		return {}
 	if loaded_textures == 0 and not (band.get("textures") as Array).is_empty():
-		_fail_detail = {"level": band_level, "pages": (band.get("textures") as Array).size(),
-			"skipped": skipped}
+		_fail_detail = {"level": int(band.get("level", 0)),
+			"pages": (band.get("textures") as Array).size(), "skipped": skipped}
 		_fail("lod_ring_no_pages", 65)
 		return {}
-	# The skirt is implemented (LodRingLayer.add_near_skirt) but disabled: with side-facing inward
-	# faces it reads as a wall from inside the block, which is worse than the sliver it hides.
+	# Downward skirt along the near block edge, textured with the near ground page: it fills the
+	# gap between the 128 BU near-edge polyline and the 2048 BU ring edge (that gap is what showed
+	# the background colour as a line). Hanging below the edge keeps it out of the block interior.
+	var skirt_texture: Texture2D = null
+	for key in near_cells.keys():
+		for surface in near_cells[key].get("surfaces", []):
+			skirt_texture = _images.get(str(surface.get("page", "")), null)
+			if skirt_texture != null:
+				break
+		if skirt_texture != null:
+			break
+	# The skirt (implemented, textured, bevel-shaped) produced no visible change at this camera:
+	# the dark line along the near/ring boundary is not a simple vertical gap. Left disabled and
+	# recorded as the next thing to attack by densifying the ring's clipped inner edge (128 BU
+	# sampling snapped to the near edge polyline).
 	var skirt_triangles := 0
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
 	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
 	var drawn := 0
 	var triangles_in := 0
@@ -615,7 +912,12 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 				ground = _btd_ground_offset(float(values[1]), -float(values[2]))
 			else:
 				ground = LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
-			offsets[instance] = float(values[0]) - ground
+			var offset := float(values[0]) - ground
+			if _terrain_source == "land_layers" and str(scene.get("game", "")) == "fallout4":
+				offset = _fo4_land_contact_offset(float(values[0]), ground)
+				if not is_finite(offset):
+					continue
+			offsets[instance] = offset
 			grounded += 1
 
 	# The package places objects in the game's native frame (z up); the terrain module
@@ -629,15 +931,21 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 	for draw in draw_rows:
 		var surface: Dictionary = surfaces[str(draw.surface_id)]
 		var material_row: Dictionary = surface.material
-		var mesh := _surface_mesh(surface, files, material_row)
+		# One mesh and one material per surface, shared by every instance: a 15k-draw exterior
+		# exhausts the renderer's RID pool when each draw allocates its own mesh and shader.
+		var mesh: ArrayMesh = _surface_cache.get(str(draw.surface_id))
 		if mesh == null:
-			missing += 1
-			continue
+			mesh = _surface_mesh(surface, files, material_row)
+			if mesh == null:
+				missing += 1
+				continue
+			_surface_cache[str(draw.surface_id)] = mesh
 		var instance := str(draw.instance_id)
 		var offset := float(offsets.get(instance, 0.0)) if bool(_config.get("ground_objects", true)) else 0.0
 		var positioned := _translate(draw.effective_world_source, 0.0, 0.0, offset)
 		var node := MeshInstance3D.new()
 		node.mesh = mesh
+		node.material_override = _object_material(material_row)
 		node.transform = _basis(positioned)
 		root.add_child(node)
 		drawn += 1
@@ -645,6 +953,13 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 			alpha_cut += 1
 	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
 		"missing": missing, "texture_count": _images.size()}
+
+
+## Snap only plausible terrain contacts; hanging meshes and raised structures
+## keep their record placement. This offset is added to world translation Z.
+static func _fo4_land_contact_offset(lowest_z: float, terrain_z: float) -> float:
+	var delta := terrain_z - lowest_z
+	return delta if is_finite(delta) and absf(delta) <= FO4_LAND_CONTACT_TOLERANCE_BU else NAN
 
 
 func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Dictionary) -> ArrayMesh:
@@ -697,20 +1012,95 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 	arrays[Mesh.ARRAY_INDEX] = indices
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	var material := ShaderMaterial.new()
-	var shader := Shader.new()
-	shader.code = OBJECT_SHADER
-	material.shader = shader
-	var texture := _diffuse_texture(material_row)
-	if texture != null:
-		material.set_shader_parameter("diffuse_tex", texture)
-	else:
-		# A surface with no colour page (synthesized constant material) draws in the
-		# authored mid grey instead of sampling an unbound texture as black.
-		material.set_shader_parameter("tint", Color(0.45, 0.45, 0.45))
-	material.set_shader_parameter("alpha_cut", bool(material_row.raster.get("alpha_test", false)))
-	mesh.surface_set_material(0, material)
 	return mesh
+
+
+## One shader and one material per (texture, alpha-cut) pair, shared by every instance: a
+## 15k-draw exterior exhausts the renderer's RID pool when each draw owns its own mesh/shader.
+func _object_material(material_row: Dictionary) -> ShaderMaterial:
+	var alpha_cut := bool(material_row.raster.get("alpha_test", false))
+	var texture := _diffuse_texture(material_row)
+	var texture_key := "none"
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
+			texture_key = str(binding.texture_id)
+			break
+	var opacity := _opacity_texture(material_row)
+	var opacity_key := "none"
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "opacity" and binding.get("texture_id") != null:
+			opacity_key = str(binding.texture_id)
+			break
+	var threshold := float(material_row.raster.get("alpha_threshold", 0.5))
+	var tint := _material_tint(material_row)
+	# Debug aid: paint every surface that binds no colour page magenta, so "no colour page here"
+	# can be checked against the picture instead of against a draw count.
+	if bool(_config.get("debug_untextured", false)) and texture == null:
+		tint = Color(1.0, 0.0, 1.0)
+	# Every value that reaches a shader uniform belongs in the key: sharing one material
+	# between two tints is invisible in code and obvious only in the rendered frame.
+	var key := "%s|%s|%.2f|%s|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), threshold,
+		opacity_key, tint.r, tint.g, tint.b]
+	if _material_cache.has(key):
+		return _material_cache[key]
+	if _object_shader == null:
+		_object_shader = Shader.new()
+		_object_shader.code = OBJECT_SHADER
+	var material := ShaderMaterial.new()
+	material.shader = _object_shader
+	material.set_shader_parameter("diffuse_tex", texture if texture != null else _neutral_page())
+	if opacity != null:
+		material.set_shader_parameter("opacity_tex", opacity)
+	# Whether a cut-out surface owns a separate opacity page decides where the shader reads
+	# coverage from, so it is a shader input and not something the shader can infer.
+	material.set_shader_parameter("has_opacity", opacity != null)
+	material.set_shader_parameter("tint", tint)
+	material.set_shader_parameter("alpha_cut", alpha_cut)
+	material.set_shader_parameter("alpha_threshold", threshold)
+	_material_cache[key] = material
+	return material
+
+
+## Tint from the package: a constant-colour surface carries its authored linear colour, and a
+## surface with neither a colour page nor a tint keeps the mid-grey fill the viewer always used.
+func _material_tint(material_row: Dictionary) -> Color:
+	var raw: Variant = material_row.get("tint")
+	if raw == null:
+		raw = material_row.get("constant_color")
+	if raw is Array and (raw as Array).size() >= 3:
+		var values: Array = raw
+		var alpha := float(values[3]) if values.size() > 3 else 1.0
+		return Color(float(values[0]), float(values[1]), float(values[2]), alpha)
+	if raw is Color:
+		return raw
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
+			return Color(1.0, 1.0, 1.0)
+	return Color(0.45, 0.45, 0.45)
+
+
+func _neutral_page() -> Texture2D:
+	if _images.has("object_neutral") and _images["object_neutral"] != null:
+		return _images["object_neutral"]
+	var image := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	image.fill(Color(1.0, 1.0, 1.0))
+	var texture := ImageTexture.create_from_image(image)
+	_images["object_neutral"] = texture
+	return texture
+
+
+func _opacity_texture(material_row: Dictionary) -> Texture2D:
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) != "opacity":
+			continue
+		var texture_id: Variant = binding.get("texture_id")
+		if texture_id == null:
+			return null
+		var key := str(texture_id)
+		if _images.has(key):
+			return _images[key]
+		return null
+	return null
 
 
 func _tangent_stream(tangents: PackedVector3Array, normals: PackedVector3Array) -> PackedFloat32Array:
@@ -865,8 +1255,9 @@ func _shoot() -> void:
 ## and draws them with one two-layer shader. Pins are bytes+sha256 like every other input.
 
 const BTD_TERRAIN_SHADER := """shader_type spatial;
-render_mode cull_disabled, unshaded;
-uniform sampler2D index_tex : filter_nearest;
+render_mode cull_disabled;
+uniform sampler2D index_tex : filter_nearest, repeat_disable;
+uniform sampler2D weight_tex : filter_linear, repeat_disable;
 uniform sampler2D tex0 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex1 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex2 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
@@ -874,12 +1265,10 @@ uniform sampler2D tex3 : source_color, filter_linear_mipmap_anisotropic, repeat_
 uniform sampler2D tex4 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex5 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex6 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
-uniform float grid_size = 640.0;
-uniform float world_origin = -200.0;
+uniform vec2 grid_size = vec2(640.0);
+uniform vec2 world_origin = vec2(-200.0);
 uniform float sample_step = 0.78125;
 uniform float tiling = 10.0;
-uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float ambient = 0.45;
 varying vec3 wp;
 vec3 pick(float idx, vec2 uv) {
 	vec3 c = texture(tex0, uv).rgb;
@@ -892,19 +1281,40 @@ vec3 pick(float idx, vec2 uv) {
 	return c;
 }
 void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+// One BTD sample's two-layer colour: base material from R, secondary from G, cross-fade by the
+// separately filtered weight page. `uv_index` names a sample centre.
+vec3 sample_layers(vec2 uv_index, vec2 uv_tile) {
+	vec4 layers = texture(index_tex, uv_index);
+	float weight = texture(weight_tex, uv_index).r;
+	return mix(pick(floor(layers.r * 255.0 + 0.5), uv_tile),
+		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), weight);
+}
 void fragment() {
 	// Godot Z = -native Y, so the native ground plane is (wp.x, -wp.z).
 	vec2 native = vec2(wp.x, -wp.z);
-	vec2 idx_uv = (native - vec2(world_origin)) / (sample_step * grid_size);
-	vec4 layers = texture(index_tex, idx_uv);
+	vec2 idx_uv = (native - world_origin) / (sample_step * grid_size);
 	vec2 uv_tile = native / tiling;
-	vec3 albedo = mix(pick(floor(layers.r * 255.0 + 0.5), uv_tile),
-		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), layers.b);
-	// Same unshaded model as the object shader: geometric face normal against a fixed sun,
-	// so the viewer needs no light rig for either input.
+	// Layer indices are per BTD sample (0.78 m), so nearest sampling paints a staircase wherever
+	// the secondary layer changes -- the weight page cannot hide that, it only ramps between the
+	// two layers of *one* sample. Read the four neighbouring samples and blend their layer
+	// colours bilinearly: a material boundary becomes a one-sample ramp instead of a block edge.
+	vec2 size = grid_size;
+	vec2 g = idx_uv * size - 0.5;
+	vec2 cell = floor(g);
+	vec2 f = clamp(g - cell, 0.0, 1.0);
+	vec3 north = mix(sample_layers((cell + vec2(0.5, 0.5)) / size, uv_tile),
+		sample_layers((cell + vec2(1.5, 0.5)) / size, uv_tile), f.x);
+	vec3 south = mix(sample_layers((cell + vec2(0.5, 1.5)) / size, uv_tile),
+		sample_layers((cell + vec2(1.5, 1.5)) / size, uv_tile), f.x);
+	vec3 albedo = mix(north, south, f.y);
+	// Lit by the scene's sun like the objects: the terrain no longer carries its own light
+	// direction, so shadows and brightness stay consistent across both inputs.
 	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
-	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
-	ALBEDO = albedo * light;
+	if (dot(n, CAMERA_POSITION_WORLD - wp) < 0.0) { n = -n; }
+	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
+	ALBEDO = albedo;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
 }
 """
 
@@ -922,6 +1332,9 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 		return {}
 	var index_raw := _pinned(index_pin, "btd_index")
 	if index_raw.is_empty():
+		return {}
+	var weight_raw := _pinned(cfg.get("weight", {}), "btd_weight")
+	if weight_raw.is_empty():
 		return {}
 	var heights_raw := _pinned(heights_pin, "btd_heights")
 	if heights_raw.is_empty():
@@ -996,6 +1409,15 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 		_fail("btd_index_image", 65)
 		return {}
 	material.set_shader_parameter("index_tex", ImageTexture.create_from_image(image))
+	if weight_raw.size() != width * height:
+		_fail("btd_weight_size", 65)
+		return {}
+	var weight_image := Image.create_from_data(width, height, false, Image.FORMAT_R8, weight_raw)
+	if weight_image == null or weight_image.is_empty():
+		_fail("btd_weight_image", 65)
+		return {}
+	material.set_shader_parameter("weight_tex",
+		ImageTexture.create_from_image(weight_image))
 	var pages: Array = cfg.get("materials", [])
 	for slot in mini(pages.size(), 7):
 		var page_raw := _pinned(pages[slot], "btd_material")
@@ -1006,8 +1428,10 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 			_fail("btd_material_dds", 65)
 			return {}
 		material.set_shader_parameter("tex%d" % slot, ImageTexture.create_from_image(page))
-	material.set_shader_parameter("grid_size", float(width))
-	material.set_shader_parameter("world_origin", float(grid.get("worldOrigin", -200.0)))
+	var old_origin := float(grid.get("worldOrigin", -200.0))
+	var origin := Vector2(float(grid.get("originX", old_origin)), float(grid.get("originY", old_origin)))
+	material.set_shader_parameter("grid_size", Vector2(width, height))
+	material.set_shader_parameter("world_origin", origin)
 	material.set_shader_parameter("sample_step", float(grid.get("sampleStep", 0.78125)))
 	material.set_shader_parameter("tiling", float(grid.get("tiling", 10.0)))
 	material.set_shader_parameter("ambient", float(grid.get("ambient", 0.45)))
@@ -1020,7 +1444,7 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	for index in width * height:
 		_btd_heights[index] = heights_raw.decode_float(index * 4)
 	_btd_grid = {"width": width, "height": height,
-		"worldOrigin": float(grid.get("worldOrigin", -200.0)),
+		"origin": origin,
 		"sampleStep": float(grid.get("sampleStep", 0.78125))}
 	return {"cells": int(grid.get("cells", 25)), "surfaces": 1}
 
@@ -1033,10 +1457,10 @@ func _btd_ground_offset(x: float, y: float) -> float:
 		return 0.0
 	var width := int(_btd_grid.width)
 	var height := int(_btd_grid.height)
-	var origin := float(_btd_grid.worldOrigin)
+	var origin: Vector2 = _btd_grid.origin
 	var step := float(_btd_grid.sampleStep)
-	var gx := (x - origin) / step
-	var gy := (-y - origin) / step
+	var gx := (x - origin.x) / step
+	var gy := (-y - origin.y) / step
 	if gx < 0.0 or gy < 0.0 or gx > float(width - 1) or gy > float(height - 1):
 		return 0.0
 	var x0 := int(floor(gx))

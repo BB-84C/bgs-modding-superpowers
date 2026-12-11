@@ -267,6 +267,10 @@ std::vector<StarfieldSurfaceProjection> project_starfield_object_surface_materia
     object_proof.mesh_after=decoded;object_proof.succeeded=true;
     return result;
 }
+std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface_materials_cached(
+    const FileData& cdb,std::span<const StarfieldLitMaterialRequest> requests,std::shared_ptr<sfmat::Database>&) {
+    return project_starfield_object_surface_materials(cdb,requests);
+}
 DdsTexture read_lit_dds(const FileData& f,LitRole role) {
     if(per_object_projection_proof) {
         check(object_proof.succeeded&&object_proof.nif==nif_seen&&

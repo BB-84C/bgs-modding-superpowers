@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import { statusFields, TOOL_DEFINITIONS } from "../../src/index.js";
+import { stockDataOccupancy } from "../../src/runtime.js";
 
 // Regression coverage for the OpenCode arg-routing failure mode: when a tool's
 // inputSchema lacks explicit `properties` declarations, OpenCode (and many
@@ -107,6 +108,15 @@ describe("xedit-mcp stdio server TOOL_DEFINITIONS", () => {
     expect(Object.keys(schema.properties)).toEqual(["force"]);
     expect((schema.properties.force as { type: string }).type).toBe("boolean");
     expect(schema.required ?? []).toEqual([]);
+  });
+
+  test("Stock Data refusal names the real holder and suggests safe recovery", () => {
+    const error = "Strict native launcher did not confirm owned readiness (refused: Another editor/game already holds this target; no Stock process was started: pid 1234 FO4Edit.exe holds the same Data directory (D:\\Game\\Data))";
+    const data = statusFields({ status: "failed", error, at: 1, blocker: stockDataOccupancy(error) }, null);
+    expect(data).toMatchObject({ status: "failed", code: "data_occupied", holder: { pid: 1234, executable: "FO4Edit.exe" }, error });
+    expect(data.hint).toMatch(/xedit_status.*xedit_stop.*coordinate with its owner/);
+    expect(stockDataOccupancy("Owned readiness failed: [xedit pid 1234 was closed by the launcher]")).toBeUndefined();
+    expect(stockDataOccupancy(error.replace("same Data directory", "same plugin roster"))).toBeUndefined();
   });
 
   test("status readback keeps partial lastFlush residue nonblocking without adding exited state", () => {

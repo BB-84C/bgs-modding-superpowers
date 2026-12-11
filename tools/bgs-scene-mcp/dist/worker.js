@@ -93,10 +93,20 @@ export function buildWorkerArgv(config, command, extras = {}) {
                     throw new Error("view --worldspace requires the session's Data directory");
                 argv.push(...sessionArgs(config), "--game", extras.game, "--xedit-pid", String(extras.xeditPid), "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
                 argv.push("--exporter", String(extras.exporter), "--data-dir", extras.dataDir);
+                if (extras.cdb)
+                    argv.push("--cdb", extras.cdb);
+                if (extras.diagnostic)
+                    argv.push("--diagnostic", extras.diagnostic);
                 if (extras.ring)
                     argv.push("--ring", extras.ring);
                 if (extras.camera)
                     argv.push(...cameraArgs(extras.camera));
+                if (extras.cameraHeight !== undefined)
+                    argv.push("--camera-height", String(extras.cameraHeight));
+                if (extras.cameraDistance !== undefined)
+                    argv.push("--camera-distance", String(extras.cameraDistance));
+                if (extras.cameraYaw !== undefined)
+                    argv.push("--camera-yaw", String(extras.cameraYaw));
                 argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
                 if (config.godot)
                     argv.push("--godot", config.godot);

@@ -72,6 +72,9 @@ struct Shape {
     // on it: without the test the leaf cards draw as opaque rectangles whose
     // transparent texels are black, which is the floating black blob in the frame.
     bool alpha_test{};
+    // NiAlphaProperty blending (flags bit 0) without the test bit: a blended decal or
+    // stain. Drawn opaque it paints a dark sheet, so the export projects it as a cutout.
+    bool alpha_blend{};
 };
 struct Nif {
     std::vector<Shape> shapes;
@@ -79,6 +82,9 @@ struct Nif {
     std::vector<Instance> instances;
     std::vector<std::string> material_names;
     std::vector<std::optional<LocalMaterial>> inline_materials;
+    // Indexed by shader block. The classic single-layer path cannot sample the
+    // scene behind a refraction surface; it must not draw the distortion texture.
+    std::vector<bool> refraction_shaders;
     Json metadata;
     std::vector<std::string> unsupported,unconsumed;
 };

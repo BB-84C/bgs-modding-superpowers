@@ -48,8 +48,10 @@ sys.path.insert(0, str(HERE))
 import bgs_scene_worker as W          # noqa: E402  (the worker owns every wire format)
 import scene_asset_freeze as FREEZE   # noqa: E402
 import xedit_pipe                     # noqa: E402
+import starfield_exterior_terrain as SF  # noqa: E402
 
 GAMES = {
+    "starfield": {"master": "Starfield.esm", "worldspace": None},
     "skyrim-se-classic": {
         "meshes": ["Skyrim - Meshes0.bsa", "Skyrim - Meshes1.bsa",
                    "Skyrim - Misc.bsa", "Skyrim - Patch.bsa"],
@@ -114,6 +116,8 @@ def roster_from_pipe(pipe, file_name, worldspace, grid_min, grid_max, max_refs=1
             if reply.get("ok") is not True:
                 raise SystemExit("cell.references failed: %s" % json.dumps(reply.get("error"))[:300])
             result = reply.get("result") or {}
+            if result.get("collectionTruncated"):
+                raise ValueError("cell.references truncated the roster at grid %s" % (grid,))
             references = result.get("references") or []
             rows.extend(roster_row(entry) for entry in references
                         if not (entry.get("deleted") or entry.get("initiallyDisabled")))
@@ -198,11 +202,18 @@ def terrain_pages(args, out, pages_dir, page_table):
     argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"),
             "terrain-pages", "--land", str(out / "land.json"), "--out", str(page_table),
             "--assets-out", str(pages_dir), "--file", args.file,
-            "--bgs-archive", str(args.bgs_archive)]
+            "--bgs-archive", str(args.bgs_archive), "--data-dir", str(args.data_dir)]
     if args.xedit_pid:
         argv.extend(["--xedit-pid", str(args.xedit_pid)])
-    for archive in GAMES[args.game]["textures"]:
-        argv.extend(["--asset-archive", str(args.data_dir / archive)])
+    # Materials carry an FO4 layer's diffuse (TXST has no direct path), and they arrive as BA2
+    # for some sets and as loose Data files for the rest; the worker resolves both.
+    for archive in list(GAMES[args.game]["textures"]) + ["Fallout4 - Materials.ba2"
+                                                         if args.game == "fallout4" else None]:
+        if archive is None:
+            continue
+        path = args.data_dir / archive
+        if path.is_file():
+            argv.extend(["--asset-archive", str(path)])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise SystemExit("terrain-pages failed:\n%s\n%s" % (done.stdout[-2000:], done.stderr[-2000:]))
@@ -305,6 +316,133 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
     return final / "scene.json", skipped
 
 
+def build_starfield(args):
+    """Same exterior job shape; BTD replaces LAND, not the roster or renderer."""
+    import time
+    started = time.monotonic()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    root = out / "root"
+    root.mkdir()
+    args.file = args.file or GAMES[args.game]["master"]
+    if not args.xedit_pid:
+        raise ValueError("Starfield worldspace build needs the live WRLD and LTEX records")
+    grid = (*args.grid_min, *args.grid_max)
+    # Stock BA2s are the same archive/loose source used by the shared worldspace path.
+    archives = sorted((p for p in args.data_dir.glob("*.ba2")
+                       if not p.name.lower().startswith("starfield - voices")),
+                      key=lambda p: ("patch" not in p.name.lower(), p.name.lower()))
+    index = FREEZE.ArchiveIndex(args.bgs_archive, archives)
+    index.prefill()
+    index_s = round(time.monotonic() - started, 2)
+    unavailable = set()
+
+    def freeze(paths, *, required=False):
+        archived = []
+        for path in paths:
+            path = path.replace("\\", "/").lower()
+            if not re.fullmatch(r"(?:[a-z0-9 ._()-]+/)+[a-z0-9 ._()-]+", path) or any(
+                    part in (".", "..") for part in path.split("/")):
+                unavailable.add(path)
+                continue
+            if (root / path).is_file():
+                continue
+            loose = args.data_dir / path
+            if loose.is_file():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                W._link_or_copy(loose, root / path)
+            elif path in index.found:
+                archived.append(path)
+            else:
+                unavailable.add(path)
+        index.ensure(root, sorted(set(archived)))
+        if required and any(not (root / path).is_file() for path in paths):
+            raise ValueError("Required Starfield terrain assets are missing: %s" %
+                             [path for path in paths if not (root / path).is_file()])
+
+    t = time.monotonic()
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        files = SF.call(pipe, "files.list", {}).get("files", [])
+        rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
+        roster_s = round(time.monotonic() - t, 2)
+        diagnostic = args.diagnostic or args.exporter.with_name("bgs-scene.exe")
+        terrain, terrain_receipt = SF.build(
+            pipe, args.file, args.worldspace, lambda form: W._file_for_form_id(files, form),
+            args.terrain, diagnostic, root, out, grid, lambda paths: freeze(paths, required=True))
+    (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
+    # GRID queries may return the same persistent placement in more than one cell.
+    rows = list({row["refr"]: row for row in rows if abs(row["translation"][2]) <= 5000}.values())
+    models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True)
+    roster = {"rows": len(rows), "models": len(models), "instances": len(instances),
+              "markers": markers, "effects": effects}
+    if len(instances) > 4096 or len(models) > 4096:
+        raise ValueError("Grid has %d placements and %d models; the native scene budget is 4096 each. "
+                         "Request a smaller grid." % (len(instances), len(models)))
+    t = time.monotonic()
+    freeze(models)
+    model_freeze_s = round(time.monotonic() - t, 2)
+    package = out / "package"
+    package_info = {}
+    if instances:
+        placements = out / "placements.txt"
+        W.write_place_matrix_file(placements, models, instances)
+        manifest = out / "source-manifest.json"
+        manifest.write_text(json.dumps({"schema": W.SCHEMA_VIEW_MANIFEST, "game": "starfield",
+                                        "xedit": {"pid": args.xedit_pid, "files": [args.file]},
+                                        "worldspace": {"formId": args.worldspace, "grid": grid}}),
+                            encoding="utf-8")
+        attempt = 0
+
+        def run_export():
+            nonlocal attempt
+            attempt += 1
+            # Each attempt owns its output. The exporter publishes atomically on success.
+            if package.exists():
+                shutil.rmtree(package)
+            return W._exporter_payload(args.exporter, [
+                "export-scene-package", "--game", "starfield", "--root", str(root),
+                "--cdb", str(args.cdb or root / SF.CDB), "--out", str(package), "--work-root", str(out),
+                "--dataset-id", "wrld-" + args.worldspace, "--revision", "1", "--json",
+                "--source-manifest", str(manifest), "--place-matrix-file", str(placements),
+                "--max-scene-models", "4096", "--max-scene-instances", "4096",
+                "--max-scene-draws", "65536"])
+
+        def freeze_dependencies(paths):
+            print("Starfield export round %d: freezing %d named dependencies" % (attempt, len(paths)),
+                  flush=True)
+            freeze(paths)
+
+        payload, skipped, dependencies = W.materialize_until_complete(
+            run_export, root, freeze_dependencies)
+        package_info = {"counts": payload.get("data", {}).get("counts"), "skipped": len(skipped),
+                        "skippedExamples": skipped[:8], "attempts": attempt,
+                        "requestedDependencies": len(dependencies), "unavailable": len(unavailable)}
+    export_s = round(time.monotonic() - t, 2)
+    # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.
+    x0, y0, x1, y1 = grid
+    cx = (x0 + x1 + 1) * 50.0
+    cy = (y0 + y1 + 1) * 50.0
+    import struct
+    raw = Path(terrain["heights"]["path"]).read_bytes()
+    width, height = terrain["grid"]["width"], terrain["grid"]["height"]
+    z = struct.unpack_from("<f", raw, 4 * ((height // 2) * width + width // 2))[0]
+    span = max(width, height) * terrain["grid"]["sampleStep"]
+    job = {"schema": "bgs-scene-exterior-view/v1", "terrain": terrain,
+           "resolution": {"width": 1280, "height": 720}, "frames_per_pose": 6,
+           "ground_objects": True,
+           "poses": [{"id": "starfield-exterior", "camera": {
+               "eye": args.eye or [cx - span * .35, z + span * .35, -cy + span * .45],
+               "look_at": args.look_at or [cx, z, -cy], "up": [0, 1, 0], "fov": args.fov}}]}
+    if instances:
+        job["package"] = pin(package / "scene.json")
+    (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
+    summary = {"job": str(out / "job.json"), "roster": roster, "btd": terrain_receipt,
+               "package": package_info, "timings": {"archive_index_s": index_s, "roster_s": roster_s,
+               "btd_s": terrain_receipt["elapsed_s"], "model_freeze_s": model_freeze_s, "export_s": export_s}}
+    (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xedit-pid", type=int, default=0)
@@ -315,6 +453,8 @@ def main(argv=None):
     parser.add_argument("--bgs-archive", type=Path, required=True)
     parser.add_argument("--exporter", type=Path, required=True)
     parser.add_argument("--terrain", type=Path, required=True)
+    parser.add_argument("--diagnostic", type=Path)
+    parser.add_argument("--cdb", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--file", default=None, help="plugin holding the WRLD (default: the game master)")
     parser.add_argument("--worldspace", default="0000003C")
@@ -329,6 +469,8 @@ def main(argv=None):
     parser.add_argument("--eye", type=float, nargs=3, default=None)
     parser.add_argument("--look-at", type=float, nargs=3, default=None)
     args = parser.parse_args(argv)
+    if args.game == "starfield":
+        return build_starfield(args)
     if args.file is None:
         args.file = "Fallout4.esm" if args.game == "fallout4" else "Skyrim.esm"
     if args.worldspace_name is None:
@@ -374,12 +516,13 @@ def main(argv=None):
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     summary["land"] = {"cells": land.get("cellCount"), "missing": land.get("missingCount"),
                        "layers": sum(cell.get("layerCount") or 0 for cell in land.get("cells") or [])}
-    models, instances, markers = W.build_cell_scene(rows)
+    models, instances, markers, effects = W.build_cell_scene(rows)
     summary["roster"] = {"rows": len(rows), "models": len(models),
-                         "instances": len(instances), "markers": markers}
+                         "instances": len(instances), "markers": markers,
+                         "effects": effects}
     print("land: %s" % summary["land"], flush=True)
-    print("roster: rows=%d models=%d instances=%d markers=%d"
-          % (len(rows), len(models), len(instances), markers), flush=True)
+    print("roster: rows=%d models=%d instances=%d markers=%d effects=%d"
+          % (len(rows), len(models), len(instances), markers, effects), flush=True)
 
     # 2. Layered ground pages.
     pages_dir = out / "pages"
@@ -494,3 +637,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

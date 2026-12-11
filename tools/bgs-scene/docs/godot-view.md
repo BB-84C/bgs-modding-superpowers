@@ -132,7 +132,7 @@ object with one entry per phase plus cache_hit_* flags.
   frames claimed perspective but were staged without preview.json and rendered orthographic).
 - The roster comes from the daemon's cell.references command (contract 0.31+); the Pascal
   gs_cell_roster.pas script is only the fallback for older runtimes and the receipt records
-  cell.roster_source. The daemon reports raw radians, the package dialect wants degrees.
+  cell.roster_source. The daemon reports DEGREES (`cell.references`, contract 0.33 marks it `rotationUnit: "degrees"`); the package dialect wants radians, so the worker converts exactly once.
 - An empty or invalid shading frame degrades instead of failing: the worker publishes the frame,
   sets capture.diagnostic.degraded / diagnostic_degraded with covered/invalid counts and
   keeps the session alive. A resident session therefore survives edits that move every object out
@@ -140,22 +140,82 @@ object with one entry per phase plus cache_hit_* flags.
   "renderer broke". Only genuine contract violations (wrong size/revision/PNG bytes) still fail.
 - The cached interior camera is keyed by a CAMERA_LOGIC_VERSION; bump it whenever the framing
   math changes so warm packages do not replay an old camera.
+## REFR list 单位约定（2026-12-10 定）
 
-## Lighting (package `lights[]` + `cell_lighting`)
+`--refr-list` 每行是 `instance_id logical_nif x y z rotx roty rotz scale`，其中**旋转的单位是弧度**。
 
-`view --cell` lights a cell from the cell itself; no flag is needed.
+- 数据源头 `cell.references` 给的是**角度**（契约 0.33 起回复里带 `rotationUnit: "degrees"` 显式标出），
+  所以写 refr-list 的那一步必须把角度转成弧度，**恰好转一次**。
+- exporter 的 `native_placement(Vec3 translation, Vec3 rotation_radians, float scale)` 按弧度直接用，
+  **不做任何单位转换**。漏转 = 所有朝向几乎不转；转两次 = 朝向 ×57.3。
+- `--place-matrix` 走的是十六个已经带好旋转的矩阵元素，不受这条约定影响。
 
-- The exporter carries an optional `lights[]` table (`id`, `formId`, `base`, `kind: "omni"`,
-  `position`, `rotationDegrees`, `scale`, `radius`, `color`, `flags`, optional `flicker`) and a
-  `cell_lighting` block (`cell`, `ambient`, `directional`, `fog`, `units`). A package exported without
-  them is byte-identical to before, and the validator admits the tables only when present.
-- The worker builds the exporter's `--light-list` from the roster it already read, through the
-  product module `cell_lights` (`bgs-scene-light-list/v1`). Order: `--light-list`, then
-  `BGS_SCENE_LIGHT_LIST`, then the module. Only a daemon with `cell.references` can build it.
-- The runtime maps the nearest N lights (8 by default, `light_limit` in the preview side file) onto
-  `OmniLight3D`, and takes ambient colour/energy, the directional tint and fog from `cell_lighting`.
-  Authored LIGH radii are engine-local spheres (a candle is ~10 BU); the preview widens them to a
-  readable pool (`clamp(radius * 10, 320, 1100)`) and the receipt states how many lights came from
-  the package (`cell.lights`, `cell.cell_lighting`).
-- Flicker is carried by the contract but not animated yet; the worker hands the exporter the
-  17-column arm and drops the optional flicker triples.
+## TES5 折射材质
+
+TES5 `BSLightingShaderProperty` 的 `Refraction` / `Fire_Refraction` 标志或非零 `refractionStrength`
+表示该面需要读取背后的场景颜色。当前单层材质不模拟折射，只跳过这个面，在导出证据记为
+`refraction_not_drawn:block N`；同一 NIF 的普通表面照常导出。不按模型或贴图名过滤。
+
+## 灯光与 cell lighting（2026-12-10 定）
+
+`export-scene-package --light-list <file>`（`bgs-scene-light-list/v1`）把 cell 的灯和照明带进
+`scene.json`：`lights[]`、`cell_lighting`、`counts.lights`。**不带这个参数时三个键都不出现**，
+所以其余适配器和既有包字节不变。
+
+- 每行 `light <id> <refr> <ligh> <kind> <x> <y> <z> <rx> <ry> <rz> <scale> <radius> <r> <g> <b> <flags>`
+  后面可选三列 flicker `period intensity movement`（17 列或 20 列都接受）；另有 `cell ...` 行给
+  `file/formId/editorId/interior/ambient/directional/fog`。
+- 单位：位置与半径是**原生 BU**，角度是**度**，颜色 0..1（游戏内存 0..255，除以 255，不做色彩空间变换）。
+  `flags` 透传 xEdit 的原始整数，不按游戏共用位表解释；JSON 也保留 xEdit 的 `flagsBinary` 文本。
+  旧 daemon 只给 flag 名称时，JSON 保留名称、原始整数留空；旧文本格式的整数列用 0 占位。
+- 生成器 `scripts/cell_lights.py` 用 `cell.references {includeLightRadius:true}` 收集 TES5/FO4；
+  一页足够时只调用一次。用行内 `baseLight` 和 `lightRadius`，已知 `XRDS` 有效时取绝对值覆盖原型半径；
+  只有旧 daemon 没给对应字段时才回退到 `elements.children`。
+- `bgs-scene-lights/v1` JSON 保留 xEdit 已合并继承关系的 `cellLighting.effective` 和 local/template，
+  包括 FO4 的高度范围、高处雾色和密度/衰减比例。现有 `--light-list` 文本行用 effective 投影到
+  ambient/directional/普通 fog；不承载高度雾。已用 FO4 `Fallout4.esm:00001E44` 的 0.38 回包验证 14 盏灯。
+
+### 灯光 NIF 附着点（规则已定，TES5 不实现）
+
+规则：**只有 LIGH base 自己带 `MODL` 时**，才把该 NIF 里 `AttachLight`/`NiPointLight` 节点的局部变换
+乘进 REFR 变换；`model` 为空的 LIGH 是设计师单独摆的光源，位置就取 REFR 变换。**不做**"把 LIGH 关联到
+附近某个物件 REFR"的推断。
+
+TES5 实测没有对象，因此不实现（2026-12-10，lead 裁定）：
+
+- 抽查 175 条 LIGH（分页覆盖 `Skyrim.esm` LIGH 集合 0–1250 / 约 1700，另加 40 条按 torch/lantern/
+  candle/fire/lamp 命名的记录），**没有一条带 `MODL`**。
+- 蜡烛吊灯 `candlehornchandelier01.nif`、壁烛 `candlehornwall01.nif`、火塘 `farmintlhfirepit03.nif`
+  三个 NIF 里也没有 `NiPointLight`/`NiSpotLight`/`AttachLight`/`NiLight` 任何光源节点。
+
+所以 TES5 的灯 = 纯 LIGH 记录 + REFR 变换。等 FO4/Starfield（那边 `LIGH`+`MODL` 常见）真正需要时，
+在共享 exporter 里实现一次，并拿真实资产验收，不写没有验收对象的代码。
+
+### Preview lighting
+
+- For native interiors with a nonempty authored light set, the synthetic directional key and fill
+  do not contribute specular light. Their established diffuse energy and the authored lights are
+  unchanged. The runtime setup receipt reports the two lights' effective settings under
+  `preview_synthetic_lights`. Unlit packages, exteriors and Starfield retain their existing values.
+
+### Fallout 4 height-fog preview
+
+For the ordinary distance fog and lights, give `view --cell FORMID --light-list LIGHTS.txt` to
+an exporter with light-list support. To project authored height fog, also pass
+`--fo4-height-fog LIGHTING.json` to `view`, or to `start --scene SCENE.json` on an already lit
+package. The sidecar is `bgs-scene-lights/v1` with `game: "fallout4"` and matching interior
+`cell.file` / `cell.formId`. It augments preview settings without rewriting the package. The
+worker uses `cellLighting.effective`, not the unmerged local lighting or template by itself.
+
+- `Environment.fog_height` = mean of `nearHeightMid` and `farHeightMid`. Source Z and Godot Y
+  align with the same sign and scale, so the numeric height is unchanged by the basis conversion.
+- `Environment.fog_height_density` = `(low - high) / max(mean(nearHeightRange, farHeightRange), 1 BU)`
+  clamped to ±0.02, where `low` is the mean of `fogNearScale` and `fogFarScale` and `high` is
+  `highDensityScale` times the mean of `fogHighNearScale` and `fogHighFarScale`. Two zero ranges
+  or equal densities contribute no height dependence. Positive values thicken fog below the plane.
+- This is a single [Godot Environment fog](https://docs.godotengine.org/en/stable/classes/class_environment.html#class-environment-property-fog-height-density),
+  not FO4's independent near/far height ramps, four fog colors or volumetric scattering. The
+  distance preview keeps the package's near color and density `clamp(0.22 / fogFar, 0.00002, 0.02)`.
+  `start.cell_fog` reports Godot's adopted settings; `view.cell.height_fog` reports the mapping.
+  Earl Sterling’s House (`00001E44`) has identical low/high scales: it retains ordinary distance
+  fog, with zero additional height density.

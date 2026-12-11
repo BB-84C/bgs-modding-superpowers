@@ -8,6 +8,7 @@ bgs_scene_native_settings(bgs_scene_render_tests)
 add_executable(bgs_scene_classic_asset_tests ../assets/classic_asset_tests.cpp)
 target_link_libraries(bgs_scene_classic_asset_tests PRIVATE bgs_scene_assets)
 bgs_scene_native_settings(bgs_scene_classic_asset_tests)
+add_test(NAME bgs_scene_classic_asset_tests COMMAND bgs_scene_classic_asset_tests)
 
 # Keep these target identities/output directories explicit: the standalone lane
 # projects are not subprojects and must not create a second core/library copy.
