@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import { frozenCacheKey, frozenCacheRoot, pruneFrozenCache } from "../../src/zero-config.js";
+import { frozenCacheKey, frozenCacheRoot, pruneFrozenCache, tryLeaseCacheEntry } from "../../src/zero-config.js";
 
 const sessionRecord = (overrides: Record<string, unknown> = {}) => ({
   schema: "xedit-session-registry/v1",
@@ -31,20 +31,66 @@ describe("frozen asset cache", () => {
     expect(frozenCacheKey("skyrim-se-classic", sessionRecord({ dataPath: "D:\\Other\\Data" }), ["meshes/a.nif"])).not.toBe(base);
   });
 
-  it("prunes entries whose xEdit session is gone and keeps live ones", () => {
-    const work = mkdtempSync(join(tmpdir(), "scene-cache-"));
-    const cache = frozenCacheRoot(work);
-    mkdirSync(join(cache, "xs_live0001-deadbeef"), { recursive: true });
-    mkdirSync(join(cache, "xs_gone0002-cafebabe"), { recursive: true });
-    writeFileSync(join(cache, "xs_live0001-deadbeef", ".complete.json"), "{}", "utf8");
-    const removed = pruneFrozenCache(work, new Set(["xs_live0001"]));
-    expect(removed).toEqual(["xs_gone0002-cafebabe"]);
-    expect(existsSync(join(cache, "xs_live0001-deadbeef"))).toBe(true);
-    expect(existsSync(join(cache, "xs_gone0002-cafebabe"))).toBe(false);
+  const scratch = fileURLToPath(new URL("../../../../.dsh/artifacts/task-270-tests/", import.meta.url));
+  const roots: string[] = [];
+  const setup = () => {
+    mkdirSync(scratch, { recursive: true });
+    const work = mkdtempSync(join(scratch, "frozen-"));
+    roots.push(work);
+    return work;
+  };
+  afterEach(() => roots.splice(0).forEach(path => rmSync(path, { recursive: true, force: true })));
+  const now = Date.now();
+  const hour = 60 * 60 * 1000;
+  const oldest = `xs_aaaaaaa1-${"a".repeat(20)}`;
+  const recent = `xs_bbbbbbb2-${"b".repeat(20)}`;
+  const fixture = (work: string, name: string, accessMs: number) => {
+    const dir = join(frozenCacheRoot(work), name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "model.nif"), "mock-nif");
+    writeFileSync(join(dir, ".complete.json"), "{}");
+    utimesSync(join(dir, ".complete.json"), 0, accessMs / 1000);
+    return dir;
+  };
+
+  it("gives newly missing sessions an hour, but expires old orphans even below capacity", () => {
+    const work = setup();
+    const orphan = fixture(work, oldest, now - 4 * hour);
+    const live = fixture(work, recent, now - 4 * hour);
+    const liveIds = new Set(["xs_bbbbbbb2"]);
+    expect(pruneFrozenCache(work, liveIds, { now })).toEqual([]);
+    expect(pruneFrozenCache(work, liveIds, { now: now + hour + 1 })).toEqual([oldest]);
+    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(live)).toBe(true);
+  });
+
+  it("evicts the least recently used idle entry over the byte cap, even on a live xEdit session", () => {
+    const work = setup();
+    const old = fixture(work, oldest, now - 5000);
+    const hot = fixture(work, recent, now);
+    const foreign = fixture(work, "not-a-cache-key", now - hour);
+    const live = new Set(["xs_aaaaaaa1", "xs_bbbbbbb2"]);
+    expect(pruneFrozenCache(work, live, { maxBytes: 11, now })).toEqual([oldest]);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(hot)).toBe(true);
+    expect(existsSync(foreign)).toBe(true);
+  });
+
+  it("does not evict an entry leased by an in-flight export", () => {
+    const work = setup();
+    const path = fixture(work, oldest, now - hour);
+    const release = tryLeaseCacheEntry(path);
+    expect(release).toBeTypeOf("function");
+    try {
+      expect(tryLeaseCacheEntry(path)).toBeUndefined();
+      expect(pruneFrozenCache(work, new Set(), { maxBytes: 0, now })).toEqual([]);
+      expect(existsSync(path)).toBe(true);
+    } finally { release?.(); }
+    expect(pruneFrozenCache(work, new Set(), { maxBytes: 0, now })).toEqual([oldest]);
   });
 
   it("is a no-op when no cache directory exists yet", () => {
-    const work = mkdtempSync(join(tmpdir(), "scene-cache-empty-"));
+    const work = setup();
     expect(pruneFrozenCache(work, new Set())).toEqual([]);
   });
 });
