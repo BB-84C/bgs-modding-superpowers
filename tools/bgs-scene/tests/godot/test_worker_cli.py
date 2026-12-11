@@ -358,25 +358,45 @@ class WorldspaceViewTests(unittest.TestCase):
         self.assertIsNone(worker.land_height_at(heights, origin_x + 3 * worker.WORLDSPACE_CELL_UNITS,
                                                 origin_y))
 
-    def test_default_camera_sits_at_the_grid_centre_and_stays_level(self):
+    def test_default_camera_is_an_overview_at_the_grid_centre(self):
         units = worker.WORLDSPACE_CELL_UNITS
         camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [])
         self.assertEqual(camera["eye"][0], 5.5 * units)
         self.assertEqual(camera["eye"][2], 10.5 * units)
-        # Level view: eye and look_at share the height, and it is the ground plus eye height.
-        self.assertEqual(camera["eye"][1], camera["look_at"][1])
-        self.assertEqual(camera["eye"][1], 24.0 + worker.WORLDSPACE_EYE_HEIGHT)
-        self.assertEqual(camera["source"], "grid-centre-level")
-        # No objects: aim one cell north (game +y is -z in the job's frame).
-        self.assertEqual(camera["look_at"][2], 10.5 * units + units)
+        # A user-facing frame looks down from several hundred units, not level from eye height.
+        self.assertEqual(camera["eye"][1], 24.0 + worker.WORLDSPACE_OVERVIEW_HEIGHT)
+        self.assertLess(camera["look_at"][1], camera["eye"][1])
+        self.assertAlmostEqual(camera["look_at"][1] - camera["eye"][1],
+                               math.sin(math.radians(worker.WORLDSPACE_OVERVIEW_PITCH))
+                               * worker.WORLDSPACE_OVERVIEW_DISTANCE, places=6)
+        self.assertEqual(camera["source"], "grid-centre-overview")
+        self.assertEqual(len(camera["bearing_candidates"]), 4)
 
-    def test_default_camera_aims_at_the_placed_objects(self):
-        instances = [{"translation": [23000.0, -41000.0, 100.0]},
-                     {"translation": [22000.0, -43000.0, 120.0]}]
+    def test_default_camera_aims_down_the_busiest_side(self):
+        units = worker.WORLDSPACE_CELL_UNITS
+        # Every placement sits east of the grid centre, so bearing 0 (+x) is the busiest side.
+        instances = [{"translation": [5.5 * units + 900.0 + index * 120.0, -10.5 * units, 100.0]}
+                     for index in range(12)]
         camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], instances)
-        self.assertEqual(camera["look_at"][0], 22500.0)
-        self.assertEqual(camera["look_at"][2], 42000.0)
-        self.assertEqual(camera["eye"][1], camera["look_at"][1])
+        self.assertEqual(camera["yaw"], 0.0)
+        self.assertGreater(camera["look_at"][0], camera["eye"][0])
+        self.assertEqual(camera["instances_ahead"], 12)
+
+    def test_overview_knobs_override_height_distance_and_bearing(self):
+        camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [],
+                                          height=900.0, distance=3000.0, yaw=270.0)
+        self.assertEqual(camera["height"], 900.0)
+        self.assertEqual(camera["distance"], 3000.0)
+        self.assertEqual(camera["yaw"], 270.0)
+        self.assertEqual(camera["eye"][1], 24.0 + 900.0)
+        # Bearing 270 degrees in game space is -y, which is +z in the job frame.
+        self.assertGreater(camera["look_at"][2], camera["eye"][2])
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [], height=-5.0)
+        self.assertEqual(raised.exception.code, "camera_height")
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [], distance=10.0)
+        self.assertEqual(raised.exception.code, "camera_distance")
 
     def test_exterior_camera_argument_takes_fov_and_rejects_span_only_shapes(self):
         parsed = worker.exterior_camera_argument(

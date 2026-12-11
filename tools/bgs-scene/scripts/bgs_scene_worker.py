@@ -1261,6 +1261,16 @@ def _is_marker_nif(logical_nif):
             or logical_nif.startswith("meshes/markers/"))
 
 
+def _is_effect_nif(logical_nif):
+    """Ambient-FX meshes: mist/motes/smoke/spiderweb quads and anything named `fx*`.
+
+    The exporter already refuses to project an effect-shader surface, and the frame has no
+    blending to draw one with, so these rows are non-content for every roster path.
+    """
+    basename = logical_nif.rsplit("/", 1)[-1]
+    return logical_nif.startswith("meshes/effects/") or basename.startswith("fx")
+
+
 GAME_BY_MASTER = {"Starfield.esm": "starfield", "Fallout4.esm": "fallout4"}
 
 
@@ -1397,16 +1407,26 @@ def read_cell_rows(pipe, file_name, cell_form, collect=None):
 
 
 def build_cell_scene(rows):
-    """Collapse roster rows into the exporter's model/instance groups, skipping markers."""
+    """Collapse roster rows into the exporter's model/instance groups, skipping non-content.
+
+    One filter for every roster source: a marker NIF, an ambient-FX mesh and a reference with no
+    model are all things the frame must not draw. Interiors always worked this way through the
+    marker rule; the exterior grid is the same roster, so the effect rule lives here too instead
+    of being reimplemented per caller (a Riverwood grid otherwise floats FX quads in the sky).
+    """
     models = {}
     instances = []
     markers = 0
+    effects = 0
     for row in rows:
         if not row["model"]:
             continue
         logical = _logical_nif(row["model"])
         if _is_marker_nif(logical):
             markers += 1
+            continue
+        if _is_effect_nif(logical):
+            effects += 1
             continue
         if logical not in models:
             models[logical] = "m%03d_%s" % (len(models), _model_id(logical))
@@ -1417,7 +1437,7 @@ def build_cell_scene(rows):
                           "scale": row["scale"],
                           "matrix": package_placement_matrix(row["translation"], radians,
                                                              row["scale"])})
-    return models, instances, markers
+    return models, instances, markers, effects
 
 
 def _raster_degradations(scene):
@@ -2116,10 +2136,11 @@ def command_roster(args):
             rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers = build_cell_scene(rows)
+            models, instances, markers, effects = build_cell_scene(rows)
             payload["kind"] = "cell"
             payload["cell"] = {"file": cell_file, "formId": cell_id, "rows": len(rows),
-                               "markers": markers, "instances": len(instances),
+                               "markers": markers, "effects": effects,
+                               "instances": len(instances),
                                "rosterSource": roster_source}
             payload["nifs"] = sorted(models)
         else:
@@ -2158,6 +2179,12 @@ def command_roster(args):
 WORLDSPACE_CELL_UNITS = 4096.0
 WORLDSPACE_DEFAULT_FOV = 70.0
 WORLDSPACE_EYE_HEIGHT = 180.0
+# The user-facing exterior frame: a few hundred units up, looking slightly down, aimed at the
+# side of the block that actually holds the objects (measured against Riverwood and Corvega).
+WORLDSPACE_OVERVIEW_HEIGHT = 750.0
+WORLDSPACE_OVERVIEW_DISTANCE = 2600.0
+WORLDSPACE_OVERVIEW_PITCH = -5.0
+WORLDSPACE_NEAR_SHARE_LIMIT = 0.25
 
 
 def land_heights(document):
@@ -2226,35 +2253,106 @@ def exterior_camera_argument(value):
     return {"eye": eye, "look_at": look_at, "up": up, "fov": float(fov)}
 
 
-def worldspace_camera(document, grid_min, grid_max, instances, camera=None):
-    """The default exterior camera: grid centre, eye height above the ground, level view.
+def _job_frame_instances(instances):
+    """Placements in the job's own frame (x, height, -game_y), which is the camera's frame.
 
-    The aim is the placement centroid so the frame shows the built objects instead of empty
-    ground; with no objects it looks one cell north. `camera` (already normalised) wins, and
-    only its height is raised to the ground so an explicit eye cannot end up underground.
+    Roster rows carry game coordinates (z up); the exterior camera and `camera_view_hint` both
+    work in the y-up job frame, so the scoring pass converts once instead of mixing the two.
+    """
+    return [{"translation": [item["translation"][0], item["translation"][2],
+                             -item["translation"][1]]} for item in instances]
+
+
+def _overview_candidate(center_x, center_y, ground, height, distance, pitch_deg, yaw_deg):
+    """One overview camera: grid centre, `height` above the ground, `pitch` down, bearing `yaw`."""
+    pitch = math.radians(pitch_deg)
+    yaw = math.radians(yaw_deg)
+    horizontal = distance * math.cos(pitch)
+    return {"eye": [center_x, ground + height, -center_y],
+            "look_at": [center_x + horizontal * math.cos(yaw),
+                        ground + height + distance * math.sin(pitch),
+                        -center_y - horizontal * math.sin(yaw)],
+            "up": [0.0, 1.0, 0.0], "fov": WORLDSPACE_DEFAULT_FOV}
+
+
+def _instances_ahead(camera, instances):
+    """Placements inside a 90-degree forward cone, the way a frame's content is counted."""
+    eye, look = camera["eye"], camera["look_at"]
+    forward = [look[i] - eye[i] for i in range(3)]
+    length = math.sqrt(sum(value * value for value in forward)) or 1.0
+    forward = [value / length for value in forward]
+    ahead = 0
+    for item in instances:
+        delta = [item["translation"][i] - eye[i] for i in range(3)]
+        distance = math.sqrt(sum(value * value for value in delta)) or 0.0
+        if distance <= 0.0:
+            continue
+        if sum(delta[i] * forward[i] for i in range(3)) / distance >= math.cos(math.radians(45.0)):
+            ahead += 1
+    return ahead
+
+
+def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
+                      height=None, distance=None, yaw=None):
+    """The default exterior frame: grid centre, `height` up, aimed down the busiest side.
+
+    A user-facing exterior shot is not an eye-level walk-through: the eye sits several hundred
+    units above the ground and looks a few degrees down, and the bearing is chosen rather than
+    inherited from the placements' centroid. Four bearings are scored with the room camera's own
+    `camera_view_hint` (how much geometry stands right in front of the eye) and the placement
+    count inside the forward cone; the least-occluded busiest one wins. `height`, `distance` and
+    `yaw` (degrees) are the caller's knobs; an explicit `camera` still wins over all of it, with
+    only its height raised above the sampled ground.
     """
     center_x = (grid_min[0] + grid_max[0] + 1) * WORLDSPACE_CELL_UNITS / 2.0
     center_y = (grid_min[1] + grid_max[1] + 1) * WORLDSPACE_CELL_UNITS / 2.0
     ground = land_height_at(land_heights(document), center_x, center_y)
     if ground is None:
         ground = 0.0
-    eye_height = ground + WORLDSPACE_EYE_HEIGHT
     if camera is not None:
         resolved = dict(camera)
-        resolved["eye"] = [camera["eye"][0], max(float(camera["eye"][1]), eye_height), camera["eye"][2]]
+        resolved["eye"] = [camera["eye"][0], max(float(camera["eye"][1]),
+                                                 ground + WORLDSPACE_EYE_HEIGHT), camera["eye"][2]]
         resolved.setdefault("source", "explicit")
         resolved["ground"] = round(ground, 3)
         return resolved
-    target_x, target_y = center_x, center_y - WORLDSPACE_CELL_UNITS
-    if instances:
-        target_x = sum(item["translation"][0] for item in instances) / len(instances)
-        target_y = sum(item["translation"][1] for item in instances) / len(instances)
-    if math.isclose(target_x, center_x, abs_tol=32.0) and math.isclose(target_y, center_y, abs_tol=32.0):
-        target_x, target_y = center_x, center_y - WORLDSPACE_CELL_UNITS
-    return {"eye": [center_x, eye_height, -center_y],
-            "look_at": [target_x, eye_height, -target_y],
-            "up": [0.0, 1.0, 0.0], "fov": WORLDSPACE_DEFAULT_FOV,
-            "source": "grid-centre-level", "ground": round(ground, 3)}
+    resolved_height = WORLDSPACE_OVERVIEW_HEIGHT if height is None else float(height)
+    resolved_distance = WORLDSPACE_OVERVIEW_DISTANCE if distance is None else float(distance)
+    require(math.isfinite(resolved_height) and 0.0 <= resolved_height <= 40000.0, "camera_height",
+            "--camera-height must be between 0 and 40000 game units")
+    require(math.isfinite(resolved_distance) and 100.0 <= resolved_distance <= 40000.0,
+            "camera_distance", "--camera-distance must be between 100 and 40000 game units")
+    if yaw is not None:
+        require(math.isfinite(float(yaw)), "camera_yaw", "--camera-yaw must be a finite angle")
+        bearings = [float(yaw) % 360.0]
+    else:
+        bearings = [0.0, 90.0, 180.0, 270.0]
+    framed = _job_frame_instances(instances)
+    bounds = instance_bounds(framed) if framed else None
+    if bounds is not None:
+        bounds = dict(bounds, size=[bounds["max"][axis] - bounds["min"][axis] for axis in range(3)])
+    candidates = []
+    for bearing in bearings:
+        trial = _overview_candidate(center_x, center_y, ground, resolved_height,
+                                   resolved_distance, WORLDSPACE_OVERVIEW_PITCH, bearing)
+        hint = camera_view_hint(trial, framed, bounds) or {}
+        candidates.append({"yaw": bearing, "camera": trial,
+                           "ahead": _instances_ahead(trial, framed),
+                           "near_ratio": float(hint.get("near_ratio", 0.0)),
+                           "view_hint": hint.get("view_hint")})
+    ordered = sorted(candidates, key=lambda row: (row["near_ratio"] > WORLDSPACE_NEAR_SHARE_LIMIT,
+                                                  -row["ahead"], row["near_ratio"]))
+    chosen = ordered[0]
+    camera_value = dict(chosen["camera"])
+    camera_value.update({"source": "grid-centre-overview", "ground": round(ground, 3),
+                         "height": resolved_height, "distance": resolved_distance,
+                         "pitch": WORLDSPACE_OVERVIEW_PITCH, "yaw": chosen["yaw"],
+                         "near_ratio": round(chosen["near_ratio"], 3),
+                         "instances_ahead": chosen["ahead"],
+                         "bearing_candidates": [{key: row[key] for key in
+                                                 ("yaw", "ahead", "near_ratio", "view_hint")}
+                                                for row in candidates]})
+    return camera_value
 
 
 def worldspace_data_dir(args):
@@ -2430,7 +2528,10 @@ def command_worldspace_view(args):
             "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
     camera = worldspace_camera(land, grid_min, grid_max,
                                [row for row in rows if row.get("model")],
-                               exterior_camera_argument(getattr(args, "camera", None)))
+                               exterior_camera_argument(getattr(args, "camera", None)),
+                               height=getattr(args, "camera_height", None),
+                               distance=getattr(args, "camera_distance", None),
+                               yaw=getattr(args, "camera_yaw", None))
     # The chain owns land/pages/package/ring pins; a view owns the frame: resolution, device,
     # the cameras it renders and -- when asked -- its own ring documents.
     job = read_json(build_dir / "job.json")
@@ -2540,8 +2641,8 @@ def command_view(args):
             rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers = build_cell_scene(rows)
-            require(bool(models), "cell_roster", "every REFR under the cell is a marker")
+            models, instances, markers, effects = build_cell_scene(rows)
+            require(bool(models), "cell_roster", "every REFR under the cell is a marker or an effect")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
             cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
@@ -3480,6 +3581,13 @@ def build_parser():
                            "first; repeat for several levels (default: the chain builds levels 4,16)")
     view.add_argument("--ring-levels", default="4,16",
                       help="far-LOD levels the chain builds when --ring is not given (default 4,16)")
+    view.add_argument("--camera-height", type=float,
+                      help="exterior overview eye height above the sampled ground (default 750)")
+    view.add_argument("--camera-distance", type=float,
+                      help="exterior overview aim distance (default 2600 game units)")
+    view.add_argument("--camera-yaw", type=float,
+                      help="exterior overview bearing in degrees; default picks the least occluded "
+                           "of 0/90/180/270 by camera_view_hint")
     view.add_argument("--data-dir", type=Path,
                       help="game Data directory the exterior chain freezes assets from "
                            "(the MCP session supplies it; --asset-source data:<Data> also works)")
@@ -3581,4 +3689,5 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

@@ -374,12 +374,13 @@ def main(argv=None):
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     summary["land"] = {"cells": land.get("cellCount"), "missing": land.get("missingCount"),
                        "layers": sum(cell.get("layerCount") or 0 for cell in land.get("cells") or [])}
-    models, instances, markers = W.build_cell_scene(rows)
+    models, instances, markers, effects = W.build_cell_scene(rows)
     summary["roster"] = {"rows": len(rows), "models": len(models),
-                         "instances": len(instances), "markers": markers}
+                         "instances": len(instances), "markers": markers,
+                         "effects": effects}
     print("land: %s" % summary["land"], flush=True)
-    print("roster: rows=%d models=%d instances=%d markers=%d"
-          % (len(rows), len(models), len(instances), markers), flush=True)
+    print("roster: rows=%d models=%d instances=%d markers=%d effects=%d"
+          % (len(rows), len(models), len(instances), markers, effects), flush=True)
 
     # 2. Layered ground pages.
     pages_dir = out / "pages"
@@ -494,3 +495,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

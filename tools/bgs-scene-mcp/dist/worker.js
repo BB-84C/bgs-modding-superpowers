@@ -97,6 +97,12 @@ export function buildWorkerArgv(config, command, extras = {}) {
                     argv.push("--ring", extras.ring);
                 if (extras.camera)
                     argv.push(...cameraArgs(extras.camera));
+                if (extras.cameraHeight !== undefined)
+                    argv.push("--camera-height", String(extras.cameraHeight));
+                if (extras.cameraDistance !== undefined)
+                    argv.push("--camera-distance", String(extras.cameraDistance));
+                if (extras.cameraYaw !== undefined)
+                    argv.push("--camera-yaw", String(extras.cameraYaw));
                 argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
                 if (config.godot)
                     argv.push("--godot", config.godot);
