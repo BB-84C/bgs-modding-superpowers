@@ -146,7 +146,7 @@ std::vector<uint32_t> Database::subtree(uint32_t id) const {
         size_t siblings=0; for(auto child=objects[n].first_child;child;child=objects[child].next) {check(++siblings<=max_selected&&q.size()<max_selected,"containment_cycle","containment frontier"); q.emplace_back(child,depth+1);} }
     return result;
 }
-std::vector<Event> Database::events(const std::set<uint32_t>& selected) {
+std::vector<Event> Database::scan_events(const std::set<uint32_t>& selected) {
     std::vector<const List*> prefix; size_t index=0,count=0,epoch=0; paired=unpaired=epochs=0; std::vector<Event> result;
     std::map<size_t,const List*> controls; for(const auto& l:lists) controls.emplace(l.ordinal,&l);
     Event* last=nullptr;
@@ -178,5 +178,77 @@ std::vector<Event> Database::events(const std::set<uint32_t>& selected) {
         } else if(c.tag=="TYPE"||c.tag=="CLAS"||c.tag=="BETH"||c.tag=="STRT") last=nullptr;
         else if(last) {check(last->auxiliary.size()<512,"cdb_budget","selected auxiliaries");last->auxiliary.push_back(c.ordinal);}
     } return result;
+}
+void Database::build_event_index() {
+    // Keep a compact source span, not a decoded payload or a string per event.
+    // An auxiliary is contiguous until the following root/control/declaration.
+    constexpr size_t max_indexed_events=2*1024*1024;
+    std::vector<IndexedEvent> rows;
+    size_t control=0,index=0,count=0,epoch=0,prefix_count=0;
+    std::vector<const List*> prefix;
+    IndexedEvent* last=nullptr;
+    paired=unpaired=epochs=0;
+    for(const auto& c:chunks) {
+        if(control<lists.size()&&lists[control].ordinal==c.ordinal) {
+            const auto& list=lists[control++]; last=nullptr;
+            if(list.name==component_info) {prefix.push_back(&list);index=0;count=list.count;epoch=epochs++;prefix_count+=count;}
+            continue;
+        }
+        if(c.tag=="OBJT"||c.tag=="DIFF") {
+            last=nullptr;
+            check(c.size>=4,"malformed_cdb","root missing type");
+            const auto ref=uint32_t(integer(c.payload(),4,c.end()));
+            check((ref>=0xffffff01U&&ref<=0xffffff13U)||strings.contains(ref),
+                  "bad_reference","STRT reference is not a string byte boundary");
+            if(index>=count){++unpaired;continue;} ++paired;
+            size_t local=index;const List* row=nullptr;
+            for(auto l:prefix){if(local<l->count){row=l;break;}local-=l->count;}
+            check(index<prefix_count&&row!=nullptr,"bad_reference","component epoch prefix");
+            const auto p=row->offset+local*8;
+            const auto db=uint32_t(integer(p,4,input.bytes.size())),key=uint32_t(integer(p+4,4,input.bytes.size()));
+            check(rows.size()<max_indexed_events,"cdb_budget","event index budget");
+            rows.push_back({uint32_t(c.ordinal),uint32_t(index++),uint32_t(p),uint32_t(epoch),db,key,ref,0});
+            last=&rows.back();
+        } else if(c.tag=="TYPE"||c.tag=="CLAS"||c.tag=="BETH"||c.tag=="STRT")last=nullptr;
+        else if(last)++last->auxiliary;
+    }
+    std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){
+        return a.db!=b.db?a.db<b.db:a.ordinal<b.ordinal;
+    });
+    event_index=std::move(rows);
+}
+std::vector<Event> Database::events(const std::set<uint32_t>& selected) {
+    if(!index_attempted) {
+        index_attempted=true;
+        try {build_event_index();index_valid=true;}
+        catch(const Error&) {
+            // The legacy scan may fail on an earlier *selected* event before a
+            // later structural error. Preserve that diagnostic and its context.
+        }
+    }
+    if(!index_valid)return scan_events(selected);
+    std::vector<const IndexedEvent*> hits;
+    for(auto id:selected) {
+        auto it=std::lower_bound(event_index.begin(),event_index.end(),id,
+            [](const IndexedEvent& e,uint32_t db){return e.db<db;});
+        for(;it!=event_index.end()&&it->db==id;++it) {
+            if(hits.size()==max_events)return scan_events(selected); // preserve earlier selected error precedence
+            hits.push_back(&*it);
+        }
+    }
+    std::sort(hits.begin(),hits.end(),[](const auto* a,const auto* b){return a->ordinal<b->ordinal;});
+    std::vector<Event> result;result.reserve(hits.size());
+    for(auto row:hits) {
+        const bool intrinsic=row->ref>=0xffffff01U&&row->ref<=0xffffff13U;
+        Event e{row->ordinal,row->component_index,row->row_offset,row->epoch,row->db,row->key,row->ref,
+            resolve(row->ref),intrinsic||row->ordinal<allocation_ordinal,{}};
+        if(!e.ignored&&source_enum(e.name)<=18)
+            throw Error("unsupported_source_vocabulary","selected root is outside the pinned material vocabulary",payload_event_context(*this,e));
+        check(row->auxiliary<=512,"cdb_budget","selected auxiliaries");
+        e.auxiliary.reserve(row->auxiliary);
+        for(size_t i=1;i<=row->auxiliary;++i)e.auxiliary.push_back(e.ordinal+i);
+        result.push_back(std::move(e));
+    }
+    return result;
 }
 }

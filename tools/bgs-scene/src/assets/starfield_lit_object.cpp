@@ -176,7 +176,8 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         // One database/batch. Do not turn per-request Json evidence into runtime
         // state; the projector's error cause carries its request ordinal, mapped
         // to the complete typed request roster below without decoding that Json.
-        projections=project_starfield_object_surface_materials(cdb,requests);
+        projections=budget?detail::project_starfield_object_surface_materials_cached(cdb,requests,budget->material_database):
+            project_starfield_object_surface_materials(cdb,requests);
         if(projections.size()!=bindings.size())throw Error("invalid_lit_binding","Batch projection must match retained members one-to-one");
     }catch(const Error& error) {
         auto context=member_context(logical,root_block,"material-projection",0,nullptr);

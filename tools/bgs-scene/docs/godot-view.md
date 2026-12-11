@@ -150,6 +150,12 @@ object with one entry per phase plus cache_hit_* flags.
   **不做任何单位转换**。漏转 = 所有朝向几乎不转；转两次 = 朝向 ×57.3。
 - `--place-matrix` 走的是十六个已经带好旋转的矩阵元素，不受这条约定影响。
 
+## TES5 折射材质
+
+TES5 `BSLightingShaderProperty` 的 `Refraction` / `Fire_Refraction` 标志或非零 `refractionStrength`
+表示该面需要读取背后的场景颜色。当前单层材质不模拟折射，只跳过这个面，在导出证据记为
+`refraction_not_drawn:block N`；同一 NIF 的普通表面照常导出。不按模型或贴图名过滤。
+
 ## 灯光与 cell lighting（2026-12-10 定）
 
 `export-scene-package --light-list <file>`（`bgs-scene-light-list/v1`）把 cell 的灯和照明带进
@@ -160,12 +166,14 @@ object with one entry per phase plus cache_hit_* flags.
   后面可选三列 flicker `period intensity movement`（17 列或 20 列都接受）；另有 `cell ...` 行给
   `file/formId/editorId/interior/ambient/directional/fog`。
 - 单位：位置与半径是**原生 BU**，角度是**度**，颜色 0..1（游戏内存 0..255，除以 255，不做色彩空间变换）。
-  `flags` 是适配器位集（TES5：`1=dynamic 2=negative 4=flicker 8=shadow`）。
-- 数据来源：`cell.references` 里 `base.signature == "LIGH"` 的行；LIGH 的 `DATA` 给半径/颜色/flags，
-  REFR 的 `XRDS` 覆盖半径优先（TES5 存负数，取绝对值）；cell 的 `XCLL` 给 ambient/directional/fog，
-  `LTMP` 指向的 `LGTM` 模板按 `Inherits` 补上继承字段。
-- 产品侧生成器：`scripts/cell_lights.py`（`collect`/`render_text`/`write_text`），零配置；一格 8 盏灯
-  29 次 `elements.children` 往返、约 3.5 s。
+  `flags` 透传 xEdit 的原始整数，不按游戏共用位表解释；JSON 也保留 xEdit 的 `flagsBinary` 文本。
+  旧 daemon 只给 flag 名称时，JSON 保留名称、原始整数留空；旧文本格式的整数列用 0 占位。
+- 生成器 `scripts/cell_lights.py` 用 `cell.references {includeLightRadius:true}` 收集 TES5/FO4；
+  一页足够时只调用一次。用行内 `baseLight` 和 `lightRadius`，已知 `XRDS` 有效时取绝对值覆盖原型半径；
+  只有旧 daemon 没给对应字段时才回退到 `elements.children`。
+- `bgs-scene-lights/v1` JSON 保留 xEdit 已合并继承关系的 `cellLighting.effective` 和 local/template，
+  包括 FO4 的高度范围、高处雾色和密度/衰减比例。现有 `--light-list` 文本行用 effective 投影到
+  ambient/directional/普通 fog；不承载高度雾。已用 FO4 `Fallout4.esm:00001E44` 的 0.38 回包验证 14 盏灯。
 
 ### 灯光 NIF 附着点（规则已定，TES5 不实现）
 

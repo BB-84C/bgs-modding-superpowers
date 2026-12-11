@@ -62,6 +62,29 @@ void epochs_and_allocation() {
     Fixture self;self.indices();self.list(object_info,{Fixture::object(terminal(),1,1)});auto sf=self.build();Database sd(sf);fails([&]{sd.chain(1);},"base_cycle");
     Fixture cycle;cycle.indices();cycle.list(object_info,{Fixture::object(terminal(),1),Fixture::object({3,2,1},2)});Bytes a=word(2);put(a,1);put(a,0);Bytes b=word(1);put(b,2);put(b,0);cycle.list(edge_info,{a,b});auto cf=cycle.build();Database cd(cf);fails([&]{cd.subtree(1);},"containment_cycle");
 }
+void indexed_event_parity() {
+    Fixture f;f.indices();const auto known=f.cls("BSMaterial::Channel",{{"x",0xffffff0d}});
+    const auto unknown=f.cls("NotInPinnedVocabulary",{});
+    f.event(known,word(93)); // unpaired
+    f.components({{2,0}});f.event(known,word(99)); // paired before allocation: ignored
+    f.body.emplace_back("USER",word(7));
+    f.list(object_info,{Fixture::object(terminal(),1),Fixture::object(resource_id(query),2,1),Fixture::object({1,2,3},3)});
+    f.components({{1,8},{3,9}});
+    f.event(known,word(10),true); // epoch resets into the appended prefix: db=2
+    f.body.emplace_back("USER",word(8));f.body.emplace_back("LIST",Bytes{});
+    f.event(known,word(12)); // db=1, before the next component epoch
+    f.components({{3,0},{3,2},{3,3}});
+    f.event(0xffffff0dU,word(1)); // intrinsic ignored (db=2)
+    f.event(known,word(7)); f.event(unknown,{}); // db=3 fails only when selected
+    auto bytes=f.build();Database scan(bytes),indexed(bytes);
+    for(const auto& ids:{std::set<uint32_t>{2},std::set<uint32_t>{},std::set<uint32_t>{1},std::set<uint32_t>{1,2},std::set<uint32_t>{2}}) {
+        require(indexed.events(ids)==scan.scan_events(ids),"indexed events preserve ordering, offsets, epochs and auxiliaries");
+        require(indexed.paired==scan.paired&&indexed.unpaired==scan.unpaired&&indexed.epochs==scan.epochs,
+                "indexed queries preserve global census");
+    }
+    fails([&]{indexed.events({1,2,3});},"unsupported_source_vocabulary");
+    require(indexed.events({2})==scan.scan_events({2}),"a rejected selection does not poison next query");
+}
 void scalars_and_defensive() {
     Fixture f;f.indices();auto c=f.cls("BSMaterial::Color",{{"s",0xffffff02},{"b",0xffffff10},{"f",0xffffff11},{"d",0xffffff12},{"signed",0xffffff08},{"ref",0xffffff05}});
     f.list(object_info,{Fixture::object(terminal(),1)});f.components({{1,0}});Bytes b;put(b,5,2);b.insert(b.end(),{'A',0,'B',0xff,0});put(b,2,1);put(b,0x7fc00001);put(b,0xfff0000000000000ULL,8);put(b,0xff,1);put(b,0xffffff0d);put(b,0);f.event(c,b);
@@ -119,4 +142,4 @@ void additional_boundaries() {
     Node heavy=std::make_shared<Value>();heavy->bytes.resize(16000016);fails([&]{retained_units(heavy);},"cdb_budget");
 }
 }
-int main(){try{basic();ordered();epochs_and_allocation();scalars_and_defensive();typed_links();derived();additional_boundaries();std::cout<<"PASS "<<assertions<<" semantic assertions\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL after "<<assertions<<": "<<e.what()<<'\n';return 1;}}
+int main(){try{basic();ordered();epochs_and_allocation();indexed_event_parity();scalars_and_defensive();typed_links();derived();additional_boundaries();std::cout<<"PASS "<<assertions<<" semantic assertions\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL after "<<assertions<<": "<<e.what()<<'\n';return 1;}}

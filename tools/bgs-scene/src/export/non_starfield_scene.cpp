@@ -126,6 +126,8 @@ constexpr std::string_view accepted_notes[]{
     // A shape's per-particle stream is not drawn; its static triangles are.
     "particle_geometry_not_drawn:block ",
     "effect_shader_not_drawn:block ",
+    // The scene-dependent refraction layer is absent; sibling opaque draws remain.
+    "refraction_not_drawn:block ",
     "material_constant_grey:block ",
     // A cube or volume texture is projected from its first face.
     "texture_cube_first_face:",
