@@ -422,7 +422,7 @@ def collect_starfield_preview(cell_refs, children):
                      "area": {"width": width, "height": height, "radius": emitter_radius},
                      "notes": notes})
     return {"schema": "bgs-scene-starfield-light-preview/v1", "lights": rows, "skipped": skipped,
-            "localLightLimit": 8, "rangePolicy": "DAT2 in preview world metres; XRDS ignored"}
+            "rangePolicy": "DAT2 in preview world metres; XRDS ignored"}
 
 
 # --------------------------------------------------------------------------- text rendering

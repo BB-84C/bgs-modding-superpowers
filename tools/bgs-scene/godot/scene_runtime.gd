@@ -125,7 +125,9 @@ func setup_receipt() -> Dictionary:
 				adopted.append({"name": str(lamp.name), "kind": lamp.get_class(), "energy": lamp.light_energy,
 					"range": lamp.spot_range if lamp is SpotLight3D else lamp.omni_range,
 					"position": [lamp.position.x,lamp.position.y,lamp.position.z]})
-		receipt["starfield_lights"] = {"available":_starfield_lamps.size(),"active":adopted}
+		receipt["starfield_lights"] = {"available":_starfield_lamps.size(),"active":adopted,
+			"rendering_method":RenderingServer.get_current_rendering_method(),
+			"configured_cluster_elements":ProjectSettings.get_setting("rendering/limits/cluster_builder/max_clustered_elements",512)}
 	return receipt
 
 
@@ -260,8 +262,10 @@ func _device() -> bool:
 	print("BGS_SCENE_DEVICE ",JSON.stringify(facts))
 	if not _capture_effective.device_kind in ["hardware","software-regression"]: return _v.fail("$device","device_kind","Unknown resolved device kind; no implicit CPU policy")
 	var expected_type=RenderingDevice.DEVICE_TYPE_DISCRETE_GPU if _capture_effective.device_kind=="hardware" else RenderingDevice.DEVICE_TYPE_CPU
-	if facts.driver!="d3d12" or facts.method!="mobile" or facts.adapter_type!=expected_type or facts.name!=_args["--expected-device-name"] or typeof(facts.render_loop_enabled)!=TYPE_BOOL or facts.render_loop_enabled:
-		return _v.fail("$device","device","Actual D3D12/mobile/kind/exact-name/loop-disabled device differs; no hardware/software/backend fallback")
+	# Both RD backends are admitted here; the parent pins and checks the exact
+	# requested method against ready.json, so renderer fallback cannot pass.
+	if facts.driver!="d3d12" or not facts.method in ["mobile", "forward_plus"] or facts.adapter_type!=expected_type or facts.name!=_args["--expected-device-name"] or typeof(facts.render_loop_enabled)!=TYPE_BOOL or facts.render_loop_enabled:
+		return _v.fail("$device","device","Actual D3D12/kind/exact-name/loop-disabled device differs; no hardware/software/backend fallback")
 	for key in ["d3d12","vulkan","opengl3"]:
 		var value = facts.fallbacks[key]
 		if typeof(value)!=TYPE_BOOL or value: return _v.fail("$device","fallback","Fallback not explicitly disabled")
@@ -761,7 +765,6 @@ func _add_starfield_lamps(rows: Array) -> void:
 		lamp.light_energy = row.energy
 		lamp.light_specular = 0.20
 		lamp.shadow_enabled = false
-		lamp.visible = false
 		_world.add_child(lamp)
 		if lamp is SpotLight3D:
 			var aim: Vector3 = (P * _vec(row.direction)).normalized()
@@ -770,15 +773,6 @@ func _add_starfield_lamps(rows: Array) -> void:
 
 
 func _place_cell_lights(eye: Vector3) -> void:
-	if not _starfield_lamps.is_empty():
-		# Mobile supports at most eight local lights per mesh. Prioritize the
-		# camera and the surface immediately ahead of it, not distant fixtures.
-		var pivot: Vector3 = eye - _camera.basis.z * 2.0
-		var order := _starfield_lamps.duplicate()
-		order.sort_custom(func(a: Light3D, b: Light3D):
-			return pivot.distance_squared_to(a.position) < pivot.distance_squared_to(b.position))
-		for i in range(order.size()):
-			order[i].visible = i < 8
 	# Only the nearest lights are switched on: an interior can carry dozens of candles and every
 	# extra omni costs a forward pass. Distances are measured in the same converted frame.
 	if _omni_lights.is_empty():

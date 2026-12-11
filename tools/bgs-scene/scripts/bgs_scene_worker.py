@@ -499,12 +499,16 @@ def write_preview_settings(stage, projection, fov, near=None, height_fog=None, s
         (Path(stage) / "preview.json").write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
 
 
-def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin):
+def resident_rendering_method(game, starfield_lights):
+    return "forward_plus" if game == "starfield" and (starfield_lights or {}).get("lights") else "mobile"
+
+
+def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin, rendering_method="mobile"):
     return [
         str(godot),
         "--path", str(stage),
         "--rendering-driver", "d3d12",
-        "--rendering-method", "mobile",
+        "--rendering-method", rendering_method,
         "--gpu-index", str(adapter_index),
         "--audio-driver", "Dummy",
         "--xr-mode", "off",
@@ -658,7 +662,7 @@ def _last_lines(path, count=20):
     return lines[-count:]
 
 
-def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, timeout):
+def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, timeout, method="mobile"):
     ready_path = layout["worker"] / "ready.json"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -679,7 +683,8 @@ def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, ti
                     "check --adapter-index/--device-name (no silent fallback)",
                     exit_code=EXIT_PROCESS,
                 )
-            require(device.get("driver") == "d3d12" and device.get("method") == "mobile", "ready_device", "worker is not D3D12/mobile")
+            require(device.get("driver") == "d3d12" and device.get("method") == method,
+                    "ready_device", f"worker is not D3D12/{method}")
             require(device.get("render_loop_enabled") is False, "ready_device", "render loop must stay disabled")
             return ready
         code = process.poll()
@@ -874,12 +879,21 @@ def command_start(args):
     startup["lifecycle"] = lifecycle
     startup_pin = write_new_json(layout["startup"], startup)
     prepare_profile(layout)
-    argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin)
+    starfield_lights = getattr(args, "starfield_lights", None)
+    method = resident_rendering_method(loaded["game"], starfield_lights)
+    argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin, method)
     started = time.time()
     process = spawn_resident_worker(argv, layout, lifecycle, getattr(args, "detachable", True))
     try:
         hidden = hide_process_windows(process.pid)
-        ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin, args.ready_timeout)
+        ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin,
+                               args.ready_timeout, method)
+        if method == "forward_plus":
+            setup = (ready.get("setup") or {}).get("starfield_lights") or {}
+            authored_count = len(starfield_lights["lights"])
+            require((ready.get("device") or {}).get("method") == method and
+                    len(setup.get("active") or []) == authored_count,
+                    "starfield_lights", f"Forward+ worker did not enable all {authored_count} authored light placements")
         observed_fog = (ready.get("setup") or {}).get("preview_fog")
         if height_fog is not None:
             require(isinstance(observed_fog, dict) and observed_fog.get("mode") == height_fog["mode"],

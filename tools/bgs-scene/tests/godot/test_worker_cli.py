@@ -232,6 +232,18 @@ class StarfieldCellBudgetTests(unittest.TestCase):
 
 
 class StarfieldAuthoredLightTests(unittest.TestCase):
+    def test_only_starfield_with_authored_lights_requests_forward_plus(self):
+        doc = {"lights": [{} for _ in range(16)]}
+        for game, lights, expected in [("starfield", doc, "forward_plus"),
+                                       ("starfield", {"lights": []}, "mobile"),
+                                       ("starfield", None, "mobile"),
+                                       ("skyrim-ng", doc, "mobile"),
+                                       ("fallout4", doc, "mobile")]:
+            method = worker.resident_rendering_method(game, lights)
+            self.assertEqual(method, expected)
+            command = worker.worker_argv("godot", "stage", 1, "log", "startup", {"bytes": 1, "sha256": "x"}, method)
+            self.assertEqual(command[command.index("--rendering-method") + 1], expected)
+
     def test_actual_dat2_defines_extent_and_type_xrds_does_not(self):
         from cell_lights import collect_starfield_preview
         from copy import deepcopy
