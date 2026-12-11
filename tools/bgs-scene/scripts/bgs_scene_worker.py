@@ -2589,7 +2589,9 @@ def command_view(args):
     if args.root is not None:
         root = Path(godot_session.ordinary_path(str(args.root)))
         require(root.is_dir(), "view_root", "--root must be the frozen asset root directory")
-    elif not args.asset_source:
+    elif not args.asset_source and not args.asset_archive:
+        # Archives are a root source in their own right: the cell arm freezes what it needs
+        # out of them, so requiring --asset-source rejected every archive-only call.
         raise WorkerError("view_root", "give --root, --asset-archive or --asset-source")
     exporter = Path(godot_session.ordinary_path(str(args.exporter)))
     require(exporter.is_file(), "view_exporter", "--exporter must be an existing executable")

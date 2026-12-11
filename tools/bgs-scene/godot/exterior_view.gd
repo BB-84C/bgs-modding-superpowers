@@ -363,6 +363,10 @@ func _tint_subtree(node: Node, color, prefix: String) -> void:
 ## Nested LOD ladder: level i is cut outside its `footprint` (the previous level's world rect or,
 ## for the finest level, the near block), and its clipped boundary is stitched onto the previous
 ## level's outer edge profile so the two heightfields meet without a step.
+#: Levels that declared pages but resolved none, recorded in the ring receipt as page_gaps.
+var _ring_page_gaps: Array = []
+
+
 func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	var levels: Array = ring_cfg.get("levels", [])
@@ -384,6 +388,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var expected := _near_block_rect(near_cells)
 	var skipped: Array = []
 	var level_reports: Array = []
+	var ring_page_gaps: Array = _ring_page_gaps
 	var profiles: Array = []
 	var previous_rect: Array = []
 	var previous_native: Array = []
@@ -463,7 +468,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		_fail("lod_ring_inside_near_block", 65)
 		return {}
 	var first_footprint: Array = levels[0].get("footprint", []) if not levels.is_empty() else []
-	return {"levels": level_reports, "level_count": level_reports.size(),
+	return {"levels": level_reports, "page_gaps": _ring_page_gaps,
 		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
 		"textures": loaded_textures, "triangles_in": triangles_in, "triangles_drawn": drawn,
 		"triangles_inside": inside, "skirt_triangles": 0, "footprint": first_footprint,
@@ -562,12 +567,13 @@ func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
 			"footprint": level_cfg.get("footprint", [])}
 		_fail("lod_ring_no_tiles", 65)
 		return {}
+	# A level that declares pages but resolves none used to draw untextured geometry silently.
+	# Report it without failing: a page whose mip chain a game ships truncated would otherwise
+	# take a whole exterior down. The gap lands in the receipt as page_gaps.
 	var pages_declared: Array = level_cfg.get("textures", [])
 	if not pages_declared.is_empty() and unified_page.is_empty():
-		_fail_detail = {"level": int(level_cfg.get("level", 0)), "pages": pages_declared.size(),
-			"skipped": skipped}
-		_fail("lod_ring_no_pages", 65)
-		return {}
+		_ring_page_gaps.append({"level": int(level_cfg.get("level", 0)),
+			"pages_declared": pages_declared.size(), "tiles": tiles.size()})
 	return tiles
 
 
