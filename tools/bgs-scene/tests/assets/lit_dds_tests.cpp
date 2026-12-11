@@ -129,7 +129,13 @@ void negatives() {
         if(!allowed){const auto f=file(fixture(format));rejects("unsupported_format",[&]{read_lit_dds(f,role);});}
     }
     auto b=fixture();
-    for(size_t at:{112u,116u,120u,124u}){auto x=b;put(x,at,0x200);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::roughness);});}
+    for(size_t at:{112u,116u,120u,124u}) {
+        auto flagged=b;put(flagged,at,0x200);
+        const auto first=read_lit_dds(file(flagged),LitRole::roughness);
+        check(first.mips.size()==1&&first.mips[0].offset==128&&first.mips[0].size_bytes==8&&
+            first.cube_or_volume==(at==112)&&first.unknown_caps==(at!=112),"DDS caps preserve one verified slice and report unsupported metadata");
+        flagged.push_back(0);rejects("malformed_input",[&]{read_lit_dds(file(flagged),LitRole::roughness);});
+    }
     for(uint32_t depth:{2u,0xffffffffu}){auto x=b;put(x,24,depth);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::roughness);});}
     auto x=b;put(x,8,0x8a1007);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::roughness);});
     x=b;put(x,16,16385);rejects("resource_limit",[&]{read_lit_dds(file(x),LitRole::roughness);});
@@ -138,7 +144,13 @@ void negatives() {
     x=b;put(x,28,4);rejects("malformed_input",[&]{read_lit_dds(file(x),LitRole::roughness);});
     x=b;put(x,20,16);rejects("malformed_input",[&]{read_lit_dds(file(x),LitRole::roughness);});
     x=b;put(x,80,0x44);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::roughness);});
-    for(uint32_t fmt:{80u,81u,83u,84u}){x=fixture(dx10);put(x,128,fmt);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::normal);});}
+    for(uint32_t fmt:{80u,81u}){x=fixture(dx10);put(x,128,fmt);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::normal);});}
+    x=fixture(dx10);put(x,128,84);put(x,20,16);
+    rejects("malformed_input",[&]{read_lit_dds(file(x),LitRole::normal);});
+    x.resize(148+16);x[148]=127;x[156]=129;
+    const auto signed_dx10=read_lit_dds(file(x),LitRole::normal);
+    check(signed_dx10.dxgi_format==84&&signed_dx10.mips[0].size_bytes==16&&
+          probe_lit_texel(signed_dx10,LitRole::normal,0,0,0)[1]==-1,"authored DX10 BC5_SNORM reaches the signed normal decoder");
     for(uint32_t count:{0u,2u}){x=fixture(dx10);put(x,140,count);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::color);});}
     x=fixture(dx10);put(x,136,4);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::color);});
     x=fixture(dx10);put(x,132,4);rejects("unsupported_format",[&]{read_lit_dds(file(x),LitRole::color);});
