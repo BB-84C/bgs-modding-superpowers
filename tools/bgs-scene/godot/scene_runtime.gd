@@ -44,6 +44,9 @@ var _light_entries: Array = []
 var _light_limit: int = 8
 var _omni_lights: Array = []
 var _starfield_lamps: Array = []
+const SHADOW_LIGHT_LIMIT := 4
+var _native_shadow_roles: Dictionary = {}
+var _shadow_casters: Dictionary = {}
 var _attempted = false
 var _assembled = false
 var _ready = false
@@ -128,6 +131,9 @@ func setup_receipt() -> Dictionary:
 		receipt["starfield_lights"] = {"available":_starfield_lamps.size(),"active":adopted,
 			"rendering_method":RenderingServer.get_current_rendering_method(),
 			"configured_cluster_elements":ProjectSettings.get_setting("rendering/limits/cluster_builder/max_clustered_elements",512)}
+	if not _shadow_casters.is_empty():
+		receipt["authored_shadows"] = {"limit": SHADOW_LIGHT_LIMIT, "atlas_size": _viewport.positional_shadow_atlas_size,
+			"active": _shadow_casters.duplicate()}
 	return receipt
 
 
@@ -667,6 +673,9 @@ func _assemble() -> bool:
 		_omni_lights.append(omni)
 	var cell_light = _scene.get("cell_lighting")
 	if cell_light is Dictionary:
+		var roles: Variant = preview.get("native_shadow_roles")
+		if native_dialect and cell_light.cell.interior and roles is Dictionary:
+			_native_shadow_roles = roles
 		var ambient = cell_light.get("ambient")
 		if ambient is Array and ambient.size() == 3:
 			env.ambient_light_color = Color(float(ambient[0]), float(ambient[1]), float(ambient[2]))
@@ -765,6 +774,8 @@ func _add_starfield_lamps(rows: Array) -> void:
 		lamp.light_energy = row.energy
 		lamp.light_specular = 0.20
 		lamp.shadow_enabled = false
+		lamp.set_meta("authored_shadow", row.get("castsShadows",false) == true)
+		lamp.set_meta("form_id", str(row.formId))
 		_world.add_child(lamp)
 		if lamp is SpotLight3D:
 			var aim: Vector3 = (P * _vec(row.direction)).normalized()
@@ -773,8 +784,26 @@ func _add_starfield_lamps(rows: Array) -> void:
 
 
 func _place_cell_lights(eye: Vector3) -> void:
-	# Only the nearest lights are switched on: an interior can carry dozens of candles and every
-	# extra omni costs a forward pass. Distances are measured in the same converted frame.
+	_shadow_casters.clear()
+	# Forward+ keeps every SF lamp lit. Only the shadow-map budget follows the camera.
+	var eligible: Array = []
+	for lamp in _starfield_lamps:
+		lamp.shadow_enabled = false
+		if lamp.get_meta("authored_shadow", false):
+			eligible.append(lamp)
+	eligible.sort_custom(func(a: Light3D, b: Light3D):
+		var da := eye.distance_squared_to(a.position)
+		var db := eye.distance_squared_to(b.position)
+		return String(a.name) < String(b.name) if da == db else da < db)
+	for i in range(mini(SHADOW_LIGHT_LIMIT, eligible.size())):
+		var lamp: Light3D = eligible[i]
+		_viewport.positional_shadow_atlas_16_bits = false
+		lamp.shadow_bias = 0.20
+		lamp.shadow_normal_bias = 2.0
+		lamp.shadow_enabled = true
+		_shadow_casters[lamp.get_meta("form_id")] = {"authored_role":"spot","node":lamp.get_class()}
+	# Preserve the native lighting budget. Grant a shadow map only to a visible
+	# authored caster; do not substitute an unflagged nearby fill light.
 	if _omni_lights.is_empty():
 		return
 	var ranked: Array = []
@@ -787,6 +816,7 @@ func _place_cell_lights(eye: Vector3) -> void:
 	ranked.sort_custom(func(a, b): return a[0] < b[0])
 	for i in range(_omni_lights.size()):
 		var omni: OmniLight3D = _omni_lights[i]
+		omni.shadow_enabled = false
 		if i >= ranked.size():
 			omni.visible = false
 			continue
@@ -796,6 +826,11 @@ func _place_cell_lights(eye: Vector3) -> void:
 		omni.omni_range = _light_preview_range(float(pick[2].get("radius", 256.0)))
 		var colour = pick[2].get("color", [1.0, 1.0, 1.0])
 		omni.light_color = Color(float(colour[0]), float(colour[1]), float(colour[2]))
+		var form := str(pick[2].get("formId", ""))
+		var role: String = _native_shadow_roles.get(form, "")
+		if not role.is_empty() and _shadow_casters.size() < SHADOW_LIGHT_LIMIT:
+			omni.shadow_enabled = true
+			_shadow_casters[form] = {"authored_role":role,"node":"OmniLight3D"}
 
 func _vec(a: Array) -> Vector3: return Vector3(_v.fp(a[0]),_v.fp(a[1]),_v.fp(a[2]))
 func _vec4(a: Array) -> Vector4: return Vector4(a[0],a[1],a[2],a[3])

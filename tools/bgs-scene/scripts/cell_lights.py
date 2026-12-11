@@ -337,6 +337,30 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
     }
 
 
+def native_interior_shadow_roles(pages, game):
+    """Authoritative inline LIGH flags only; legacy text lists do not qualify."""
+    if game not in {"skyrim-ng", "skyrim-se-classic", "fallout4"} or not pages:
+        return {}
+    cell = pages[0].get("cell") or {}
+    if cell.get("exterior") is not False and cell.get("interior") is not True:
+        return {}
+    result = {}
+    for page in pages:
+        for ref in select_light_refs(page):
+            data = ref.get("baseLight") or {}
+            flags = data.get("flagsBinary")
+            if not isinstance(flags, str) or not re.fullmatch(r"[01]{1,32}", flags):
+                continue
+            # xEdit emits flagsBinary least-significant bit FIRST, not as
+            # conventional big-endian binary (e.g. FO4 0x3001 is 10000000000011).
+            # LIGH DATA bits 10–12 are common to these three xEdit dialects.
+            role = next((name for bit, name in ((10, "spot"), (11, "hemisphere"), (12, "omni"))
+                         if len(flags) > bit and flags[bit] == "1"), None)
+            if role and ref.get("formId") and not ref.get("deleted") and not ref.get("initiallyDisabled"):
+                result[ref["formId"]] = role
+    return result
+
+
 def collect_starfield_preview(cell_refs, children):
     """Project actual Starfield lamps without synthesizing TES5/FO4 fog or using XRDS."""
     rows, skipped, bases = [], [], {}
@@ -392,8 +416,7 @@ def collect_starfield_preview(cell_refs, children):
             notes.append("DAT2_RGB_unavailable_to_white")
         if flags & 0x100:
             notes.append("PBR_temperature_not_simulated")
-        if label == "Shadow Spotlight":
-            notes.append("spot_shadows_not_simulated")
+        casts_shadows = label == "Shadow Spotlight"
         if number(xlig.get("fovOffAxis"), 0.0):
             notes.append("off_axis_cone_to_symmetric")
         if number(xlig.get("innerFov"), 0.0) or number(typed.get("Inner FOV", {}).get("value"), 0.0):
@@ -420,7 +443,7 @@ def collect_starfield_preview(cell_refs, children):
                      "falloff": min(4.0, max(0.5, number(dat2.get("falloffExponent"), 1.0))),
                      "halfAngleDegrees": min(89.0, max(1.0, number(dat2.get("fov"), 90.0) * 0.5)),
                      "area": {"width": width, "height": height, "radius": emitter_radius},
-                     "notes": notes})
+                     "castsShadows": casts_shadows, "notes": notes})
     return {"schema": "bgs-scene-starfield-light-preview/v1", "lights": rows, "skipped": skipped,
             "rangePolicy": "DAT2 in preview world metres; XRDS ignored"}
 
