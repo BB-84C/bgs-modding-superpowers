@@ -127,7 +127,12 @@ std::vector<std::string> valid(bool render=false) {
 }
 void reject(const std::vector<std::string>& args,const char* reason=nullptr) {
     reset();const auto reply=run(args);
-    check(reply.status==2 && reply.text.find("\"data\":null")!=std::string::npos && reply.text.find("unexpected_error")==std::string::npos,"untyped/accepted invalid scene request");
+    if(reply.status!=2 || reply.text.find("\"data\":null")==std::string::npos || reply.text.find("unexpected_error")!=std::string::npos) {
+        std::string message="untyped/accepted invalid scene request:";
+        for(const auto& arg:args)message+=" ["+arg+"]";
+        throw std::runtime_error(message+"\n"+reply.text.substr(0,512));
+    }
+    ++checks;
     if(reason)check(reply.text.find(reason)!=std::string::npos,"invalid request rejected for a different reason");
     using namespace scene_cli_test;
     check(providers==0 && reads==0 && loads==0 && renders==0 && stages==0 && publications==0 && cleanups==0,"invalid scene request crossed pre-IO validation");
@@ -209,7 +214,7 @@ void matrix_cli_checks() {
             } else matrix_group(args,"matrix","A");
             reject(args,"Do not mix --place and --place-matrix");
         }
-        args=matrix_request(rendering);for(unsigned i=1;i<65;++i)matrix_group(args,"instance-"+std::to_string(i),"A");reject(args);
+        args=matrix_request(rendering);for(size_t i=1;i<=controlled_instance_budget;++i)matrix_group(args,"instance-"+std::to_string(i),"A");reject(args);
     }
     for(const char* command:{"help","capabilities","inspect","render-asset","inspect-material","inspect-mesh","inspect-geometry","render-geometry","inspect-membership","inspect-diagnostic-scene","render-diagnostic-scene","inspect-lit-geometry","render-lit-geometry","inspect-lit-object","render-lit-object"}) {
         std::vector<std::string> args{command};matrix_group(args,"first","A");reject(args);
@@ -301,9 +306,9 @@ int main() {
                 for(const char* value:{"0","-1","1.5","18446744073709551616","bad"}){args=valid(rendering);args.insert(args.end(),{flag,value});reject(args);}
                 args=valid(rendering);args.insert(args.end(),{flag,"1",flag,"1"});reject(args);
             }
-            for(auto cap:{std::pair{"--max-scene-models","65"},std::pair{"--max-scene-instances","65"},
-                    std::pair{"--max-scene-draws","4097"},std::pair{"--max-object-surfaces","4097"}}) {
-                args=valid(rendering);args.insert(args.end(),{cap.first,cap.second});reject(args);
+            for(auto cap:{std::pair{"--max-scene-models",controlled_instance_budget+1},std::pair{"--max-scene-instances",controlled_instance_budget+1},
+                    std::pair{"--max-scene-draws",draw_capacity_budget+1},std::pair{"--max-object-surfaces",size_t(4097)}}) {
+                args=valid(rendering);args.insert(args.end(),{cap.first,std::to_string(cap.second)});reject(args);
             }
         }
         for(const char* flag:{"--out","--device","--width","--view","--light-direction","--environment-samples"}){auto args=valid();args.insert(args.end(),{flag,"1"});reject(args);}
