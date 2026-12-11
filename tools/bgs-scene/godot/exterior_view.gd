@@ -1238,8 +1238,8 @@ func _shoot() -> void:
 
 const BTD_TERRAIN_SHADER := """shader_type spatial;
 render_mode cull_disabled;
-uniform sampler2D index_tex : filter_nearest;
-uniform sampler2D weight_tex : filter_linear;
+uniform sampler2D index_tex : filter_nearest, repeat_disable;
+uniform sampler2D weight_tex : filter_linear, repeat_disable;
 uniform sampler2D tex0 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex1 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex2 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
@@ -1247,8 +1247,8 @@ uniform sampler2D tex3 : source_color, filter_linear_mipmap_anisotropic, repeat_
 uniform sampler2D tex4 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex5 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex6 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
-uniform float grid_size = 640.0;
-uniform float world_origin = -200.0;
+uniform vec2 grid_size = vec2(640.0);
+uniform vec2 world_origin = vec2(-200.0);
 uniform float sample_step = 0.78125;
 uniform float tiling = 10.0;
 varying vec3 wp;
@@ -1274,13 +1274,13 @@ vec3 sample_layers(vec2 uv_index, vec2 uv_tile) {
 void fragment() {
 	// Godot Z = -native Y, so the native ground plane is (wp.x, -wp.z).
 	vec2 native = vec2(wp.x, -wp.z);
-	vec2 idx_uv = (native - vec2(world_origin)) / (sample_step * grid_size);
+	vec2 idx_uv = (native - world_origin) / (sample_step * grid_size);
 	vec2 uv_tile = native / tiling;
 	// Layer indices are per BTD sample (0.78 m), so nearest sampling paints a staircase wherever
 	// the secondary layer changes -- the weight page cannot hide that, it only ramps between the
 	// two layers of *one* sample. Read the four neighbouring samples and blend their layer
 	// colours bilinearly: a material boundary becomes a one-sample ramp instead of a block edge.
-	vec2 size = vec2(grid_size);
+	vec2 size = grid_size;
 	vec2 g = idx_uv * size - 0.5;
 	vec2 cell = floor(g);
 	vec2 f = clamp(g - cell, 0.0, 1.0);
@@ -1410,8 +1410,10 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 			_fail("btd_material_dds", 65)
 			return {}
 		material.set_shader_parameter("tex%d" % slot, ImageTexture.create_from_image(page))
-	material.set_shader_parameter("grid_size", float(width))
-	material.set_shader_parameter("world_origin", float(grid.get("worldOrigin", -200.0)))
+	var old_origin := float(grid.get("worldOrigin", -200.0))
+	var origin := Vector2(float(grid.get("originX", old_origin)), float(grid.get("originY", old_origin)))
+	material.set_shader_parameter("grid_size", Vector2(width, height))
+	material.set_shader_parameter("world_origin", origin)
 	material.set_shader_parameter("sample_step", float(grid.get("sampleStep", 0.78125)))
 	material.set_shader_parameter("tiling", float(grid.get("tiling", 10.0)))
 	material.set_shader_parameter("ambient", float(grid.get("ambient", 0.45)))
@@ -1424,7 +1426,7 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	for index in width * height:
 		_btd_heights[index] = heights_raw.decode_float(index * 4)
 	_btd_grid = {"width": width, "height": height,
-		"worldOrigin": float(grid.get("worldOrigin", -200.0)),
+		"origin": origin,
 		"sampleStep": float(grid.get("sampleStep", 0.78125))}
 	return {"cells": int(grid.get("cells", 25)), "surfaces": 1}
 
@@ -1437,10 +1439,10 @@ func _btd_ground_offset(x: float, y: float) -> float:
 		return 0.0
 	var width := int(_btd_grid.width)
 	var height := int(_btd_grid.height)
-	var origin := float(_btd_grid.worldOrigin)
+	var origin: Vector2 = _btd_grid.origin
 	var step := float(_btd_grid.sampleStep)
-	var gx := (x - origin) / step
-	var gy := (-y - origin) / step
+	var gx := (x - origin.x) / step
+	var gy := (-y - origin.y) / step
 	if gx < 0.0 or gy < 0.0 or gx > float(width - 1) or gy > float(height - 1):
 		return 0.0
 	var x0 := int(floor(gx))

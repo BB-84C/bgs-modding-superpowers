@@ -145,6 +145,8 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
         argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid),
           "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
         argv.push("--exporter", String(extras.exporter), "--data-dir", extras.dataDir);
+        if (extras.cdb) argv.push("--cdb", extras.cdb);
+        if (extras.diagnostic) argv.push("--diagnostic", extras.diagnostic);
         if (extras.ring) argv.push("--ring", extras.ring);
         if (extras.camera) argv.push(...cameraArgs(extras.camera));
         if (extras.cameraHeight !== undefined) argv.push("--camera-height", String(extras.cameraHeight));

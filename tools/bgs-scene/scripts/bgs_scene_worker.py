@@ -1406,7 +1406,7 @@ def read_cell_rows(pipe, file_name, cell_form, collect=None):
     return native, "cell.references"
 
 
-def build_cell_scene(rows):
+def build_cell_scene(rows, *, full_form_ids=False):
     """Collapse roster rows into the exporter's model/instance groups, skipping non-content.
 
     One filter for every roster source: a marker NIF, an ambient-FX mesh and a reference with no
@@ -1431,7 +1431,8 @@ def build_cell_scene(rows):
         if logical not in models:
             models[logical] = "m%03d_%s" % (len(models), _model_id(logical))
         radians = row["angles"]
-        instances.append({"refr": "refr-" + row["refr"].upper().zfill(8)[-6:],
+        form = row["refr"].upper().zfill(8)
+        instances.append({"refr": "refr-" + (form if full_form_ids else form[-6:]),
                           "logical": logical, "model": models[logical],
                           "translation": row["translation"], "angles": row["angles"],
                           "scale": row["scale"],
@@ -2409,8 +2410,21 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
         argv.append("--no-ring")
     else:
         argv.extend(["--ring-levels", str(getattr(args, "ring_levels", None) or "4,16")])
-    completed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=args.job_timeout + 600)
+    if game == "starfield":
+        if getattr(args, "diagnostic", None):
+            argv.extend(["--diagnostic", str(args.diagnostic)])
+        if args.cdb:
+            argv.extend(["--cdb", str(args.cdb)])
+    budget = args.job_timeout if game == "starfield" else args.job_timeout + 600
+    try:
+        completed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=budget)
+    except subprocess.TimeoutExpired as error:
+        tail = error.stdout or b""
+        if isinstance(tail, bytes):
+            tail = tail.decode("utf-8", errors="replace")
+        raise WorkerError("worldspace_build_timeout", "exterior build exceeded %s s\n%s" %
+                          (budget, tail[-2000:])) from None
     if completed.returncode != 0:
         raise WorkerError("worldspace_build",
                           "the exterior chain failed (exit %d)\n%s\n%s"
@@ -2524,12 +2538,24 @@ def fill_unresolved_pages(page_table_path):
     return {"resolved": len(counts), "filled": filled, "fallback": fallback_page}
 
 
+def worldspace_selector(value):
+    file, sep, form = value.strip().rpartition(":")
+    if not sep:
+        file = None
+    else:
+        require(bool(re.fullmatch(r"[^:/\\]+\.(?:esm|esp|esl)", file, re.I)),
+                "worldspace_form_id", "Invalid WRLD plugin name: " + file)
+    if form[:2].lower() == "0x":
+        form = form[2:]
+    require(bool(re.fullmatch(r"[a-fA-F0-9]{1,8}", form)), "worldspace_form_id",
+            "--worldspace needs a hex form id, optionally FILE:FORMID")
+    return file, form.upper().zfill(8)
+
+
 def command_worldspace_view(args):
     """One command for a zero-config exterior frame: the chain in, a pinned job and one PNG out."""
     if args.game is not None and args.game not in VIEW_GAMES:
         raise WorkerError("view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
-    if args.cdb is not None:
-        raise WorkerError("view_cdb", "--cdb is starfield-only; the worldspace view is TES5/FO4")
     if not isinstance(args.grid, list) or len(args.grid) != 4:
         raise WorkerError("worldspace_grid",
                           "--worldspace needs --grid x0 y0 x1 y1 (inclusive cell grid)")
@@ -2537,27 +2563,35 @@ def command_worldspace_view(args):
     grid_max = [int(args.grid[2]), int(args.grid[3])]
     if grid_min[0] > grid_max[0] or grid_min[1] > grid_max[1]:
         raise WorkerError("worldspace_grid", "--grid needs x0 <= x1 and y0 <= y1")
-    worldspace_id = args.worldspace[2:] if args.worldspace[:2].lower() == "0x" else args.worldspace
-    require(bool(worldspace_id) and all(c in "0123456789abcdefABCDEF" for c in worldspace_id)
-            and len(worldspace_id) <= 8, "worldspace_form_id",
-            "--worldspace must be a hex form id: " + str(args.worldspace))
-    worldspace_id = worldspace_id.upper().zfill(8)
+    selected_file, worldspace_id = worldspace_selector(args.worldspace)
     data_dir = worldspace_data_dir(args)
     exporter = Path(godot_session.ordinary_path(str(args.exporter)))
     require(exporter.is_file(), "view_exporter", "--exporter must be an existing executable")
-    terrain = worldspace_terrain(exporter, getattr(args, "terrain", None))
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         _xedit_call(pipe, "system.ping", {}, "xEdit session")
         files = _xedit_call(pipe, "files.list", {}, "file list").get("files") or []
         require(isinstance(files, list) and files, "xedit_files", "daemon reports no loaded files")
         game = args.game or infer_game(pipe, files)
-        if game == "starfield":
-            raise WorkerError("worldspace_game",
-                              "starfield exteriors use the BTD terrain source; this command is TES5/FO4")
-        worldspace_file = _file_for_form_id(files, worldspace_id)
+        starfield = game == "starfield"
+        require(starfield or not args.cdb, "view_cdb", "--cdb is starfield-only")
+        if selected_file:
+            worldspace_file = next((f["fileName"] for f in files
+                                    if str(f.get("fileName", "")).casefold() == selected_file.casefold()), None)
+        else:
+            worldspace_file = _file_for_form_id(files, worldspace_id)
+        require(worldspace_file is not None, "worldspace_form_id", "WRLD plugin is not loaded")
         identity = _xedit_call(pipe, "records.get",
                                {"file": worldspace_file, "formId": worldspace_id},
                                "worldspace identity")
+    ring = getattr(args, "ring", None) or []
+    if starfield:
+        require(not ring, "worldspace_ring", "Starfield BTD has no classic LOD ring")
+        terrain = Path(getattr(args, "terrain", None) or os.environ.get("BGS_SCENE_BTD")
+                       or exporter.with_name("bgs-scene-btd.exe"))
+        require(terrain.is_file(), "worldspace_terrain",
+                "Starfield needs bgs-scene-btd beside the exporter or BGS_SCENE_BTD")
+    else:
+        terrain = worldspace_terrain(exporter, getattr(args, "terrain", None))
     layout = new_session_layout(args.work_root, args.session_id)
     session_dir = layout["session_dir"]
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -2569,20 +2603,23 @@ def command_worldspace_view(args):
                                  file_name=worldspace_file, worldspace_id=worldspace_id,
                                  build_dir=build_dir)
     built_seconds = round(time.time() - clock0, 2)
-    land = read_json(build_dir / "land.json")
-    rows = read_json(build_dir / "roster.json")
-    require(bool(land.get("cells")), "worldspace_terrain",
-            "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
-    page_summary = fill_unresolved_pages(build_dir / "pages.json")
-    camera = worldspace_camera(land, grid_min, grid_max,
-                               [row for row in rows if row.get("model")],
-                               exterior_camera_argument(getattr(args, "camera", None)),
-                               height=getattr(args, "camera_height", None),
-                               distance=getattr(args, "camera_distance", None),
-                               yaw=getattr(args, "camera_yaw", None))
-    # The chain owns land/pages/package/ring pins; a view owns the frame: resolution, device,
-    # the cameras it renders and -- when asked -- its own ring documents.
     job = read_json(build_dir / "job.json")
+    override = exterior_camera_argument(getattr(args, "camera", None))
+    page_summary = None
+    if starfield:
+        camera = override or job["poses"][0]["camera"]
+        camera["fov"] = camera.get("fov") or args.fov or WORLDSPACE_DEFAULT_FOV
+    else:
+        land = read_json(build_dir / "land.json")
+        rows = read_json(build_dir / "roster.json")
+        require(bool(land.get("cells")), "worldspace_terrain",
+                "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
+        page_summary = fill_unresolved_pages(build_dir / "pages.json")
+        camera = worldspace_camera(land, grid_min, grid_max,
+                                   [row for row in rows if row.get("model")], override,
+                                   height=getattr(args, "camera_height", None),
+                                   distance=getattr(args, "camera_distance", None),
+                                   yaw=getattr(args, "camera_yaw", None))
     job["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
     job["device"] = {"kind": args.device}
     job["device_name"] = args.device_name
@@ -2621,7 +2658,9 @@ def command_worldspace_view(args):
         "png": {"path": str(png), "bytes": png.stat().st_size},
         "frames": [{"id": frame["id"], "path": frame["path"], "bytes": frame["bytes"]}
                    for frame in result["frames"]],
-        "timings": {"build_s": built_seconds},
+        "timings": {**built.get("timings", {}), "build_s": built_seconds,
+                    "render_s": result.get("elapsed_s")},
+        "btd": built.get("btd"),
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),
     }

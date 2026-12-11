@@ -116,17 +116,37 @@ def dds_level_zero(path: Path) -> dict | None:
             "level_zero": size, "bytes": raw[offset:offset + size]}
 
 
+BTD_SAMPLES = 128
+BTD_CELL_UNITS = 100.0
+BTD_FULL_GRID = (-2, -2, 2, 2)
+
+
+def surface_texels(ltex, codes, slots):
+    base = slots[ltex[0]]
+    result = bytearray()
+    unresolved = 0
+    for code in codes:
+        slot, weight = code & 7, code >> 3
+        if slot and weight and (slot >= len(ltex) or ltex[slot] not in slots):
+            unresolved += 1
+            slot = 0
+        second = slots[ltex[slot]] if slot and weight else base
+        result.extend((base, second, min(255, weight >> 4) if slot and weight else 0, 255))
+    return result, unresolved
+
+
 def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
-                 z_sign: float = -1.0) -> tuple[bytes, int, int]:
-    """One quad grid over the 5x5 BTD cells, in y-up axes, with the native-Z height grid."""
-    samples = 128
-    cells = (-2, -1, 0, 1, 2)
-    step = 100.0 / samples
-    origin = -200.0
-    big = samples * len(cells)
-    heights = [0.0] * (big * big)
-    for cx in cells:
-        for cy in cells:
+                 z_sign: float = -1.0, grid=BTD_FULL_GRID) -> tuple[bytes, int, int]:
+    """One quad grid over the requested BTD cells, in y-up axes, with native-Z heights."""
+    x0, y0, x1, y1 = grid
+    if not (-2 <= x0 <= x1 <= 2 and -2 <= y0 <= y1 <= 2):
+        raise ValueError('BTDB v6 coverage is the centered 5x5 grid [-2,-2,2,2]')
+    samples = BTD_SAMPLES
+    step = BTD_CELL_UNITS / samples
+    width, height = samples * (x1 - x0 + 1), samples * (y1 - y0 + 1)
+    heights = [0.0] * (width * height)
+    for cx in range(x0, x1 + 1):
+        for cy in range(y0, y1 + 1):
             p = subprocess.run([str(btd_exe), "inspect-btd-cell", "--root", str(root),
                                 "--input", logical, "--x", str(cx), "--y", str(cy)],
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -140,25 +160,25 @@ def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
             for index, code in enumerate(codes):
                 v, u = divmod(index, samples)
                 z = lo + (hi - lo) * float(code) / 65535.0
-                gx = (cx + 2) * samples + u
-                gy = (cy + 2) * samples + v
-                heights[gy * big + gx] = z
+                gx = (cx - x0) * samples + u
+                gy = (cy - y0) * samples + v
+                heights[gy * width + gx] = z
     vertices: list[float] = []
     uvs: list[float] = []
     indices: list[int] = []
-    for gy in range(big):
-        for gx in range(big):
-            x = origin + gx * step
-            y = origin + gy * step
-            z = heights[gy * big + gx]
+    for gy in range(height):
+        for gx in range(width):
+            x = x0 * BTD_CELL_UNITS + gx * step
+            y = y0 * BTD_CELL_UNITS + gy * step
+            z = heights[gy * width + gx]
             # y-up frame the viewer works in after its own object-frame rotation.
             vertices.extend((x, z, z_sign * y))
             uvs.extend((x / 100.0, y / 100.0))
-    for gy in range(big - 1):
-        for gx in range(big - 1):
-            i0 = gy * big + gx
+    for gy in range(height - 1):
+        for gx in range(width - 1):
+            i0 = gy * width + gx
             i1 = i0 + 1
-            i2 = i0 + big
+            i2 = i0 + width
             i3 = i2 + 1
             indices.extend((i0, i1, i2, i1, i3, i2))
     heights_out.write_bytes(struct.pack("<%df" % len(heights), *heights))
@@ -167,7 +187,7 @@ def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
     blob += struct.pack("<%df" % len(vertices), *vertices)
     blob += struct.pack("<%df" % len(uvs), *uvs)
     blob += struct.pack("<%dI" % len(indices), *indices)
-    return bytes(blob), big, len(indices) // 3
+    return bytes(blob), width, len(indices) // 3
 
 
 def convert_package(scene: Path, out_dir: Path) -> Path:

@@ -606,9 +606,6 @@ async function main(): Promise<void> {
         }
         const game = (typeof args.game === "string" ? args.game : resolveViewGame(xsession)) as ViewGame | undefined;
         if (!game) return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: `gameMode "${xsession.gameMode}" has no scene product profile.` }, true);
-        if (game === "starfield") {
-          return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: "starfield exteriors use the BTD terrain source; worldspace view is TES5/FO4" }, true);
-        }
         const grid = Array.isArray(args.grid) ? args.grid.map((value) => Number(value)) : [];
         if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "worldspace needs grid [x0, y0, x1, y1] (inclusive cell grid)" }, true);
@@ -972,7 +969,7 @@ async function main(): Promise<void> {
         dataDir: wantsWorldspace
           ? (readXeditSession(xeditSessionId) ?? {}).dataPath
           : undefined,
-        ...(wantsWorldspace ? overviewKnobs(args) : {}),
+        ...(wantsWorldspace ? { ...overviewKnobs(args), jobTimeout: settings.jobTimeoutSeconds } : {}),
         keepSession,
         keepPackage: args.keepPackage === true,
       });
