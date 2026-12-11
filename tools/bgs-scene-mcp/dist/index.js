@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ExteriorStream, streamCamera, streamStderrTail } from "./exterior-stream.js";
 import { buildWorkerArgv, classifyWorkerFailure, normalizeCamera, parseWorkerStdout, sessionRefusalSummary, SessionTable, withSessionSelector, } from "./worker.js";
-import { FROZEN_CACHE_MAX_BYTES, isPidAlive, materializeAssetRoot, pruneFrozenCache, readRoster, readXeditSession, resolveViewCdb, resolveViewGame, stockStarfieldCellArchives, xeditSourceIdentity, xeditRegistryRoot, } from "./zero-config.js";
+import { FROZEN_CACHE_MAX_BYTES, isPidAlive, materializeAssetRoot, leaseExteriorMembers, pruneFrozenCache, readRoster, readXeditSession, resolveViewCdb, resolveViewGame, stockStarfieldCellArchives, xeditSourceIdentity, xeditRegistryRoot, } from "./zero-config.js";
 import { readdirSync as readRegistryDir } from "node:fs";
 import { deleteSceneSessionRecord, observeSceneSessionClose, observeWorkerStarts, sweepStaleSceneSessions, planAdoption, readSceneSessionRecords, removeSessionWorkRoot, writeSceneSessionRecord, } from "./registry.js";
 import { buildRecordBatch, mergeRecordSelectors, framePosition, isRecordSelector, moveCamera, orbitCamera, positionFromFields, } from "./interactive.js";
@@ -1085,6 +1085,11 @@ async function main() {
                     return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
                 }
             }
+            const exteriorSession = wantsWorldspace ? readXeditSession(xeditSessionId) : undefined;
+            const exteriorMembers = exteriorSession && resolvedGame === "starfield"
+                ? leaseExteriorMembers(settings.workRoot, resolvedGame, exteriorSession) : undefined;
+            if (exteriorMembers)
+                scratch.releaseAssets = exteriorMembers.release;
             const config = {
                 python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
                 workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
@@ -1113,9 +1118,8 @@ async function main() {
                 worldspace: wantsWorldspace ? String(args.worldspace).trim() : undefined,
                 grid: wantsWorldspace ? worldspaceGrid : undefined,
                 ring: typeof args.ring === "string" ? args.ring : undefined,
-                dataDir: wantsWorldspace
-                    ? (readXeditSession(xeditSessionId) ?? {}).dataPath
-                    : undefined,
+                dataDir: exteriorSession?.dataPath,
+                frozenMembers: exteriorMembers?.root,
                 ...(wantsWorldspace ? { ...overviewKnobs(args), ...lodKnobs(args), jobTimeout: settings.jobTimeoutSeconds } : {}),
                 keepSession,
                 keepPackage: args.keepPackage === true,

@@ -26,6 +26,7 @@ import {
   FROZEN_CACHE_MAX_BYTES,
   isPidAlive,
   materializeAssetRoot,
+  leaseExteriorMembers,
   pruneFrozenCache,
   readRoster,
   readXeditSession,
@@ -1112,6 +1113,10 @@ async function main(): Promise<void> {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
         }
       }
+      const exteriorSession = wantsWorldspace ? readXeditSession(xeditSessionId) : undefined;
+      const exteriorMembers = exteriorSession && resolvedGame === "starfield"
+        ? leaseExteriorMembers(settings.workRoot, resolvedGame, exteriorSession) : undefined;
+      if (exteriorMembers) scratch.releaseAssets = exteriorMembers.release;
       const config: WorkerConfig = {
         python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
         workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
@@ -1140,9 +1145,8 @@ async function main(): Promise<void> {
         worldspace: wantsWorldspace ? String(args.worldspace).trim() : undefined,
         grid: wantsWorldspace ? worldspaceGrid : undefined,
         ring: typeof args.ring === "string" ? args.ring : undefined,
-        dataDir: wantsWorldspace
-          ? (readXeditSession(xeditSessionId) ?? {}).dataPath
-          : undefined,
+        dataDir: exteriorSession?.dataPath,
+        frozenMembers: exteriorMembers?.root,
         ...(wantsWorldspace ? { ...overviewKnobs(args), ...lodKnobs(args), jobTimeout: settings.jobTimeoutSeconds } : {}),
         keepSession,
         keepPackage: args.keepPackage === true,

@@ -2775,6 +2775,9 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
         if object_lod is True or (object_lod is None and getattr(args,"overview",False)):
             argv.append("--object-lod")
     if game == "starfield":
+        members = getattr(args, "frozen_members", None)
+        if members:
+            argv.extend(["--frozen-members", str(ordinary_directory(members))])
         if getattr(args, "diagnostic", None):
             argv.extend(["--diagnostic", str(args.diagnostic)])
         if args.cdb:
@@ -3015,6 +3018,8 @@ def command_worldspace_view(args):
     job["device"] = {"kind": args.device}
     job["device_name"] = args.device_name
     job["poses"] = [{"id": args.session_id, "camera": camera}]
+    if starfield and not args.keep_package:
+        job["release_packages_on_load"] = True
     if page_summary and page_summary.get("filled"):
         # The table was rewritten after the chain pinned it: re-pin, or the job's own pin check
         # (and the renderer) would read a stale byte count.
@@ -3048,7 +3053,7 @@ def command_worldspace_view(args):
         "land": built.get("land") or {},
         "pages": dict(built.get("pages") or {}, **({"fallback": page_summary}
                                                     if page_summary else {})),
-        "package": built.get("package") or {},
+        "package": {**(built.get("package") or {}), "releasedAfterLoad": result.get("released_packages", 0)},
         "ring": built.get("lod_ring") or job.get("lod_ring") or {},
         "png": {"path": str(png), "bytes": png.stat().st_size},
         "frames": [{"id": frame["id"], "path": frame["path"], "bytes": frame["bytes"]}
@@ -4055,11 +4060,32 @@ def run_exterior_job(args, job, layout, godot, product_root):
         return {"ok": True, "status": "validated", "dry_run": True,
                 "poses": [pose["id"] for pose in job.get("poses", [])],
                 "resolution": job.get("resolution"), "argv": argv, "stage_pins": stage_pins}
+    release_after_load = bool(job.get("release_packages_on_load"))
+    owned = []
+    if release_after_load:
+        pinned = exterior_package_pins(job)
+        build = (layout["session_dir"] / "build").resolve()
+        owned = [Path(pin["path"]).resolve() for pin in pinned]
+        require(all(p.name == "scene.json" and p.parent.parent == build and
+                    re.fullmatch(r"package-[0-9]+(?:-spill-[0-9]+)?", p.parent.name) for p in owned),
+                "exterior_package_owner", "Refusing to release packages outside the owned build")
     started = time.time()
     process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
     hide_process_windows(process.pid)
+    released = 0
     try:
-        exit_code = process.wait(timeout=args.job_timeout)
+        if release_after_load:
+            deadline = time.monotonic() + args.job_timeout
+            while (not (output / "packages-loaded").is_file() and process.poll() is None
+                   and time.monotonic() < deadline):
+                time.sleep(0.1)
+            if (output / "packages-loaded").is_file():
+                for pin in owned:
+                    shutil.rmtree(pin.parent)
+                    released += 1
+            exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        else:
+            exit_code = process.wait(timeout=args.job_timeout)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
@@ -4098,7 +4124,7 @@ def run_exterior_job(args, job, layout, godot, product_root):
             "worker_pid": process.pid, "worker_exit_code": exit_code,
             "ready_ms": receipt.get("ready_ms"), "viewport": receipt.get("viewport"), "device": receipt.get("device"),
             "receipt": str(receipt_path), "frames": frames,
-            "terrain": receipt.get("terrain"), "objects": receipt.get("objects")}
+            "terrain": receipt.get("terrain"), "objects": receipt.get("objects"), "released_packages": released}
 
 def command_exterior_view(args, job=None):
     """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
@@ -4323,6 +4349,7 @@ def build_parser():
     view.add_argument("--data-dir", type=Path,
                       help="game Data directory the exterior chain freezes assets from "
                            "(the MCP session supplies it; --asset-source data:<Data> also works)")
+    view.add_argument("--frozen-members", type=Path, help=argparse.SUPPRESS)
     view.add_argument("--terrain", type=Path,
                       help="bgs-scene-terrain executable (else next to --exporter)")
     view.add_argument("--max-models", type=int, default=512,
