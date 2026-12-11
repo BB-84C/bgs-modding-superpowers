@@ -1610,6 +1610,60 @@ void fragment() {
 }
 """
 
+# Linear-alpha preview: interpolate per-page contributions, never discrete texture IDs.
+const BTD_WEIGHT_SHADER := """shader_type spatial;
+render_mode cull_disabled;
+uniform vec2 grid_size;
+uniform vec2 world_origin;
+uniform float sample_step = 0.78125;
+uniform float tiling = 10.0;
+uniform int page_count;
+uniform sampler2D w0 : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D w1 : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D w2 : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D tex0 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex1 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex2 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex3 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex4 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex5 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex6 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex7 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex8 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex9 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex10 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex11 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+varying vec3 wp;
+void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+void fragment() {
+	vec2 native = vec2(wp.x, -wp.z);
+	vec2 uv = ( (native - world_origin) / sample_step + vec2(0.5) ) / grid_size;
+	vec2 tile = native / tiling;
+	vec4 a = texture(w0, uv);
+	vec4 b = texture(w1, uv);
+	vec4 c = texture(w2, uv);
+	vec3 colour = vec3(0.0);
+	if (page_count > 0) { colour += texture(tex0, tile).rgb * a.r; }
+	if (page_count > 1) { colour += texture(tex1, tile).rgb * a.g; }
+	if (page_count > 2) { colour += texture(tex2, tile).rgb * a.b; }
+	if (page_count > 3) { colour += texture(tex3, tile).rgb * a.a; }
+	if (page_count > 4) { colour += texture(tex4, tile).rgb * b.r; }
+	if (page_count > 5) { colour += texture(tex5, tile).rgb * b.g; }
+	if (page_count > 6) { colour += texture(tex6, tile).rgb * b.b; }
+	if (page_count > 7) { colour += texture(tex7, tile).rgb * b.a; }
+	if (page_count > 8) { colour += texture(tex8, tile).rgb * c.r; }
+	if (page_count > 9) { colour += texture(tex9, tile).rgb * c.g; }
+	if (page_count > 10) { colour += texture(tex10, tile).rgb * c.b; }
+	if (page_count > 11) { colour += texture(tex11, tile).rgb * c.a; }
+	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
+	if (dot(n, CAMERA_POSITION_WORLD - wp) < 0.0) { n = -n; }
+	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
+	ALBEDO = colour;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
+}
+"""
+
 var _btd_heights: PackedFloat32Array = PackedFloat32Array()
 var _btd_grid: Dictionary = {}
 
@@ -1622,18 +1676,18 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	var mesh_raw := _pinned(mesh_pin, "btd_mesh")
 	if mesh_raw.is_empty():
 		return {}
-	var index_raw := _pinned(index_pin, "btd_index")
-	if index_raw.is_empty():
-		return {}
-	var weight_raw := _pinned(cfg.get("weight", {}), "btd_weight")
-	if weight_raw.is_empty():
-		return {}
+	var layered := cfg.has("weight_pages")
+	var weights: Array = cfg.get("weight_pages", [])
+	var index_raw := PackedByteArray()
+	var weight_raw := PackedByteArray()
+	if not layered:
+		index_raw = _pinned(index_pin, "btd_index")
+		weight_raw = _pinned(cfg.get("weight", {}), "btd_weight")
 	var heights_raw := _pinned(heights_pin, "btd_heights")
-	if heights_raw.is_empty():
-		return {}
 	var width := int(grid.get("width", 640))
 	var height := int(grid.get("height", 640))
-	if index_raw.size() != width * height * 4 or heights_raw.size() != width * height * 4:
+	if width < 1 or height < 1 or heights_raw.size() != width * height * 4 \
+			or (not layered and index_raw.size() != width * height * 4):
 		_fail("btd_grid_size", 65)
 		return {}
 	# Vertex stream: <u32 vcount><u32 tcount><f32 xyz...><f32 uv...><u32 idx...>, already in
@@ -1694,24 +1748,36 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	var material := ShaderMaterial.new()
 	var shader := Shader.new()
-	shader.code = BTD_TERRAIN_SHADER
+	shader.code = BTD_WEIGHT_SHADER if layered else BTD_TERRAIN_SHADER
 	material.shader = shader
-	var image := Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, index_raw)
-	if image == null or image.is_empty():
-		_fail("btd_index_image", 65)
-		return {}
-	material.set_shader_parameter("index_tex", ImageTexture.create_from_image(image))
-	if weight_raw.size() != width * height:
-		_fail("btd_weight_size", 65)
-		return {}
-	var weight_image := Image.create_from_data(width, height, false, Image.FORMAT_R8, weight_raw)
-	if weight_image == null or weight_image.is_empty():
-		_fail("btd_weight_image", 65)
-		return {}
-	material.set_shader_parameter("weight_tex",
-		ImageTexture.create_from_image(weight_image))
 	var pages: Array = cfg.get("materials", [])
-	for slot in mini(pages.size(), 8):
+	if layered:
+		if pages.is_empty() or pages.size() > 12 or weights.size() != ceili(pages.size() / 4.0):
+			_fail("btd_weight_pages", 65)
+			return {}
+		material.set_shader_parameter("page_count", pages.size())
+		for index in weights.size():
+			var raw := _pinned(weights[index], "btd_weights")
+			if raw.size() != width * height * 4:
+				_fail("btd_weight_size", 65)
+				return {}
+			var page_image := Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, raw)
+			if page_image == null or page_image.is_empty():
+				_fail("btd_weight_image", 65)
+				return {}
+			material.set_shader_parameter("w%d" % index, ImageTexture.create_from_image(page_image))
+	else:
+		var image := Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, index_raw)
+		if image == null or image.is_empty() or weight_raw.size() != width * height:
+			_fail("btd_index_or_weight_image", 65)
+			return {}
+		var weight_image := Image.create_from_data(width, height, false, Image.FORMAT_R8, weight_raw)
+		if weight_image == null or weight_image.is_empty():
+			_fail("btd_weight_image", 65)
+			return {}
+		material.set_shader_parameter("index_tex", ImageTexture.create_from_image(image))
+		material.set_shader_parameter("weight_tex", ImageTexture.create_from_image(weight_image))
+	for slot in mini(pages.size(), 12 if layered else 8):
 		var page_raw := _pinned(pages[slot], "btd_material")
 		if page_raw.is_empty():
 			return {}

@@ -26,6 +26,27 @@ class StarfieldExteriorJobTests(unittest.TestCase):
                                      1, 1, 0, 255, 1, 1, 0, 255])
         self.assertEqual(unresolved, 1)
 
+    def test_btd_quadrant_index_and_five_independent_alphas(self):
+        ids = list(range(100, 107))
+        rows = [[6, 5, 4, 3, 2, 0, 1, 0], [4, 3, 2, 1, 0, 0, 0, 0]]
+        self.assertEqual(sf.btd_quadrant_layers(ids, rows[0]), (106, (101, 102, 103, 104, 105)))
+        self.assertEqual(sf.btd_quadrant_layers(ids, rows[1]), (106, (103, 104, 105, 106, None)))
+        slots = {value: i for i, value in enumerate(ids)}
+        # 0x043f: raw groups (7,7,0,2,0). The top authored layer is the
+        # first raw group, so full weight picks 101, not nonexistent page 7.
+        word = 0x043f
+        self.assertEqual(sf.btd_layer_weights(word, sf.btd_quadrant_layers(ids, rows[0]), slots),
+                         (bytes([0, 255, 0, 0, 0, 0, 0, 0]), 0))
+        self.assertEqual(sf.btd_layer_weights(word, sf.btd_quadrant_layers(ids, rows[1]), slots),
+                         (bytes([0, 0, 0, 255, 0, 0, 0, 0]), 0))
+        weights, missing = sf.btd_layer_weights(3 | (5 << 3) | (2 << 6),
+                                                sf.btd_quadrant_layers(ids, rows[0]), slots)
+        self.assertEqual(sum(weights), 255)
+        self.assertEqual([i for i, w in enumerate(weights) if w], [1, 2, 3, 6])
+        self.assertEqual(missing, 0)
+        weights, missing = sf.btd_layer_weights(1 << 12, sf.btd_quadrant_layers(ids, rows[1]), slots)
+        self.assertEqual((weights[6], sum(weights), missing), (255, 255, 1))
+
     def test_spatial_batches_own_every_placement_once(self):
         def instance(ref, x, y):
             return {'refr': ref, 'logical': ref, 'translation': [x, y, 12.0]}
