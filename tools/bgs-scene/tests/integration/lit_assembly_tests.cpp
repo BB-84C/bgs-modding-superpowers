@@ -68,6 +68,9 @@ StarfieldLitMaterial project_starfield_lit_material(const FileData& cdb,std::str
     ++projections;seen_cdb=&cdb;seen_context=context;check(name==binding.logical_material,"wrong selected material");
     auto out=material;out.base.source=cdb.source;return out;
 }
+std::array<float,4> probe_lit_texel(const DdsTexture&,LitRole,uint32_t,uint32_t,uint32_t) {
+    throw std::runtime_error("strict fixture must not use scalar-color fallback");
+}
 DdsTexture read_lit_dds(const FileData& input,LitRole role) {
     roles.push_back(role);
     // This typed double deliberately uses the bytes, never a filename suffix.

@@ -22,6 +22,9 @@ struct Resources {
     std::vector<const FileData*> charged;
     // Separate qualification/cache identity from PBR (path, LitRole).
     std::map<std::pair<std::string,ScalarMaskPurpose>,std::shared_ptr<const DdsTexture>> mask_textures;
+    // Scoped to one export surface; strict inspect/render leave it null.
+    std::vector<std::string>* texture_degradations{};
+    uint32_t texture_geometry_block{};
     void add_source(const SourceFile&);
     void charge_file(const FileData&);
     std::shared_ptr<const FileData> required(std::string_view);

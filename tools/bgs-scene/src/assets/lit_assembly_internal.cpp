@@ -70,6 +70,23 @@ void validate_mask(const ScalarMaskProjection& p) {
         if(p.kind==ScalarMaskKind::reference_one)admit(p.linear_r==1,"Reference-one mask must remain one");
     }
 }
+// Export-only fallback after the DDS parser proved the file and rejected its role.
+// Scalar color gets a monochrome representative from the coarsest authored mip.
+// This keeps the source pin and does not pretend a derived RGBA DDS was authored.
+float scalar_color_preview(const FileData& file) {
+    for(const auto role:{LitRole::roughness,LitRole::normal})try {
+        const auto decoded=read_lit_dds(file,role);
+        const auto level=uint32_t(decoded.mips.size()-1);const auto& mip=decoded.mips.back();
+        const auto nx=std::min(mip.width,16u),ny=std::min(mip.height,16u);
+        double value=0;
+        for(uint32_t y=0;y<ny;++y)for(uint32_t x=0;x<nx;++x) {
+            const auto px=probe_lit_texel(decoded,role,level,((2*x+1)*mip.width)/(2*nx),((2*y+1)*mip.height)/(2*ny));
+            value+=role==LitRole::normal?(.5*px[0]+.5):px[0];
+        }
+        return float(value/(nx*ny));
+    } catch(const Error& e){if(e.code()!="unsupported_format")throw;}
+    return .25f;
+}
 std::shared_ptr<const DdsTexture> bind_channel(Resources& resources,LitBinding& channel,size_t role) {
     if(channel.kind!=LitBindingKind::texture) {
         channel.evidence["binding_verified"]=true;channel.evidence["file_loaded"]=false;return {};
@@ -82,7 +99,21 @@ std::shared_ptr<const DdsTexture> bind_channel(Resources& resources,LitBinding& 
             auto decoded=read_lit_dds(*file,key.second);decoded.file=file;
             found=resources.textures.emplace(key,std::make_shared<const DdsTexture>(std::move(decoded))).first;
             ++resources.dds_decodes;
-        }catch(const Error& e) {throw Error(e.code(),e.what(),Json::Object{{"required_dependency",key.first},{"role",role_names[role]},{"cause",e.context()}});}
+        }catch(const Error& e) {
+            if(!resources.texture_degradations||e.code()!="unsupported_format"||
+                std::string_view(e.what())!="DDS format does not match the lit channel role")
+                throw Error(e.code(),e.what(),Json::Object{{"required_dependency",key.first},{"role",role_names[role]},{"cause",e.context()}});
+            const float gray=role==0?scalar_color_preview(*file):0.f;
+            const char* policy=role==0?"monochrome_representative":role==1?"unbind_normal":"reference_scalar";
+            resources.texture_degradations->push_back("texture_role_format_degraded:block "+
+                std::to_string(resources.texture_geometry_block)+":"+std::string(role_names[role])+":"+key.first+":"+policy+":"+e.context().dump());
+            channel.kind=role==0?LitBindingKind::authored_constant:LitBindingKind::reference_default;
+            channel.logical_path.clear();channel.constant=role==0?std::array<float,4>{gray,gray,gray,1}:
+                role==1?std::array<float,4>{0,0,1,1}:std::array<float,4>{role==4?1.f:0.f,0,0,1};
+            channel.evidence=Json::Object{{"binding_verified",true},{"file_loaded",false},
+                {"degradation",policy},{"source",assets::source_json(file->source)},{"cause",e.context()}};
+            return {};
+        }
     }
     channel.evidence["binding_verified"]=true;channel.evidence["file_loaded"]=true;
     channel.evidence["bound_source"]=assets::source_json(found->second->file->source);
@@ -242,26 +273,14 @@ void append_surface(LitAsset& result,Resources& resources,const StarfieldGeometr
     const auto context=mesh_context(shading,binding,mesh_slot);
     LitSurfaceInputs inputs;inputs.frames=std::move(shading.frames);
     for(size_t i=0;i<projection.bindings.size();++i) {
-        auto& channel=projection.bindings[i];const auto role=LitRole(i);
-        if(channel.kind!=LitBindingKind::texture) {
-            if(!channel.logical_path.empty())throw Error("invalid_lit_binding","A constant cannot carry a file path");
-            channel.evidence["binding_verified"]=true;channel.evidence["file_loaded"]=false;continue;
-        }
-        if(channel.logical_path.empty())throw Error("invalid_lit_binding","A texture binding requires an actual path");
-        const auto key=std::make_pair(normalize_logical_path(channel.logical_path),role);
-        auto found=resources.textures.find(key);
-        if(found==resources.textures.end()) {
-            const auto actual=resources.required(key.first);
-            try {
-                auto decoded=read_lit_dds(*actual,role);decoded.file=actual;
-                found=resources.textures.emplace(key,std::make_shared<const DdsTexture>(std::move(decoded))).first;
-                ++resources.dds_decodes;
-            }catch(const Error& e) {throw Error(e.code(),e.what(),Json::Object{{"required_dependency",key.first},{"role",role_names[i]},{"detail",e.context()}});}
-        }
-        inputs.textures[i]=found->second;
-        channel.evidence["binding_verified"]=true;channel.evidence["file_loaded"]=true;
-        channel.evidence["bound_source"]=source_json(found->second->file->source);
-        channel.evidence["binding_authority"]="actual role-qualified DDS load; no failure fallback to replacement or default";
+        auto& channel=projection.bindings[i];
+        if(channel.kind!=LitBindingKind::texture&&!channel.logical_path.empty())
+            throw Error("invalid_lit_binding","A constant cannot carry a file path");
+        if(channel.kind==LitBindingKind::texture&&channel.logical_path.empty())
+            throw Error("invalid_lit_binding","A texture binding requires an actual path");
+        const bool was_file=channel.kind==LitBindingKind::texture;
+        inputs.textures[i]=bind_channel(resources,channel,i);
+        if(i==0&&was_file&&!inputs.textures[i])projection.base.diffuse_logical.clear();
     }
     const auto& color=projection.bindings[0];
     if(color.kind==LitBindingKind::texture) {
