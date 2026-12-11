@@ -551,23 +551,9 @@ func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
 			normal = ""
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"diffuse": diffuse, "normal": normal}
-	if unified_page.is_empty() and not tiles.is_empty():
-		# One page per level: pick the one most of this level's tiles reference, so the level reads
-		# as one continuous surface instead of a grid of tone patches.
-		var counts: Dictionary = {}
-		for name in tiles.keys():
-			var page := str(tiles[name].get("diffuse", ""))
-			counts[page] = int(counts.get(page, 0)) + 1
-		var best := ""
-		var best_count := 0
-		for page in counts.keys():
-			if int(counts[page]) > best_count:
-				best = str(page)
-				best_count = int(counts[page])
-		if not best.is_empty():
-			unified_page = best
-			for name in tiles.keys():
-				tiles[name]["diffuse"] = best
+	# Each tile keeps its own page: TES5/FO4 LOD pages differ a lot per tile (snow / tundra /
+	# water), and a per-level "most common page" wipes those materials out. A job may still pin
+	# unified_page explicitly; the tile borders are cross-faded in add_ring instead.
 	level_cfg["unified_page"] = unified_page
 	return tiles
 
