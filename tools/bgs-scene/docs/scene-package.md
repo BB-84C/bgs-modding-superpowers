@@ -59,6 +59,11 @@ The package exporter and its dependency scanner use the same retained-surface ma
 
 ## Single-layer source-over previews
 
+The resident Godot preview uses a separate alpha-blend shader variant, keeping depth testing
+but not writing depth for these draws. It honors authored one/two-sided culling; this is
+alpha compositing, not optical refraction or order-independent transparency. Unmarked
+surfaces keep the existing shader and depth behavior.
+
 A `material.raster` can carry the optional pair `blend_mode: "alpha_blend"`
 with `opacity` (finite `[0,1]`). The pair is valid only for `single-layer-v1`:
 `alpha == opacity`, `alpha_blend: true`, `alpha_test: false`, `z_test: true`,

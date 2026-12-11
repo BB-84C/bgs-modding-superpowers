@@ -587,15 +587,23 @@ func _uv(uv: Variant, legacy: bool, surface: Dictionary, path: String) -> bool:
 	return int(uv.coordinates)==(0 if int(uv.source_channel)<2 else 1) or fail(path,"uv_channel","Raw channel/coordinates mismatch")
 
 
-func _raster(r: Variant, path: String) -> bool:
-	var alpha_ok = f(r.alpha) and float(r.alpha) >= 0.0 and float(r.alpha) <= 1.0
-	if not keys(r,["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"],path) or not alpha_ok:
+func _raster(r: Variant, path: String, single_layer: bool = false) -> bool:
+	if not r is Dictionary:
+		return fail(path,"unsupported_raster","Expected a raster object")
+	var fields := ["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"]
+	var blend: bool = r.has("blend_mode") or r.has("opacity")
+	if blend: fields.append_array(["blend_mode","opacity"])
+	if not keys(r,fields,path) or not f(r.alpha) or float(r.alpha) < 0.0 or float(r.alpha) > 1.0:
 		return fail(path,"unsupported_raster","Authored alpha outside [0,1]")
 	# The v1 draw arm is opaque with the authored cutout mask: alpha and two-sided
 	# state are projected from the source, so only the depth pair has to hold.
 	for key in ["alpha_blend","alpha_test","two_sided","z_test","z_write"]:
 		if not boolean(r[key],path+"/"+key):
 			return fail(path,"unsupported_raster","Unsupported blend/test/cull/depth")
+	if blend:
+		return (single_layer and r.blend_mode == "alpha_blend" and f(r.opacity)
+			and r.opacity >= 0 and r.opacity <= 1 and r.alpha == r.opacity
+			and r.alpha_blend and not r.alpha_test and r.z_test and not r.z_write) or fail(path,"unsupported_raster","Invalid single-layer alpha blend state")
 	for key in ["z_test","z_write"]:
 		if not r[key]:
 			return fail(path,"unsupported_raster","Surface cannot be depth-composited")
@@ -669,7 +677,7 @@ func _materials() -> bool:
 			var size = u(nif.get("bytes"))
 			if size == null or not uint(h.source.block,0,4294967294,q+"/source/block") or not uint(h.source.offset,0,int(size)-20,q+"/source/offset"):
 				return fail(q,"tes5_specular","Expected a source span inside the surface NIF")
-		if not keys(m,fields,p) or not _raster(m.raster,p+"/raster"):
+		if not keys(m,fields,p) or not _raster(m.raster,p+"/raster",single):
 			return false
 		if single:
 			if not boolean(m.vertex_color_affects_material,p) or m.vertex_color_affects_material or not _layer(m,s,true,p):

@@ -93,6 +93,10 @@ bool valid_vector(vec3 v) { return !any(isnan(v)) && !any(isinf(v)) && dot(v,v) 
 bool finite_rgb(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
 bool finite_scalar(float v) { return !isnan(v) && !isinf(v); }
 
+#ifdef BGS_ALPHA_BLEND
+uniform float authored_opacity = 1.0;
+#endif
+
 void fragment() {
     vec2 u0 = (uv_modes[0].x < 0.5 ? UV : UV2) * uv_transform[0].xy + uv_transform[0].zw;
     vec2 u1 = (uv_modes[1].x < 0.5 ? UV : UV2) * uv_transform[1].xy + uv_transform[1].zw;
@@ -144,7 +148,11 @@ void fragment() {
         if (valid) { ts = normalize(n0); }
     }
     vec3 n = NORMAL;
+#ifdef BGS_ALPHA_BLEND
+    if (two_sided_normals && dot(n, VIEW) < 0.0) { n = -n; }
+#else
     if (two_sided_normals && dot(n, VIEW) > 0.0) { n = -n; }
+#endif
     valid = valid && valid_vector(n);
     if (valid_vector(n)) { n = normalize(n); }
     vec3 t = TANGENT - n * dot(n,TANGENT);
@@ -159,6 +167,12 @@ void fragment() {
     ROUGHNESS = roughness;
     METALLIC = metalness;
     AO = occlusion;
+#ifdef BGS_ALPHA_BLEND
+    float texture_alpha = enabled(texture_bits, 0) ? sample_float(l0_color, l0_color_mips, u0, uv_modes[0].yz).a : 1.0;
+    float opacity = clamp(authored_opacity * texture_alpha, 0.0, 1.0);
+    if (opacity == 0.0) { discard; }
+    ALPHA = diagnostic_normals ? 1.0 : opacity;
+#endif
     if (diagnostic_normals) {
         ALBEDO = vec3(0.0);
         EMISSION = valid ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0);

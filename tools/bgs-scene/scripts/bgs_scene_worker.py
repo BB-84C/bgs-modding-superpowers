@@ -1666,18 +1666,18 @@ def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
 def _raster_degradations(scene):
     """Surfaces the preview projects with a simpler raster state than the package authored.
 
-    The v1 draw arm is opaque: an authored alpha below 1 or a blend/test request is rendered without
-    the blend (and both faces are drawn), which is a deliberately accepted projection rather than a
-    package rejection.
+    Only the explicit single-layer blend contract enters the transparent pass.
+    Legacy raster flags retain their existing preview policy.
     """
     rows = []
     for surface in scene.get("surfaces") or []:
         raster = (surface.get("material") or {}).get("raster") or {}
         alpha = raster.get("alpha", 1)
-        notes = []
-        if isinstance(alpha, (int, float)) and float(alpha) < 1.0:
+        explicit_blend = raster.get("blend_mode") == "alpha_blend"
+        notes = ["alpha_blend_preview_no_refraction"] if explicit_blend else []
+        if not explicit_blend and isinstance(alpha, (int, float)) and float(alpha) < 1.0:
             notes.append("alpha->opaque")
-        if raster.get("alpha_blend") is True:
+        if not explicit_blend and raster.get("alpha_blend") is True:
             notes.append("alpha_blend->opaque")
         if raster.get("alpha_test") is True:
             notes.append("alpha_test->opaque")

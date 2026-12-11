@@ -25,6 +25,7 @@ var _viewport: SubViewport
 var _world: Node3D
 var _camera: Camera3D
 var _shader: Shader
+var _blend_shaders: Dictionary = {}
 var _rd: RenderingDevice
 var _capture_effective: Dictionary = {}
 var _capture_origins: Dictionary = {}
@@ -523,6 +524,19 @@ func _material(s: Dictionary) -> ShaderMaterial:
 	var src = s.material
 	var two = src.kind=="fixed-opaque-two-layer-v1"
 	var mat = ShaderMaterial.new(); mat.shader = _shader
+	if src.raster.get("blend_mode") == "alpha_blend":
+		var double_sided: bool = src.raster.two_sided
+		if not _blend_shaders.has(double_sided):
+			var shader := Shader.new()
+			# Only the variant that writes ALPHA enters Godot's transparent pass.
+			# Keep the depth test; no depth write, no screen-space refraction.
+			var raster := "render_mode blend_mix, depth_draw_never, " + ("cull_disabled;" if double_sided else "cull_back;")
+			var code := _shader.code.replace("render_mode cull_back, depth_draw_opaque;",raster).replace("render_mode cull_disabled, depth_draw_opaque;",raster)
+			shader.code = code.replace("shader_type spatial;", "shader_type spatial;\n#define BGS_ALPHA_BLEND")
+			_blend_shaders[double_sided] = shader
+		mat.shader = _blend_shaders[double_sided]
+		mat.set_shader_parameter("authored_opacity", float(src.raster.opacity))
+		mat.set_shader_parameter("two_sided_normals",double_sided)
 	var constants = PackedVector4Array(); constants.resize(10)
 	var transforms = PackedVector4Array([Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0)])
 	var modes = PackedVector4Array([Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0)])
