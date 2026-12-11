@@ -142,7 +142,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         resources.charge_file(cdb); // caller allocation; never copy the CDB
         nif=resources.required(logical);base.nif=nif->source;resources.add_source(cdb.source);
         export_profile::Scope phase(export_profile::Phase::nif);
-        retained=read_starfield_diagnostic_binding(*nif,root_block);
+        retained=read_starfield_diagnostic_binding(*nif,root_block,budget!=nullptr);
         if(retained.root_block!=root_block)throw Error("binding_mismatch","Diagnostic binding returned another root");
         if(retained.geometries.empty())throw Error("missing_geometry","Explicit retained root has no drawable geometry");
         if(retained.geometries.size()>limits.max_surfaces)
@@ -161,7 +161,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
             export_profile::Scope phase(export_profile::Phase::nif);
             if(i&&retained.geometries[i-1].block>=g.block)
                 throw Error("binding_mismatch","Retained geometry is not in unique raw block order");
-            auto b=read_starfield_geometry_binding(*nif,g.block,0);qualify(g,b);
+            auto b=read_starfield_geometry_binding(*nif,g.block,0,budget!=nullptr);qualify(g,b);
             const auto& slot=g.mesh_slots[0];
             lit_assembly::charge(declared_bytes,lit_assembly::geometry_bytes(slot.vertex_count,slot.vertex_count,slot.index_count),
                 limits.max_geometry_bytes,"Lit object declared geometry payload exceeds budget");
@@ -195,6 +195,8 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
     std::vector<StarfieldLitMaterialRequest> requests;requests.reserve(bindings.size());
     std::vector<size_t> ordinals;ordinals.reserve(bindings.size());
     std::vector<std::string> unsupported_features;
+    for(const auto extra:retained.membership.ignored_root_extras)
+        unsupported_features.push_back("unknown_extra_ignored:block "+std::to_string(extra)+":"+retained.raw_graph.blocks.at(extra).type);
     uint64_t actual_bytes=0,mesh_decodes=0;
     for(size_t i=0;i<bindings.size();++i) {
         const auto& g=retained.geometries[i];const auto& b=bindings[i];
@@ -309,6 +311,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
                     unsupported_features.push_back("material_semantics_degraded:"+
                         legacy->degradation_reason+":block "+
                         std::to_string(g.block)+":"+bindings[i].logical_material);
+                if(budget&&bindings[i].logical_material.empty())legacy->base.source=base.nif;
                 auto shading=*meshes[j];shading.surface_streams={};
                 lit_assembly::append_surface(result,resources,bindings[i],0,std::move(shading),std::move(*legacy),true);
             } else lit_assembly::append_two_layer_surface(result,resources,bindings[i],0,*meshes[j],
@@ -316,13 +319,16 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
             if(budget) {
                 if(result.inputs.back().two_layer)saved=result.inputs.back().surface_streams;
                 const auto& mesh=meshes[j]->mesh;
-                LitExportSurfaceRetention retained_surface{mesh.source,bindings[i].logical_material,0,
+                const bool unnamed=bindings[i].logical_material.empty();
+                LitExportSurfaceRetention retained_surface{mesh.source,
+                    unnamed?std::string(starfield_unnamed_preview_material):bindings[i].logical_material,0,
                     mesh.uv1_count,mesh.uv2_count,mesh.color_count,std::move(saved)};
                 const auto& surface=base.surfaces.back();const auto& inputs=result.inputs.back();
                 const auto bytes=budget->admit_surface?budget->admit_surface(surface,inputs,retained_surface,true):0;
-                if(surface.material.source.logical_path!=cdb.source.logical_path||
-                   surface.material.source.physical_path!=cdb.source.physical_path||
-                   surface.material.source.size!=cdb.source.size||surface.material.source.sha256!=cdb.source.sha256)
+                const auto& expected=unnamed?base.nif:cdb.source;
+                if(surface.material.source.logical_path!=expected.logical_path||
+                   surface.material.source.physical_path!=expected.physical_path||
+                   surface.material.source.size!=expected.size||surface.material.source.sha256!=expected.sha256)
                     throw Error("invalid_lit_binding","Export surface material source is not its explicit CDB");
                 published_geometry=detail::export_add(published_geometry,bytes);
                 published_streams=detail::export_add(published_streams,lit_assembly::surface_stream_bytes(*retained_surface.streams));

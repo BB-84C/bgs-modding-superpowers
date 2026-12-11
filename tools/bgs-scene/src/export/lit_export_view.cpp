@@ -1,5 +1,6 @@
 #include "bgs_scene/lit_export_view.hpp"
 #include "../assets/lit_assembly_internal.hpp"
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
@@ -237,7 +238,12 @@ LitExportView make_lit_export_view(const LitExportScene& owner) {
                 // file is part of this asset's own required sources, so it stays a local
                 // origin and never becomes a foreign/CDB material.
                 if(owner.explicit_cdb)
-                    admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
+                    if(r.logical_material==starfield_unnamed_preview_material) {
+                        admit(same_source(s.material.source,asset.base.nif)&&!in.two_layer&&
+                            in.material.bindings[0].kind==LitBindingKind::authored_constant&&
+                            std::none_of(in.textures.begin(),in.textures.end(),[](const auto& t){return bool(t);}),
+                            "Unnamed material preview must be fileless and originate in its own NIF");
+                    } else admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
                 else
                     admit(same_source(r.mesh_source,asset.base.nif)&&
                         (same_source(s.material.source,asset.base.nif)||

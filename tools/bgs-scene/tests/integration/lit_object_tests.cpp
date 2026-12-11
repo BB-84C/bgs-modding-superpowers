@@ -191,7 +191,7 @@ LitAsset load(Provider& p,const FileData& cdb,LitObjectLimits limits={}) {
 }
 }
 namespace bgs::scene {
-StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif,uint32_t root) {
+StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif,uint32_t root,bool) {
     ++diagnostic_reads;check(root==2,"explicit footer root lost");nif_seen=&nif;
     if(per_object_projection_proof) {
         object_proof={};object_proof.nif=&nif;object_proof.object_ordinal=diagnostic_reads;
@@ -202,7 +202,7 @@ StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif
 Json starfield_diagnostic_binding_to_json(const StarfieldDiagnosticBinding& b) {
     return Json::Object{{"root_block",b.root_block},{"retained_count",b.geometries.size()}};
 }
-StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,uint32_t block,uint32_t slot) {
+StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,uint32_t block,uint32_t slot,bool) {
     check(&nif==nif_seen&&slot==0,"qualification must use original NIF and slot zero");
     if(!rejected_selection.empty()&&block==7)throw Error(rejected_selection,"selected qualification failed");
     auto out=selected.at(block);out.source=nif.source;return out;

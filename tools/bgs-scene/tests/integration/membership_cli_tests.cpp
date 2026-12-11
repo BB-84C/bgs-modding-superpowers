@@ -49,7 +49,8 @@ StarfieldRawGraph membership_memory_read(const FileData& file) {
     if(file.bytes!=std::vector<uint8_t>{0x42,0x53})throw std::runtime_error("wrong typed reader input");
     return membership_cli_test::graph;
 }
-StarfieldMembershipView membership_memory_build(const StarfieldRawGraph& graph,uint32_t root) {
+StarfieldMembershipView membership_memory_build(const StarfieldRawGraph& graph,uint32_t root,bool preview=false) {
+    if(preview)throw std::runtime_error("diagnostic CLI cannot enable export approximations");
     ++membership_cli_test::builds;
     if(graph.footer_roots!=membership_cli_test::graph.footer_roots)
         throw std::runtime_error("reader graph did not reach adapter");
