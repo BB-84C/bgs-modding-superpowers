@@ -31,7 +31,7 @@ Everything is zero-configuration once you pass the xEdit **session id** (`xs_…
 - Anything that must persist. `bgs-scene` never saves plugins. In-memory edits die with the xEdit session.
 - MO2 asset-priority questions — that is `mo2_assets_resolve`.
 
-**Two kinds of session, two prefixes.** `xs_…` is an **xEdit** session (`xedit_start`); `sc_…` is a **scene** session (`scene_start`). A scene call that needs both names the scene session in `session`, and `scene_start` also accepts the xEdit session as `xeditSession` (`scene_start {xeditSession: "xs_…", cell: "000133C6"}` is the same as `session: "xs_…"`).
+**Two kinds of session.** Pass the xEdit id `xs_…` to `scene_view` or `scene_start` for a new view from xEdit. `scene_start` also accepts `xeditSession` as an alias for that `xs_…` input. Use the returned scene id `sc_…` for camera, capture, record updates and close. `scene_status({})` lists registered scenes every time; `scene_status({session: "sc_…"})` inspects one scene. Calling `scene_start` with only an existing `sc_…` returns its session snapshot without launching another worker.
 
 **Rotation units.** `cell.references` reports rotation in **degrees** (explicit in the reply since contract 0.33); a `bgs-scene-cpu-package` takes **radians**. Convert exactly once — miss it and orientation is ~57× too large, do it twice and the object barely turns. `xedit_read_record` on a REFR already returns radians.
 
@@ -210,7 +210,7 @@ scene_capture({ "session": "sc_…", "out": "D:\\RE\\.dsh\\artifacts\\my-task" }
 
 Returns the PNG inline. Hot captures are fast (about 0.6–1.5 s on this host); a **5 s per-frame budget** is the acceptance bar, so a capture that takes tens of seconds means something is wrong (see Errors).
 
-`out` (on `scene_start` and on `scene_capture`) is an **absolute** directory that receives a copy of the PNG, named `<sc_id>-<timestamp>.png` and reported back as `outFile`. Without it the frame stays inside the session work root, which `scene_close` deletes — so pass `out` whenever the image must outlive the session.
+Pass an absolute `out` directory to keep images. A live-cell `scene_start` writes its first frame as `<sc_id>-view.png` and returns the path in `data.png.path`. Later `scene_capture` copies use `<sc_id>-<timestamp>.png` and return `data.outFile`. One-shot `scene_view` returns `data.png.path` (temporary without `out`). Set `width` and `height` on `scene_view` or `scene_start`, e.g. `640` and `360`; the default is 1280×720.
 
 ### 5. Edit a record, then push only that record
 

@@ -65,6 +65,11 @@ GAMES = {
         "worldspace": "commonwealth",
     },
 }
+# NG keeps the same classic LAND/BTR formats. The official Steam layout does
+# not have the optional Patch BSA carried by the Classic fixture.
+GAMES["skyrim-ng"] = dict(GAMES["skyrim-se-classic"], meshes=[
+    name for name in GAMES["skyrim-se-classic"]["meshes"] if name != "Skyrim - Patch.bsa"
+])
 MISSING_ASSET = re.compile(r"Required resource is missing:\s*([^\s\"']+)")
 
 

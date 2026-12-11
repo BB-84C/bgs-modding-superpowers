@@ -31,6 +31,7 @@ import {
   resolveViewGame,
   xeditRegistryRoot,
   type ViewGame,
+  type XeditSessionRecord,
 } from "./zero-config.js";
 import { readdirSync as readRegistryDir } from "node:fs";
 import {
@@ -242,7 +243,8 @@ function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Paramet
   return new Promise((resolve) => {
     const child = spawn(config.python, argv, {
       cwd: config.productRoot,
-      env: { ...process.env, TEMP: spawnTemp, TMP: spawnTemp, TMPDIR: spawnTemp },
+      env: { ...process.env, TEMP: spawnTemp, TMP: spawnTemp, TMPDIR: spawnTemp,
+        BGS_MO2_ASSETS_ENGINE: settings.assetsEngineSrc },
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -306,7 +308,8 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        session: { type: "string", description: "Live xEdit session id (xs_...): zero-configuration start. Daemon pid, game, assets and cache all come from that session." },
+        session: { type: "string", description: "Pass an xs_... xEdit id to render live records, or an existing sc_... scene id by itself to retrieve that scene without launching a second worker." },
+        xeditSession: { type: "string", description: "Alias for session when starting a scene from an xs_... xEdit id." },
         cell: { type: "string", description: "CELL form id for a zero-config start (render every REFR of that cell)." },
         record: { type: "array", items: { type: "string" }, description: "FILE:FORMID records for a zero-config start." },
         preset: { type: "string", description: "Camera preset for a zero-config start: \"interior\" (the cell hall camera)." },
@@ -402,6 +405,8 @@ const TOOL_DEFINITIONS = [
         look_at: { type: "array", items: { type: "number" } },
         up: { type: "array", items: { type: "number" } },
         span: { type: "number" },
+        width: { type: "integer", minimum: 1, description: "Capture width (default 1280)." },
+        height: { type: "integer", minimum: 1, description: "Capture height (default 720)." },
         out: { type: "string", description: "Absolute output directory (default under the session work root)." },
         worldspace: { type: "string", description: "WRLD form id: render an exterior cell grid instead of a record or cell." },
         grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace." },
@@ -450,6 +455,11 @@ function exteriorCamera(args: Record<string, unknown>): Record<string, unknown> 
 }
 
 /** The exterior overview knobs, forwarded to the worker's own camera selection. */
+function stockCellAssetSource(record: XeditSessionRecord): string | undefined {
+  if (!record.dataPath || !["stock-read-only", "stock-owned-edit"].includes(record.launchMode)) return undefined;
+  return `data:${record.dataPath}${record.pluginsFile ? `|${record.pluginsFile}` : ""}`;
+}
+
 function overviewKnobs(args: Record<string, unknown>): { height?: number; distance?: number; yaw?: number } {
   const number = (name: string): number | undefined => {
     const value = args[name];
@@ -588,6 +598,15 @@ async function main(): Promise<void> {
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
 
     if (name === "scene_start") {
+      if (typeof args.session === "string" && args.session.trim().startsWith("sc_")) {
+        if (args.xeditSession || args.cell || args.record || args.worldspace || args.package || args.scene) {
+          return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "Pass an existing sc_ scene by itself, or start a new scene from an xs_ session or package." }, true);
+        }
+        const id = args.session.trim();
+        const existing = sessions.get(id);
+        if (!existing) return sessionRefusal("unknown_session", id);
+        return jsonResult({ ok: true, tool: name, sessionId: id, data: { session: existing.snapshot() } });
+      }
       const xeditArg = typeof args.xeditSession === "string" ? args.xeditSession : args.session;
       const xeditSelector = typeof xeditArg === "string" && xeditArg.trim().startsWith("xs_") ? xeditArg.trim() : "";
       if (typeof args.worldspace === "string" && args.worldspace.trim() !== "") {
@@ -719,9 +738,12 @@ async function main(): Promise<void> {
           height: settings.height, msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
           exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
         };
+        if (typeof args.width === "number") config.width = args.width;
+        if (typeof args.height === "number") config.height = args.height;
         const outcome = await runWorker(config, "view", {
           game, xeditPid, records, cell: wantsCell ? String(args.cell).trim() : undefined,
           root, exporter: settings.exporter, out: outDir ?? join(workRoot, "out"),
+          assetSource: wantsCell ? stockCellAssetSource(xsession) : undefined,
           camera: preset, keepSession: true,
         }).finally(() => {
           releaseAssets?.();
@@ -736,8 +758,8 @@ async function main(): Promise<void> {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: `unknown preset "${args.preset}" (supported: interior)` }, true);
         }
         const session = sessions.add(new SceneSession({
-          id, workRoot, scenePath: join(workRoot, `${id}-pkg`, "scene.json"),
-          pid: typeof (data as { pid?: unknown }).pid === "number" ? (data as { pid: number }).pid : null,
+          id, workRoot, scenePath: (data.package as { path?: string } | undefined)?.path ?? join(workRoot, `${id}-pkg`, "scene.json"),
+          pid: (data.worker as { start?: { pid?: number } } | undefined)?.start?.pid ?? null,
           sessionDir: workRoot,
           captureSize: null,
           deviceName: settings.deviceName,
@@ -856,6 +878,8 @@ async function main(): Promise<void> {
     }
 
     if (name === "scene_view") {
+      const invalidSize = [args.width, args.height].some(n => n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n <= 0));
+      if (invalidSize) return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "width and height must be positive integers" }, true);
       const id = `sv_${randomBytes(8).toString("hex")}`;
       const workRoot = join(settings.workRoot, id);
       // Only remove the private directory we successfully created for this call.
@@ -875,6 +899,7 @@ async function main(): Promise<void> {
       let resolvedGame = typeof args.game === "string" ? args.game : undefined;
       let resolvedPid = typeof args.xeditPid === "number" ? args.xeditPid : undefined;
       let resolvedRoot = typeof args.root === "string" ? args.root : undefined;
+      let assetSource: string | undefined;
       let resolvedExporter = typeof args.exporter === "string" ? args.exporter : settings.exporter;
       let derived: Record<string, unknown> | undefined;
       if (xeditSessionId) {
@@ -915,6 +940,7 @@ async function main(): Promise<void> {
             });
             releaseAssets = materialized.release;
             resolvedRoot = materialized.root;
+            if (wantsCell) assetSource = stockCellAssetSource(sessionRecord);
             derived = {
               ...derived,
               assets: {
@@ -947,8 +973,10 @@ async function main(): Promise<void> {
       const config: WorkerConfig = {
         python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
         workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
-        adapterIndex: settings.adapterIndex, deviceName: settings.deviceName, width: settings.width,
-        height: settings.height, msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
+        adapterIndex: settings.adapterIndex, deviceName: settings.deviceName,
+        width: typeof args.width === "number" ? args.width : settings.width,
+        height: typeof args.height === "number" ? args.height : settings.height,
+        msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
         exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
       };
       outcome = await runWorker(config, "view", {
@@ -957,6 +985,7 @@ async function main(): Promise<void> {
         records,
         cell: wantsCell ? String(args.cell).trim() : undefined,
         root: resolvedRoot,
+        assetSource,
         cdb: typeof args.cdb === "string" ? args.cdb : undefined,
         exporter: resolvedExporter,
         out: typeof args.out === "string" ? args.out : undefined,
@@ -1003,12 +1032,12 @@ async function main(): Promise<void> {
 
     if (name === "scene_status") {
       const requested = typeof args.session === "string" ? args.session.trim() : "";
-      if (!requested && sessions.size !== 1) {
+      if (!requested) {
         return jsonResult({
           ok: true,
           tool: name,
           data: {
-            status: sessions.size === 0 ? "not_started" : "multiple",
+            status: sessions.size === 0 ? "not_started" : sessions.size === 1 ? "single" : "multiple",
             sessions: sessions.all().map((session) => session.snapshot()),
             // Sessions this process re-attached to, and dead ones it reclaimed at startup.
             adoptedAtStartup: adoptedSessions,

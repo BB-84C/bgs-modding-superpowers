@@ -1639,29 +1639,34 @@ def materialize_mo2_assets(source, refr_list, destination):
     return destination
 
 
-def materialize_mo2_paths(source, paths, destination):
+def asset_resolver_source_args(source):
+    if source.startswith("data:"):
+        data, _, plugins = source[len("data:"):].partition("|")
+        return ["--data-dir", data] + (["--plugins", plugins] if plugins else [])
+    require(source.startswith("mo2:"), "asset_source", "expected a data: or mo2: asset source")
+    raw = source[len("mo2:"):]
+    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
+    return ["--root", root or raw, "--profile", profile or "Default"]
+
+
+def materialize_mo2_paths(source, paths, destination, *, cache_dir=None):
     """Materialize explicit virtual paths through MO2 priority into an existing virtual Data root.
 
     Same resolver as `materialize_mo2_assets`, but driven by an explicit path list: this is how a
     missing dependency the exporter named (Starfield's external `geometries/<h>/<h>.mesh`, a texture
     a NIF names) is lifted into the root without re-listing the whole roster.
     """
-    raw = source[len("mo2:"):]
-    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
-    if not root:
-        root, profile = raw, "Default"
     engine = Path(os.environ.get("BGS_MO2_ASSETS_ENGINE", str(MO2_ASSETS_ENGINE)))
     installed = shutil.which("mo2-assets")
+    require(engine.is_dir() or installed is not None, "asset_source", "asset resolver not found")
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     paths_file = destination.parent / (destination.name + ".extra-paths.txt")
     paths_file.write_text("\n".join(sorted(paths)) + "\n", encoding="utf-8")
-    launcher = [installed] if installed else [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"]
-    argv = launcher + ["resolve-assets",
-                       "--root", root, "--profile", profile or "Default",
-                       "--paths-file", str(paths_file),
-                       "--materialize", str(destination)]
-    cache_dir = os.environ.get("BGS_MO2_ASSETS_CACHE")
+    launcher = [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"] if engine.is_dir() else [installed]
+    argv = launcher + ["resolve-assets", *asset_resolver_source_args(source),
+                       "--paths-file", str(paths_file), "--materialize", str(destination)]
+    cache_dir = cache_dir or os.environ.get("BGS_MO2_ASSETS_CACHE")
     if cache_dir:
         argv.extend(["--cache-dir", str(cache_dir)])
     resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
@@ -2850,7 +2855,7 @@ def command_view(args):
         freezer.ensure(assets_root, needed)
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
-    if cell_view is not None and args.asset_source:
+    if cell_view is not None and args.asset_source and not args.asset_source.startswith("data:"):
         root = layout["work_root"] / (args.session_id + "-assets")
         root.mkdir(parents=True, exist_ok=True)
     if cell_view is not None:
@@ -2881,7 +2886,7 @@ def command_view(args):
             angle_mode = os.environ.get("BGS_SCENE_REFR_LIST_ANGLES", "radians")
             write_cell_refr_list(refr_list, instances, aliases, angle_mode)
             argv.extend(["--refr-list", str(refr_list)])
-        if getattr(args, "asset_source", None):
+        if args.asset_source and not args.asset_source.startswith("data:"):
             roster_digest = _file_digest(refr_list)
             source_key = _cache_key("materialize", args.asset_source, roster_digest)
             materialized = cache_root / "materialized" / source_key
@@ -2952,7 +2957,8 @@ def command_view(args):
                 if freezer is not None:
                     freezer.ensure(export_root, paths)
                 elif args.asset_source:
-                    materialize_mo2_paths(args.asset_source, paths, export_root)
+                    # Use the call-owned cache, never the resolver's game-root default.
+                    materialize_mo2_paths(args.asset_source, paths, export_root, cache_dir=cache_root / "dependency-index")
                 else:
                     raise WorkerError("export",
                                       "the cell needs %s but no --asset-archive/--asset-source was "

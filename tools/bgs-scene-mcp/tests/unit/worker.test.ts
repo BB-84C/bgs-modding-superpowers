@@ -221,6 +221,17 @@ describe("buildWorkerArgv view", () => {
     expect(flagValue(argv, "--height")).toBe("720");
   });
 
+  test("passes Stock Data for dependencies missing from a frozen cell roster root", () => {
+    const assetSource = "data:D:\\Fallout 4\\Data|D:\\session\\plugins.txt";
+    const argv = buildWorkerArgv({ ...config(), width: 640, height: 360 }, "view", {
+      ...extras, game: "fallout4", records: [], cell: "00001E44", assetSource,
+    });
+    expect(flagValue(argv, "--root")).toBe("D:\\frozen-root");
+    expect(flagValue(argv, "--asset-source")).toBe(assetSource);
+    expect(flagValue(argv, "--width")).toBe("640");
+    expect(flagValue(argv, "--height")).toBe("360");
+  });
+
   test("accepts a cdb file for starfield only when provided", () => {
     const argv = buildWorkerArgv(config(), "view", { ...extras, game: "starfield", cdb: "D:\\cdb.json" });
     expect(flagValue(argv, "--cdb")).toBe("D:\\cdb.json");

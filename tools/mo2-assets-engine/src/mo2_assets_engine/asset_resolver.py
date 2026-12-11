@@ -711,8 +711,10 @@ def _rank_data_dir_archives(
         candidate_archives=[path.name for path in candidates.values()],
         game=game,
     )
-    # Archives the plugin naming convention resolved come after the INI list.
-    for archive_key in sorted(attachments):
+    # Attachments follow the live plugin roster, not archive-name order. The
+    # resolver walks higher archive ranks first (later plugins override earlier).
+    plugin_rank = {name.casefold(): index for index, name in enumerate(plugins)}
+    for archive_key in sorted(attachments, key=lambda key: (plugin_rank[attachments[key].casefold()], key)):
         _push(archive_key, "plugin")
 
     # Last resort: nothing enumerated the archives (a bare Data tree without game

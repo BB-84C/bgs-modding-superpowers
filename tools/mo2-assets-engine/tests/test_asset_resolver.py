@@ -536,16 +536,18 @@ def test_data_dir_mode_resolves_loose_and_archives_without_mo2(tmp_path: Path) -
     (data / "Update.esm").write_bytes(b"TES4-UPD")
     (data / "Skyrim - Meshes0.bsa").write_bytes(b"stub")
     (data / "Unofficial Patch.bsa").write_bytes(b"stub")
+    (data / "A Later Patch.bsa").write_bytes(b"stub")
     (game / "Skyrim_Default.ini").write_text(
         "[Archive]\nsResourceArchiveList=Skyrim - Meshes0.bsa\n", encoding="utf-8"
     )
     plugins = tmp_path / "plugins.txt"
-    plugins.write_text("*Unofficial Patch.esp\n", encoding="utf-8")
+    plugins.write_text("*Unofficial Patch.esp\n*A Later Patch.esp\n", encoding="utf-8")
 
     reader = FakeArchiveReader(
         {
             "Skyrim - Meshes0.bsa": {"meshes/vanilla/rock01.nif": b"NIF"},
             "Unofficial Patch.bsa": {"meshes/vanilla/rock01.nif": b"NIF-PATCH", "meshes/patched/x.nif": b"X"},
+            "A Later Patch.bsa": {"meshes/vanilla/rock01.nif": b"LATER"},
         }
     )
     resolver = AssetResolver.from_data_dir(data_dir=data, plugins_file=plugins, reader=reader)  # type: ignore[arg-type]
@@ -557,8 +559,8 @@ def test_data_dir_mode_resolves_loose_and_archives_without_mo2(tmp_path: Path) -
     assert all(item.winner is not None and item.winner.kind == "loose" for item in loose)
     [patched] = resolver.resolve(["meshes/vanilla/rock01.nif"], collect_losers=True)
     assert patched.winner is not None
-    assert patched.winner.archive == "Unofficial Patch.bsa"
-    assert len(patched.losers) == 1
+    assert patched.winner.archive == "A Later Patch.bsa"
+    assert len(patched.losers) == 2
 
 
 def test_data_dir_cli_requires_exactly_one_mode(tmp_path: Path) -> None:

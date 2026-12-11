@@ -167,6 +167,7 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       for (const record of (extras.records ?? []) as string[]) argv.push("--record", record);
       if (hasCell) argv.push("--cell", String(extras.cell));
       argv.push("--root", extras.root as string);
+      if (extras.assetSource) argv.push("--asset-source", extras.assetSource);
       if (extras.cdb) argv.push("--cdb", extras.cdb);
       argv.push("--exporter", extras.exporter as string);
       if (extras.rootBlock !== undefined) argv.push("--root-block", String(extras.rootBlock));
@@ -344,9 +345,9 @@ export function withSessionSelector<T extends ToolDefinitionLike>(tools: T[]): T
         ...schema,
         properties: {
           ...(schema.properties ?? {}),
-          session: {
+          session: schema.properties?.session ?? {
             type: "string",
-            description: "Session id returned by scene_start. May be omitted only while exactly one session exists.",
+            description: "Resident scene id (sc_...) returned by scene_start. Omit on scene_status to list sessions; on other controls omit only when exactly one scene exists.",
           },
         },
       },
