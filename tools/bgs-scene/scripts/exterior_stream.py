@@ -27,11 +27,12 @@ def window(center, size):
 
 class CellCache:
     """Two-way scheduling; finished cells never export twice in one session."""
-    def __init__(self, exporter, *, workers=1, cancel=None):
+    def __init__(self, exporter, *, workers=1, cancel=None, allowed=None):
         if workers not in (1, 2):
             raise ValueError('near export concurrency must be 1 or 2')
         self.exporter = exporter
         self.cancel = cancel
+        self.allowed = allowed
         self.cv = threading.Condition()
         self.desired = set()
         self.prefetch = []
@@ -57,6 +58,13 @@ class CellCache:
                 self.prefetch = [(center[0]+step[0]*i, center[1]+step[1]*i) for i in (1,2)] if any(step) else []
             elif center != self.center:
                 self.prefetch = []
+            if self.allowed is not None:
+                desired = {cell for cell in desired if self.allowed(cell)}
+                self.prefetch = [cell for cell in self.prefetch if self.allowed(cell)]
+                wanted = desired | set(self.prefetch)
+                for table in (self.ready, self.failed):
+                    for cell in table.keys() - wanted:
+                        del table[cell]
             entered, left = desired - self.desired, self.desired - desired
             hits = entered & self.ready.keys()
             self.center, self.desired = center, desired
@@ -84,9 +92,10 @@ class CellCache:
             except (Exception, SystemExit) as exc:
                 data, error = None, str(exc)
             with self.cv:
-                if error is None:
+                wanted = self.allowed is None or cell in self.desired or cell in self.prefetch
+                if wanted and error is None and data is not None:
                     self.ready[cell] = data
-                else:
+                elif wanted and error is not None:
                     self.failed[cell] = error
                 if error is not None and not self.stopping:
                     print(f'stream cell {cell} could not build: {error}', file=sys.stderr, flush=True)
@@ -487,79 +496,142 @@ class StarfieldWindow:
         self.exports = []
         self.pending = []
         self.aborted = False
+        self.lock = threading.RLock()
+        self.sources_lock = threading.Lock()
+        self.roots = set()
+        self.wanted = set()
+        self.generation = {}
 
     @staticmethod
     def key(cell):
         return '%d,%d' % cell
 
-    def shift(self, pose, *, fill=False):
+    def contains(self, cell):
+        x0,x1,y0,y1=self.bounds
+        return x0 <= cell[0] < x1 and y0 <= cell[1] < y1
+
+    def freeze_members(self, paths):
+        with self.sources_lock:
+            self.freeze(paths)
+
+    def request(self, *, op, drop=(), mount=None, visible=None):
+        fields = {} if visible is None else {'visible_cells':[self.key(c) for c in sorted(visible)]}
+        return self.renderer.request(op=op, pose=self.pose, center=list(self.previous), size=self.size,
+                                     drop=[self.key(c) for c in drop], mount=mount or {}, **fields)
+
+    def produce(self, cell):
         import bgs_scene_worker as W
         import exterior_job_build as B
         import xedit_pipe
-        self.pose = pose
-        center = camera_cell(pose['camera']['eye'], B.SF.BTD.BTD_CELL_UNITS)
-        x0, x1, y0, y1 = self.bounds
-        desired = {p for p in window(center, self.size) if x0 <= p[0] < x1 and y0 <= p[1] < y1}
-        dropped = sorted(self.mounted.keys() - desired)
-        reply = self.renderer.request(op='update', pose=pose, center=list(center), size=self.size,
-                                      drop=[self.key(p) for p in dropped], mount={})
-        for cell in dropped:
-            self.mounted.pop(cell)
-        new = sorted(desired - self.mounted.keys(), key=lambda p: (abs(p[0]-center[0])+abs(p[1]-center[1]), p))
-        # Prioritize one entering cell; fill the rest while the controller is idle.
-        admitted = new if fill else new[:1]
-        for cell in admitted:
-            started = time.monotonic()
-            x, y = cell
+        with self.lock:
+            if cell not in self.wanted:
+                return None
+            token = self.generation.get(cell, 0)
+        started = time.monotonic()
+        x, y = cell
+        with self.sources_lock:
             with xedit_pipe.XeditPipe(self.args.xedit_pid) as pipe:
                 rows = B.roster_from_pipe(pipe, self.args.file, self.args.worldspace, cell, cell)
-            # A persistent ref may be returned in several cells; give it one
-            # stable anchor cell rather than mounting and drawing it twice.
-            rows = list({r['refr']:r for r in rows if (math.floor(r['translation'][0]/100),
-                math.floor(r['translation'][1]/100)) == cell and abs(r['translation'][2]) <= 5000}.values())
-            models, instances, _, _ = W.build_cell_scene(rows, full_form_ids=True, water_deferred=[])
-            self.freeze(models)
-            batches = B.partition_starfield_placements(instances)
-            area = self.work / ('cell-%s-%s' % cell)
-            area.mkdir()
-            def export(batch, label):
-                return B.export_starfield_batch(self.args, area, self.work/'assets', self.freeze,
-                    self.unavailable, models, batch, label, (x,y,x,y), scan=True)
-            def mount(pin):
-                path = Path(pin['path']).resolve(strict=True)
-                if path.parent.parent != area or path.name != 'scene.json':
-                    raise ValueError('package is outside its owned cell')
-                ack = self.renderer.request(op='update', pose=pose, center=list(center), size=self.size,
-                    drop=[], mount={self.key(cell): {'packages':[pin]}})
-                if ack.get('mounted_sha256') != pin['sha256']:
-                    raise RuntimeError('renderer did not confirm the package SHA')
-                shutil.rmtree(path.parent)
-                return {'sha256':pin['sha256'], 'released':True}
-            try:
-                _, parts = B.export_starfield_chains(batches, export, workers=1, consumer=mount)
+        # A persistent ref may be returned in several cells; give it one
+        # stable anchor cell rather than mounting and drawing it twice.
+        rows = list({r['refr']:r for r in rows if (math.floor(r['translation'][0]/100),
+            math.floor(r['translation'][1]/100)) == cell and abs(r['translation'][2]) <= 5000}.values())
+        models, instances, _, _ = W.build_cell_scene(rows, full_form_ids=True, water_deferred=[])
+        self.freeze_members(models)
+        batches = B.partition_starfield_placements(instances)
+        area = self.work / ('cell-%s-%s' % cell)
+        area.mkdir()
+        def export(batch, label):
+            return B.export_starfield_batch(self.args, area, self.work/'assets', self.freeze_members,
+                self.unavailable, models, batch, label, (x,y,x,y), scan=True)
+        def mount(pin):
+            path = Path(pin['path']).resolve(strict=True)
+            if path.parent.parent != area or path.name != 'scene.json':
+                raise ValueError('package is outside its owned cell')
+            with self.lock:
+                if cell in self.wanted and self.generation.get(cell, 0) == token:
+                    ack = self.request(op='update', mount={self.key(cell): {'packages':[pin], 'hidden':True}})
+                    if ack.get('mounted_sha256') != pin['sha256']:
+                        raise RuntimeError('renderer did not confirm the package SHA')
+                    self.roots.add(cell)
+                else:
+                    # This export finished after a direction change; it was never offered to Godot.
+                    shutil.rmtree(path.parent)
+                    return {'released': True, 'obsolete':True}
+            shutil.rmtree(path.parent)
+            return {'sha256':pin['sha256'], 'released':True}
+        try:
+            _, parts = B.export_starfield_chains(batches, export, workers=1, consumer=mount)
+            with self.lock:
+                if cell not in self.wanted or self.generation.get(cell, 0) != token:
+                    return None
                 if not parts:
-                    self.renderer.request(op='update', pose=pose, center=list(center), size=self.size,
-                                          drop=[], mount={self.key(cell):{'packages':[]}})
-                self.mounted[cell] = stats = {'cell':list(cell),'eligible':len(instances),
-                    'placements':sum((q.get('counts') or {}).get('instances',0) for q in parts),
-                    'packages':len(parts),'export_s':round(sum(q['elapsed_s'] for q in parts),3),
-                    'ready_s':round(time.monotonic()-started,3)}
-                self.exports.append(stats)
-            except BaseException:
-                # An unacknowledged mailbox request may still be reading the package.
-                # Terminate this resident session before the MCP reclaims the work tree.
-                self.aborted = True
-                raise
-            else:
+                    self.request(op='update', mount={self.key(cell):{'packages':[], 'hidden':True}})
+                    self.roots.add(cell)
+                if any(q['handoff'].get('obsolete') for q in parts):
+                    return None
+            stats = {'cell':list(cell),'eligible':len(instances),
+                'placements':sum((q.get('counts') or {}).get('instances',0) for q in parts),
+                'packages':len(parts),'export_s':round(sum(q['elapsed_s'] for q in parts),3),
+                'ready_s':round(time.monotonic()-started,3)}
+            return {**stats, "timings": {k:stats[k] for k in ("eligible", "placements", "packages", "export_s", "ready_s")}}
+        except BaseException:
+            self.aborted = True
+            raise
+        finally:
+            # Never delete from underneath an unacknowledged renderer read.
+            if not self.aborted:
                 shutil.rmtree(area)
-        self.previous = center
-        self.pending = sorted(desired-self.mounted.keys())
-        return reply, {'center':list(center),'entered':[self.mounted[c] for c in admitted],
-                       'left':dropped,'ready_cells':sorted(self.mounted),
-                       'pending':sorted(desired-self.mounted.keys()),'pid':self.renderer.process.pid}
+
+    def sync(self, *, force=False):
+        with self.lock:
+            if self.aborted:
+                raise RuntimeError('Starfield package producer failed; closing renderer')
+            state = self.cache.snapshot()
+            visible = set(state['ready'])
+            drop = self.roots - self.wanted
+            if force or drop or visible != self.mounted.keys():
+                reply = self.request(op='update',drop=sorted(drop),visible=visible)
+                self.roots.difference_update(drop)
+                self.mounted = state['ready']
+            else:
+                reply = None
+            self.pending = sorted(state['desired']-visible)
+            return reply, state
+
+    def shift(self, pose):
+        started = time.monotonic()
+        center = camera_cell(pose['camera']['eye'], 100)
+        with self.lock:
+            previous = self.previous
+            direction = None
+            if previous is None:
+                look,eye=pose['camera']['look_at'],pose['camera']['eye']
+                dx,dy=look[0]-eye[0],eye[2]-look[2]
+                direction=(dx,0) if abs(dx)>=abs(dy) else (0,dy)
+            self.pose,self.previous=pose,center
+            move=self.cache.move(center,self.size,direction=direction)
+            state=self.cache.snapshot()
+            wanted=state['desired']|set(move['prefetch'])
+            for cell in self.wanted - wanted:
+                self.generation[cell] = self.generation.get(cell, 0) + 1
+            self.wanted=wanted
+            ready_at_request=center in state['ready']
+            reply,_=self.sync(force=True)
+        if center not in self.mounted:
+            if not self.cache.wait_for(center, 460):
+                raise RuntimeError('Starfield camera cell did not become ready: %s' % self.cache.snapshot()['failed'])
+            reply,_=self.sync(force=True)
+        move.update(entered=[self.mounted[c] for c in move['entered'] if c in self.mounted],
+                    ready_cells=sorted(self.mounted),pending=self.pending, center_prefetched=ready_at_request,
+                    center_stats=self.mounted.get(center),
+                    foreground_s=round(time.monotonic()-started,3),pid=self.renderer.process.pid)
+        return reply,move
 
     def frame(self, pose):
-        reply = self.renderer.request(op='frame',pose=pose,center=list(self.previous),size=self.size,drop=[],mount={})
+        self.sync()
+        with self.lock:
+            reply = self.renderer.request(op='frame',pose=pose,center=list(self.previous),size=self.size,drop=[],mount={})
         from world_capture_contract import sha256_file
         pin=reply['frame']
         if sha256_file(Path(pin['path'])) != pin['sha256']:
@@ -580,7 +652,7 @@ def run_starfield(W, args, job, poses, size, layout):
     args.file = args.file or 'Starfield.esm'
     args.cdb = None
     args.frozen_members = getattr(args,'frozen_members',None)
-    freeze, unavailable, reuse = B.starfield_frozen_assets(args, work/'assets')
+    freeze, unavailable, reuse = B.starfield_frozen_assets(args, work/'assets', atomic_members=True)
     diagnostic = args.exporter.with_name('bgs-scene.exe')
     cell = camera_cell(poses[0]['camera']['eye'], B.SF.BTD.BTD_CELL_UNITS)
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
@@ -597,10 +669,12 @@ def run_starfield(W, args, job, poses, size, layout):
                   session_id=args.session_id,frames=[],transitions=[],exports=[])
     try:
         live = StarfieldWindow(args, work, renderer, size, bounds, freeze, unavailable)
-        _, movement=live.shift(poses[0])
-        result['transitions'].append(movement)
-        serve(W,live,poses[0],result,[a*100 for a in bounds],starfield=True)
-        result['exports']=live.exports
+        with CellCache(live.produce, workers=2, allowed=live.contains) as cache:
+            live.cache=cache
+            _, movement=live.shift(poses[0])
+            result['transitions'].append(movement)
+            serve(W,live,poses[0],result,[a*100 for a in bounds],starfield=True)
+            result['exports']=cache.snapshot()['history']
     finally:
         result['worker_exit_code']=renderer.close()
     result['ok']=result['worker_exit_code']==0
@@ -702,9 +776,8 @@ def serve(W, live, initial, result, bounds, *, starfield=False):
         except queue.Empty:
             if not starfield:
                 live.sync()
-            elif live.pending:
-                _, movement = live.shift(live.pose)
-                result['transitions'].append(movement)
+            else:
+                live.sync()
             continue
         if line is None:
             return
@@ -734,8 +807,12 @@ def serve(W, live, initial, result, bounds, *, starfield=False):
                 publish(ok=True, seq=seq, **{k: v for k,v in frame.items() if k not in ('ok','seq')})
             elif msg['op'] == 'status':
                 if starfield:
+                    _, state = live.sync()
+                    with live.cache.cv:
+                        prefetched=sorted(set(live.cache.prefetch)&live.cache.ready.keys())
                     publish(ok=True, seq=seq, center=live.previous, ready_cells=sorted(live.mounted),
-                            pending_cells=live.pending, peak_parallel=1, exports=live.exports[-16:], pid=result['pid'])
+                            pending_cells=live.pending, prefetched_cells=prefetched,
+                            peak_parallel=state['peak_parallel'], exports=state['history'][-16:], pid=result['pid'])
                 else:
                     state = live.cache.snapshot()
                     publish(ok=True, seq=seq, center=live.previous, ready_cells=sorted(state['ready']),

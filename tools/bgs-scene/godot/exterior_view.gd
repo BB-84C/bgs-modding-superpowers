@@ -1550,6 +1550,7 @@ var _stream_mounted_sha := ""
 func _stream_mount_btd(key: String, spec: Dictionary) -> void:
 	if not _stream_cell_roots.has(key):
 		var holder := Node3D.new()
+		holder.visible = not bool(spec.get("hidden", false))
 		_world.add_child(holder)
 		_stream_cell_roots[key] = holder
 		_stream_cell_seen[key] = {}
@@ -1592,6 +1593,10 @@ func _stream_apply(message: Dictionary) -> void:
 			_stream_mount_btd(str(key), entries[key])
 			if _fail_code != 0:
 				return
+		if message.has("visible_cells"):
+			var visible: Array = message["visible_cells"]
+			for key in _stream_cell_roots:
+				_stream_cell_roots[key].visible = key in visible
 		return
 	for key in entries:
 		if not _stream_cell_roots.has(key):
@@ -1626,6 +1631,14 @@ func _stream_apply(message: Dictionary) -> void:
 		material.set_shader_parameter("resident_rect", Vector3(origin.x, origin.y, size))
 
 
+func _stream_visible_keys() -> Array:
+	var keys: Array = []
+	for key in _stream_cell_roots:
+		if _stream_cell_roots[key].visible:
+			keys.append(key)
+	return keys
+
+
 func _stream_process() -> void:
 	if not _loaded:
 		return
@@ -1636,7 +1649,7 @@ func _stream_process() -> void:
 		_shoot()
 		if _fail_code == 0:
 			_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq,
-				"frame": _frames.pop_back(), "resident_keys": _stream_cell_roots.keys()})
+				"frame": _frames.pop_back(), "resident_keys": _stream_visible_keys()})
 		_stream_pending = {}
 		return
 	var request := _stream_directory.path_join("request-%d.json" % (_stream_seq + 1))

@@ -629,7 +629,7 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
     return pin(package / "scene.json"), info, carry
 
 
-def starfield_frozen_assets(args, root):
+def starfield_frozen_assets(args, root, *, atomic_members=False):
     """One archive index and frozen root for every request of one Starfield world."""
     # Stock BA2s are the same archive/loose source used by the shared worldspace path.
     archives = sorted((p for p in args.data_dir.glob("*.ba2")
@@ -640,6 +640,18 @@ def starfield_frozen_assets(args, root):
     unavailable = set()
     member_cache = args.frozen_members
     reuse = dict(hits=0, published=0, bypassed=0, extraction_s=0.0)
+
+    def publish(source, target):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if atomic_members:
+            tmp = target.with_name(target.name + ".freeze-tmp")
+            try:
+                W._link_or_copy(source, tmp)
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
+        else:
+            W._link_or_copy(source, target)
 
     def freeze(paths, *, required=False):
         archived = []
@@ -653,8 +665,7 @@ def starfield_frozen_assets(args, root):
                 continue
             loose = args.data_dir / path
             if loose.is_file():
-                (root / path).parent.mkdir(parents=True, exist_ok=True)
-                W._link_or_copy(loose, root / path)
+                publish(loose, root / path)
             elif path in index.found:
                 cached = member_cache / path if member_cache else None
                 if cached is not None and cached.is_file():
@@ -671,8 +682,20 @@ def starfield_frozen_assets(args, root):
                 unavailable.add(path)
         if archived:
             tick = time.monotonic()
-            index.ensure_grouped(root, archived,
-                                 workers=max(1, min(12, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "6")))))
+            workers = max(1, min(12, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "6"))))
+            if atomic_members:
+                staging = root / ".member-stage"
+                staging.mkdir()
+                try:
+                    index.ensure_grouped(staging, archived, workers=workers)
+                    for member in dict.fromkeys(archived):
+                        destination = root / member
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(staging / member, destination)
+                finally:
+                    shutil.rmtree(staging)
+            else:
+                index.ensure_grouped(root, archived, workers=workers)
             reuse["extraction_s"] += time.monotonic() - tick
         if member_cache:
             # Only fully extracted files enter the leased sibling cache. A

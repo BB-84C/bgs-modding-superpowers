@@ -76,6 +76,33 @@ class WindowTests(unittest.TestCase):
             self.assertNotIn((8, 7), cache.snapshot()['ready'])
             self.assertEqual(cache.move((8, 7), 1, direction=(1, 0))['cache_hits'], [(8, 7)])
 
+    def test_bounded_prefetch_reuses_results_without_mounting_outside_window(self):
+        entered = threading.Event()
+        calls = []
+
+        def export(cell):
+            calls.append(cell)
+            if cell == (2, 0):
+                entered.set()
+            return {'cell': cell}
+
+        with CellCache(export, workers=2, allowed=lambda c: 0 <= c[0] < 3 and c[1] == 0) as cache:
+            self.assertEqual(cache.move((0, 0), 1, (1, 0))['prefetch'], [(1, 0), (2, 0)])
+            self.assertTrue(entered.wait(5))
+            self.assertTrue(cache.wait_for((0, 0), 5))
+            self.assertTrue(cache.wait_for((1, 0), 5))
+            self.assertTrue(cache.wait_for((2, 0), 5))
+            self.assertEqual(set(cache.snapshot()['ready']), {(0, 0)})
+            moved = cache.move((1, 0), 1)
+            self.assertEqual(moved['cache_hits'], [(1, 0)])
+            self.assertEqual(moved['prefetch'], [(2, 0)])
+            self.assertEqual(cache.move((2, 0), 1)['cache_hits'], [(2, 0)])
+            self.assertEqual(cache.move((0, 0), 1, (0, 0))['cache_hits'], [])
+            self.assertTrue(cache.wait_for((0, 0), 5))
+        self.assertEqual(calls.count((0, 0)), 2)
+        self.assertEqual(calls.count((1, 0)), 1)
+        self.assertEqual(calls.count((2, 0)), 1)
+
     def test_mo2_freeze_never_reads_stock_for_missing_virtual_asset(self):
         path = Mock()
         path.is_file.return_value = False
