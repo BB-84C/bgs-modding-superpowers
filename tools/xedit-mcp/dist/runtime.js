@@ -163,7 +163,7 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
     },
     moProfile: {
         type: "string",
-        description: "MO2 profile name, e.g. 'Default'. Defaults to $env:BGS_MO2_PROFILE or 'Default'.",
+        description: "MO2 profile name in that instance (for example 'JueLun V3'). A configured host can cold-start MO2 under this profile via its desktop shortcut. The live broker must confirm it before xEdit launches; when the managed MO2 exits its original selection is restored.",
     },
     iKnowWhatImDoing: {
         type: "boolean",
