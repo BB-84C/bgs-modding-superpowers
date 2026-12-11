@@ -8,12 +8,15 @@ import json
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import world_capture_contract as contract  # noqa: E402
+import bgs_scene_worker as worker  # noqa: E402
 
 FIXTURE_GLB = Path(__file__).resolve().parent / "fixtures" / "world" / "triangle.glb"
 
@@ -80,6 +83,27 @@ class ValidateJobTests(unittest.TestCase):
         self.assertEqual(value["poses"][1]["camera"]["projection"], "orthogonal")
         self.assertEqual(value["poses"][1]["camera"]["span"], 4096.0)
 
+    def test_routes_native_world_capture_to_exterior_worker(self):
+        value = {"schema": "bgs-scene-exterior-view/v1"}
+        args = SimpleNamespace(config=FIXTURE_GLB)
+        with patch.object(worker, "read_json", return_value=value), \
+                patch.object(worker, "command_exterior_view", return_value={"ok": True}) as native:
+            self.assertEqual(worker.command_world_capture(args), {"ok": True})
+            native.assert_called_once_with(args, value)
+
+    def test_native_route_rejects_unsafe_pose_id_and_offset(self):
+        camera = job()["poses"][0]["camera"]
+        route = {"poses": [{"id": str(i), "camera": camera, "ground_offset_bu": 180} for i in range(16)]}
+        worker.validate_exterior_poses(route)
+        for bad in ({"id": "../outside"}, {"id": "0"}, {"ground_offset_bu": -180}):
+            with self.subTest(bad), self.assertRaises(worker.WorkerError):
+                worker.validate_exterior_poses({"poses": [*route["poses"][:-1], {**route["poses"][-1], **bad}]})
+
+    def test_admits_sixteen_poses(self):
+        camera = job()["poses"][0]["camera"]
+        value = job(poses=[{"id": f"walk-{i:02}", "camera": camera} for i in range(16)])
+        self.assertEqual(len(contract.validate_job(value)["poses"]), 16)
+
     def test_rejections(self):
         cases = [
             ("schema", job(schema="bgs-scene-world-capture/v2")),
@@ -95,7 +119,7 @@ class ValidateJobTests(unittest.TestCase):
             ("limits", job(camera_limits={"near": 10.0, "far": 5.0})),
             ("poses empty", job(poses=[])),
             ("poses many", job(poses=[{"id": "p%d" % i, "camera": {"eye": [0, 1, 0], "look_at": [0, 0, 0],
-                                                                    "up": [0, 0, 1], "fov": 60}} for i in range(7)])),
+                                                                    "up": [0, 0, 1], "fov": 60}} for i in range(17)])),
             ("duplicate id", job(poses=[job()["poses"][0], job()["poses"][0]])),
             ("both span fov", job(poses=[{"id": "p", "camera": {"eye": [0, 1, 0], "look_at": [0, 0, 0],
                                                                   "up": [0, 0, 1], "fov": 60, "span": 10}}])),

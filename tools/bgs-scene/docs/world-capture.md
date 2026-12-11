@@ -1,6 +1,6 @@
 # 便携世界取帧 job（world-capture，T5 同族）
 
-一个**有限 job**：装载按 pin 固定的便携世界（自包含 GLB），按机位表连拍 1–6 张 PNG，
+一个**有限 job**：装载一次按 pin 固定的便携世界（自包含 GLB）或原生外景，按机位表连拍 1–16 张 PNG，
 写 `capture.json`，退出。它不是常驻 worker，没有 ready/response 往返；进程契约（owned
 work root、stage 闭包、自有 profile、隐藏窗口、真实 exit code 证明、输出全 pin）复用
 T5 `bgs_scene_worker.py` 的实现，argv 不复用常驻 worker 的：本 job 要**正常渲染循环**
@@ -32,7 +32,7 @@ T5 `bgs_scene_worker.py` 的实现，argv 不复用常驻 worker 的：本 job �
   （`glTF` magic / version 2 / 声明长度等于实际字节 / 首个 chunk 为 JSON）。`verify_world_pin` 做这三项校验。
 - `resolution` 每维 64..8192；`antialiasing.msaa_samples ∈ {0,2,4,8}`；`device.kind` 只有 `hardware`
   （WARP 只做显式回归，不走这个 job）；`camera_limits` 满足 `0 < near < far`。
-- `poses` 1..6 条，`id` 是 1..64 个 `[A-Za-z0-9_-]` 且不重复。
+- `poses` 1..16 条，`id` 是 1..64 个 `[A-Za-z0-9_-]` 且不重复。
 - 机位相机形如 T5 的绝对相机（`eye/look_at/up`），**额外**要求 `span` 与 `fov` 二选一：
   - `span`：正交相机（T5 现有形状；实测 Godot 正交 `size` 是**半高**，有效竖直范围 = 2×span）。
   - `fov`：透视相机，1..179 度。
@@ -70,5 +70,10 @@ CLI 侧校验：`check_receipt(receipt, job, verify_files=True)` 复核设备名
 
 ## 4. 它不是 scene package 会话
 
-世界输入不是 CPU scene package，因此不套 `state.apply`/`capture` 请求-响应协议：一次 job
-装载一次、连拍 1..6 个机位、写回执、退出。需要"换相机再拍"的交互式会话仍走 T5 常驻 worker。
+批处理不套 `state.apply`/`capture` 请求-响应协议：一次 job 装载一次，连拍 1..16 个机位，写回执、退出。需要实时临时调机位的室内会话仍走 T5 常驻 worker。
+
+## 5. 原生外景输入（`scene_world_capture`）
+
+也可传 `exterior_job_build.py` 输出的 `bgs-scene-exterior-view/v1` job。保留现有地形、物件包、LOD 页 pin，将 `poses` 换成 1..16 个透视机位。每个 pose 可选 `ground_offset_bu`（大于 5、至多 5000）：从实际 LAND/已裁切与缝合的 LOD 网格求地面高度，垂直平移 eye 与 look-at，保持航向和俯仰；没有地面命中则拒绝该机位。裙边、物件不充当地面。
+
+一次 `scene_world_capture {configPath}` 只起一个 Godot 进程，全部机位复用同一视口和相机，不重复装配。回执含进程号和退出码、首机位前装配耗时 `ready_ms`、逐帧实际相机、需求设置时的地面来源与高度，以及从该机位设置到 PNG 写完的 `elapsed_ms`（含暖帧、读回、编码，不含首装配）。输出帧顺序、字节数、SHA-256 与分辨率由 CLI 读回验证。

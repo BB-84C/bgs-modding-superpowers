@@ -556,7 +556,7 @@ def main(argv=None):
             reply = pipe.call("terrain.land_layers", {
                 "file": args.file, "formId": args.worldspace,
                 "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
-                "includeHeight": True})
+                "maxCells": len(block_grids(args.grid_min, args.grid_max)), "includeHeight": True})
             if reply.get("ok") is not True:
                 raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
             land = reply["result"]

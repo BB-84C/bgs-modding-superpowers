@@ -1004,7 +1004,11 @@ def finalize_world_job(layout, job_output, job, argv, pid, exit_code, elapsed, p
 
 
 def command_world_capture(args):
-    """Run the finite portable-world job: stage, launch, wait for exit, verify the receipt."""
+    """Run a pinned portable world or native exterior with one renderer and ordered poses."""
+    config_path = Path(godot_session.ordinary_path(args.config))
+    raw_job = read_json(config_path)
+    if isinstance(raw_job, dict) and raw_job.get("schema") == "bgs-scene-exterior-view/v1":
+        return command_exterior_view(args, raw_job)
     layout = new_session_layout(args.work_root, args.session_id)
     require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
             "--adapter-index must be a non-negative integer")
@@ -3643,8 +3647,30 @@ def exterior_package_pins(job):
     return pins
 
 
+def validate_exterior_poses(job):
+    poses = job.get("poses")
+    require(isinstance(poses, list) and 1 <= len(poses) <= world_contract.MAX_POSES,
+            "exterior_poses", f"poses must hold 1..{world_contract.MAX_POSES} entries")
+    seen = set()
+    for pose in poses:
+        pose_id = pose.get("id") if isinstance(pose, dict) else None
+        require(isinstance(pose_id, str) and 1 <= len(pose_id) <= 64 and pose_id.isascii()
+                and all(char.isalnum() or char in "_-" for char in pose_id) and pose_id not in seen, "exterior_poses", "pose identifiers must be safe and unique")
+        seen.add(pose_id)
+        try:
+            normalized = world_contract.normalize_camera(pose.get("camera"))
+        except world_contract.ContractError as error:
+            raise WorkerError("exterior_poses", f"{pose_id}: {error}") from None
+        require(normalized["projection"] == "perspective", "exterior_poses", f"{pose_id}: provide fov")
+        offset = pose.get("ground_offset_bu")
+        if "ground_offset_bu" in pose:
+            require(isinstance(offset, (int, float)) and not isinstance(offset, bool) and 5 < offset <= 5000,
+                    "exterior_poses", f"{pose_id}: ground_offset_bu must be in (5, 5000]")
+
+
 def run_exterior_job(args, job, layout, godot, product_root):
-    """Stage, launch and verify one exterior job; shared by `exterior-view` and `view --worldspace`."""
+    """Stage and launch one exterior job shared by exterior-view, view and world-capture."""
+    validate_exterior_poses(job)
     exterior_package_pins(job)
     # A worldspace view creates its session directory (and its chain output) before the job
     # reaches this point, so this must not insist on creating it fresh.
@@ -3688,19 +3714,26 @@ def run_exterior_job(args, job, layout, godot, product_root):
     require(receipt_path.is_file(), "exterior_receipt", "exterior job wrote no capture.json")
     receipt = read_json(receipt_path)
     require(receipt.get("ok") is True, "exterior_receipt", "capture.json is not ok")
-    for frame in receipt.get("frames", []):
+    require(receipt.get("worker_pid") == process.pid, "exterior_receipt", "worker PID differs from the receipt")
+    frames = receipt.get("frames", [])
+    require([frame.get("id") for frame in frames] == [pose["id"] for pose in job["poses"]],
+            "exterior_frame", "frames do not match the requested pose order")
+    expected_size = (job["resolution"]["width"], job["resolution"]["height"])
+    for frame in frames:
         path = Path(str(frame["path"]))
-        require(path.is_file(), "exterior_frame", f"frame {frame.get('id')} missing")
-        require(path.stat().st_size == int(frame["bytes"]), "exterior_frame",
-                f"frame {frame.get('id')} byte count differs from the receipt")
-        require(hashlib.sha256(path.read_bytes()).hexdigest() == str(frame["sha256"]), "exterior_frame",
-                f"frame {frame.get('id')} sha256 differs from the receipt")
+        require(path.resolve() == (output / (frame["id"] + ".png")).resolve() and path.is_file(),
+                "exterior_frame", f"frame {frame['id']} is missing or outside job output")
+        data = path.read_bytes()
+        require(len(data) == int(frame["bytes"]) and hashlib.sha256(data).hexdigest() == frame["sha256"],
+                "exterior_frame", f"frame {frame['id']} does not match its PNG pin")
+        require(world_contract.png_size(data) == expected_size, "exterior_frame", f"frame {frame['id']} has wrong dimensions")
     return {"ok": True, "status": "captured", "session_id": args.session_id, "elapsed_s": round(elapsed, 3),
-            "receipt": str(receipt_path),
-            "frames": [{"id": f["id"], "path": f["path"], "bytes": f["bytes"]} for f in receipt.get("frames", [])],
+            "worker_pid": process.pid, "worker_exit_code": exit_code,
+            "ready_ms": receipt.get("ready_ms"), "viewport": receipt.get("viewport"), "device": receipt.get("device"),
+            "receipt": str(receipt_path), "frames": frames,
             "terrain": receipt.get("terrain"), "objects": receipt.get("objects")}
 
-def command_exterior_view(args):
+def command_exterior_view(args, job=None):
     """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
     layout = new_session_layout(args.work_root, args.session_id)
     require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
@@ -3709,8 +3742,9 @@ def command_exterior_view(args):
     require(str(godot) not in ("", ".") and godot.is_file(), "godot",
             "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
     product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
-    job = read_json(Path(godot_session.ordinary_path(args.config)))
-    require(str(job.get("schema")) == "bgs-scene-exterior-view/v1", "exterior_schema",
+    if job is None:
+        job = read_json(Path(godot_session.ordinary_path(args.config)))
+    require(isinstance(job, dict) and job.get("schema") == "bgs-scene-exterior-view/v1", "exterior_schema",
             "config schema must be bgs-scene-exterior-view/v1")
     require(str(job.get("device_name")) == args.device_name, "exterior_device",
             f"config device_name != --device-name {args.device_name!r}")
@@ -3847,9 +3881,9 @@ def build_parser():
     lod_tiles.add_argument("--json", action="store_true", help="machine-readable summary")
 
     world = commands.add_parser("world-capture",
-                                help="run the finite portable-world capture job and verify its receipt")
+                                help="capture up to 16 poses of one pinned portable world or native exterior")
     _add_session_arguments(world)
-    world.add_argument("--config", required=True, type=Path, help="bgs-scene-world-capture/v1 job config")
+    world.add_argument("--config", required=True, type=Path, help="bgs-scene-world-capture/v1 or bgs-scene-exterior-view/v1 job config")
     world.add_argument("--device-name", required=True, help="exact qualified adapter name")
     world.add_argument("--adapter-index", required=True, type=int,
                        help="qualified GPU ordinal from a fresh adapter inventory")

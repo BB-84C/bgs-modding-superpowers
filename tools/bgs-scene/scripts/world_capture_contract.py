@@ -13,7 +13,7 @@ from pathlib import Path
 
 SCHEMA_JOB = "bgs-scene-world-capture/v1"
 SCHEMA_RECEIPT = "bgs-scene-world-capture-result/v1"
-MAX_POSES = 6
+MAX_POSES = 16
 MAX_MSAA = (0, 2, 4, 8)
 DEVICE_KINDS = ("hardware",)
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
