@@ -1,6 +1,8 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import bgs_scene_worker as worker
@@ -46,6 +48,28 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         rows = [{'refr': 'refr-00000002', 'translation': [100, 0, 0]},
                 {'refr': 'refr-00000001', 'translation': [-1, 0, 0]}]
         self.assertEqual(builder.partition_starfield_placements(rows, 2), [rows])
+
+    def test_native_export_receives_only_models_used_by_its_part(self):
+        args = SimpleNamespace(exporter=Path('exporter'), cdb=None, xedit_pid=99,
+                               worldspace='0017910E', file='Starfield.esm')
+        models = {'meshes/a.nif': 'a', 'meshes/b.nif': 'b'}
+        batch = [{'refr': 'refr-00000001', 'logical': 'meshes/b.nif'}]
+        freeze = Mock()
+        export = {'ok': True, 'data': {'counts': {'instances': 1}}}
+        with patch.object(Path, 'write_text'), patch.object(Path, 'exists', return_value=False), \
+                patch.object(builder, 'pin', return_value={'bytes': 1}), \
+                patch.object(worker, 'write_place_matrix_file') as write, \
+                patch.object(worker, '_exporter_payload', return_value=export) as native:
+            package, info = builder.export_starfield_batch(args, Path('output'), Path('root'),
+                                                           freeze, set(), models, batch, 'part',
+                                                           (0, 0, 0, 0))
+        self.assertEqual(write.call_args.args[1:], ({'meshes/b.nif': 'b'}, batch))
+        argv = native.call_args.args[1]
+        self.assertEqual(argv[argv.index('--max-scene-instances') + 1], '4096')
+        self.assertEqual(info['counts'], {'instances': 1})
+        self.assertEqual(info['models'], 1)
+        self.assertEqual(package, {'bytes': 1})
+        freeze.assert_not_called()
 
     def test_exterior_package_forms_are_exclusive(self):
         a = {'path': '/input/a/scene.json', 'bytes': 8, 'sha256': '0' * 64}

@@ -40,6 +40,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -391,7 +392,6 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
 
 def build_starfield(args):
     """Same exterior job shape; BTD replaces LAND, not the roster or renderer."""
-    import time
     started = time.monotonic()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
