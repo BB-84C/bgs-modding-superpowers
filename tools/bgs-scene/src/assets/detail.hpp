@@ -72,6 +72,9 @@ struct Shape {
     // on it: without the test the leaf cards draw as opaque rectangles whose
     // transparent texels are black, which is the floating black blob in the frame.
     bool alpha_test{};
+    // NiAlphaProperty blending (flags bit 0) without the test bit: a blended decal or
+    // stain. Drawn opaque it paints a dark sheet, so the export projects it as a cutout.
+    bool alpha_blend{};
 };
 struct Nif {
     std::vector<Shape> shapes;
