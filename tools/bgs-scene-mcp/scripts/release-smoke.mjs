@@ -137,8 +137,11 @@ export async function run(argv) {
   const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
   mkdirSync(out, { recursive: true });
   const evidence = mkdtempSync(join(realpathSync(out), "scene-release-"));
-  const work = mkdirSync(join(evidence, "scratch"), { recursive: true });
-  assert.ok(work && !lstatSync(work).isSymbolicLink(), "did not create private scratch");
+  // Do not reuse recursive mkdir's return value: on Windows it can be a
+  // namespaced \\?\ path which the Stock launcher refuses.
+  const work = join(evidence, "scratch");
+  mkdirSync(work);
+  assert.ok(lstatSync(work).isDirectory(), "did not create private scratch");
   const temp = join(work, "tmp"), registry = join(work, "registry"), stock = join(work, "stock");
   for (const dir of [temp, registry, stock]) mkdirSync(dir);
   const env = { ...process.env, TEMP: temp, TMP: temp, TMPDIR: temp, PYTHONUTF8: "1",
@@ -250,7 +253,8 @@ export async function run(argv) {
     if (!unsafe) {
       try {
         if (profileGuard) await promisify(execFile)(env.BGS_SCENE_PYTHON, ["-B", profileGuard, "check", work], { windowsHide: true, timeout: 90_000 });
-        assert.equal(dirname(realpathSync(work)), evidence, "refused cleanup outside this run");
+        assert.ok(lstatSync(work).isDirectory(), "refused cleanup of a non-directory scratch root");
+        assert.equal(dirname(realpathSync(work)), realpathSync(evidence), "refused cleanup outside this run");
         rmSync(work, { recursive: true, maxRetries: 3, retryDelay: 200 });
       } catch (error) { report.cleanupErrors.push(error.message); }
     }
