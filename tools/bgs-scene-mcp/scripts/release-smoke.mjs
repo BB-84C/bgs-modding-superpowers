@@ -316,14 +316,22 @@ export async function run(argv) {
       };
       try {
         await startXedit();
-        const callScene = async (parameters) => {
-          const reply = await call(scene, "scene_view", { session, ...parameters }, 1_600_000)
+        const callScene = async (parameters, tool = "scene_view") => {
+          const reply = await call(scene, tool, { session, ...parameters }, 1_600_000)
             .catch(error => { unsafe = true; throw error; });
           if (textOf(reply)?.code === "worker_timeout") unsafe = true;
-          const data = unwrap(reply, "scene_view").data;
+          const { data, sessionId: sceneId } = unwrap(reply, tool);
           if (data?.worker?.start?.pid) pids.add(data.worker.start.pid);
-          const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
-          return { data, image, pin };
+          try {
+            if (tool === "scene_start") {
+              assert.match(sceneId ?? "", /^sc_[a-f0-9]+$/, "no finite exterior session ID");
+              assert.equal(data.session?.resident, false, "water smoke requires a finite exterior");
+            }
+            const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+            return { data, image, pin };
+          } finally {
+            if (sceneId) unwrap(await call(scene, "scene_close", { session: sceneId }), "scene_close finite exterior");
+          }
         };
         const atomic = async (command, args) => {
           const read = unwrap(await call(xedit, "xedit_call", { session, command, args }), command);
@@ -482,8 +490,10 @@ export async function run(argv) {
               assert.ok(result?.references?.length > 0, "stock-read-only cell.references did not return rows");
             }
             console.log(`VIEW ${spec.id}`);
+            // Finite scene_start forwards explicit exterior cameras; scene_view uses its automatic overview.
             const { data, image, pin } = await callScene(spec.cell ? { cell: spec.cell } :
-              { worldspace: spec.worldspace ?? "0000003C", grid: spec.grid, ...(spec.camera ? { camera: spec.camera } : {}) });
+              { worldspace: spec.worldspace ?? "0000003C", grid: spec.grid, ...(spec.camera ? { camera: spec.camera } : {}) },
+              spec.water ? "scene_start" : "scene_view");
             const facts = checkReceipt(spec, data);
             // The water case has a separate visual acceptance step; always retain its frame.
             if (opt["keep-images"] || spec.water) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
