@@ -3,7 +3,10 @@
 #include "bgs_scene/core.hpp"
 
 namespace bgs::scene {
-inline constexpr uint64_t starfield_btd_file_cap = 8 * 1024 * 1024;
+inline constexpr uint32_t starfield_btd_max_axis_cells = 32;
+// File extent derived from maximum table sizes and a zlib frame per directory entry.
+inline constexpr uint64_t starfield_btd_max_file_extent = 44 + 4 * 2048 + 296 * 1024 +
+    (16 + 64 + 256 + 1024) * (8 + 65536 + 128);
 
 // Native world frame of the supported centered BTDB v6 5x5 profile.
 //
@@ -29,6 +32,8 @@ double starfield_btd_sample_world_y(int32_t file_cell_y, int32_t local_v);
 double starfield_btd_height_world_z(double header_lo, double header_hi, uint16_t code);
 // The frame as data, so a consumer never has to re-derive the constants.
 Json starfield_btd_world_frame();
+
+Json inspect_starfield_btd_layout(ResourceProvider&, std::string_view logical_btd);
 
 // A single raw LOD0 cell from the supported centered BTDB v6 5x5 profile.
 // The result carries the raw codes plus the native world frame of that cell; it contains

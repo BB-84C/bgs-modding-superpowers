@@ -158,6 +158,10 @@ func _build_environment() -> void:
 	material.sky_horizon_color = Color(0.76, 0.82, 0.88)
 	material.ground_bottom_color = Color(0.24, 0.22, 0.19)
 	material.ground_horizon_color = Color(0.64, 0.65, 0.62)
+	if str(_config.get("terrain", {}).get("far_field", "")) == "procedural_backdrop":
+		# Colour-only horizon below the finite authored terrain, never presented as stock mesh.
+		material.ground_bottom_color = Color(0.59, 0.54, 0.47)
+		material.ground_horizon_color = Color(0.76, 0.82, 0.88)
 	sky.sky_material = material
 	env.sky = sky
 	# A pure sky ambient paints every shadowed face blue, which is what the first lit exteriors
@@ -1381,6 +1385,7 @@ uniform sampler2D tex3 : source_color, filter_linear_mipmap_anisotropic, repeat_
 uniform sampler2D tex4 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex5 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex6 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex7 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform vec2 grid_size = vec2(640.0);
 uniform vec2 world_origin = vec2(-200.0);
 uniform float sample_step = 0.78125;
@@ -1394,6 +1399,7 @@ vec3 pick(float idx, vec2 uv) {
 	if (idx > 3.5) { c = texture(tex4, uv).rgb; }
 	if (idx > 4.5) { c = texture(tex5, uv).rgb; }
 	if (idx > 5.5) { c = texture(tex6, uv).rgb; }
+	if (idx > 6.5) { c = texture(tex7, uv).rgb; }
 	return c;
 }
 void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
@@ -1535,7 +1541,7 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	material.set_shader_parameter("weight_tex",
 		ImageTexture.create_from_image(weight_image))
 	var pages: Array = cfg.get("materials", [])
-	for slot in mini(pages.size(), 7):
+	for slot in mini(pages.size(), 8):
 		var page_raw := _pinned(pages[slot], "btd_material")
 		if page_raw.is_empty():
 			return {}
@@ -1562,7 +1568,8 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 	_btd_grid = {"width": width, "height": height,
 		"origin": origin,
 		"sampleStep": float(grid.get("sampleStep", 0.78125))}
-	return {"cells": int(grid.get("cells", 25)), "surfaces": 1}
+	return {"cells": int(grid.get("cells", 25)), "surfaces": 1,
+		"ring_triangles": int(cfg.get("ring_triangles", 0)), "far_field": str(cfg.get("far_field", "none"))}
 
 
 ## Ground offset for one instance: the BTD surface is a regular grid of native (x, y) samples

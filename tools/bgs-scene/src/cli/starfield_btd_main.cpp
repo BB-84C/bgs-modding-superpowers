@@ -22,23 +22,25 @@ int32_t coord(std::string_view s,std::string_view field) {
 int wmain(int argc,wchar_t** argv) {
     _setmode(_fileno(stdout),_O_BINARY);
     const bool surface=argc>1&&std::wstring_view(argv[1])==L"inspect-btd-surface-cell";
-    const auto command=surface?surface_command:height_command;
+    const bool layout=argc>1&&std::wstring_view(argv[1])==L"inspect-btd-layout";
+    const auto command=layout?"inspect-btd-layout":surface?surface_command:height_command;
     try {
         if(argc==2&&std::wstring_view(argv[1])==L"--help") {
-            std::cout<<envelope("help",true,Json::Object{{"usage",usage},{"scope","Starfield fixed 5x5 BTDB v6 raw LOD0; CPU only"}}).dump()<<'\n';return 0;
+            std::cout<<envelope("help",true,Json::Object{{"usage",usage},{"scope","Starfield fixed-world BTDB v6 raw LOD0 and inspect-btd-layout; CPU only"}}).dump()<<'\n';return 0;
         }
-        if(argc!=10||wide_to_utf8(argv[1])!=command)throw Error("invalid_arguments",std::string(surface?surface_usage:usage));
+        if(argc!=(layout?6:10)||wide_to_utf8(argv[1])!=command)throw Error("invalid_arguments",std::string(surface?surface_usage:usage));
         std::map<std::string,std::string,std::less<>> args;
         for(int i=2;i<argc;i+=2){
             const auto k=wide_to_utf8(argv[i]),v=wide_to_utf8(argv[i+1]);
-            if(v.empty()||(k!="--root"&&k!="--input"&&k!="--x"&&k!="--y")||!args.emplace(k,v).second)
+            if(v.empty()||(k!="--root"&&k!="--input"&&(layout||(k!="--x"&&k!="--y")))||!args.emplace(k,v).second)
                 throw Error("invalid_arguments","Expected four distinct BTDB arguments");
         }
         const auto root=path_from_utf8(args.at("--root"));
         if(!root.is_absolute()||root==root.root_path())throw Error("invalid_arguments","Expected an absolute frozen-data directory, not a drive root");
-        const auto x=coord(args.at("--x"),"--x"),y=coord(args.at("--y"),"--y");
-        FrozenRootProvider provider(root,starfield_btd_file_cap);
-        const auto payload=envelope(command,true,surface?inspect_starfield_btd_surface_cell(provider,args.at("--input"),x,y):
+        const auto x=layout?0:coord(args.at("--x"),"--x"),y=layout?0:coord(args.at("--y"),"--y");
+        FrozenRootProvider provider(root,starfield_btd_max_file_extent);
+        const auto payload=envelope(command,true,layout?inspect_starfield_btd_layout(provider,args.at("--input")):
+            surface?inspect_starfield_btd_surface_cell(provider,args.at("--input"),x,y):
             inspect_starfield_btd_cell(provider,args.at("--input"),x,y)).dump();
         if(payload.size()>256*1024)throw Error("resource_limit","BTDB JSON exceeds 256 KiB");
         std::cout<<payload<<'\n';return std::cout?0:2;
