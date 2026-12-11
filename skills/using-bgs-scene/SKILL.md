@@ -136,7 +136,7 @@ scene_start({ "session": "xs_…", "record": ["Skyrim.esm:0010E323"] })
 
 `scene_start` also returns the first frame and the `sc_…` id. Keep that id; every later scene call takes it as `session`.
 
-### 2b. Look at an exterior (TES5 / FO4)
+### 2b. Look at an exterior
 
 One call renders an inclusive cell grid of a worldspace: the near LAND block, its ground
 pages and the placed objects, with a grid-centre overview camera aimed toward the busiest side.
@@ -173,7 +173,8 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
   `scene_capture` on it answer `exterior_finite` — call `scene_view` again with another
   camera instead. `scene_close` still removes the session's work directory.
 - Allow a few minutes for an exterior: the tool reads the roster, resolves terrain and object
-  assets, exports the scene, and renders it. Do not retry a call that is still running.
+  assets, exports the scene, and renders it. The inline frame is the success signal; do not retry
+  a call that is still running.
 - **Starfield uses BTD instead of LAND and classic LOD rings.** On a BTD-capable release, try `scene_view({"session":"xs_…","worldspace":"Starfield.esm:0017910E","grid":[0,0,0,0]})` for Eleos Retreat. The worker follows the winning WRLD Surface Block to its authored BTD and reads the live CELL roster. The supported BTDB v6 fixed-world overlay is centered 5×5, with at most seven terrain colour pages and 4,096 native placements per request; do not pass a TES5/FO4 `ring`. The host supplies `bgs-scene-btd` beside the exporter or via `BGS_SCENE_BTD`.
 - Failures name the stage: `worldspace_data` (session has no Data directory), `worldspace_grid`
   (bad grid), `worldspace_ring` (bad ring document), `worldspace_build` (the chain failed — the
@@ -284,7 +285,7 @@ A normal one-shot `scene_view` removes its private `sv_…` work directory after
 | `code: "retained_owned_process"` | An earlier owned attempt left a process whose close was not confirmed; the latch is held | Inspect the `residual` evidence in the receipt (`occupancyFile`, pid); stop that session (`xedit_stop`) or, if it is not in any session table, close it by its recorded pid — never by process name. |
 | `ambiguous_session` | More than one xEdit session exists and `session` was omitted | Pass `session: "xs_…"` explicitly. |
 | `code: "worldspace_grid"` | The grid was missing, not four integers, or inverted | Pass `grid: [x0, y0, x1, y1]` with `x0 <= x1` and `y0 <= y1`. |
-| `code: "unsupported_game"` (worldspace) | An unrecognized game mode | Match the session to a supported Starfield/TES5/FO4 product profile. |
+| `code: "unsupported_game"` (worldspace) | The session's game does not match a supported renderer profile | Check the xEdit session's game and whether the installed release supports its terrain route. |
 | `code: "worldspace_ring"` | The pinned LOD4 ring document is stale or not pinned | Regenerate it with the LOD owner (fo4-world / scene-data); this tool verifies pins, it never repairs them. |
 | `code: "exterior_finite"` on `scene_camera`/`scene_capture` | The `sc_…` session came from an exterior job, which has no resident worker | Call `scene_view` (or `scene_start`) with `worldspace` + `grid` and the camera you want. |
 | `code: "assets"` on an exterior | The xEdit session records neither an MO2 instance nor a Data directory | Start the session with an explicit `dataPath` (stock) or a bound MO2 instance. |
@@ -304,13 +305,13 @@ If a frame is entirely black or filled with a single material, first suspect tha
 | TES5 classic (SE 1.5.97) | ✅ | ✅ record and cell verified (cell `000133C6`: **484 placed references**, of which **145 distinct models** enter the package as **390 instances** — markers and model-less refs are not drawn) | ✅ verified (camera moves + edit pushed live) | Reference target; use it to check a suspected tool bug first. |
 | TES5 NG (SE 1.7.x) | ✅ | ✅ cell verified (same cell: 484 references → 145 models / 390 instances) and interactive session + capture verified, 2026-12-10 | ⚠️ `apply_records` not yet exercised on NG | Same engine generation and record set; expects the classic behavior. |
 | FO4 | ✅ | Zero-config `scene_view` for interiors (including lights and height fog) and exterior grids | Camera/capture available for resident scenes; `apply_records` unverified | Use `00001E44` for a lit interior or Commonwealth `[6,6,8,8]` for an exterior. |
-| Starfield | ✅ | Package mode for resident scenes; `scene_view` with a supported BTD exterior grid | ⚠️ package mode: camera/capture work | Fixed BTDB v6 exterior only; no classic LOD ring. |
+| Starfield | ✅ | Package mode for resident scenes; `scene_view` with a supported BTD exterior grid | ⚠️ package mode: camera/capture work | Fixed BTDB v6 exterior overlay only; no classic LOD ring. |
 
 **Read-only sessions can render.** `stock-read-only` is enough for both records and cells in supported games. `data.cell.rosterSource: "cell.references"` confirms the cell was read by the native daemon. Older builds can fall back to `script` or refuse the native read. Use a current daemon and Stock launcher for read-only rendering; do not switch to edit mode as a workaround.
 
 "Package mode" means someone already exported a `bgs-scene-cpu-package/v1` `scene.json`; pass it as `package` (or `scene`) to `scene_start`. It is not required for the TES5 and FO4 examples above.
 
-Exterior coverage: **TES5 and FO4 render near LAND, placed objects and distant LOD rings** for an inclusive cell grid in one call. Starfield's BTD terrain is a separate route. A preview does not simulate game water, weather, animation or particle effects.
+Exterior coverage: **TES5 and FO4 render near LAND, placed objects and distant LOD rings** for an inclusive cell grid in one call. Supported Starfield fixed BTD overlays use the same call with a Starfield WRLD selector (see step 2b). A preview does not simulate game water, weather, animation or particle effects.
 
 ## Verification Checklist
 
