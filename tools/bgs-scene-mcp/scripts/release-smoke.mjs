@@ -22,6 +22,8 @@ const cases = [
   { id: "fo4-commonwealth", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 8, 8] },
   { id: "tes5-owned-edit", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6", edit: true },
   { id: "mo2-classic-interior", cli: "mo2-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6", mo2: true },
+  { id: "fo4-mo2-esl-edit", cli: "mo2-data", mode: "Fallout4", file: "Fallout4.esm", cell: "00001E53",
+    mo2: true, edit: true, light: true, explicit: true },
   { id: "tes5-scene-rebind", cli: "tes5-ng-data", mode: "SkyrimSE", renderGame: "skyrim-ng",
     file: "Skyrim.esm", cell: "000133C6", edit: true, rebind: true },
   { id: "fo4-exterior-stream", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 10, 8],
@@ -43,7 +45,8 @@ const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence di
   for a cold canonical launch by xEdit. Hold the Data and render slots. The helper
   acquires the MO2 slot for cold starts and restores the prior profile after exit.
   [--starfield-data <Starfield Data> (adds the zero-config Stock interior)]
-  Use --case starfield-eleos separately to add the Starfield BTD exterior check.
+  Use --case starfield-eleos separately for the Starfield BTD exterior.
+  Use --case fo4-mo2-esl-edit separately with the FO4 MO2 profile containing Fallon's Basement Overhaul.
   --godot <Godot exe> --device-name <exact GPU name> [--adapter-index 0]
   [--python python] [--ready-seconds 900] [--case <name> ...]
   [--keep-images] [--profile-guard <profile-guard.py>]
@@ -105,6 +108,17 @@ export function checkEditFrames(before, after, requested) {
     assert.deepEqual(compared, requested, "owned-edit camera drift");
   }
   assert.notEqual(before.pin.sha256, after.pin.sha256, "owned edit produced identical frames");
+}
+
+export function checkLightApply(formId, expectedZ, applied, before, after) {
+  assert.match(formId, /^FE[0-9A-F]{6}$/, "expected a light FormID");
+  assert.equal(applied.updates?.length, 1, "expected exactly one updated placement");
+  const [update] = applied.updates;
+  assert.equal(canonicalId(update.record?.formId), formId, "apply targeted a different light FormID");
+  assert.ok(Math.abs(update.placement?.[11] - expectedZ) < 0.001, "apply did not publish the moved Z");
+  assert.ok(Number.isSafeInteger(before.state_revision) && after.state_revision > before.state_revision &&
+    applied.state_revision === after.state_revision, "second frame does not attest the applied revision");
+  return { beforeRevision: before.state_revision, afterRevision: after.state_revision };
 }
 
 export function checkReceipt(spec, data) {
@@ -202,6 +216,7 @@ export async function run(argv) {
   const selected = cases.filter(c => opt.case ? opt.case.includes(c.id) :
     !c.explicit && (!["tes5-ng-data", "mo2-data", "starfield-data"].includes(c.cli) || opt[c.cli]));
   for (const name of opt.case ?? []) assert.ok(selected.some(c => c.id === name), `unknown --case ${name}`);
+  if (selected.some(c => c.light)) assert.equal(selected.length, 1, "run the FO4 MO2 light case separately");
   const tree = requirePath(opt.release, "release", "isDirectory");
   const out = requirePath(opt.out, "out");
   assert.ok(out !== win32.parse(out).root, "--out must not be a drive root");
@@ -287,7 +302,7 @@ export async function run(argv) {
       const group = selected.filter(c => groupKey(c) === target);
       const { mode, edit, mo2 } = group[0];
       const dataPath = paths[group[0].cli];
-      let session;
+      let session, discardPatch;
       const startXedit = async () => {
         const start = textOf(await call(xedit, "xedit_start", {
           launchMode: mo2 ? "mo2" : edit ? "stock-owned-edit" : "stock-read-only", gameMode: mode, dataPath,
@@ -441,6 +456,72 @@ export async function run(argv) {
               console.log(`PASS ${spec.id} ${JSON.stringify(verified)}`);
               continue;
             }
+            if (spec.light) {
+              const file = "FallonsBasementOverhaul.esp";
+              const patch = `BgsReleaseSmokeLight_${session.slice(3)}.esp`;
+              const patchPaths = [join(dataPath, patch), join(mo2Target.moRoot, "overwrite", patch)];
+              const noDiskPatch = () => assert.ok(patchPaths.every(p => !existsSync(p)), "the light test patch exists on disk");
+              noDiskPatch();
+              const found = unwrap(await call(xedit, "xedit_find_records_by_pattern", { session, file,
+                parentFormId: spec.cell, signatures: ["REFR"], baseEditorIdRegex: "^clf_CoatRack$", limit: 10 }),
+              "find FO4 light REFR").data;
+              assert.equal(found.matches?.length, 1, "expected one mod-origin coat rack in Fallon's Basement");
+              const formId = canonicalId(found.matches[0].formId);
+              assert.match(formId, /^FE[0-9A-F]{6}$/, "expected a light FormID in the actual MO2 roster");
+              const roster = await atomic("cell.references", { file: spec.file, formId: spec.cell, limit: 2000 });
+              const original = roster.references?.find(row => canonicalId(row.formId) === formId);
+              assert.ok(Number.isFinite(original?.position?.z), "no original Z in the winning CELL roster");
+              const newZ = original.position.z + 32;
+              const camera = { eye: [1357, -319, 121], look_at: [1452, -381, 111], up: [0, 0, 1], span: 190 };
+              const opened = unwrap(await call(scene, "scene_start", { session, cell: spec.cell, width: 1280, height: 720 },
+                1_600_000).catch(error => { unsafe = true; throw error; }), "scene_start FO4 light edit");
+              const id = opened.sessionId, pid = opened.data?.worker?.start?.pid;
+              assert.match(id ?? "", /^sc_[a-f0-9]+$/, "no resident scene for the light edit");
+              if (positive(pid)) pids.add(pid);
+              let verified;
+              try {
+                assert.ok(positive(pid), "missing resident worker PID");
+                assert.equal(opened.data?.zeroConfig?.session, session, "scene not bound to the selected xEdit session");
+                assert.match(opened.data?.cell?.asset_source ?? "", /^mo2:/, "scene did not consume MO2 assets");
+                unwrap(await call(scene, "scene_camera", { session: id, camera }), "frame the coat rack");
+                const capture = async () => {
+                  const reply = await call(scene, "scene_capture", { session: id });
+                  const body = unwrap(reply, "capture FO4 light edit");
+                  assert.equal(body.sessionId, id, "capture came from another scene");
+                  const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+                  return { data: body.data, image, pin };
+                };
+                const before = await capture();
+                await atomic("files.create", { fileName: patch, initialMasters: [spec.file, file] });
+                discardPatch = { file: patch, noDiskPatch };
+                await atomic("records.copy_into", { source: { file, formId }, target: { file: patch },
+                  mode: "override", deepCopy: true, copyRecordBody: true });
+                await atomic("elements.set_value", { file: patch, formId, path: "DATA\\Position\\Z", value: String(newZ) });
+                const diff = unwrap(await call(xedit, "xedit_diff_against_master", { session, file: patch, formId }),
+                  "diff the light override").data;
+                assert.ok(diff.isOverride && !diff.truncated && diff.diffCount === 1 &&
+                  Math.abs(Number(diff.diffs[0]?.new) - Number(diff.diffs[0]?.old) - 32) < 0.001, "light override was not one Z+32 change");
+                const applied = unwrap(await call(scene, "scene_apply_records", { session: id, records: [`${patch}:${formId}`] }),
+                  "apply light REFR in the resident scene").data;
+                const after = await capture();
+                checkEditFrames(before, after, camera);
+                const revisions = checkLightApply(formId, newZ, applied, before.data, after.data);
+                const state = unwrap(await call(scene, "scene_status", { session: id }), "status after light edit").data;
+                assert.equal(state.pid, pid, "light edit replaced the renderer");
+                noDiskPatch();
+                for (const [phase, frame] of [["before", before], ["after", after]]) {
+                  writeFileSync(join(evidence, `${spec.id}-${phase}.png`), frame.image, { flag: "wx" });
+                }
+                verified = { id: spec.id, ok: true, elapsedMs: Date.now() - t0, formId, workerPid: pid, patch,
+                  beforeZ: original.position.z, afterZ: newZ, before: before.pin, after: after.pin, ...revisions, saved: false };
+              } finally {
+                const close = unwrap(await call(scene, "scene_close", { session: id }), "close FO4 light edit scene");
+                assert.equal(close.data?.cleanup?.removed, true, "resident light scene work was not removed");
+              }
+              report.cases.push(verified);
+              console.log(`PASS ${spec.id} ${JSON.stringify(verified)}`);
+              continue;
+            }
             if (spec.mo2) {
               console.log(`START SCENE ${spec.id}`);
               const reply = await call(scene, "scene_start", {
@@ -518,9 +599,14 @@ export async function run(argv) {
         } catch (error) { unsafe = true; report.cleanupErrors.push(error.message); }
         if (session) {
           try {
-            const stop = await call(xedit, "xedit_stop", { session });
+            const stop = await call(xedit, "xedit_stop", { session, ...(discardPatch ? { discard: true } : {}) });
             const body = textOf(stop);
-            if (body?.code !== "unknown_session" && body?.code !== "session_required") unwrap(stop, "xedit_stop");
+            if (discardPatch) {
+              const closed = unwrap(stop, "discard the new FO4 light test patch");
+              assert.deepEqual(closed.data?.discardedFiles ?? closed.discardedFiles, [discardPatch.file], "discard did not name only the test patch");
+              discardPatch.noDiskPatch();
+              report.discardedFiles = [discardPatch.file];
+            } else if (body?.code !== "unknown_session" && body?.code !== "session_required") unwrap(stop, "xedit_stop");
           } catch (error) { unsafe = true; report.cleanupErrors.push(error.message); }
         }
       }

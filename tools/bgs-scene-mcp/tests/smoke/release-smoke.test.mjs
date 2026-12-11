@@ -37,6 +37,16 @@ test("an owned-edit comparison requires the same camera and different inline fra
   assert.throws(() => smoke.checkEditFrames(before, { ...after, data: { camera: { ...camera, span: 199 } } }, camera), /camera drift/);
 });
 
+test("light REFR smoke attests the exact FE record, transform, and scene revision", () => {
+  const id = "FE0F50A8", before = { state_revision: 2 }, after = { state_revision: 3 };
+  const update = { record: { formId: id }, placement: [1, 0, 0, 1452, 0, 1, 0, -381, 0, 0, 1, 96] };
+  const applied = { state_revision: 3, updates: [update] };
+  assert.equal(smoke.checkLightApply(id, 96, applied, before, after).afterRevision, 3);
+  assert.throws(() => smoke.checkLightApply("010F50A8", 96, applied, before, after), /light FormID/);
+  assert.throws(() => smoke.checkLightApply(id, 128, applied, before, after), /moved Z/);
+  assert.throws(() => smoke.checkLightApply(id, 96, applied, before, before), /revision/);
+});
+
 test("does not pass an unlit or wrong interior even if the MCP reports success", () => {
   const spec = { mode: "Fallout4", file: "Fallout4.esm", cell: "00001E44" };
   const cell = { file: spec.file, formId: spec.cell, rows: 316, lights: 14, rosterSource: "cell.references", cell_lighting: "package" };
