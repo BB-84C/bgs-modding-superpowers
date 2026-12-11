@@ -29,6 +29,7 @@ import {
   readRoster,
   readXeditSession,
   resolveViewGame,
+  xeditSourceIdentity,
   xeditRegistryRoot,
   type ViewGame,
   type XeditSessionRecord,
@@ -47,6 +48,7 @@ import {
 } from "./registry.js";
 import {
   buildRecordBatch,
+  mergeRecordSelectors,
   framePosition,
   isRecordSelector,
   moveCamera,
@@ -131,6 +133,9 @@ class SceneSession implements SessionLike {
   xeditSession?: string;
   game?: string;
   xeditPid?: number;
+  xeditSource?: string;
+  trackedRecords: string[] = [];
+  recordUpdatePending = false;
   presetInterior?: Camera;
   lastCamera?: Camera;
   cellFile?: string;
@@ -176,6 +181,15 @@ class SceneSession implements SessionLike {
     return this.closed;
   }
 
+  xeditStatus(): Record<string, unknown> | null {
+    if (!this.xeditSession) return null;
+    const record = readXeditSession(this.xeditSession);
+    const connected = !!record && record.daemonPid === this.xeditPid && isPidAlive(record.daemonPid)
+      && (!this.xeditSource || xeditSourceIdentity(record) === this.xeditSource);
+    return { status: connected ? "connected" : "disconnected", session: this.xeditSession,
+      pid: this.xeditPid ?? null, trackedRecords: this.trackedRecords.length };
+  }
+
   snapshot(): unknown {
     return {
       sessionId: this.id,
@@ -190,6 +204,7 @@ class SceneSession implements SessionLike {
       outDir: this.outDir ?? null,
       adopted: this.adopted,
       resident: this.resident,
+      xedit: this.xeditStatus(),
     };
   }
 
@@ -210,6 +225,8 @@ class SceneSession implements SessionLike {
       xeditSession: this.xeditSession,
       game: this.game,
       xeditPid: this.xeditPid,
+      xeditSource: this.xeditSource,
+      trackedRecords: this.trackedRecords,
       outDir: this.outDir,
       resident: this.resident,
     };
@@ -381,6 +398,7 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         records: { type: "array", items: { type: "string" }, description: "FILE:FORMID records to re-read from the xEdit session and push into the resident worker (zero-config apply)." },
+        xeditSession: { type: "string", description: "Rebind this resident scene to a live xEdit session on the same game/Data. Re-read previously applied records from the replacement session without restarting Godot." },
         batch: { type: "object", description: "Inline record update batch object." },
         batchPath: { type: "string", description: "Absolute path to a record update batch JSON file instead of `batch`." },
       },
@@ -571,6 +589,8 @@ async function main(): Promise<void> {
     session.xeditSession = record.xeditSession;
     session.game = record.game;
     session.xeditPid = record.xeditPid;
+    session.xeditSource = record.xeditSource;
+    session.trackedRecords = record.trackedRecords ?? [];
     session.outDir = record.outDir;
     if (record.resident === false) {
       // A finite exterior job has no worker to re-attach: drop its record and its frames.
@@ -796,6 +816,7 @@ async function main(): Promise<void> {
         session.xeditSession = xeditSelector;
         session.game = game;
         session.xeditPid = xeditPid;
+        session.xeditSource = xeditSourceIdentity(xsession);
         const startedCell = (data as { cell?: { file?: unknown } }).cell?.file;
         if (typeof startedCell === "string" && startedCell) session.cellFile = startedCell;
         session.presetInterior = startCamera;
@@ -1235,28 +1256,55 @@ async function main(): Promise<void> {
         const applySelectors = Array.isArray(args.records)
           ? args.records.filter((entry): entry is string => typeof entry === "string" && entry.includes(":"))
           : [];
-        if (applySelectors.length > 0) {
-          if (!session.xeditSession || !session.game || session.xeditPid === undefined) {
-            return jsonResult({ ok: false, tool: name, code: "not_zero_config", summary: "records: needs a session started from an xEdit session" }, true);
+        const rebind = typeof args.xeditSession === "string" ? args.xeditSession.trim() : undefined;
+        if (applySelectors.length > 0 || rebind !== undefined) {
+          const reject = (code: string, summary: string) => jsonResult({ ok: false, tool: name, code, summary }, true);
+          if (!session.xeditSession || !session.game || session.xeditPid === undefined || !session.resident) {
+            return reject("not_zero_config", "Record updates need a resident scene started from xEdit");
           }
-          let batch;
+          if (args.batch !== undefined || args.batchPath !== undefined) return reject("invalid_request", "Use records/xeditSession or a batch, not both");
+          if (session.recordUpdatePending) return reject("record_update_busy", "A record update is already in progress");
+          const selector = rebind ?? session.xeditSession;
+          if (!/^xs_[a-f0-9]+$/.test(selector)) return reject("invalid_request", "xeditSession must be an xs_ session id");
+          const target = readXeditSession(selector);
+          const changing = selector !== session.xeditSession;
+          if (!target || !isPidAlive(target.daemonPid) || (!changing && target.daemonPid !== session.xeditPid)) {
+            return reject("xedit_disconnected", `xEdit session ${selector} is disconnected; supply a live replacement session`);
+          }
+          if (changing && (!session.xeditSource || xeditSourceIdentity(target) !== session.xeditSource)) {
+            return reject("xedit_incompatible", "Replacement must use the same game, Data directory and asset profile as the resident scene");
+          }
+          const previous = session.xeditSession;
+          session.recordUpdatePending = true;
           try {
-            const roster = await readRoster({
-              python: settings.python, script: settings.script, game: session.game as ViewGame,
-              xeditPid: session.xeditPid, record: applySelectors,
-            });
-            const status = await runWorker(config, "status");
-            if (!status.ok) return failure(name, status);
-            const revision = Number((status.data as { state_revision?: unknown })?.state_revision ?? 0);
-            batch = buildRecordBatch((roster.records ?? []) as unknown as RosterRecord[], Number.isFinite(revision) ? revision : 0);
+            const refresh = mergeRecordSelectors(applySelectors, changing ? session.trackedRecords : []);
+            let applied: Record<string, unknown> | undefined;
+            let extra: Record<string, unknown> = {};
+            if (refresh.length) {
+              const status = await runWorker(config, "status");
+              if (!status.ok) return failure(name, status);
+              const revision = Number(status.data?.state_revision ?? 0);
+              const roster = await readRoster({ python: settings.python, script: settings.script, game: session.game as ViewGame,
+                xeditPid: target.daemonPid, record: refresh, winning: true });
+              const batch = buildRecordBatch((roster.records ?? []) as unknown as RosterRecord[], revision);
+              const file = join(session.workRoot, `batch-records-${randomBytes(8).toString("hex")}.json`);
+              writeFileSync(file, JSON.stringify(batch, null, 2), { flag: "wx" });
+              const outcome = await runWorker(config, "apply-records", { batch: file });
+              if (!outcome.ok) return failure(name, outcome);
+              applied = outcome.data;
+              extra = { batchPath: file, batch };
+              session.trackedRecords = mergeRecordSelectors(batch.updates.map(({ record }) => `${record.file}:${record.formId}`), session.trackedRecords);
+            }
+            session.xeditSession = selector;
+            session.xeditPid = target.daemonPid;
+            persist(session);
+            return jsonResult({ ok: true, tool: name, sessionId: session.id, ...extra,
+              data: { ...applied, xedit: session.xeditStatus(),
+                ...(changing ? { reboundFrom: previous, refreshedRecords: refresh,
+                  refreshScope: "placements previously applied via records, plus requested records; other geometry and raw batches were not refreshed" } : {}) } });
           } catch (error) {
-            return jsonResult({ ok: false, tool: name, code: "batch", summary: `Could not build the record batch: ${(error as Error).message}` }, true);
-          }
-          const file = join(session.workRoot, `batch-records-${Date.now()}.json`);
-          writeFileSync(file, JSON.stringify(batch, null, 2), { flag: "wx" });
-          const outcome = await runWorker(config, "apply-records", { batch: file });
-          if (!outcome.ok) return failure(name, outcome);
-          return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data, batchPath: file, batch });
+            return reject("batch", `Could not refresh records: ${(error as Error).message}`);
+          } finally { session.recordUpdatePending = false; }
         }
         const batchPath = args.batchPath
           ? requireAbsoluteFile(args.batchPath, "batchPath")
@@ -1281,6 +1329,7 @@ async function main(): Promise<void> {
           ok: true, tool: name, sessionId: session.id,
           data: {
             ...(outcome.data ?? {}),
+            xedit: session.xeditStatus(),
             adopted: session.adopted,
             adoptedAtStartup: adoptedSessions,
             reclaimedAtStartup: reclaimedSessions,

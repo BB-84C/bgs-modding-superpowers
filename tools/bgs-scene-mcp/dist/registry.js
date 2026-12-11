@@ -72,6 +72,9 @@ function parseRecord(value) {
         xeditSession: typeof row.xeditSession === "string" ? row.xeditSession : undefined,
         game: typeof row.game === "string" ? row.game : undefined,
         xeditPid: typeof row.xeditPid === "number" ? row.xeditPid : undefined,
+        xeditSource: typeof row.xeditSource === "string" ? row.xeditSource : undefined,
+        trackedRecords: Array.isArray(row.trackedRecords)
+            ? row.trackedRecords.filter((item) => typeof item === "string") : undefined,
         outDir: typeof row.outDir === "string" ? row.outDir : undefined,
         resident: typeof row.resident === "boolean" ? row.resident : undefined,
         ...(row.closeReason === "idle_timeout" || row.closeReason === "parent_exited" ? { closeReason: row.closeReason } : {}),

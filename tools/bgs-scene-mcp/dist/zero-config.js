@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 export const VIEW_GAMES = ["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"];
 export function xeditRegistryRoot(env = process.env) {
     const configured = env.BGS_XEDIT_SESSION_REGISTRY?.trim();
@@ -61,6 +61,17 @@ export function resolveViewGame(record) {
         return "skyrim-se-classic";
     }
     return undefined;
+}
+export function xeditSourceIdentity(record) {
+    const game = resolveViewGame(record);
+    if (!game || !record.dataPath || !isAbsolute(record.dataPath))
+        return undefined;
+    const key = (path) => resolve(path).toLowerCase();
+    const stock = record.launchMode === "stock-owned-edit" || record.launchMode === "stock-read-only";
+    if (!stock && (!record.moRoot || !isAbsolute(record.moRoot)))
+        return undefined;
+    return JSON.stringify([game, key(record.dataPath), stock ? "stock" : key(record.moRoot),
+        stock ? "" : (record.moProfile ?? "Default").toLowerCase()]);
 }
 const DEFAULT_INI = {
     starfield: "Starfield.ini",
@@ -424,6 +435,8 @@ export async function readRoster(options) {
         args.push("--record", record);
     if (options.cell)
         args.push("--cell", options.cell);
+    if (options.winning)
+        args.push("--winning");
     const result = await run(options.python, args, { ...process.env, PYTHONUTF8: "1" }, options.timeoutMs ?? 300_000);
     if (result.code !== 0) {
         throw new Error(`roster failed (${result.code}): ${(result.stderr || result.stdout).slice(-400)}`);
