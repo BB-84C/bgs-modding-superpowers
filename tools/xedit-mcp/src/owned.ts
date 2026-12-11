@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import type { DaemonAdapter, NativeEnvelope } from "./daemon-adapter.js";
 import type { StockApproval } from "./targets.js";
+import { BUILD_REFERENCES_TIMEOUT_SECONDS } from "./tools/build-references.js";
 
 // In-memory edits an explicit owned-edit launch may perform. Anything that saves or writes
 // files stays denied: this mode exists to look at an edited scene, not to publish changes.
@@ -21,7 +22,9 @@ const STOCK_READ = new Set([
   // Contract 0.30/0.31 read-only commands. They were missing here, so an owned-edit
   // session refused them as if they were writes and the cell roster fell back to a
   // Pascal script for no reason.
-  "cell.references", "terrain.land_layers",
+  "cell.references", "terrain.land_layers", "records.diff_against_master",
+  // Builds an index in process memory; does not edit or save plugins.
+  "system.build_references",
 ]);
 
 /**
@@ -84,7 +87,8 @@ export function ownedReplyMaxBytes(env: NodeJS.ProcessEnv = process.env): number
 /** Per-command read budget for owned reads. The native side needs time to build
  * heavy answers (conflict_status on a large child group takes ~34 s), so the old
  * hard-coded 8 s refused replies that were merely slow rather than oversized. */
-export function ownedReadTimeoutSeconds(env: NodeJS.ProcessEnv = process.env): number {
+export function ownedReadTimeoutSeconds(env: NodeJS.ProcessEnv = process.env, command?: string): number {
+  if (command === "system.build_references") return BUILD_REFERENCES_TIMEOUT_SECONDS;
   const parsed = Number(env.BGS_XEDIT_OWNED_READ_TIMEOUT_SECONDS);
   return Number.isFinite(parsed) && parsed >= 1 && parsed <= 60 ? Math.floor(parsed) : 60;
 }
@@ -325,7 +329,7 @@ async function stockOwnedCore(binding: StockApproval, owner: Owner) {
       const requestId = randomUUID();
       try {
         await writeFile(request, JSON.stringify({ command: call.command, args: call.args ?? {}, requestId }), { flag: "wx" });
-        const readTimeoutSeconds = ownedReadTimeoutSeconds();
+        const readTimeoutSeconds = ownedReadTimeoutSeconds(process.env, call.command);
         const result = await run(binding.client, ["automation", "read-owned", ...ownerArgs,
           "--request-file", request, "--response-file", reply, "--timeout-seconds", String(readTimeoutSeconds)],
           readTimeoutSeconds * 1000 + 10_000, { ...process.env, BGS_XEDIT_OWNED_REPLY_MAX_BYTES: String(capBytes) });
