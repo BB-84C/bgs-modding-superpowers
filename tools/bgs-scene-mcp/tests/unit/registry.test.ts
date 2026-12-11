@@ -103,6 +103,15 @@ describe("scene session registry", () => {
     expect(plan.ownedByLiveHost.map((row) => row.id)).toEqual(["sc_00000002"]);
   });
 
+  it("preserves caller output even if its directory is inside a failed view's work root", () => {
+    const work = mkdtempSync(join(tmpdir(), "scene-registry-"));
+    const out = join(work, "sv_01234567", "caller-out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "frame.png"), "caller png");
+    expect(removeSessionWorkRoot(work, "sv_01234567", out)).toMatchObject({ removed: false });
+    expect(existsSync(join(out, "frame.png"))).toBe(true);
+  });
+
   it("removes one session work directory and refuses anything that is not a scene id", () => {
     const work = mkdtempSync(join(tmpdir(), "scene-registry-"));
     const sessionRoot = join(work, "sc_00a1b2c3");

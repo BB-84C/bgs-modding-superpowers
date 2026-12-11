@@ -237,9 +237,6 @@ function runWorker(config, command, extras = {}) {
         });
     });
 }
-function newSessionId() {
-    return `sc_${Math.random().toString(16).slice(2, 10)}`;
-}
 /**
  * Where captured PNGs go when the caller names a directory. Kept absolute on
  * purpose: the default lives inside the session work root, which scene_close
@@ -434,9 +431,7 @@ function overviewKnobs(args) {
     return { height: number("cameraHeight"), distance: number("cameraDistance"), yaw: number("cameraYaw") };
 }
 function viewWorkMayBeActive(workRoot, id, outcome) {
-    if (!outcome || outcome.ok)
-        return false;
-    if (outcome.code === "worker_timeout")
+    if (outcome?.code === "worker_timeout")
         return true;
     const dir = join(workRoot, id);
     try {
@@ -565,7 +560,7 @@ async function main() {
             data: { sessions: all.map((session) => session.snapshot()) },
         }, true);
     }
-    function failure(tool, outcome) {
+    function failure(tool, outcome, resolved) {
         return jsonResult({
             ok: false,
             tool,
@@ -573,10 +568,24 @@ async function main() {
             summary: outcome.message ?? "scene worker command failed",
             exitCode: outcome.exitCode ?? null,
             detail: outcome.detail ?? null,
+            ...(resolved ? { resolved } : {}),
         }, true);
     }
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
-    async function callTool(name, args) {
+    async function callTool(name, args, scratch = {}) {
+        function allocateWork(prefix) {
+            const id = `${prefix}_${randomBytes(8).toString("hex")}`;
+            const workRoot = join(settings.workRoot, id);
+            // No recursive creation: an existing directory is never ours to remove.
+            mkdirSync(workRoot);
+            scratch.id = id;
+            return { id, workRoot };
+        }
+        const runCapture = async (...parameters) => {
+            const outcome = await runWorker(...parameters);
+            scratch.worker = outcome;
+            return outcome;
+        };
         if ((name === "scene_start" || name === "scene_view") && args.receipt !== undefined &&
             args.receipt !== "inline" && args.receipt !== "file") {
             return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: 'receipt must be "file" or "inline"' }, true);
@@ -628,9 +637,7 @@ async function main() {
                 catch (error) {
                     return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
                 }
-                const id = newSessionId();
-                const workRoot = join(settings.workRoot, id);
-                mkdirSync(workRoot, { recursive: true });
+                const { id, workRoot } = allocateWork("sc");
                 const config = {
                     python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
                     workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
@@ -696,7 +703,7 @@ async function main() {
                         return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: error.message }, true);
                     }
                 }
-                const outcome = await runWorker(config, "view", {
+                const outcome = await runCapture(config, "view", {
                     game, xeditPid: xsession.daemonPid, worldspace: String(args.worldspace).trim(), grid,
                     ring: typeof args.ring === "string" ? args.ring : undefined, dataDir: xsession.dataPath,
                     exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
@@ -742,6 +749,9 @@ async function main() {
                 const game = (typeof args.game === "string" ? args.game : resolveViewGame(xsession));
                 if (!game)
                     return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: `gameMode "${xsession.gameMode}" has no scene product profile.` }, true);
+                if (typeof args.preset === "string" && args.preset !== "interior") {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: `unknown preset "${args.preset}" (supported: interior)` }, true);
+                }
                 const xeditPid = xsession.daemonPid;
                 const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
                 const wantsWorldspace = typeof args.worldspace === "string" && args.worldspace.trim() !== "";
@@ -763,13 +773,10 @@ async function main() {
                 catch (error) {
                     return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
                 }
-                const id = newSessionId();
-                const workRoot = join(settings.workRoot, id);
-                mkdirSync(workRoot, { recursive: true });
+                const { id, workRoot } = allocateWork("sc");
                 let root;
                 let rosterNifs = 0;
                 let assetsCached = false;
-                let releaseAssets;
                 try {
                     const roster = await readRoster({
                         python: settings.python, script: settings.script, game,
@@ -781,7 +788,7 @@ async function main() {
                         workRoot, cacheRoot: settings.workRoot, sessionKey: id, game, session: xsession,
                         nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
                     });
-                    releaseAssets = materialized.release;
+                    scratch.releaseAssets = materialized.release;
                     root = materialized.root;
                     rosterNifs = roster.nifs.length;
                     assetsCached = materialized.cached;
@@ -800,14 +807,11 @@ async function main() {
                     config.width = args.width;
                 if (typeof args.height === "number")
                     config.height = args.height;
-                const outcome = await runWorker(config, "view", {
+                const outcome = await runCapture(config, "view", {
                     game, xeditPid, records, cell: wantsCell ? String(args.cell).trim() : undefined,
                     root, exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
                     assetSource: wantsCell ? cellAssetSource(xsession) : undefined,
                     camera: preset, keepSession: true,
-                }).finally(() => {
-                    releaseAssets?.();
-                    maintainFrozenCache();
                 });
                 if (!outcome.ok)
                     return failure(name, outcome);
@@ -819,9 +823,6 @@ async function main() {
                 }
                 catch {
                     startCamera = preset;
-                }
-                if (typeof args.preset === "string" && args.preset !== "interior") {
-                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: `unknown preset "${args.preset}" (supported: interior)` }, true);
                 }
                 const session = sessions.add(new SceneSession({
                     id, workRoot, scenePath: data.package?.path ?? join(workRoot, `${id}-pkg`, "scene.json"),
@@ -862,9 +863,7 @@ async function main() {
             catch (error) {
                 return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
             }
-            const id = newSessionId();
-            const workRoot = join(settings.workRoot, id);
-            mkdirSync(workRoot, { recursive: true });
+            const { id, workRoot } = allocateWork("sc");
             const deviceName = typeof args.deviceName === "string" && args.deviceName.trim() ? args.deviceName.trim() : settings.deviceName;
             const adapterIndex = typeof args.adapterIndex === "number" && Number.isFinite(args.adapterIndex) ? args.adapterIndex : settings.adapterIndex;
             const config = {
@@ -892,7 +891,7 @@ async function main() {
             catch (error) {
                 return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
             }
-            const outcome = await runWorker(config, "start", { scene: packagePath, camera });
+            const outcome = await runCapture(config, "start", { scene: packagePath, camera });
             if (!outcome.ok)
                 return failure(name, outcome);
             const data = outcome.data ?? {};
@@ -958,164 +957,140 @@ async function main() {
             const invalidSize = [args.width, args.height].some(n => n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n <= 0));
             if (invalidSize)
                 return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "width and height must be positive integers" }, true);
-            const id = `sv_${randomBytes(8).toString("hex")}`;
-            const workRoot = join(settings.workRoot, id);
-            // Only remove the private directory we successfully created for this call.
-            mkdirSync(workRoot);
-            let releaseAssets;
-            let outcome;
+            const { id, workRoot } = allocateWork("sv");
             const keepSession = args.keepSession === true && !args.worldspace;
-            try {
-                const records = Array.isArray(args.record) ? args.record.filter((entry) => typeof entry === "string" && entry.includes(":")) : [];
-                const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
-                const wantsWorldspace = typeof args.worldspace === "string" && args.worldspace.trim() !== "";
-                const worldspaceGrid = Array.isArray(args.grid) ? args.grid.map((value) => Number(value)) : undefined;
-                if (wantsWorldspace && (!worldspaceGrid || worldspaceGrid.length !== 4 || worldspaceGrid.some((value) => !Number.isInteger(value)))) {
-                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "worldspace needs grid [x0, y0, x1, y1] (inclusive cell grid)" }, true);
+            const records = Array.isArray(args.record) ? args.record.filter((entry) => typeof entry === "string" && entry.includes(":")) : [];
+            const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
+            const wantsWorldspace = typeof args.worldspace === "string" && args.worldspace.trim() !== "";
+            const worldspaceGrid = Array.isArray(args.grid) ? args.grid.map((value) => Number(value)) : undefined;
+            if (wantsWorldspace && (!worldspaceGrid || worldspaceGrid.length !== 4 || worldspaceGrid.some((value) => !Number.isInteger(value)))) {
+                return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "worldspace needs grid [x0, y0, x1, y1] (inclusive cell grid)" }, true);
+            }
+            const xeditSessionId = typeof args.session === "string" && args.session.trim().startsWith("xs_") ? args.session.trim() : "";
+            let resolvedGame = typeof args.game === "string" ? args.game : undefined;
+            let resolvedPid = typeof args.xeditPid === "number" ? args.xeditPid : undefined;
+            let resolvedRoot = typeof args.root === "string" ? args.root : undefined;
+            let assetSource;
+            let resolvedExporter = typeof args.exporter === "string" ? args.exporter : settings.exporter;
+            let derived;
+            if (xeditSessionId) {
+                const sessionRecord = readXeditSession(xeditSessionId);
+                if (!sessionRecord) {
+                    return jsonResult({
+                        ok: false, tool: name, code: "unknown_session",
+                        summary: `No live xEdit session ${xeditSessionId} is registered (registry ${xeditRegistryRoot()}). Start one with xedit_start first.`,
+                    }, true);
                 }
-                const xeditSessionId = typeof args.session === "string" && args.session.trim().startsWith("xs_") ? args.session.trim() : "";
-                let resolvedGame = typeof args.game === "string" ? args.game : undefined;
-                let resolvedPid = typeof args.xeditPid === "number" ? args.xeditPid : undefined;
-                let resolvedRoot = typeof args.root === "string" ? args.root : undefined;
-                let assetSource;
-                let resolvedExporter = typeof args.exporter === "string" ? args.exporter : settings.exporter;
-                let derived;
-                if (xeditSessionId) {
-                    const sessionRecord = readXeditSession(xeditSessionId);
-                    if (!sessionRecord) {
-                        return jsonResult({
-                            ok: false, tool: name, code: "unknown_session",
-                            summary: `No live xEdit session ${xeditSessionId} is registered (registry ${xeditRegistryRoot()}). Start one with xedit_start first.`,
-                        }, true);
-                    }
-                    if (!isPidAlive(sessionRecord.daemonPid)) {
-                        return jsonResult({
-                            ok: false, tool: name, code: "session_dead",
-                            summary: `xEdit session ${xeditSessionId} registered daemon pid ${sessionRecord.daemonPid}, which is no longer running.`,
-                        }, true);
-                    }
-                    resolvedGame = resolvedGame ?? resolveViewGame(sessionRecord);
-                    if (!resolvedGame) {
-                        return jsonResult({
-                            ok: false, tool: name, code: "unsupported_game",
-                            summary: `Session ${xeditSessionId} runs gameMode "${sessionRecord.gameMode}", which has no scene product profile.`,
-                        }, true);
-                    }
-                    resolvedPid = resolvedPid ?? sessionRecord.daemonPid;
-                    derived = { session: xeditSessionId, pid: resolvedPid, game: resolvedGame, launchMode: sessionRecord.launchMode };
-                    if (!resolvedRoot && !wantsWorldspace) {
-                        try {
-                            const roster = await readRoster({
-                                python: settings.python, script: settings.script, game: resolvedGame,
-                                xeditPid: resolvedPid,
-                                record: records.length > 0 ? records : undefined,
-                                cell: wantsCell ? String(args.cell).trim() : undefined,
-                            });
-                            const materialized = await materializeAssetRoot({
-                                python: settings.python, assetsEngineSrc: settings.assetsEngineSrc,
-                                workRoot, cacheRoot: settings.workRoot, sessionKey: id, game: resolvedGame, session: sessionRecord,
-                                nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
-                            });
-                            releaseAssets = materialized.release;
-                            resolvedRoot = materialized.root;
-                            if (wantsCell)
-                                assetSource = cellAssetSource(sessionRecord);
-                            derived = {
-                                ...derived,
-                                assets: {
-                                    root: materialized.root, cached: materialized.cached, files: roster.nifs.length,
-                                    missing: materialized.missing.length, stats: materialized.stats,
-                                },
-                                roster: { kind: roster.cell ? "cell" : "records", nifs: roster.nifs.length },
-                            };
-                        }
-                        catch (error) {
-                            return jsonResult({
-                                ok: false, tool: name, code: "assets",
-                                summary: `Could not prepare the asset root for ${xeditSessionId}: ${error.message}`,
-                            }, true);
-                        }
-                    }
-                    if (!wantsCell && !wantsWorldspace && records.length === 0) {
-                        return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass record, cell or worldspace+grid with the xEdit session" }, true);
-                    }
+                if (!isPidAlive(sessionRecord.daemonPid)) {
+                    return jsonResult({
+                        ok: false, tool: name, code: "session_dead",
+                        summary: `xEdit session ${xeditSessionId} registered daemon pid ${sessionRecord.daemonPid}, which is no longer running.`,
+                    }, true);
                 }
-                let camera;
-                if (!wantsWorldspace) {
+                resolvedGame = resolvedGame ?? resolveViewGame(sessionRecord);
+                if (!resolvedGame) {
+                    return jsonResult({
+                        ok: false, tool: name, code: "unsupported_game",
+                        summary: `Session ${xeditSessionId} runs gameMode "${sessionRecord.gameMode}", which has no scene product profile.`,
+                    }, true);
+                }
+                resolvedPid = resolvedPid ?? sessionRecord.daemonPid;
+                derived = { session: xeditSessionId, pid: resolvedPid, game: resolvedGame, launchMode: sessionRecord.launchMode };
+                if (!resolvedRoot && !wantsWorldspace) {
                     try {
-                        camera = normalizeCamera(args.camera ?? (args.eye || args.look_at || args.span
-                            ? { eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span }
-                            : undefined));
+                        const roster = await readRoster({
+                            python: settings.python, script: settings.script, game: resolvedGame,
+                            xeditPid: resolvedPid,
+                            record: records.length > 0 ? records : undefined,
+                            cell: wantsCell ? String(args.cell).trim() : undefined,
+                        });
+                        const materialized = await materializeAssetRoot({
+                            python: settings.python, assetsEngineSrc: settings.assetsEngineSrc,
+                            workRoot, cacheRoot: settings.workRoot, sessionKey: id, game: resolvedGame, session: sessionRecord,
+                            nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
+                        });
+                        scratch.releaseAssets = materialized.release;
+                        resolvedRoot = materialized.root;
+                        if (wantsCell)
+                            assetSource = cellAssetSource(sessionRecord);
+                        derived = {
+                            ...derived,
+                            assets: {
+                                root: materialized.root, cached: materialized.cached, files: roster.nifs.length,
+                                missing: materialized.missing.length, stats: materialized.stats,
+                            },
+                            roster: { kind: roster.cell ? "cell" : "records", nifs: roster.nifs.length },
+                        };
                     }
                     catch (error) {
-                        return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
+                        return jsonResult({
+                            ok: false, tool: name, code: "assets",
+                            summary: `Could not prepare the asset root for ${xeditSessionId}: ${error.message}`,
+                        }, true);
                     }
                 }
-                const config = {
-                    python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
-                    workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
-                    adapterIndex: settings.adapterIndex, deviceName: settings.deviceName,
-                    width: typeof args.width === "number" ? args.width : settings.width,
-                    height: typeof args.height === "number" ? args.height : settings.height,
-                    msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
-                    exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
-                };
-                outcome = await runWorker(config, "view", {
-                    game: resolvedGame,
-                    xeditPid: resolvedPid,
-                    records,
-                    cell: wantsCell ? String(args.cell).trim() : undefined,
-                    root: resolvedRoot,
-                    assetSource,
-                    cdb: typeof args.cdb === "string" ? args.cdb : undefined,
-                    exporter: resolvedExporter,
-                    out: typeof args.out === "string" ? args.out : undefined,
-                    inlineReceipt,
-                    rootBlock: typeof args.rootBlock === "number" ? args.rootBlock : undefined,
-                    diagnostic: typeof args.diagnostic === "string" ? args.diagnostic : undefined,
-                    camera,
-                    worldspace: wantsWorldspace ? String(args.worldspace).trim() : undefined,
-                    grid: wantsWorldspace ? worldspaceGrid : undefined,
-                    ring: typeof args.ring === "string" ? args.ring : undefined,
-                    dataDir: wantsWorldspace
-                        ? (readXeditSession(xeditSessionId) ?? {}).dataPath
-                        : undefined,
-                    ...(wantsWorldspace ? { ...overviewKnobs(args), jobTimeout: settings.jobTimeoutSeconds } : {}),
-                    keepSession,
-                    keepPackage: args.keepPackage === true,
-                });
-                if (!outcome.ok) {
-                    const failed = failure(name, outcome);
-                    return derived ? jsonResult({ ok: false, tool: name, code: outcome.code, summary: outcome.message, resolved: derived }, true) : failed;
+                if (!wantsCell && !wantsWorldspace && records.length === 0) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass record, cell or worldspace+grid with the xEdit session" }, true);
                 }
-                const data = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
-                const png = data.png?.path;
-                if (typeof png === "string") {
-                    try {
-                        return imageEnvelope(png, { ok: true, tool: name, data });
-                    }
-                    catch {
-                        // fall through to the text result when the frame cannot be read inline
-                    }
-                }
-                return jsonResult({ ok: true, tool: name, data });
             }
-            finally {
-                releaseAssets?.();
-                // JS evaluates the return (including the inline PNG read) before finally.
-                // Named output directories are outside this private root. Keep explicit
-                // retention requests and a failed worker whose exit cannot be confirmed.
-                const retained = outcome?.ok && (keepSession || args.keepPackage === true);
-                if (!retained && !viewWorkMayBeActive(workRoot, id, outcome)) {
-                    try {
-                        rmSync(workRoot, { recursive: true, force: true, maxRetries: 3 });
-                    }
-                    catch (error) {
-                        console.error(`scene_view ${id} cleanup failed: ${String(error)}`);
-                    }
+            let camera;
+            if (!wantsWorldspace) {
+                try {
+                    camera = normalizeCamera(args.camera ?? (args.eye || args.look_at || args.span
+                        ? { eye: args.eye, look_at: args.look_at, up: args.up ?? [0, 0, 1], span: args.span }
+                        : undefined));
                 }
-                maintainFrozenCache();
+                catch (error) {
+                    return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: error.message }, true);
+                }
             }
+            const config = {
+                python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
+                workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
+                adapterIndex: settings.adapterIndex, deviceName: settings.deviceName,
+                width: typeof args.width === "number" ? args.width : settings.width,
+                height: typeof args.height === "number" ? args.height : settings.height,
+                msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
+                exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
+            };
+            const outcome = await runCapture(config, "view", {
+                game: resolvedGame,
+                xeditPid: resolvedPid,
+                records,
+                cell: wantsCell ? String(args.cell).trim() : undefined,
+                root: resolvedRoot,
+                assetSource,
+                cdb: typeof args.cdb === "string" ? args.cdb : undefined,
+                exporter: resolvedExporter,
+                out: typeof args.out === "string" ? args.out : undefined,
+                inlineReceipt,
+                rootBlock: typeof args.rootBlock === "number" ? args.rootBlock : undefined,
+                diagnostic: typeof args.diagnostic === "string" ? args.diagnostic : undefined,
+                camera,
+                worldspace: wantsWorldspace ? String(args.worldspace).trim() : undefined,
+                grid: wantsWorldspace ? worldspaceGrid : undefined,
+                ring: typeof args.ring === "string" ? args.ring : undefined,
+                dataDir: wantsWorldspace
+                    ? (readXeditSession(xeditSessionId) ?? {}).dataPath
+                    : undefined,
+                ...(wantsWorldspace ? { ...overviewKnobs(args), jobTimeout: settings.jobTimeoutSeconds } : {}),
+                keepSession,
+                keepPackage: args.keepPackage === true,
+            });
+            if (!outcome.ok)
+                return failure(name, outcome, derived);
+            scratch.keep = keepSession || args.keepPackage === true;
+            const data = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
+            const png = data.png?.path;
+            if (typeof png === "string") {
+                try {
+                    return imageEnvelope(png, { ok: true, tool: name, data });
+                }
+                catch {
+                    // fall through to the text result when the frame cannot be read inline
+                }
+            }
+            return jsonResult({ ok: true, tool: name, data });
         }
         reapClosed();
         const requested = typeof args.session === "string" ? args.session.trim() : "";
@@ -1464,9 +1439,43 @@ async function main() {
                 return jsonResult({ ok: false, tool: name, code: "unknown_tool", summary: `Unknown tool ${name}` }, true);
         }
     }
+    async function captureTool(name, args) {
+        const scratch = {};
+        let result;
+        let cleanup;
+        try {
+            result = await callTool(name, args, scratch);
+        }
+        catch (error) {
+            if (!scratch.id)
+                throw error;
+            result = jsonResult({ ok: false, tool: name, code: "capture_failed", summary: String(error) }, true);
+        }
+        finally {
+            scratch.releaseAssets?.();
+            if (scratch.id && !sessions.get(scratch.id) && !scratch.keep) {
+                const root = join(settings.workRoot, scratch.id);
+                cleanup = viewWorkMayBeActive(root, scratch.id, scratch.worker)
+                    ? { removed: false, reason: "worker exit not confirmed" }
+                    : removeSessionWorkRoot(settings.workRoot, scratch.id, typeof args.out === "string" ? args.out.trim() : undefined);
+            }
+        }
+        // The PNG has been read into the response before the private work is removed.
+        // An explicit out and the sibling frozen cache are not owned by this attempt.
+        if (cleanup && "isError" in result && result.isError) {
+            const text = result.content.find(row => row.type === "text");
+            if (text)
+                text.text = JSON.stringify({ ...JSON.parse(text.text), cleanup });
+        }
+        if (scratch.worker?.ok)
+            maintainFrozenCache();
+        return result;
+    }
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const { name } = request.params;
         const args = (request.params.arguments ?? {});
+        if (name === "scene_view")
+            return captureTool(name, args);
         if (name !== "scene_status" && name !== "scene_start")
             return callTool(name, args);
         const stale = [...staleAtStartup.splice(0), ...sweepStaleSceneSessions(settings.workRoot)];
@@ -1476,7 +1485,7 @@ async function main() {
         if (name === "scene_status" && requested) {
             return jsonResult({ ok: true, tool: name, sessionId: requested.id, data: { ...requested, reclaimed: stale } });
         }
-        const result = await callTool(name, args);
+        const result = name === "scene_start" ? await captureTool(name, args) : await callTool(name, args);
         const text = result.content.find(row => row.type === "text");
         if (text && stale.length) {
             const body = JSON.parse(text.text);

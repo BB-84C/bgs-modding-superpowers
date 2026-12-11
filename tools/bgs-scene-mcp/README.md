@@ -64,3 +64,12 @@ The server maps the worker CLI onto stable codes instead of guessing:
 
 A failed command returns `{ ok: false, code, summary, exitCode, detail }`; the session stays usable
 unless the worker process itself died (`process_exited`), which the worker reports for its own session.
+
+A failed `scene_start` or `scene_view` reports `cleanup.removed` if it allocated a private work
+root. Export, asset-scan and preflight failures remove that root if doing so is safe, leaving the
+caller-provided `out` and the shared frozen cache alone. If worker exit is uncertain, the error
+reports why the root was retained.
+
+To exercise the failed-export regression, set `BGS_SCENE_TEST_ROOT` to an existing private scratch
+directory and run `npm test` (the fixture uses `python`, or `BGS_SCENE_TEST_PYTHON` if set). It uses
+a temporary MCP fixture and does not launch xEdit or Godot.
