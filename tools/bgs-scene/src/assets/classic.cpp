@@ -20,9 +20,19 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     // NIF (the export contract requires every surface to originate in its own NIF)
     // and the degradation is recorded per block.
     uint32_t effect_shader_skipped=0,decal_skipped=0,refraction_skipped=0;
+    const auto is_glass=[&](const auto& shape) {
+        return !shape.effect_shader&&shape.shader<nif.refraction_shaders.size()&&
+            nif.refraction_shaders[shape.shader]&&!nif.fire_refraction_shaders[shape.shader]&&
+            nif.inline_materials[shape.shader].has_value();
+    };
+    // Only isolated refraction-only objects become glass. Do not draw the
+    // distortion sheet over a fireplace (or an effect card beside a solid).
+    const bool pure_glass=!nif.instances.empty()&&std::all_of(nif.instances.begin(),nif.instances.end(),[&](const auto& i){
+        return is_glass(nif.shapes.at(i.shape));
+    });
     for(const auto& instance:nif.instances) {
         const auto& shape=nif.shapes.at(instance.shape);
-        if(shape.shader<nif.refraction_shaders.size()&&nif.refraction_shaders[shape.shader]) {
+        if(!pure_glass&&shape.shader<nif.refraction_shaders.size()&&nif.refraction_shaders[shape.shader]) {
             feature(result.unsupported_features,"refraction_not_drawn:block "+std::to_string(shape.block));
             ++refraction_skipped;
             continue;
@@ -47,15 +57,21 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
             feature(result.unsupported_features,"material_constant_grey:block "+std::to_string(shape.block));
         }
         LocalMaterial material=inline_shader?*nif.inline_materials[shape.shader]:synthesized;
-        if(shape.alpha_test&&!material.alpha_test) {
+        if(pure_glass) {
+            material.diffuse_logical.clear(); // the original slot may be a distortion map
+            const auto opacity=material.alpha>0&&material.alpha<1?material.alpha:.35f;
+            material.alpha=opacity;material.alpha_blend=true;material.alpha_test=false;
+            material.preview_alpha_blend=true;material.z_test=true;material.z_write=false;
+            feature(result.unconsumed_features,"glass_projected_approx:block "+std::to_string(shape.block));
+        } else if(shape.alpha_test&&!material.alpha_test) {
             // NiAlphaProperty asked for a cutout. The draw arm already carries an
             // authored cutout mask, so the test is projected instead of refused.
             material.alpha_test=true;
             feature(result.unsupported_features,"alpha_test_projected_from_nif:block "+std::to_string(shape.block));
         }
-        if(project_authored_alpha(material,shape.alpha_blend,shape.alpha_test)) {
+        if(!pure_glass&&project_authored_alpha(material,shape.alpha_blend,shape.alpha_test)) {
             feature(result.unconsumed_features,"authored_alpha_blend:block "+std::to_string(shape.block));
-        } else if(shape.alpha_blend&&!shape.alpha_test) {
+        } else if(!pure_glass&&shape.alpha_blend&&!shape.alpha_test) {
             // Blended decals (road ribbons, stains) carry no cutout mask in the record.
             // Drawn opaque their soft fringe paints a dark sheet over the ground, so the
             // blend is projected as a 0.5 cutout: dense decal pixels survive, the soft
@@ -103,7 +119,8 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     if(result.surfaces.empty()) {
         auto notes=Json::array();
         for(const auto& note:result.unsupported_features)notes.push_back(note);
-        throw Error("unsupported_feature",
+        const bool effect_only=!nif.instances.empty()&&effect_shader_skipped==nif.instances.size();
+        throw Error(effect_only?"not_drawable_effect":"unsupported_feature",
             "No supported reachable BS100 draw surfaces: instances="+std::to_string(nif.instances.size())+
             " shapes="+std::to_string(nif.shapes.size())+
             " effect_shader_skipped="+std::to_string(effect_shader_skipped)+

@@ -90,7 +90,7 @@ struct Nif {
     std::vector<std::optional<LocalMaterial>> inline_materials;
     // Indexed by shader block. The classic single-layer path cannot sample the
     // scene behind a refraction surface; it must not draw the distortion texture.
-    std::vector<bool> refraction_shaders;
+    std::vector<bool> refraction_shaders,fire_refraction_shaders;
     Json metadata;
     std::vector<std::string> unsupported,unconsumed;
 };

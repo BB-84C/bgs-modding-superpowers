@@ -119,7 +119,7 @@ struct Parser {
         if(header.remaining())fail("malformed_input","NIF EOF",header.offset(),"Trailing bytes after footer roots");
         if(roots.empty())fail("malformed_input","footer roots",footer,"No NIF footer roots");
         out.metadata=Json::Object{{"file_version","20.2.0.7"},{"user_version",12},{"bs_version",profile.bs_version},{"footer_source_offset",footer},{"export_raw_hex",std::move(exports)},{"groups",std::move(group_table)}};
-        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);out.refraction_shaders.resize(n);
+        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);out.refraction_shaders.resize(n);out.fire_refraction_shaders.resize(n);
         texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);texture_set_admitted.resize(n,false);
     }
     // One vertex stream, decoded once for both a shape's inline data and a skin
@@ -678,6 +678,7 @@ struct Parser {
         // The authored nonzero strength also identifies a refraction layer.
         constexpr uint32_t refraction_mask=(1u<<15)|(1u<<16);
         out.refraction_shaders[index]=(f1&refraction_mask)!=0||refraction!=0.f;
+        out.fire_refraction_shaders[index]=(f1&(1u<<16))!=0;
         const auto specular_color=floats("specularColor",3);
         const auto specular_strength=floats("specularStrength",1)[0];
         m.tes5_specular=Tes5Specular{index,specular_at,glossiness,
@@ -826,6 +827,10 @@ struct Parser {
                 }
                 else if(b.type=="BSLightingShaderProperty") {
                     if(profile.embedded_material)classic_shader(r,b,o,index);else shader(r,b,o,index);
+                } else if(b.type=="BSLightingShaderPropertyColorController"&&profile.embedded_material) {
+                    // A color animation does not change static membership.
+                    feature(out.unconsumed,"controller_ignored:BSLightingShaderPropertyColorController:block "+std::to_string(index));
+                    r.skip(r.remaining());
                 }
                 else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData"||
                     b.type=="BSMultiBound"||b.type=="BSMultiBoundOBB"||b.type=="BSMultiBoundAABB"||

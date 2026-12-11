@@ -120,6 +120,7 @@ constexpr std::string_view accepted_notes[]{
     "skinned_strip_triangle_count:block ",
     // A NiAlphaProperty cutout is projected as an alpha test instead of an opaque card.
     "alpha_test_projected_from_nif:block ",
+    "alpha_blend->alpha_test:block ",
     // Trees declare wind animation, premultiplied/screendoor alpha and projected UVs on
     // their lighting shader. A still draw keeps the authored diffuse and the alpha test;
     // the animation terms have no meaning in a bind-pose frame.

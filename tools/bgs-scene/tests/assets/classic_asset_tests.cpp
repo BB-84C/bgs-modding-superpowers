@@ -210,7 +210,26 @@ void refraction_projection() {
               "distortion texture is not consumed as diffuse");
     }
 }
+void pure_glass_and_color_controller() {
+    for(bool fire:{false,true}) {
+        Fixture f;
+        f.blocks[2].patch(f.blocks[2].at["flags1"],0x80000000u|(1u<<(fire?16:15)));
+        f.blocks[2].patch(f.blocks[2].at["alpha"],std::bit_cast<uint32_t>(.25f));
+        f.blocks.emplace_back();f.types.push_back(4);f.extra_types.emplace_back("BSLightingShaderPropertyColorController");f.rebuild();
+        Memory p(f);p.files.erase("textures/synthetic/classic.dds");
+        try {
+            const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");
+            check(!fire&&a.surfaces.size()==1,"only the non-fire refraction object becomes glass");
+            const auto& m=a.surfaces.at(0).material;
+            check(m.preview_alpha_blend&&m.alpha==.25f&&!m.z_write&&m.z_test&&!a.surfaces[0].diffuse,
+                  "glass keeps authored fractional alpha and never fetches the distortion page");
+            for(const auto* note:{"controller_ignored:BSLightingShaderPropertyColorController:block 4","glass_projected_approx:block 1"})
+                check(std::find(a.unconsumed_features.begin(),a.unconsumed_features.end(),note)!=a.unconsumed_features.end(),"exact projection note");
+        } catch(const Error& e){if(!fire||e.code()!="unsupported_feature")throw;++checks;}
+    }
+}
 void tests() {
+    pure_glass_and_color_controller();
     decal_projection();
     glass_projection();
     refraction_projection();
