@@ -2,6 +2,7 @@
 #include "bgs_scene/fo4_precombined.hpp"
 #include <functional>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <type_traits>
@@ -35,7 +36,8 @@ struct Parser {
     // which can follow it, so the geometry is resolved after the block table.
     std::map<size_t,uint32_t> classic_data_ref;
     std::vector<uint32_t> pending_classic_shapes;
-    struct TextureSet { Json slots,fields;std::string diffuse,normal; };
+    struct TextureSet { Json slots,fields;std::string diffuse,normal,glow; };
+    std::set<uint32_t> classic_glow_shaders;
     std::vector<std::optional<TextureSet>> texture_sets;
     std::vector<uint32_t> inline_texture_refs;
     std::vector<bool> texture_set_admitted;
@@ -665,7 +667,16 @@ struct Parser {
         m.uv_offset={uv_offset[0],uv_offset[1]};m.uv_scale={uv_scale[0],uv_scale[1]};
         auto texture_offset=b.offset+r.offset();auto texture_set=ref(r,b.offset,"classic texture set");
         fields.push_back(Json::Object{{"name","textureSetRef"},{"source_offset",texture_offset},{"width",4},{"type","u32"},{"value",texture_set}});
-        floats("emissiveColor",3);floats("emissiveMultiple",1);
+        const auto ec=floats("emissiveColor",3);const auto mult=floats("emissiveMultiple",1)[0];
+        // SLSF2_Glow_Map selects the authored slot; SLSF1_Own_Emit admits
+        // the explicitly serialized shader color even without a glow page.
+        const bool glow=(f2&(1u<<6))!=0;
+        if(glow||(f1&(1u<<22))) {
+            LocalEmission e{{ec[0],ec[1],ec[2]},mult,{}};
+            if(glow&&e.color.x==0&&e.color.y==0&&e.color.z==0&&!(f1&(1u<<22)))e.color={1,1,1};
+            if(valid_emission(e)) {m.emissive=std::move(e);if(glow)classic_glow_shaders.insert(index);}
+            else feature(out.unconsumed,"emissive_values_unqualified:block "+std::to_string(index));
+        }
         const auto clamp=integer("textureClampMode");
         if(clamp>3)fail("unsupported_feature","textureClampMode",b.offset+r.offset()-4,"Unknown classic texture clamp mode");
         // Classic shader clamp enum: S wrap is bit 1, T wrap is bit 0.
@@ -720,7 +731,10 @@ struct Parser {
                 {"path",value},{"source_offset",payload_at},{"length_source_offset",length_at},{"wire_length",length},{"payload_hex",hex(bytes)},{"consumed",k==0}});
             if(authored)(*authored)[k]=value;
             if(k==0)set.diffuse=value;
-            else if(!value.empty())feature(out.unconsumed,"classic lighting texture slot "+std::to_string(k)+": "+value);
+            else {
+                if(k==2)set.glow=value;
+                if(!value.empty())feature(out.unconsumed,"classic lighting texture slot "+std::to_string(k)+": "+value);
+            }
         }
         entry["fields"]=set.fields;entry["texture_slots"]=set.slots;texture_sets[index]=std::move(set);
     }
@@ -732,6 +746,8 @@ struct Parser {
             auto& material=*out.inline_materials[index];const auto& set=*texture_sets[ref];
             if(set.diffuse.empty())fail("missing_asset","local diffuse slot0",blocks[ref].offset,"No diffuse in texture set; no white fallback");
             material.diffuse_logical=texture_path(set.diffuse);
+            if(material.emissive&&classic_glow_shaders.contains(uint32_t(index))&&!set.glow.empty())
+                material.emissive->logical_texture=texture_path(set.glow);
             material.metadata["texture_slots"]=set.slots;material.metadata["texture_set_fields"]=set.fields;
             if(texture_set_admitted[index]) {
                 material.metadata["material_mode"]="texture_set_material_admitted_as_default";
@@ -830,6 +846,12 @@ struct Parser {
                 } else if(b.type=="BSLightingShaderPropertyColorController"&&profile.embedded_material) {
                     // A color animation does not change static membership.
                     feature(out.unconsumed,"controller_ignored:BSLightingShaderPropertyColorController:block "+std::to_string(index));
+                    r.skip(r.remaining());
+                } else if(b.type=="BSEffectShaderProperty"&&!profile.embedded_material) {
+                    const auto authored=name(r,b.offset);auto key=authored;
+                    for(char& c:key)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+                    if(key.ends_with(".bgem"))out.material_names[index]=normalize_authored_material_path(authored);
+                    else feature(out.unsupported,"NIF block type "+b.type+" at "+std::to_string(index));
                     r.skip(r.remaining());
                 }
                 else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData"||

@@ -58,6 +58,10 @@ inline bool project_authored_alpha(LocalMaterial& m,bool blend,bool cutout) {
     m.alpha_blend=true;m.alpha_test=false;m.z_test=true;m.z_write=false;m.preview_alpha_blend=true;
     return true;
 }
+inline bool valid_emission(const LocalEmission& e) {
+    for(float v:{e.color.x,e.color.y,e.color.z,e.multiplier})if(!std::isfinite(v)||v<0)return false;
+    return true;
+}
 LocalMaterial read_material(const FileData&,std::vector<std::string>& unsupported,std::vector<std::string>& unconsumed);
 std::shared_ptr<const DdsTexture> read_dds(std::shared_ptr<const FileData>);
 Json sample_probe(const DdsTexture&,Vec2 source_uv,const LocalMaterial&);

@@ -424,6 +424,14 @@ public:
             Json result=Json::Object{{"kind","single-layer-v1"},{"raster",raster},{"bindings",bindings},{"normal_strength",p.normal_strength},
                 {"color_transform",transform(p.color_transform)},{"vertex_color_affects_material",false},
                 {"uv",Json::Object{{"coordinates",0},{"scale",vec(p.base.uv_scale)},{"offset",vec(p.base.uv_offset)},{"wrap_u",p.base.wrap_u},{"wrap_v",p.base.wrap_v}}}};
+            if(const auto& e=m.emissive) {
+                for(float value:{e->color.x,e->color.y,e->color.z,e->multiplier})
+                    require(std::isfinite(value)&&value>=0,"Invalid emissive parameter","invalid_lit_binding");
+                Json emitted=Json::Object{{"color",Json::Array{e->color.x,e->color.y,e->color.z}},{"multiplier",e->multiplier}};
+                if(!e->logical_texture.empty())emitted["texture"]=texture(s.surface->emissive_texture,e->logical_texture,false,0);
+                else require(!s.surface->emissive_texture,"Unexpected emissive texture","invalid_lit_binding");
+                result["emissive"]=std::move(emitted);
+            }
             if(const auto& h=m.tes5_specular) {
                 require(context.game=="skyrim-se-classic"||context.game=="skyrim-ng",
                         "TES5 specular source on non-TES5 material","invalid_lit_binding");

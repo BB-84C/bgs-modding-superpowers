@@ -42,7 +42,7 @@ public:
 }
 LocalMaterial read_material(const FileData& file,std::vector<std::string>& unsupported,std::vector<std::string>& unconsumed) {
     Fields f(file.bytes);auto magic=f.r.string(4);
-    if(magic!="BGSM")fail("unsupported_format","magic",0,"Only BGSM materials are covered");
+    if(magic!="BGSM"&&magic!="BGEM")fail("unsupported_format","magic",0,"Only BGSM/BGEM materials are covered");
     f.fields.push_back(Json::Object{{"name","magic"},{"source_offset",0},{"width",4},{"type","magic"},{"value",magic}});
     if(f.integer("version")!=2)fail("unsupported_format","version",4,"Only BGSM version 2 is covered");
     LocalMaterial m;m.source=file.source;
@@ -60,15 +60,36 @@ LocalMaterial read_material(const FileData& file,std::vector<std::string>& unsup
     f.flag("bDecal");m.two_sided=f.flag("bTwoSided");f.flag("bDecalNoFade");f.flag("bNonOccluder");
     f.flag("bRefraction");f.flag("bRefractionFalloff");f.number("fRefractionPower");
     f.flag("bEnvironmentMapping");f.number("fEnvironmentMappingMaskScale");f.flag("bGrayscaleToPaletteColor");
+    if(magic=="BGEM") {
+        // FO4 v2 effect preview: source RGB and BaseColorScale. Other effect
+        // controls are parsed for extent, not interpreted as emission.
+        const auto base=f.text("BaseTexture");
+        for(auto key:{"GrayscaleTexture","EnvmapTexture","NormalTexture","EnvmapMaskTexture"})f.text(key);
+        const bool blood=f.flag("BloodEnabled"),lit=f.flag("EffectLightingEnabled");
+        for(auto key:{"FalloffEnabled","FalloffColorEnabled","GrayscaleToPaletteAlpha","SoftEnabled"})f.flag(key);
+        LocalEmission e{{f.number("BaseColor.R"),f.number("BaseColor.G"),f.number("BaseColor.B")},f.number("BaseColorScale"),{}};
+        for(auto key:{"FalloffStartAngle","FalloffStopAngle","FalloffStartOpacity","FalloffStopOpacity","LightingInfluence"})f.number(key);
+        f.integer("EnvmapMinLOD",true);f.number("SoftDepth");
+        if(f.r.remaining())fail("unsupported_feature","BGEM tail",f.r.offset(),"Uninterpreted trailing effect material bytes");
+        if(lit||blood||!valid_emission(e))fail("unsupported_feature","BGEM emission",0,"Only unlit effect source color is qualified for emission");
+        if(!base.empty())e.logical_texture=texture_path(base);
+        m.emissive=std::move(e);
+        m.metadata=Json::Object{{"version",2},{"fields",std::move(f.fields)}};
+        feature(unconsumed,"BGEM_emission_projected_approx:"+file.source.logical_path);
+        return m;
+    }
     constexpr const char* roles[]={"Diffuse","Normal","SmoothSpec","Greyscale","Envmap","Glow","InnerLayer","Wrinkles","Displacement"};
-    Json slots=Json::array();
+    Json slots=Json::array();std::string glow;
     for(unsigned i=0;i<9;++i) {
         auto at=f.r.offset();auto value=f.text("texture["+std::to_string(i)+"]");
         slots.push_back(Json::Object{{"ordinal",i},{"declared_role",roles[i]},{"source_offset",at},{"path",value},{"consumed",i==0}});
         if(i==0) {
             if(value.empty())throw Error("missing_asset","Material has no local diffuse slot 0",Json::Object{{"logical_path",file.source.logical_path},{"source_offset",at}});
             m.diffuse_logical=texture_path(value);
-        } else if(!value.empty())feature(unconsumed,"BGSM lighting slot "+std::to_string(i)+": "+value);
+        } else if(!value.empty()) {
+            if(i==5)glow=value;
+            feature(unconsumed,"BGSM lighting slot "+std::to_string(i)+": "+value);
+        }
     }
     f.flag("bEnableEditorAlphaRef");f.flag("bRimLighting");f.number("fRimPower");f.number("fBacklightPower");
     f.flag("bSubsurfaceLighting");f.number("fSubsurfaceLightingRolloff");f.flag("bSpecularEnabled");
@@ -78,13 +99,16 @@ LocalMaterial read_material(const FileData& file,std::vector<std::string>& unsup
     m.root_template=f.text("sRootMaterialPath");
     if(!m.root_template.empty())feature(unconsumed,"unconsumed_by_base_color_local_v1: root wet-template "+m.root_template);
     f.flag("bAnisoLighting");
-    if(f.flag("bEmitEnabled"))for(unsigned i=0;i<3;++i)f.number("cEmittanceColor["+std::to_string(i)+"]");
-    f.number("fEmittanceMult");f.flag("bModelSpaceNormals");f.flag("bExternalEmittance");f.flag("bBackLighting");
+    LocalEmission e;const bool emit=f.flag("bEmitEnabled");
+    if(emit)e.color={f.number("cEmittanceColor[0]"),f.number("cEmittanceColor[1]"),f.number("cEmittanceColor[2]")};
+    e.multiplier=f.number("fEmittanceMult");f.flag("bModelSpaceNormals");f.flag("bExternalEmittance");f.flag("bBackLighting");
     for(auto key:{"bReceiveShadows","bHideSecret","bCastShadows","bDissolveFade","bAssumeShadowmask","bGlowmap","bEnvironmentMappingWindow","bEnvironmentMappingEye","bHair"})f.flag(key);
     for(unsigned i=0;i<3;++i)f.number("cHairTintColor["+std::to_string(i)+"]");
     for(auto key:{"bTree","bFacegen","bSkinTint","bTessellate"})f.flag(key);
     for(auto key:{"fDisplacementTextureBias","fDisplacementTextureScale","fTessellationPnScale","fTessellationBaseFactor","fTessellationFadeDistance","fGrayscaleToPaletteScale"})f.number(key);
     f.flag("bSkewSpecularAlpha");
+    if(f.integers["bGlowmap"]&&!glow.empty())e.logical_texture=texture_path(glow);
+    if((emit||!e.logical_texture.empty())&&valid_emission(e))m.emissive=std::move(e);
     if(f.r.remaining())fail("unsupported_feature","BGSM tail",f.r.offset(),"Uninterpreted trailing material bytes");
     for(auto key:{"bAlphaBlend","bAlphaTest","bRefraction","bGrayscaleToPaletteColor","bDecal","bTree","bSkinTint","bFacegen","bHair","bTessellate","bDissolveFade","bHideSecret"})
         if(f.integers[key])feature(unsupported,std::string("BGSM ")+key+": "+file.source.logical_path);

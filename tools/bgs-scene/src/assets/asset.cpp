@@ -73,6 +73,11 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
         // normal/tangent lanes, never "present but dropped".
         s.frames=shape.frames;s.uv_absent=shape.uv_absent;
         s.material=material;s.diffuse=diffuse;
+        if(material.emissive&&!material.emissive->logical_texture.empty()) {
+            const auto& key=material.emissive->logical_texture;
+            if(!textures.contains(key))textures.emplace(key,read_dds(required(key)));
+            s.emissive_texture=textures.at(key);
+        }
         if(project_authored_alpha(s.material,shape.alpha_blend||material.alpha_blend,shape.alpha_test||material.alpha_test))
             feature(result.unconsumed_features,"authored_alpha_blend:block "+std::to_string(shape.block));
         auto probes=Json::array();
