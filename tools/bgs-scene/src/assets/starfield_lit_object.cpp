@@ -230,10 +230,16 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
             requests.push_back({b.logical_material,lit_assembly::mesh_context(shading,b,0)});
         }catch(const Error& error) {rethrow(error,member_context(logical,root_block,"mesh",i,&g));}
     }
-    auto feature_evidence=Json::array();
-    for(const auto& feature:unsupported_features)feature_evidence.push_back(feature);
+    auto skipped_surface=[&](const Error& error,const StarfieldDiagnosticGeometry& g,std::string_view stage) {
+        unsupported_features.push_back("surface_not_drawn:block "+std::to_string(g.block)+":"+
+            std::string(stage)+":"+error.code()+":"+error.what());
+    };
+    auto feature_evidence=[&] {
+        auto notes=Json::array();for(const auto& feature:unsupported_features)notes.push_back(feature);
+        return notes;
+    };
     if(requests.empty())throw Error("degenerate_tangent_frame","No drawable surfaces after tangent reconstruction",
-        Json::Object{{"unsupported_features",std::move(feature_evidence)}});
+        Json::Object{{"unsupported_features",feature_evidence()}});
     std::vector<StarfieldSurfaceProjection> projections;
     auto request_map=Json::array();
     for(size_t j=0;j<ordinals.size();++j) {
@@ -271,13 +277,15 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         export_retention=std::make_shared<LitExportRetention>();
         export_retention->original_member_blocks=std::move(original_members);
         export_retention->surfaces.reserve(ordinals.size());
-        export_retention->unsupported_features=unsupported_features;
     }
     base.surfaces.reserve(ordinals.size());result.inputs.reserve(ordinals.size());
     auto sources=Json::array();
+    uint64_t published_geometry=0,published_streams=0;
     for(size_t j=0;j<ordinals.size();++j) {
         const auto i=ordinals[j];
         const auto& g=retained.geometries[i];
+        const auto checkpoint=base.surfaces.size();
+        const auto bounds=base.world_bounds;
         try {
             std::shared_ptr<const LitVertexStreams> saved;
             if(budget&&std::holds_alternative<StarfieldLitMaterial>(projections[j])) {
@@ -298,20 +306,39 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
             if(budget) {
                 if(result.inputs.back().two_layer)saved=result.inputs.back().surface_streams;
                 const auto& mesh=meshes[j]->mesh;
-                export_retention->surfaces.push_back({mesh.source,bindings[i].logical_material,0,
-                    mesh.uv1_count,mesh.uv2_count,mesh.color_count,std::move(saved)});
+                LitExportSurfaceRetention retained_surface{mesh.source,bindings[i].logical_material,0,
+                    mesh.uv1_count,mesh.uv2_count,mesh.color_count,std::move(saved)};
+                const auto& surface=base.surfaces.back();const auto& inputs=result.inputs.back();
+                const auto bytes=budget->admit_surface?budget->admit_surface(surface,inputs,retained_surface,true):0;
+                if(surface.material.source.logical_path!=cdb.source.logical_path||
+                   surface.material.source.physical_path!=cdb.source.physical_path||
+                   surface.material.source.size!=cdb.source.size||surface.material.source.sha256!=cdb.source.sha256)
+                    throw Error("invalid_lit_binding","Export surface material source is not its explicit CDB");
+                published_geometry=detail::export_add(published_geometry,bytes);
+                published_streams=detail::export_add(published_streams,lit_assembly::surface_stream_bytes(*retained_surface.streams));
+                export_retention->surfaces.push_back(std::move(retained_surface));
             }
             auto& surface=base.surfaces.back();
             surface.metadata["scene_scope"]="normal-membership-retained-object";
             surface.metadata["retained_ordinal"]=i;surface.metadata["root_block"]=root_block;
             surface.metadata["retained_source_facts"]=g.source_facts;
-            sources.push_back(Json::Object{{"surface_index",j},{"retained_ordinal",i},{"geometry_block",g.block},
+            sources.push_back(Json::Object{{"surface_index",checkpoint},{"retained_ordinal",i},{"geometry_block",g.block},
                 {"mesh_slot",0},{"mesh_source",assets::source_json(meshes[j]->mesh.source)},
                 {"logical_material",bindings[i].logical_material},
                 {"material_source",assets::source_json(base.surfaces.back().material.source)},
                 {"serialized_transform",assets::matrix_json(g.serialized_transform)}});
-        }catch(const Error& error) {rethrow(error,member_context(logical,root_block,"material-bindings",i,&g));}
+        }catch(const Error& error) {
+            if(!budget||!budget->admit_surface||error.code()=="resource_limit"||error.code()=="missing_asset")
+                rethrow(error,member_context(logical,root_block,"material-bindings",i,&g));
+            base.surfaces.resize(checkpoint);result.inputs.resize(checkpoint);
+            export_retention->surfaces.resize(checkpoint);base.world_bounds=bounds;
+            skipped_surface(error,g,"material-bindings");
+        }
     }
+    if(base.surfaces.empty())throw Error("surface_not_drawn",
+        unsupported_features.empty()?"No drawable surfaces":unsupported_features.front(),
+        Json::Object{{"unsupported_features",feature_evidence()}});
+    if(budget&&budget->admit_surface){actual_bytes=published_geometry;stream_bytes=published_streams;}
     base.unconsumed_features={
         "Only normal-membership retained geometry under the explicit footer root is drawn; detached and other roots are not drawn",
         "Reference material interpretation, not Starfield game lighting or full CE2 shader semantics",
@@ -319,7 +346,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         "Reference-viewer-unconsumed curvature constants remain in material evidence; no game curvature semantics are claimed"};
     result.evidence=Json::Object{{"mode","reference-studio-ggx-v1"},{"authority","reference-not-game"},
         {"scene_scope","normal-membership-retained-object"},{"root_block",root_block},
-        {"surface_count",ordinals.size()},{"draw_sources",std::move(sources)},
+        {"surface_count",base.surfaces.size()},{"draw_sources",std::move(sources)},
         {"retained_requests",std::move(request_map)},{"binding",starfield_diagnostic_binding_to_json(retained)},
         {"whole_weapon_claim",false},{"engine_lighting_claim",false},{"game_shader_claim",false},{"complete_pbr_claim",false},
         {"game_world_placement",false},{"provider_scope",provider.scope()},
@@ -339,11 +366,10 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
     }
     if(budget) {
         export_retention->input_bytes=resources.input_bytes;export_retention->geometry_bytes=actual_bytes;
-        budget->stats.max_object_input_bytes=std::max(budget->stats.max_object_input_bytes,resources.input_bytes);
-        budget->stats.max_object_geometry_bytes=std::max(budget->stats.max_object_geometry_bytes,actual_bytes);
+        export_retention->unsupported_features=unsupported_features;
         result.export_retention=std::move(export_retention);
     }
-    if(!unsupported_features.empty())result.evidence["unsupported_features"]=std::move(feature_evidence);
+    if(!unsupported_features.empty())result.evidence["unsupported_features"]=feature_evidence();
     base.metadata=result.evidence;return result;
 }
 } // namespace

@@ -1,0 +1,120 @@
+#include "bgs_scene/missing_assets.hpp"
+#include "bgs_scene/starfield_diagnostic_geometry.hpp"
+#include <map>
+#include <set>
+#include <tuple>
+
+namespace bgs::scene {
+namespace {
+std::set<std::string> projected_files(const StarfieldSurfaceProjection& projection) {
+    std::set<std::string> files;
+    auto layer=[&](const std::array<LitBinding,5>& bindings) {
+        for(const auto& b:bindings)if(b.kind==LitBindingKind::texture)files.insert(b.logical_path);
+    };
+    if(const auto* flat=std::get_if<StarfieldLitMaterial>(&projection))layer(flat->bindings);
+    else {
+        const auto& two=std::get<OpaqueTwoLayerProjection>(projection);
+        for(const auto& l:two.layers)layer(l.bindings);
+        for(const auto* m:{&two.blender_mask,&two.detail_mask})
+            if(m->kind==ScalarMaskKind::texture)files.insert(m->logical_path);
+    }
+    return files;
+}
+}
+MissingAssetReport collect_starfield_missing_assets(ResourceProvider& provider,const FileData* cdb,
+    std::span<const LitModelSpec> models,const LitObjectLimits& limits,std::optional<uint32_t> member,
+    const std::function<bool(std::string_view)>& contains,std::string_view missing_cdb) {
+    using Reference=std::tuple<std::string,std::string,std::string>; // NIF, model ID, optional material
+    struct Missing {std::string_view type;std::set<Reference> references;};
+    std::map<std::string,Missing,std::less<>> missing;
+    std::map<std::string,bool,std::less<>> presence;
+    struct MaterialFiles {std::set<std::string> paths;std::string issue;};
+    std::map<std::string,MaterialFiles,std::less<>> materials;
+    std::shared_ptr<sfmat::Database> database;
+    Json::Array skipped;
+    size_t reference_count=0;
+    for(const auto& model:models) {
+        const auto nif_path=normalize_logical_path(model.logical_nif);
+        auto record=[&](const std::string& path,std::string_view type,std::string_view material={}) {
+            auto& record=missing[path];record.type=type;
+            if(record.references.emplace(nif_path,model.id,std::string(material)).second&&++reference_count>262144)
+                throw Error("resource_limit","Missing-assets reference count exceeds discovery budget");
+        };
+        auto probe=[&](std::string_view path,std::string_view type,std::string_view material={}) {
+            auto logical=normalize_logical_path(path);
+            auto found=presence.find(logical);
+            if(found==presence.end()) {
+                if(presence.size()>=262144)throw Error("resource_limit","Dependency count exceeds discovery budget");
+                found=presence.emplace(logical,contains(logical)).first;
+            }
+            if(!found->second)record(logical,type,material);
+            return found->second;
+        };
+        auto note=[&](const Error& e,std::string_view dependency={}) {
+            if(e.code()=="resource_limit")throw e;
+            if(skipped.size()>=262144)throw Error("resource_limit","Skipped dependency count exceeds discovery budget");
+            skipped.emplace_back(Json::Object{{"model",nif_path},{"model_id",model.id},
+                {"dependency",dependency},{"code",e.code()},{"message",e.what()}});
+        };
+        if(!cdb&&!missing_cdb.empty())record(normalize_logical_path(missing_cdb),"material");
+        if(!probe(nif_path,"nif"))continue;
+        StarfieldDiagnosticBinding retained;
+        try {
+            const auto file=provider.read(nif_path);
+            if(!file){record(nif_path,"nif");continue;}
+            retained=read_starfield_diagnostic_binding(*file,model.root_block);
+            if(retained.geometries.size()>limits.max_surfaces)throw Error("resource_limit","Discovery surface limit exceeded");
+            // The retained graph determines which external slot-zero meshes
+            // the exporter can use; no external mesh needs to be opened here.
+            for(const auto& g:retained.geometries) {
+                if(member&&g.block!=*member)continue;
+                if(g.mesh_slots[0].present)probe(g.mesh_slots[0].logical_mesh,"mesh");
+                if(!cdb)continue;
+                try {
+                    const auto binding=read_starfield_geometry_binding(*file,g.block,0);
+                    auto found=materials.find(binding.logical_material);
+                    if(found==materials.end()) {
+                        if(materials.size()>=262144)throw Error("resource_limit","Material count exceeds discovery budget");
+                        MaterialFiles projected;
+                        // The mesh may not exist yet. Provisional UV/RGBA availability
+                        // is legal only for dependency discovery; normal export proves
+                        // actual streams and may omit this material/mesh later.
+                        const StarfieldLitMaterialRequest request{binding.logical_material,{1,1,1,1,binding.static_lighting_property}};
+                        try {
+                            auto batch=detail::project_starfield_object_surface_materials_cached(*cdb,std::span(&request,1),database);
+                            if(batch.size()!=1)throw Error("invalid_lit_binding","Discovery requires its single requested material");
+                            projected.paths=projected_files(batch.front());
+                        } catch(const Error& e) {
+                            if(e.code()=="resource_limit")throw;
+                            // A missing material identity in an existing CDB is not an
+                            // external .mat file the freezer could fetch to repair it.
+                            projected.issue=e.code();
+                            note(e,binding.logical_material);
+                        }
+                        found=materials.emplace(binding.logical_material,std::move(projected)).first;
+                    } else if(!found->second.issue.empty()) {
+                        note(Error(found->second.issue,"Material projection unavailable for dependency discovery"),binding.logical_material);
+                    }
+                    for(const auto& path:found->second.paths)probe(path,"texture",binding.logical_material);
+                } catch(const Error& e) {note(e,g.mesh_slots[0].logical_mesh);}
+            }
+        } catch(const Error& e) {
+            if(e.code()=="missing_asset")record(nif_path,"nif");
+            else note(e);
+        }
+    }
+    Json::Array paths,details;
+    for(const auto& [path,entry]:missing) {
+        paths.emplace_back(path);
+        Json::Array refs;
+        for(const auto& [model,id,material]:entry.references) {
+            Json row=Json::Object{{"model",model},{"model_id",id}};
+            if(!material.empty())row["material"]=material;
+            refs.push_back(std::move(row));
+        }
+        details.emplace_back(Json::Object{{"logical_path",path},{"type",entry.type},{"references",std::move(refs)}});
+    }
+    return {missing.empty(),Json::Object{{"schema","bgs-scene-missing-assets/v1"},{"complete",missing.empty()},
+        {"missing_assets",std::move(paths)},{"missing_details",std::move(details)},{"skipped",std::move(skipped)}}};
+}
+} // namespace bgs::scene

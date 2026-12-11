@@ -653,6 +653,22 @@ func _materials() -> bool:
 			return fail(p,"material_kind","Unsupported material")
 		var single = m.kind=="single-layer-v1"
 		var fields = ["kind","raster","bindings","uv","normal_strength","color_transform","vertex_color_affects_material"] if single else ["kind","raster","layers","blender","blender_mask","detail_mask","detail_enabled"]
+		if m.has("tes5_specular"):
+			if not single or scene.game not in ["skyrim-se-classic","skyrim-ng"]:
+				return fail(p,"tes5_specular","Specular evidence requires a TES5 single layer")
+			fields.append("tes5_specular")
+			var h = m.tes5_specular
+			var q = p+"/tes5_specular"
+			if not keys(h,["glossiness","specularStrength","specularColor","source"],q):
+				return false
+			if not f(h.glossiness) or not f(h.specularStrength) or not vector(h.specularColor,3,q+"/specularColor"):
+				return fail(q,"tes5_specular","Expected finite authored f32 values")
+			if not keys(h.source,["kind","block","offset"],q+"/source") or h.source.kind != "BSLightingShaderProperty":
+				return fail(q,"tes5_specular","Expected BSLightingShaderProperty provenance")
+			var nif = tables.sources.get(s.mesh_source_id,{})
+			var size = u(nif.get("bytes"))
+			if size == null or not uint(h.source.block,0,4294967294,q+"/source/block") or not uint(h.source.offset,0,int(size)-20,q+"/source/offset"):
+				return fail(q,"tes5_specular","Expected a source span inside the surface NIF")
 		if not keys(m,fields,p) or not _raster(m.raster,p+"/raster"):
 			return false
 		if single:

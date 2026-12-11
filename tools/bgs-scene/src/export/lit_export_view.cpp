@@ -32,6 +32,46 @@ uint64_t source_bytes(const std::vector<SourceFile>& files) {
     return n;
 }
 void finite(float f) {admit(std::isfinite(f),"Export source contains a nonfinite float");}
+void unit(float f) {admit(std::isfinite(f)&&f>=0&&f<=1,"Export material value outside [0,1]");}
+void export_transform(const LitColorTransform& t) {
+    admit(uint32_t(t.operation)<=2,"Unknown export color operation");
+    for(float f:t.linear_tint)unit(f);
+}
+void export_channels(const std::array<LitBinding,5>& bindings,
+                     const std::array<std::shared_ptr<const DdsTexture>,5>& textures) {
+    for(size_t role=0;role<bindings.size();++role) {
+        const auto& b=bindings[role];const auto& t=textures[role];
+        for(float f:b.constant)finite(f);
+        if(b.kind==LitBindingKind::texture) {
+            admit(t&&t->file&&t->file->source.logical_path==b.logical_path&&
+                b.logical_path.starts_with("textures/")&&b.logical_path.ends_with(".dds")&&
+                normalize_logical_path(b.logical_path)==b.logical_path,"Export texture binding has invalid identity");
+            // The real DDS reader certifies the payload interval and EOF before
+            // the binding is assembled. The package writer rechecks that proof.
+            const auto format=t->format;
+            const bool color=format==TextureFormat::Bc1||format==TextureFormat::Bc2||format==TextureFormat::Bc3||
+                format==TextureFormat::Bc6h||format==TextureFormat::Bc7||format==TextureFormat::Rgba8;
+            admit(role==0?color:role==1?format==TextureFormat::Bc5Snorm:format==TextureFormat::Bc4Unorm,
+                "Export DDS qualifier/format mismatch");
+        } else {
+            admit(!t&&b.logical_path.empty()&&(b.kind==LitBindingKind::authored_constant||
+                (role!=0&&b.kind==LitBindingKind::reference_default)),"Invalid export fileless material binding");
+            if(role==0)for(float f:b.constant)unit(f);
+            else if(role==1)for(size_t k=0;k<3;++k)admit(b.constant[k]>=-1&&b.constant[k]<=1,"Export normal constant is not signed");
+            else unit(b.constant[0]);
+        }
+    }
+}
+void export_mask(const ScalarMaskInputs& mask,ScalarMaskPurpose purpose) {
+    const auto& p=mask.projection;
+    admit(p.purpose==purpose,"Export scalar mask purpose mismatch");unit(p.linear_r);
+    if(p.kind==ScalarMaskKind::texture)
+        admit(mask.texture&&mask.texture->file&&mask.texture->format==TextureFormat::Bc4Unorm&&
+            mask.texture->file->source.logical_path==p.logical_path&&p.logical_path.starts_with("textures/")&&
+            p.logical_path.ends_with(".dds")&&normalize_logical_path(p.logical_path)==p.logical_path,"Invalid export scalar mask texture");
+    else admit(!mask.texture&&p.logical_path.empty()&&(p.kind==ScalarMaskKind::authored_constant||
+        (p.kind==ScalarMaskKind::reference_one&&p.linear_r==1)),"Invalid export fileless scalar mask");
+}
 void uv_values(Vec2 uv,Vec2 scale,Vec2 offset) {
     for(float f:{uv.x,uv.y,scale.x,scale.y,offset.x,offset.y})finite(f);
     // Check each binary32 stage, not a double expression which could conceal
@@ -83,10 +123,33 @@ uint64_t validate_surface(const Surface& s,const LitSurfaceInputs& in,const LitE
         admit(in.surface_streams==r.streams,"Export two-layer streams must share the actual input owner");
         const auto& two=*in.two_layer;
         if(two.blender.use_vertex_mask)admit(r.color_count==n,"Export vertex mask requires actual RGBA, not a default COLOR");
-        for(const auto& layer:two.layers)uv_owner(layer.projection.uv,s,r);
+        for(const auto& layer:two.layers) {
+            uv_owner(layer.projection.uv,s,r);
+            if(explicit_cdb) {
+                unit(layer.projection.normal_strength);export_transform(layer.projection.color_transform);
+                export_channels(layer.projection.bindings,layer.textures);
+            }
+        }
         // Disabled owners still carry declared source semantics.
         uv_owner(two.blender_mask.projection.uv,s,r);uv_owner(two.detail_mask.projection.uv,s,r);
-    } else for(const auto& v:s.vertices)uv_values(v.uv,in.material.base.uv_scale,in.material.base.uv_offset);
+        if(explicit_cdb) {
+            const auto& b=two.blender;
+            unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
+            admit(uint32_t(b.vertex_channel)<=3&&uint32_t(b.normal_mode)<=1,"Unknown export blender channel/mode");
+            export_mask(two.blender_mask,ScalarMaskPurpose::blender);export_mask(two.detail_mask,ScalarMaskPurpose::global_detail);
+        }
+    } else {
+        for(const auto& v:s.vertices)uv_values(v.uv,in.material.base.uv_scale,in.material.base.uv_offset);
+        if(explicit_cdb) {
+            unit(in.material.normal_strength);export_transform(in.material.color_transform);
+            export_channels(in.material.bindings,in.textures);
+            admit(same_source(in.material.base.source,s.material.source),"Export single-layer material source mismatch");
+        }
+    }
+    if(explicit_cdb) {
+        finite(s.material.alpha);
+        admit(s.material.z_test&&s.material.z_write&&!s.material.tes5_specular,"Starfield raster outside export domain");
+    }
     auto bytes=detail::export_add(detail::export_product(n,20),detail::export_product(in.frames.size(),28));
     bytes=detail::export_add(bytes,detail::export_product(s.indices.size(),4));
     bytes=detail::export_add(bytes,detail::export_product(r.color_count,4));
@@ -102,7 +165,9 @@ static LitExportScene load_export(ResourceProvider& provider,const FileData& cdb
     LitExportScene result;result.cdb_source=cdb.source;result.explicit_cdb=true;
     if(member&&(models.size()!=1||instances.size()!=1||instances.front().transform.m!=identity_matrix().m||*member==UINT32_MAX))
         throw Error("invalid_arguments","Member export requires one model and one identity preview placement");
-    detail::LitExportBudgetState budget{policy,result.stats};budget.member_block=member;budget.observe();
+    detail::LitExportBudgetState budget{policy,result.stats};budget.member_block=member;
+    budget.admit_surface=validate_surface;
+    budget.observe();
     result.scene=detail::load_starfield_lit_scene_impl(provider,&cdb,models,instances,limits,
         &budget,detail::load_starfield_lit_object_for_export);
     // A roster whose every model was skipped still has to say why: the empty-scene request

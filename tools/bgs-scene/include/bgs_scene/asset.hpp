@@ -42,12 +42,21 @@ struct DdsTexture {
     std::array<int,4> swizzle{0,1,2,3};
     bool swizzled{};
 };
+// Unmodified TES5 BSLightingShaderProperty values. These are not PBR inputs.
+struct Tes5Specular {
+    uint32_t shader_block{};
+    size_t source_offset{}; // glossiness, RGB and strength occupy five consecutive f32s
+    float glossiness{};
+    Vec3 color;
+    float strength{};
+};
 struct LocalMaterial {
     SourceFile source; std::string diffuse_logical, root_template;
     Vec2 uv_scale{1,1}, uv_offset{};
     bool wrap_u{true}, wrap_v{true}; float alpha{1};
     bool alpha_blend{}, alpha_test{}, two_sided{}, z_write{true}, z_test{true};
     Json metadata;
+    std::optional<Tes5Specular> tes5_specular;
 };
 struct Surface {
     uint32_t block_index{}; std::string name; Mat4 world;

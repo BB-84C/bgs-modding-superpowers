@@ -86,6 +86,8 @@ class FrozenRootProvider final : public ResourceProvider {
 public:
     explicit FrozenRootProvider(const std::filesystem::path& root, uint64_t max_file_bytes = 512ULL * 1024 * 1024);
     std::shared_ptr<const FileData> read(std::string_view logical) override;
+    // Presence-only probe for dependency discovery; never reads or hashes payload bytes.
+    bool contains(std::string_view logical) const;
     std::string scope() const override { return "frozen-root"; }
     const std::filesystem::path& root() const noexcept { return root_; }
 private:
