@@ -299,6 +299,10 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
             if(auto* legacy=std::get_if<StarfieldLitMaterial>(&projections[j])) {
                 if(legacy->base.root_template=="reference-opaque-two-layer-v1")
                     throw Error("invalid_lit_binding","New raster template cannot masquerade as a legacy projection");
+                if(budget&&!legacy->degradation_reason.empty())
+                    unsupported_features.push_back("material_semantics_degraded:"+
+                        legacy->degradation_reason+":block "+
+                        std::to_string(g.block)+":"+bindings[i].logical_material);
                 auto shading=*meshes[j];shading.surface_streams={};
                 lit_assembly::append_surface(result,resources,bindings[i],0,std::move(shading),std::move(*legacy),true);
             } else lit_assembly::append_two_layer_surface(result,resources,bindings[i],0,*meshes[j],

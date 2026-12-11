@@ -1116,8 +1116,14 @@ func _material_tint(material_row: Dictionary) -> Color:
 	if raw is Color:
 		return raw
 	for binding in material_row.get("bindings", []):
-		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
+		if str(binding.get("role", "")) != "color":
+			continue
+		if binding.get("texture_id") != null:
 			return Color(1.0, 1.0, 1.0)
+		var constant: Variant = binding.get("constant")
+		if str(binding.get("kind", "")) == "authored_constant" and constant is Array \
+				and constant.size() >= 3:
+			return Color(float(constant[0]), float(constant[1]), float(constant[2]))
 	return Color(0.45, 0.45, 0.45)
 
 

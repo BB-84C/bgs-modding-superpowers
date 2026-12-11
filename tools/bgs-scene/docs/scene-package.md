@@ -53,6 +53,10 @@ D3D11/WARP renderer. Shared type headers do not imply a graphics-device call.
 The recorded CPU qualification built 13 targets including its selected tests;
 that count is not the dependency count of this single-target build.
 
+## Starfield material degradation during export
+
+The package exporter and its dependency scanner use the same retained-surface material policy. Qualified single-layer materials are unchanged. Multi-layer material export keeps Layer0's colour, normal and roughness, without the upper layer, blender or masks (`two_layer->layer0`). If a required material semantic is unsupported, the exporter replays only the selected material's supported links and colour-bearing components. It uses the first reachable `_color.dds`, an authored texture replacement or tint, or a documented name/neutral colour fallback. `material_semantics_degraded:<reason>` in the retained asset's `unsupported_features` identifies affected surfaces; these are preview approximations, not authored shader equivalents. Strict material inspection and the reference renderer retain their existing projection policies.
+
 ## Discover missing Starfield assets without publishing a package
 
 Add `--collect-missing <new-json-file>` to a Starfield export request. The
