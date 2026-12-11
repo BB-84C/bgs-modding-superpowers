@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import {
   deleteSceneSessionRecord,
+  observeSceneSessionClose,
   planAdoption,
   readSceneSessionRecords,
   removeSessionWorkRoot,
@@ -53,6 +54,26 @@ describe("scene session registry", () => {
     writeFileSync(join(dir, "sc_00000001.json"), JSON.stringify(record({ schema: "xedit-session-registry/v1" as never })), "utf8");
     expect(readSceneSessionRecords(work)).toHaveLength(0);
     expect(readdirSync(dir)).toHaveLength(4);
+  });
+
+  it("records autonomous closure only for the matching exited worker", () => {
+    const work = mkdtempSync(join(tmpdir(), "scene-registry-"));
+    const r = record({ sessionDir: join(work, "sc_00a1b2c3") });
+    const worker = join(r.sessionDir, "worker");
+    mkdirSync(worker, { recursive: true });
+    const receipt = join(worker, "closed.json");
+    const terminal = { schema: "bgs-scene-godot-closed/v1", session_id: r.id, ok: true, reason: "idle_timeout" };
+    writeFileSync(receipt, JSON.stringify({ ...terminal, session_id: "sc_ffffffff" }));
+    expect(observeSceneSessionClose(r, () => false)).toBe(r);
+    writeFileSync(receipt, JSON.stringify(terminal));
+    expect(observeSceneSessionClose(r, () => true)).toBe(r);
+    const closed = observeSceneSessionClose(r, () => false);
+    expect(closed.closeReason).toBe("idle_timeout");
+    expect(writeSceneSessionRecord(work, closed)).toBe(true);
+    expect(readSceneSessionRecords(work)[0].closeReason).toBe("idle_timeout");
+    expect(planAdoption([closed], 9999, () => false).adopt).toEqual([]);
+    expect(removeSessionWorkRoot(work, r.id).removed).toBe(true);
+    expect(deleteSceneSessionRecord(work, r.id)).toBe(true);
   });
 
   it("only offers adoption to records whose host MCP is gone", () => {

@@ -1,6 +1,24 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isPidAlive } from "./zero-config.js";
+/** Reconcile only a matching terminal receipt, and only after the worker is gone. */
+export function observeSceneSessionClose(record, alive = isPidAlive) {
+    if (record.closeReason || record.resident === false || record.workerPid === null || alive(record.workerPid))
+        return record;
+    try {
+        const path = join(record.sessionDir, "worker", "closed.json");
+        const info = statSync(path);
+        if (!info.isFile() || info.size > 65536)
+            return record;
+        const receipt = JSON.parse(readFileSync(path, "utf8"));
+        if (receipt.schema === "bgs-scene-godot-closed/v1" && receipt.session_id === record.id && receipt.ok === true
+            && (receipt.reason === "idle_timeout" || receipt.reason === "parent_exited")) {
+            return { ...record, closeReason: receipt.reason };
+        }
+    }
+    catch { /* Worker may still be publishing or an old record may have no receipt. */ }
+    return record;
+}
 export const sceneRegistryDir = (workRoot) => join(workRoot, "sessions");
 export function writeSceneSessionRecord(workRoot, record) {
     try {
@@ -54,6 +72,7 @@ function parseRecord(value) {
         xeditPid: typeof row.xeditPid === "number" ? row.xeditPid : undefined,
         outDir: typeof row.outDir === "string" ? row.outDir : undefined,
         resident: typeof row.resident === "boolean" ? row.resident : undefined,
+        ...(row.closeReason === "idle_timeout" || row.closeReason === "parent_exited" ? { closeReason: row.closeReason } : {}),
     };
 }
 export function readSceneSessionRecords(workRoot) {
@@ -89,7 +108,7 @@ export function planAdoption(records, selfPid = process.pid, alive = isPidAlive)
     const adopt = [];
     const ownedByLiveHost = [];
     for (const record of records) {
-        if (record.hostPid === selfPid)
+        if (record.hostPid === selfPid || record.closeReason)
             continue;
         if (alive(record.hostPid))
             ownedByLiveHost.push(record);

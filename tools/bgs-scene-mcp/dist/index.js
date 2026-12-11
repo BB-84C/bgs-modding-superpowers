@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { buildWorkerArgv, classifyWorkerFailure, normalizeCamera, parseWorkerStdout, sessionRefusalSummary, SessionTable, withSessionSelector, } from "./worker.js";
 import { FROZEN_CACHE_MAX_BYTES, isPidAlive, materializeAssetRoot, pruneFrozenCache, readRoster, readXeditSession, resolveViewGame, xeditRegistryRoot, } from "./zero-config.js";
 import { readdirSync as readRegistryDir } from "node:fs";
-import { deleteSceneSessionRecord, planAdoption, readSceneSessionRecords, removeSessionWorkRoot, writeSceneSessionRecord, } from "./registry.js";
+import { deleteSceneSessionRecord, observeSceneSessionClose, planAdoption, readSceneSessionRecords, removeSessionWorkRoot, writeSceneSessionRecord, } from "./registry.js";
 import { buildRecordBatch, framePosition, isRecordSelector, moveCamera, orbitCamera, positionFromFields, } from "./interactive.js";
 const settings = (() => {
     const env = process.env;
@@ -175,7 +175,7 @@ function runWorker(config, command, extras = {}) {
     return new Promise((resolve) => {
         const child = spawn(config.python, argv, {
             cwd: config.productRoot,
-            env: { ...process.env, TEMP: spawnTemp, TMP: spawnTemp, TMPDIR: spawnTemp },
+            env: { ...process.env, BGS_SCENE_OWNER_PID: String(process.pid), TEMP: spawnTemp, TMP: spawnTemp, TMPDIR: spawnTemp },
             windowsHide: true,
             stdio: ["ignore", "pipe", "pipe"],
         });
@@ -449,14 +449,28 @@ async function main() {
     };
     maintainFrozenCache();
     setInterval(maintainFrozenCache, 60_000).unref();
-    // A worker outlives the MCP that launched it. Persist what the next process needs
-    // to re-attach the same sc_ session, and adopt (or reclaim) leftovers at startup.
+    // Persist resident ownership and audit receipts. Legacy workers may still be
+    // adopted after a restart; newly launched workers watch their owner.
     const persist = (session) => {
         writeSceneSessionRecord(settings.workRoot, session.record(process.pid));
     };
     const adoptedSessions = [];
     const reclaimedSessions = [];
-    const leftoverSessions = planAdoption(readSceneSessionRecords(settings.workRoot));
+    const reconcileClose = (record) => {
+        const updated = observeSceneSessionClose(record);
+        if (updated !== record && !writeSceneSessionRecord(settings.workRoot, updated))
+            return record;
+        return updated;
+    };
+    const reapClosed = () => {
+        for (const session of sessions.all()) {
+            if (reconcileClose(session.record(process.pid)).closeReason)
+                sessions.delete(session.id);
+        }
+    };
+    const leftoverSessions = planAdoption(readSceneSessionRecords(settings.workRoot).map((record) => isPidAlive(record.hostPid) ? record : reconcileClose(record)));
+    // Record autonomous closure even if no further tool call arrives.
+    setInterval(reapClosed, 1000).unref();
     for (const record of leftoverSessions.adopt) {
         const session = new SceneSession({
             id: record.id,
@@ -973,15 +987,31 @@ async function main() {
                 maintainFrozenCache();
             }
         }
-        if (name === "scene_status") {
-            const requested = typeof args.session === "string" ? args.session.trim() : "";
-            if (!requested && sessions.size !== 1) {
+        reapClosed();
+        const requested = typeof args.session === "string" ? args.session.trim() : "";
+        if (name === "scene_status" || requested) {
+            const closedSessions = readSceneSessionRecords(settings.workRoot).filter((row) => row.closeReason);
+            const closed = closedSessions.find((row) => row.id === requested);
+            if (closed) {
+                const data = { status: "closed", closeReason: closed.closeReason, session: closed };
+                if (name === "scene_status")
+                    return jsonResult({ ok: true, tool: name, sessionId: closed.id, data });
+                if (name === "scene_close") {
+                    const cleanup = removeSessionWorkRoot(settings.workRoot, closed.id);
+                    if (cleanup.removed || cleanup.reason === "already absent")
+                        deleteSceneSessionRecord(settings.workRoot, closed.id);
+                    return jsonResult({ ok: true, tool: name, sessionId: closed.id, data: { ...data, cleanup } });
+                }
+                return jsonResult({ ok: false, tool: name, code: closed.closeReason, sessionClosed: true, data }, true);
+            }
+            if (name === "scene_status" && !requested && sessions.size !== 1) {
                 return jsonResult({
                     ok: true,
                     tool: name,
                     data: {
                         status: sessions.size === 0 ? "not_started" : "multiple",
                         sessions: sessions.all().map((session) => session.snapshot()),
+                        closedSessions,
                         // Sessions this process re-attached to, and dead ones it reclaimed at startup.
                         adoptedAtStartup: adoptedSessions,
                         reclaimedAtStartup: reclaimedSessions,
