@@ -44,7 +44,8 @@ Wire shader(uint32_t textures) {
     Wire w;w.mark("subtype");w.u32(0);net(w,none);w.mark("flags1");w.u32(0x80000000);w.mark("flags2");w.u32(1);
     w.mark("uv");w.f(.25f);w.f(-.5f);w.f(2);w.f(3);w.mark("textures");w.u32(textures);
     w.f(0);w.f(0);w.f(0);w.f(1);w.mark("clamp");w.u32(2);w.mark("alpha");w.f(1);
-    w.mark("refraction");for(unsigned i=0;i<8;++i)w.f(0);return w;
+    w.mark("refraction");w.f(0);w.mark("glossiness");w.f(31.5f);
+    w.f(.25f);w.f(.5f);w.f(.75f);w.f(1.5f);for(unsigned i=0;i<2;++i)w.f(0);return w;
 }
 Wire textures(std::string_view diffuse="Textures\\Synthetic\\Classic.dds",uint32_t n=9) {
     Wire w;w.mark("count");w.u32(n);
@@ -215,6 +216,11 @@ void tests() {
     check(s.material.source.sha256==a.nif.sha256&&s.material.root_template.empty(),"embedded material source is real NIF, no invented BGSM/root");
     check(s.material.uv_scale.x==2&&s.material.uv_scale.y==3&&s.material.uv_offset.x==.25f,"typed classic shader UV projection");
     check(s.material.wrap_u&&!s.material.wrap_v&&s.material.z_test&&s.material.z_write,"classic clamp bits and depth flags");
+    check(s.material.tes5_specular.has_value(),"embedded lighting carries authored high-light metadata");
+    const auto& h=*s.material.tes5_specular;
+    check(h.shader_block==2&&h.source_offset==f.offsets[2]+f.blocks[2].at["glossiness"],"specular identity is the actual shader block and source span");
+    check(h.glossiness==31.5f&&h.strength==1.5f&&h.color.x==.25f&&h.color.y==.5f&&h.color.z==.75f,
+          "specular values are authored, not rescaled, clamped or interpreted");
     auto meta=s.material.metadata;check(meta["kind"]==Json("embedded_nif_lighting")&&meta["shader_block_index"]==Json(uint32_t(2))&&meta["texture_set_block_index"]==Json(uint32_t(3)),"embedded material identity");
     check(s.diffuse->mips.size()==2&&s.diffuse->mips.back().width==2,"declared DDS chain need not reach one texel");
     check(p.reads==std::vector<std::string>{"meshes/classic.nif","textures/synthetic/classic.dds"},"no unused normal or shader Name opens");
@@ -251,7 +257,7 @@ void tests() {
     bad([](auto& x){x.blocks[1].patch(x.blocks[1].at["shader"],999);x.rebuild();});
     {Fixture x;x.blocks[1].patch(x.blocks[1].at["shader"],3);x.rebuild();Memory m(x);
      const auto projected=load_skyrim_se_classic_asset(m,"meshes/classic.nif");
-     check(projected.surfaces.size()==1&&!projected.surfaces[0].diffuse&&
+     check(projected.surfaces.size()==1&&!projected.surfaces[0].diffuse&&!projected.surfaces[0].material.tes5_specular&&
            projected.surfaces[0].material.root_template=="synthesized-default",
            "non-lighting shader reference retains the static mesh with a default material");
      check(std::find(projected.unsupported_features.begin(),projected.unsupported_features.end(),
