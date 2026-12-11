@@ -4,8 +4,8 @@ extends RefCounted
 ## Everything the research renderer proved lives here so the scene worker and the tests use
 ## one implementation:
 ##   * VHGT height decode from `terrain.land_layers` style input (see docs/fo4-lod-rings.md);
-##   * near LAND surfaces with per-quadrant base page + up to four VTXT alpha layers mixed by
-##     per-vertex weights;
+##   * near LAND surfaces with per-quadrant base page + up to eight ATXT layers mixed by
+##     per-vertex VTXT weights;
 ##   * LOD4 ring meshes clipped exactly against the near footprint (Sutherland-Hodgman per
 ##     rectangle edge), border vertices stitched onto the near heights, near-vertical skirt
 ##     strips dropped;
@@ -20,7 +20,8 @@ extends RefCounted
 ##   textures : {logical page name -> Texture2D}
 
 const SCHEMA := "bgs-scene-fo4-lod-rings/v3"
-const MAX_ALPHA_LAYERS := 4
+const MAX_ALPHA_LAYERS := 8
+const NEAR_WEIGHT_SIDE := 17
 const LOD4_GRID_STEP_BU := 384.0
 const SKIRT_NORMAL_Y := 0.25
 ## The ring boundary is sunk this far below the near heights so the near surface wins the depth
@@ -146,17 +147,27 @@ uniform sampler2D layer0_tex : source_color, filter_linear_mipmap, repeat_enable
 uniform sampler2D layer1_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer2_tex : source_color, filter_linear_mipmap, repeat_enable;
 uniform sampler2D layer3_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer4_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer5_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer6_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D layer7_tex : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D weights_0_3 : filter_nearest, repeat_disable;
+uniform sampler2D weights_4_7 : filter_nearest, repeat_disable;
 uniform bool use_layers = true;
 uniform float tiling_bu = 1024.0;
 uniform vec4 debug_color = vec4(0.0);
 varying vec3 world_pos;
-varying vec4 layer_weights;
+varying vec4 layer_weights_0_3;
+varying vec4 layer_weights_4_7;
 varying float base2_weight;
 varying float base3_weight;
 varying vec3 vertex_normal;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	layer_weights = COLOR;
+	// UV2 points at the authored sample's texel center. Fetch at the vertex so the same
+	// triangle interpolates both sets, including the shared edge samples at row/col 16.
+	layer_weights_0_3 = textureLod(weights_0_3, UV2, 0.0);
+	layer_weights_4_7 = textureLod(weights_4_7, UV2, 0.0);
 	// UV.x/y carry the two neighbour-quadrant base blends; ground pages are sampled by world
 	// position, not by this UV.
 	base2_weight = UV.x;
@@ -174,12 +185,18 @@ void fragment() {
 	}
 	vec3 col = base;
 	if (use_layers) {
-		float total = clamp(layer_weights.x + layer_weights.y + layer_weights.z + layer_weights.w, 0.0, 1.0);
+		vec4 low = layer_weights_0_3;
+		vec4 high = layer_weights_4_7;
+		float total = clamp(dot(low + high, vec4(1.0)), 0.0, 1.0);
 		col *= (1.0 - total);
-		col += texture(layer0_tex, uv).rgb * layer_weights.x;
-		col += texture(layer1_tex, uv).rgb * layer_weights.y;
-		col += texture(layer2_tex, uv).rgb * layer_weights.z;
-		col += texture(layer3_tex, uv).rgb * layer_weights.w;
+		col += texture(layer0_tex, uv).rgb * low.x;
+		col += texture(layer1_tex, uv).rgb * low.y;
+		col += texture(layer2_tex, uv).rgb * low.z;
+		col += texture(layer3_tex, uv).rgb * low.w;
+		col += texture(layer4_tex, uv).rgb * high.x;
+		col += texture(layer5_tex, uv).rgb * high.y;
+		col += texture(layer6_tex, uv).rgb * high.z;
+		col += texture(layer7_tex, uv).rgb * high.w;
 	}
 	if (debug_color.a > 0.5) {
 		col = debug_color.rgb;
@@ -229,7 +246,7 @@ static func decode_vhgt(rows: Array, offset: float) -> Array:
 ## `ltex_pages` maps LTEX formId -> diffuse page name already resolved by the caller; a
 ## quadrant without an authored base falls back to the cell's first base (7,7 lacks Bottom Right).
 static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
-		ltex_normals: Dictionary = {}) -> Dictionary:
+		ltex_normals: Dictionary = {}, blend_quadrant_bases: bool = false) -> Dictionary:
 	var cells: Dictionary = {}
 	for cell in doc.get("cells", []):
 		var grid: Array = cell.grid
@@ -273,14 +290,15 @@ static func near_cells_from_land_layers(doc: Dictionary, ltex_pages: Dictionary,
 					layer_pages.append(base_page)
 			var span := _quadrant_span(quadrant)
 			var neighbour_pages: Array = []
-			for other in [quadrant ^ 1, quadrant ^ 2]:
-				if not base_by_quadrant.has(other):
-					continue
-				var other_page := str(ltex_pages.get(
-					str(base_by_quadrant[other].texture.formId), base_page))
-				if other_page == base_page:
-					continue
-				neighbour_pages.append({"quadrant": other, "page": other_page})
+			if blend_quadrant_bases:
+				for other in [quadrant ^ 1, quadrant ^ 2]:
+					if not base_by_quadrant.has(other):
+						continue
+					var other_page := str(ltex_pages.get(
+						str(base_by_quadrant[other].texture.formId), base_page))
+					if other_page == base_page:
+						continue
+					neighbour_pages.append({"quadrant": other, "page": other_page})
 			surfaces.append(_surface(gx, gy, heights, quadrant, span, base_page, layer_pages,
 				alpha_layers, dense, str(ltex_normals.get(
 					str(base_by_quadrant[quadrant].texture.formId), "")), neighbour_pages))

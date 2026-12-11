@@ -57,8 +57,49 @@ func _initialize() -> void:
 	if _page_uv(edge, fine) != Vector2(1.0, 0.25) or _page_uv(edge, right) != Vector2(0.0, 0.25):
 		_fail("shared point must use opposite U edges of adjacent tiles")
 		return
-	print("PASS exact cut, textured inner skirt, sloped boundary profiles and world page UVs")
+	if not _check_land_layers():
+		return
+	print("PASS exact cut, textured inner skirt, world page UVs and eight authored LAND layers")
 	quit()
+
+
+func _check_land_layers() -> bool:
+	var rows := []
+	for r in 33:
+		var values := []
+		values.resize(33)
+		values.fill(0)
+		rows.append(values)
+	var layers := [
+		{"kind": "base", "quadrant": 0, "layerIndex": 0, "texture": {"formId": "rock"}},
+		{"kind": "base", "quadrant": 1, "layerIndex": 1, "texture": {"formId": "snow"}}]
+	var order := [7, 3, 9, 6, 15, 10, 4, 19]
+	var alpha := []
+	var pages := {"rock": "rock", "snow": "snow"}
+	var expected_pages := []
+	var expected_alpha := []
+	for slot in order.size():
+		var index: int = order[slot]
+		var name := "page_%d" % index
+		var weight := float(slot + 1) / 64.0
+		layers.append({"kind": "alpha", "quadrant": 0, "layerIndex": index,
+			"texture": {"formId": name}})
+		alpha.push_front({"layerIndex": index, "entries": [{"position": 288, "opacity": weight}]})
+		pages[name] = name
+		expected_pages.append(name)
+		expected_alpha.append(weight)
+	var doc := {"cells": [{"grid": [6, -12], "height": {"offset": 0.0, "rows": rows},
+		"layers": layers, "alpha": alpha}]}
+	var cell: Dictionary = Ring.near_cells_from_land_layers(doc, pages)["6,-12"]
+	var q: Dictionary = cell.surfaces[0]
+	if q.layer_pages != expected_pages or q.weights[288] != expected_alpha:
+		_fail("LAND layers 5–8 at VTXT position 288 must keep producer order and alpha: got %s / %s"
+			% [str(q.layer_pages), str(q.weights[288])])
+		return false
+	if not q.base2_page.is_empty() or not is_zero_approx(q.base2_weights[288]):
+		_fail("a different neighbor BTXT must not overwrite the quadrant base by default")
+		return false
+	return true
 
 
 func _page_uv(point: Vector2, transform: Vector4) -> Vector2:
