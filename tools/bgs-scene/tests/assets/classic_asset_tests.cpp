@@ -44,7 +44,7 @@ Wire shader(uint32_t textures) {
     Wire w;w.mark("subtype");w.u32(0);net(w,none);w.mark("flags1");w.u32(0x80000000);w.mark("flags2");w.u32(1);
     w.mark("uv");w.f(.25f);w.f(-.5f);w.f(2);w.f(3);w.mark("textures");w.u32(textures);
     w.f(0);w.f(0);w.f(0);w.f(1);w.mark("clamp");w.u32(2);w.mark("alpha");w.f(1);
-    for(unsigned i=0;i<8;++i)w.f(0);return w;
+    w.mark("refraction");for(unsigned i=0;i<8;++i)w.f(0);return w;
 }
 Wire textures(std::string_view diffuse="Textures\\Synthetic\\Classic.dds",uint32_t n=9) {
     Wire w;w.mark("count");w.u32(n);
@@ -172,8 +172,36 @@ void decal_projection() {
             "the rejection counts the skipped decal");
     }
 }
+void refraction_projection() {
+    // One drawable surface and one refraction plane in the same asset. The
+    // first variant matches the fireplace, then isolate the two bits and the
+    // nonzero strength so none of the supported observations is incidental.
+    for(auto [flags,strength]:{std::pair{0x82418309u,.1f},std::pair{0x80008000u,0.f},
+                              std::pair{0x80010000u,0.f},std::pair{0x80000000u,.1f}}) {
+        Fixture f;
+        f.blocks[0].patch(f.blocks[0].at["child"]-4,2);
+        f.blocks[0].patch(f.blocks[0].at["effects"],4);
+        f.blocks[0].u32(0);
+        auto refract=shader(6);
+        refract.patch(refract.at["flags1"],flags);
+        refract.patch(refract.at["refraction"],std::bit_cast<uint32_t>(strength));
+        f.blocks.push_back(shape(5));f.blocks.push_back(std::move(refract));
+        f.blocks.push_back(textures("textures/synthetic/distortion.dds"));
+        f.types.insert(f.types.end(),{1,2,3});f.rebuild();
+        Memory p(f);p.put("textures/synthetic/distortion.dds",dds());
+        const auto projected=load_skyrim_se_classic_asset(p,"meshes/classic.nif");
+        check(projected.surfaces.size()==1&&projected.surfaces[0].block_index==1,
+              "skip refraction surface without losing its sibling static draw");
+        check(std::find(projected.unsupported_features.begin(),projected.unsupported_features.end(),
+                        "refraction_not_drawn:block 4")!=projected.unsupported_features.end(),
+              "refraction degradation names the skipped shape block");
+        check(p.reads==std::vector<std::string>{"meshes/classic.nif","textures/synthetic/classic.dds"},
+              "distortion texture is not consumed as diffuse");
+    }
+}
 void tests() {
     decal_projection();
+    refraction_projection();
     particle_bounds();
     Fixture f;Memory p(f);auto a=load_skyrim_se_classic_asset(p,"MESHES\\CLASSIC.NIF");
     check(a.game=="skyrim-se-classic"&&a.surfaces.size()==1&&a.required_files.size()==2,"classic closes one embedded draw with NIF + diffuse only");

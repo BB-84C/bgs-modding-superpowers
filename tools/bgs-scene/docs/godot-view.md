@@ -150,6 +150,12 @@ object with one entry per phase plus cache_hit_* flags.
   **不做任何单位转换**。漏转 = 所有朝向几乎不转；转两次 = 朝向 ×57.3。
 - `--place-matrix` 走的是十六个已经带好旋转的矩阵元素，不受这条约定影响。
 
+## TES5 折射材质
+
+TES5 `BSLightingShaderProperty` 的 `Refraction` / `Fire_Refraction` 标志或非零 `refractionStrength`
+表示该面需要读取背后的场景颜色。当前单层材质不模拟折射，只跳过这个面，在导出证据记为
+`refraction_not_drawn:block N`；同一 NIF 的普通表面照常导出。不按模型或贴图名过滤。
+
 ## 灯光与 cell lighting（2026-12-10 定）
 
 `export-scene-package --light-list <file>`（`bgs-scene-light-list/v1`）把 cell 的灯和照明带进

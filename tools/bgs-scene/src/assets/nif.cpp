@@ -119,7 +119,8 @@ struct Parser {
         if(header.remaining())fail("malformed_input","NIF EOF",header.offset(),"Trailing bytes after footer roots");
         if(roots.empty())fail("malformed_input","footer roots",footer,"No NIF footer roots");
         out.metadata=Json::Object{{"file_version","20.2.0.7"},{"user_version",12},{"bs_version",profile.bs_version},{"footer_source_offset",footer},{"export_raw_hex",std::move(exports)},{"groups",std::move(group_table)}};
-        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);texture_set_admitted.resize(n,false);
+        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);out.refraction_shaders.resize(n);
+        texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);texture_set_admitted.resize(n,false);
     }
     // One vertex stream, decoded once for both a shape's inline data and a skin
     // partition's vertex buffer. Per-shape degradations are recorded by the caller's
@@ -667,6 +668,10 @@ struct Parser {
         // Derived from the shader enum, not from the external BGSM format.
         m.wrap_u=(clamp&2)!=0;m.wrap_v=(clamp&1)!=0;
         m.alpha=floats("alpha",1)[0];const float refraction=floats("refractionStrength",1)[0];floats("glossiness",1);
+        // TES5 BSLightingShaderProperty flags1: Refraction / Fire_Refraction.
+        // The authored nonzero strength also identifies a refraction layer.
+        constexpr uint32_t refraction_mask=(1u<<15)|(1u<<16);
+        out.refraction_shaders[index]=(f1&refraction_mask)!=0||refraction!=0.f;
         floats("specularColor",3);floats("specularStrength",1);floats("softlighting",1);floats("rimlightPower",1);
         // Fixed Skyrim flags (Shaders.hpp:49-117). Lighting-only values remain
         // raw/unconsumed; only source-defined draw state is projected here.
