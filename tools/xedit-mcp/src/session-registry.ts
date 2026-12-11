@@ -18,6 +18,7 @@ export interface XeditSessionRecord {
   schema: "xedit-session-registry/v1";
   sessionId: string;
   daemonPid: number;
+  createdUtcTicks?: string;
   gameMode: string;
   dataPath?: string;
   pluginsFile?: string;

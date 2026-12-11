@@ -475,7 +475,7 @@ export class XeditSessionRuntime {
                     lease.acquire();
                     try {
                         const v = await openStockOwned(approved);
-                        daemon = { pid: v.owner.pid, adapter: v.adapter, readOnly: true, discardEdits: opts.launchMode === "stock-owned-edit", owner: ownerEvidence(v.owner), waitForExit: async () => false,
+                        daemon = { pid: v.owner.pid, createdUtcTicks: v.owner.ticks, adapter: v.adapter, readOnly: true, discardEdits: opts.launchMode === "stock-owned-edit", owner: ownerEvidence(v.owner), waitForExit: async () => false,
                             stop: async () => { await v.close(); lease.release(); } };
                         lease.update(daemon.owner ?? {});
                     }
@@ -519,6 +519,7 @@ export class XeditSessionRuntime {
                     recordXeditSession({
                         sessionId: this.id,
                         daemonPid: daemon.pid,
+                        createdUtcTicks: daemon.createdUtcTicks,
                         gameMode: opts.gameMode ?? "",
                         dataPath: opts.dataPath,
                         pluginsFile: opts.pluginsFile,

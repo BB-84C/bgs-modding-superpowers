@@ -92,6 +92,7 @@ export async function adoptOrphanedOwnedSessions(add, env = process.env) {
             const occupancy = occupancyPath(binding.stateDir, record.sessionId);
             const daemon = {
                 pid: attached.owner.pid,
+                createdUtcTicks: attached.owner.ticks,
                 adapter: attached.adapter,
                 readOnly: true,
                 discardEdits: record.launchMode === "stock-owned-edit",
@@ -112,6 +113,7 @@ export async function adoptOrphanedOwnedSessions(add, env = process.env) {
             recordXeditSession({
                 sessionId: record.sessionId,
                 daemonPid: record.daemonPid,
+                createdUtcTicks: daemon.createdUtcTicks,
                 gameMode: record.gameMode,
                 dataPath: record.dataPath,
                 pluginsFile: record.pluginsFile,
