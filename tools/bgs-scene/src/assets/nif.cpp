@@ -187,6 +187,13 @@ struct Parser {
     bool alpha_test_property(uint32_t alpha_ref,Json& j,bool& blended) {
         if(alpha_ref==no_ref||alpha_ref>=blocks.size()||blocks[alpha_ref].type!="NiAlphaProperty")return false;
         Reader ar(std::span(file.bytes).subspan(blocks[alpha_ref].offset,blocks[alpha_ref].size),"NiAlphaProperty");
+        // The block starts with NiObjectNET — name ref, extra-data list, controller ref — so
+        // flags/threshold sit after it. Reading them at block offset 0 picked up the name
+        // index instead, which is why foliage never earned its authored cutout.
+        ar.u32();
+        const auto extra=ar.u32();
+        for(uint32_t i=0;i<extra;++i)ar.u32();
+        ar.u32();
         const auto alpha_flags=ar.u16();const auto threshold8=ar.u8();
         const bool tested=(alpha_flags&512)!=0;blended=bool(alpha_flags&1);
         j["alpha_property"]=Json::Object{{"block_index",alpha_ref},{"flags",alpha_flags},

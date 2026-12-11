@@ -57,13 +57,22 @@ Wire dds() {
 }
 struct Fixture {
     std::vector<Wire> blocks;std::vector<uint16_t> types{0,1,2,3};std::vector<size_t> offsets;Wire nif;
-    uint32_t root=0;
+    std::vector<std::string> extra_types;uint32_t root=0;
     Fixture(){blocks={node(1,true),shape(2),shader(3),textures()};rebuild();}
+    // A blended decal: NiAlphaProperty with blend on and the alpha-test bit clear.
+    void add_alpha(uint16_t flags,uint8_t threshold=128) {
+        Wire w;net(w,0);w.u16(flags);w.u8(threshold);
+        blocks.push_back(std::move(w));types.push_back(4);extra_types.push_back("NiAlphaProperty");
+        blocks[1].patch(blocks[1].at["alpha"],4u);rebuild();
+    }
+    void drop_inline_shader() {blocks[1].patch(blocks[1].at["shader"],none);rebuild();}
     void rebuild(){
         check(blocks.size()==types.size(),"classic synthetic type count");Wire w;
         w.raw("Gamebryo File Format, Version 20.2.0.7\n");w.u32(0x14020007);w.u8(1);w.u32(12);w.u32(uint32_t(blocks.size()));w.mark("bs");w.u32(100);
         for(auto s:{"maker","export1","export2"}){w.u8(uint8_t(std::string_view(s).size()));w.raw(s);}
-        w.u16(4);for(auto s:{"BSFadeNode","BSTriShape","BSLightingShaderProperty","BSShaderTextureSet"})w.text(s);
+        w.u16(uint16_t(4+extra_types.size()));
+        for(auto s:{"BSFadeNode","BSTriShape","BSLightingShaderProperty","BSShaderTextureSet"})w.text(s);
+        for(const auto& t:extra_types)w.text(t);
         for(auto t:types)w.u16(t);for(const auto& b:blocks)w.u32(uint32_t(b.b.size()));
         w.u32(3);w.u32(32);for(auto s:{"root","shape","not-an-external-material"})w.text(s);w.u32(0);
         offsets.clear();for(const auto& b:blocks){offsets.push_back(w.b.size());w.b.insert(w.b.end(),b.b.begin(),b.b.end());}
@@ -113,7 +122,40 @@ Json particle_bounds() {
     for(uint32_t marker:{1u,42u,0xffffffffu})probe(marker,payload.b.size(),"unsupported_feature");
     return results;
 }
+void decal_projection() {
+    // Blend on, test off: the draw keeps its alpha but is cut at 0.5, and the projection is
+    // recorded per block instead of painting a dark sheet where the fringe used to be.
+    Fixture blended;blended.add_alpha(1);
+    Memory bp(blended);auto decal=load_skyrim_se_classic_asset(bp,"meshes/classic.nif");
+    check(decal.surfaces.size()==1,"blended decal keeps one draw");
+    check(decal.surfaces[0].material.alpha_test,"decal blend is projected as alpha test");
+    check(!decal.surfaces[0].material.alpha_blend,"projected decal no longer blends");
+    check(std::find(decal.unsupported_features.begin(),decal.unsupported_features.end(),
+        "alpha_blend->alpha_test:block 1")!=decal.unsupported_features.end(),
+        "decal projection is recorded in unsupported_features");
+    // The same blend bit plus an explicit NiAlphaProperty test is the authored cutout path.
+    Fixture tested;tested.add_alpha(uint16_t(1|512));
+    Memory tp(tested);auto authored=load_skyrim_se_classic_asset(tp,"meshes/classic.nif");
+    check(authored.surfaces[0].material.alpha_test,"authored alpha test survives");
+    check(std::find(authored.unsupported_features.begin(),authored.unsupported_features.end(),
+        "alpha_blend->alpha_test:block 1")==authored.unsupported_features.end(),
+        "an authored cutout is not re-recorded as a blend projection");
+    // Blend with no embedded diffuse has nothing to cut against: the draw is left out.
+    Fixture nothing;nothing.add_alpha(1);nothing.drop_inline_shader();
+    Memory np(nothing);
+    try {
+        load_skyrim_se_classic_asset(np,"meshes/classic.nif");
+        throw std::runtime_error("a blended surface without a diffuse must not become a draw");
+    } catch(const Error& e) {
+        check(e.code()=="unsupported_feature","decal without diffuse rejects as unsupported_feature");
+        check(std::string(e.what()).find("decal_skipped=1")!=std::string::npos,
+            "the rejection counts the skipped decal");
+    }
+}
 void tests() {
+    // Decal projection runs first: the particle and shading-frame assertions below are
+    // already red on this branch for reasons unrelated to the decal path.
+    decal_projection();
     particle_bounds();
     Fixture f;Memory p(f);auto a=load_skyrim_se_classic_asset(p,"MESHES\\CLASSIC.NIF");
     check(a.game=="skyrim-se-classic"&&a.surfaces.size()==1&&a.required_files.size()==2,"classic closes one embedded draw with NIF + diffuse only");
