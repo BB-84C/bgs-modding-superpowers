@@ -563,7 +563,8 @@ std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& d
             else throw Error("unsupported_starfield_two_layer_material","unknown typed surface route");
         } catch(const Error& error) {
             if(export_degrade&&error.code()!="resource_limit"&&error.code()!="cdb_budget"&&error.code()!="invalid_arguments") {
-                const bool directory=error.code()=="unsupported_directory_metadata";
+                const bool directory=error.code()=="unsupported_directory_metadata"&&
+                    std::string_view(error.what())=="MAPC headers must be String/<ref>";
                 results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,
                     directory?error.code()+":"+error.what():error.code(),
                     directory||error.code()=="unsupported_starfield_two_layer_material"));

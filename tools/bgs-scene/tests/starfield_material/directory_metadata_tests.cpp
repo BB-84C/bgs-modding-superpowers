@@ -16,7 +16,8 @@ void reject_profile(DirectoryFixture& f) {
     rejects([&]{project_starfield_base_map(raw,query,context());},"unsupported_directory_metadata");
 }
 void export_without_unqualified_map_payload() {
-    DirectoryFixture f;replace_word(f.map,4,0xffffff02U);f.add();
+    DirectoryFixture f;f.map.resize(12);replace_word(f.map,0,0xffffff01U);
+    replace_word(f.map,4,0xffffff01U);replace_word(f.map,8,0);f.add();
     const auto raw=f.build();
     rejects([&]{inspect_starfield_material(raw,query);},"unsupported_directory_metadata");
     const StarfieldLitMaterialRequest req{std::string(query),context()};
