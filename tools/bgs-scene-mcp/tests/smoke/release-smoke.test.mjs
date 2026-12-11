@@ -43,6 +43,8 @@ test("fails a single-band ring, wrong grid, or cold export with no object draws"
     camera: { eye: [0, 0, 1], source: "grid-centre-overview" }, land: { cells: 9, layers: 50 }, pages: { resolved: 10 },
     roster: { instances: 10 }, package: { instances: 10 }, objects: { instances: 10 }, terrain: { ring } };
   assert.equal(checkReceipt(spec, data).ringTextures, 18);
+  assert.throws(() => checkReceipt(spec, { ...data, camera: { ...data.camera,
+    occluder: { after_fraction: 0.21, within_limit: false } } }), /occlusion exceeds 20%/);
   assert.throws(() => checkReceipt(spec, { ...data, terrain: { ring: { ...ring, levels: ring.levels.slice(0, 1) } } }), /LOD16/);
   assert.throws(() => checkReceipt(spec, { ...data, objects: { instances: 0 } }), /no placed objects/);
   assert.throws(() => checkReceipt({ ...spec, grid: [6, 6, 8, 8] }, data), /wrong exterior grid/);

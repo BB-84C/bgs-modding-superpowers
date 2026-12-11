@@ -157,7 +157,10 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
   `cameraDistance` (absolute eye-to-target distance, default 2600), or `cameraYaw` (degrees;
   omit to let the tool choose a bearing). For example, use
   `scene_view {session: "xs_…", worldspace: "0000003C", grid: [6, 6, 8, 8], cameraHeight: 1000, cameraDistance: 3000, cameraYaw: 90}`.
-  These knobs apply to exterior calls, not the resident `scene_camera` rig.
+  These knobs apply to exterior calls, not the resident `scene_camera` rig. With the default
+  TES5/FO4 overview, `data.camera.occluder` estimates how much of the central view is blocked
+  by geometry within 600 game units and reports the blocking instance and any adjustment.
+  An explicit pose or overview knob leaves the chosen camera under your control.
 - **The far ring is built for you**: two bands by default (LOD 4 then LOD 16, each cut outside
   the previous footprint, the innermost exactly the near block's bbox). The receipt's
   `terrain.ring.levels` shows what the renderer drew per band and

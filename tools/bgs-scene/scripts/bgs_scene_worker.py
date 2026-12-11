@@ -78,7 +78,7 @@ CLOSURE = (
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
-                    "scene_json_admission.gd")
+                    "scene_json_admission.gd", "exterior_camera_clearance.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -2766,6 +2766,18 @@ def command_worldspace_view(args):
                                    height=getattr(args, "camera_height", None),
                                    distance=getattr(args, "camera_distance", None),
                                    yaw=getattr(args, "camera_yaw", None))
+        if override is None and all(getattr(args, key, None) is None
+                                    for key in ("camera_height", "camera_distance", "camera_yaw")):
+            # The worker can test the actual staged geometry after renderer transforms
+            # and ground contact have been applied. Explicit caller poses stay fixed.
+            bearing = sorted(camera["bearing_candidates"], key=lambda row: (
+                row["near_ratio"] > WORLDSPACE_NEAR_SHARE_LIMIT, -row["ahead"], row["near_ratio"]))[1]
+            eye = camera["eye"]
+            alternate = dict(camera, **_overview_candidate(
+                eye[0], -eye[2], eye[1] - camera["height"], camera["height"],
+                camera["distance"], camera["pitch"], bearing["yaw"]))
+            alternate.update(yaw=bearing["yaw"], near_ratio=bearing["near_ratio"], instances_ahead=bearing["ahead"])
+            job["overview_clearance"] = {"alternate": alternate}
     job["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
     job["device"] = {"kind": args.device}
     job["device_name"] = args.device_name
@@ -2785,6 +2797,7 @@ def command_worldspace_view(args):
     product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
     runner = argparse.Namespace(**{**vars(args), "config": job_path, "dry_run": False})
     result = run_exterior_job(runner, job, layout, godot, product_root)
+    camera = result["frames"][0].get("camera", camera)
     out = Path(godot_session.ordinary_path(str(args.out)))
     out.mkdir(parents=True, exist_ok=True)
     png = out / (args.session_id + "-worldspace.png")
@@ -3697,7 +3710,8 @@ def run_exterior_job(args, job, layout, godot, product_root):
                 f"frame {frame.get('id')} sha256 differs from the receipt")
     return {"ok": True, "status": "captured", "session_id": args.session_id, "elapsed_s": round(elapsed, 3),
             "receipt": str(receipt_path),
-            "frames": [{"id": f["id"], "path": f["path"], "bytes": f["bytes"]} for f in receipt.get("frames", [])],
+            "frames": [{"id": f["id"], "path": f["path"], "bytes": f["bytes"],
+                        **({"camera": f["camera"]} if "camera" in f else {})} for f in receipt.get("frames", [])],
             "terrain": receipt.get("terrain"), "objects": receipt.get("objects")}
 
 def command_exterior_view(args):
