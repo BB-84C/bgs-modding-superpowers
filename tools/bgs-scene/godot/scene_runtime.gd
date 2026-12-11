@@ -26,6 +26,9 @@ var _world: Node3D
 var _camera: Camera3D
 var _shader: Shader
 var _blend_shaders: Dictionary = {}
+var _bc1_alpha_textures: Dictionary = {}
+var _bc1_cutout_shader: Shader
+const TextureUpload = preload("res://scene_texture_upload.gd")
 var _rd: RenderingDevice
 var _capture_effective: Dictionary = {}
 var _capture_origins: Dictionary = {}
@@ -358,7 +361,19 @@ func quality_matches(snapshot: Dictionary) -> bool:
 	return true
 
 
+func _bc1_alpha_source(material: Dictionary) -> String:
+	if material.kind != "single-layer-v1" or not (material.raster.alpha_test or material.raster.get("blend_mode") == "alpha_blend"):
+		return ""
+	var binding = material.bindings[0]
+	if binding.kind == "texture" and _tables.textures[binding.texture_id].image_format == "DXT1":
+		return binding.texture_id
+	return ""
+
+
 func _upload() -> bool:
+	for surface in _scene.surfaces:
+		var alpha := _bc1_alpha_source(surface.material)
+		if not alpha.is_empty(): _bc1_alpha_textures[alpha] = true
 	if not _rd.has_method("texture_get_data"): return _v.fail("$device","texture_readback_api","RenderingDevice.texture_get_data unavailable; no upload-data fallback")
 	for t in _scene.textures:
 		if _bc_image_formats.has(t.image_format):
@@ -396,7 +411,8 @@ func _upload() -> bool:
 func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	var image_format = _bc_image_formats[t.image_format]
 	var signed_bc5: bool = t.source_format == "BC5_SNORM" and t.image_format == "RGTC_RG"
-	var rd_name = "DATA_FORMAT_BC5_SNORM_BLOCK" if signed_bc5 else _bc_rd_formats[t.image_format]
+	var use_alpha: bool = t.image_format == "DXT1" and _bc1_alpha_textures.has(t.texture_id)
+	var rd_name = "DATA_FORMAT_R8G8B8A8_UNORM" if use_alpha else ("DATA_FORMAT_BC5_SNORM_BLOCK" if signed_bc5 else _bc_rd_formats[t.image_format])
 	if not ClassDB.class_has_integer_constant("RenderingDevice",rd_name): return _v.fail(t.texture_id,"unsupported_compressed_format",rd_name)
 	var rd_format = ClassDB.class_get_integer_constant("RenderingDevice",rd_name)
 	if not _rd.texture_is_format_supported_for_usage(rd_format,RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT): return _v.fail(t.texture_id,"unsupported_compressed_format",t.image_format)
@@ -439,6 +455,13 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 		var image := Image.create_from_data(w,h,levels>1,image_format,upload)
 		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_width()!=w or image.get_height()!=h or image.get_data()!=upload:
 			return _v.fail(t.texture_id,"image_upload","Actual compressed Image bytes/format/dimensions differ")
+		if use_alpha:
+			image = TextureUpload.prepare(image,true)
+			if image == null or image.get_mipmap_count()+1 != levels:
+				return _v.fail(t.texture_id,"image_upload","BC1 alpha decode failed or changed mip count")
+			image_format = Image.FORMAT_RGBA8
+			upload = image.get_data()
+			mip_source = "bc1-alpha-rgba8:" + mip_source
 		texture = ImageTexture.create_from_image(image)
 		if texture==null or not texture.get_rid().is_valid(): return _v.fail(t.texture_id,"image_upload","ImageTexture creation failed")
 		rid = RenderingServer.texture_get_rd_texture(texture.get_rid())
@@ -560,6 +583,11 @@ func _material(s: Dictionary) -> ShaderMaterial:
 		mat.shader = _blend_shaders[double_sided]
 		mat.set_shader_parameter("authored_opacity", float(src.raster.opacity))
 		mat.set_shader_parameter("two_sided_normals",double_sided)
+	elif src.raster.alpha_test and not _bc1_alpha_source(src).is_empty():
+		if _bc1_cutout_shader == null:
+			_bc1_cutout_shader = Shader.new()
+			_bc1_cutout_shader.code = _shader.code.replace("shader_type spatial;", "shader_type spatial;\n#define BGS_BC1_CUTOUT")
+		mat.shader = _bc1_cutout_shader
 	if src.has("emissive"):
 		var e: Dictionary = src.emissive
 		# Same numeric exposure reference as the Starfield placed-light preview;

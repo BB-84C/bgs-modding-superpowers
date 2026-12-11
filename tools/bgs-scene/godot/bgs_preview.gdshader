@@ -106,7 +106,11 @@ void fragment() {
     vec2 u1 = (uv_modes[1].x < 0.5 ? UV : UV2) * uv_transform[1].xy + uv_transform[1].zw;
     vec2 ub = (uv_modes[2].x < 0.5 ? UV : UV2) * uv_transform[2].xy + uv_transform[2].zw;
     vec2 ud = (uv_modes[3].x < 0.5 ? UV : UV2) * uv_transform[3].xy + uv_transform[3].zw;
-    vec3 c0 = color_op(binding_value(l0_color,l0_color_mips,0,u0,uv_modes[0].yz).rgb,0);
+    vec4 base_sample = binding_value(l0_color,l0_color_mips,0,u0,uv_modes[0].yz);
+#ifdef BGS_BC1_CUTOUT
+    if (base_sample.a < 0.5) { discard; }
+#endif
+    vec3 c0 = color_op(base_sample.rgb,0);
     vec2 xy0 = binding_value(l0_normal,l0_normal_mips,1,u0,uv_modes[0].yz).xy;
     float r0 = binding_value(l0_roughness,l0_roughness_mips,2,u0,uv_modes[0].yz).r;
     float m0 = binding_value(l0_metalness,l0_metalness_mips,3,u0,uv_modes[0].yz).r;
