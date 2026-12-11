@@ -18,12 +18,16 @@ const cases = [
   { id: "fo4-interior", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", cell: "00001E44" },
   { id: "fo4-commonwealth", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 8, 8] },
   { id: "tes5-owned-edit", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6", edit: true },
+  { id: "mo2-classic-interior", cli: "mo2-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6", mo2: true },
   { id: "starfield-cell", cli: "starfield-data", mode: "Starfield", renderGame: "starfield", file: "Starfield.esm", cell: "00000025" },
 ];
 const editCamera = { eye: [-738, -778, 165], look_at: [-655, -711, 30], up: [0, 0, 1], span: 200 };
 const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence dir>
   --tes5-data <Skyrim Classic Data> --fo4-data <Fallout 4 Data> --xedit <trusted exe>
   [--tes5-ng-data <Skyrim NG Data> (adds the NG exterior case)]
+  [--mo2-data <Classic Data> --mo2-root <MO2 install> --mo2-profile <active profile>]
+  The MO2 case requires that the caller already owns the MO2, Data and render slots
+  and has started the selected profile. It does not switch or close MO2.
   [--starfield-data <Starfield Data> (adds a zero-config Stock interior check)]
   --godot <Godot exe> --device-name <exact GPU name> [--adapter-index 0]
   [--python python] [--ready-seconds 900] [--case <name> ...]
@@ -34,7 +38,7 @@ exclusive access to the selected Data directories and the render slot. By
 default only a small JSON report is kept; --keep-images saves the inline PNGs.`;
 
 function args(argv) {
-  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "starfield-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
+  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "mo2-data", "mo2-root", "mo2-profile", "starfield-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
   const options = Object.fromEntries(strings.map(name => [name, { type: "string" }]));
   return parseArgs({ args: argv, options: { ...options, case: { type: "string", multiple: true }, "keep-images": { type: "boolean" }, help: { type: "boolean" } } }).values;
 }
@@ -171,7 +175,7 @@ export async function run(argv) {
   const opt = args(argv);
   if (opt.help) { console.log(usage); return 0; }
   const selected = cases.filter(c => opt.case ? opt.case.includes(c.id) :
-    !["tes5-ng-data", "starfield-data"].includes(c.cli) || opt[c.cli]);
+    !["tes5-ng-data", "mo2-data", "starfield-data"].includes(c.cli) || opt[c.cli]);
   for (const name of opt.case ?? []) assert.ok(selected.some(c => c.id === name), `unknown --case ${name}`);
   const tree = requirePath(opt.release, "release", "isDirectory");
   const out = requirePath(opt.out, "out");
@@ -195,6 +199,16 @@ export async function run(argv) {
     assert.ok(existsSync(join(path, c.file)), `missing ${c.file} in ${path}`);
     return [c.cli, path];
   }));
+  let mo2Target;
+  if (selected.some(c => c.mo2)) {
+    const moRoot = requirePath(opt["mo2-root"], "mo2-root", "isDirectory");
+    const moProfile = opt["mo2-profile"];
+    assert.ok(typeof moProfile === "string" && moProfile.trim() && !/[\\/:\x00-\x1f]/.test(moProfile) &&
+      ![".", ".."].includes(moProfile), "--mo2-profile must name an existing profile leaf");
+    requirePath(join(moRoot, "ModOrganizer.exe"), "MO2 executable", "isFile");
+    requirePath(join(moRoot, "profiles", moProfile, "plugins.txt"), "MO2 profile plugins", "isFile");
+    mo2Target = { moRoot, moProfile, launcherPath: xeditExe };
+  }
   const require = createRequire(entries[1]);
   const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
   const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
@@ -212,6 +226,7 @@ export async function run(argv) {
     BGS_XEDIT_ALLOWED_STOCK_ROOTS: JSON.stringify([...new Set(Object.values(paths).map(dirname))]),
     BGS_XEDIT_READY_TIMEOUT_SECONDS: String(ready), BGS_XEDIT_SESSION_REGISTRY: registry,
     XEDIT_CLIENT_SESSION_BASE_PATH: join(temp, "client-sessions"),
+    BGS_XEDIT_CLIENT_SESSION_ROOT: join(temp, "client-sessions"),
     BGS_SCENE_PRODUCT_ROOT: product, BGS_SCENE_SCRIPT: worker, BGS_SCENE_EXPORTER: exporter, BGS_SCENE_TERRAIN: terrain,
     BGS_SCENE_ASSETS_ENGINE_SRC: join(tree, "tools", "mo2-assets-engine", "src"),
     BGS_SCENE_WORK_ROOT: join(work, "scene"), BGS_SCENE_PYTHON: opt.python ?? "python", BGS_SCENE_GODOT: godot,
@@ -239,13 +254,13 @@ export async function run(argv) {
     for (const target of new Set(selected.map(groupKey))) {
       if (cancelled) break;
       const group = selected.filter(c => groupKey(c) === target);
-      const { mode, edit } = group[0];
+      const { mode, edit, mo2 } = group[0];
       const dataPath = paths[group[0].cli];
       let session;
       try {
         const start = textOf(await call(xedit, "xedit_start", {
-          launchMode: edit ? "stock-owned-edit" : "stock-read-only", gameMode: mode, dataPath,
-          ...(edit ? { iKnowWhatImDoing: true } : {}),
+          launchMode: mo2 ? "mo2" : edit ? "stock-owned-edit" : "stock-read-only", gameMode: mode, dataPath,
+          ...(mo2 ? mo2Target : {}), ...(edit ? { iKnowWhatImDoing: true } : {}),
         })
           .catch(error => { unsafe = true; throw error; }));
         session = start?.sessionId;
@@ -260,7 +275,8 @@ export async function run(argv) {
           await sleep(1000);
         }
         const identity = unwrap(await call(xedit, "xedit_session", { session }), "xedit_session");
-        assert.equal(identity.data?.consentEnabled, Boolean(edit), "unexpected Stock edit consent");
+        assert.equal(identity.data?.consentEnabled, Boolean(edit), "unexpected edit consent");
+        if (mo2) assert.equal(identity.data?.launchMode, "mo2", "xEdit did not use the MO2 route");
         const callScene = async (parameters) => {
           const reply = await call(scene, "scene_view", { session, ...parameters }, 1_600_000)
             .catch(error => { unsafe = true; throw error; });
@@ -278,6 +294,36 @@ export async function run(argv) {
           if (cancelled) break;
           const t0 = Date.now();
           try {
+            if (spec.mo2) {
+              console.log(`START SCENE ${spec.id}`);
+              const reply = await call(scene, "scene_start", {
+                session, cell: spec.cell, preset: "interior", width: 1280, height: 720, receipt: "inline",
+              }, 1_600_000).catch(error => { unsafe = true; throw error; });
+              if (textOf(reply)?.code === "worker_timeout") unsafe = true;
+              const opened = unwrap(reply, "scene_start");
+              const sceneId = opened.sessionId;
+              assert.match(sceneId ?? "", /^sc_[a-f0-9]+$/, "no resident scene ID");
+              const pid = opened.data?.worker?.start?.pid;
+              if (positive(pid)) pids.add(pid);
+              let verified;
+              try {
+                assert.ok(positive(pid), "no resident worker PID");
+                assert.equal(opened.data?.zeroConfig?.session, session, "scene did not use the selected xEdit session");
+                const facts = checkReceipt(spec, opened.data);
+                const { data: image, pin } = checkPng(reply.content?.find(row => row.type === "image"));
+                if (opt["keep-images"]) writeFileSync(join(evidence, `${spec.id}.png`), image, { flag: "wx" });
+                verified = { id: spec.id, ok: true, elapsedMs: Date.now() - t0, png: pin, ...facts,
+                  mo2Profile: mo2Target.moProfile, launchMode: "mo2", sceneId, workerPid: pid };
+              } finally {
+                try {
+                  const close = unwrap(await call(scene, "scene_close", { session: sceneId }), "scene_close");
+                  assert.equal(close.data?.cleanup?.removed, true, "resident scene work was not removed");
+                } catch (error) { unsafe = true; throw error; }
+              }
+              report.cases.push(verified);
+              console.log(`PASS ${spec.id} ${JSON.stringify(verified)}`);
+              continue;
+            }
             if (spec.edit) {
               const diffRecord = async parameters => unwrap(await call(xedit, "xedit_diff_against_master",
                 { session, ...parameters }), "xedit_diff_against_master").data;
