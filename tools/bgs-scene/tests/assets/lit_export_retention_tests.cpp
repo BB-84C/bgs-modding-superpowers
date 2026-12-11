@@ -179,6 +179,56 @@ void degraded_tangent_controls() {
               "repair/skip is auditable without weakening writer admission");
     }
 }
+void model_local_admission_controls() {
+    const auto cdb=file("materials/export.cdb");
+    for(std::string_view failure:{"rgba","uv","layer","dds","index"}) {
+        auto p=mixed_fixture();
+        if(failure=="rgba")surface_stream_fixture=[](auto& s){s.mesh.uv2_count=3;s.surface_streams.uv2.resize(3);};
+        if(failure=="uv")surface_stream_fixture=[](auto& s){s.mesh.color_count=3;s.surface_streams.rgba8.resize(3);};
+        if(failure=="dds")p.files[two_files[0]]=file(two_files[0],4);
+        if(failure=="index")meshes.at("geometries/part0.mesh").mesh.indices[0]=99;
+        surface_batch_fixture=[failure](const FileData& db,std::span<const StarfieldLitMaterialRequest>) {
+            ++batches;auto q=projected_two(db);
+            if(failure=="layer")q.layers[1].normal_strength=4;
+            StarfieldLitMaterial single;single.base.source=db.source;
+            single.bindings[0]={LitBindingKind::authored_constant,"",{.3f,.2f,.1f,1},Json{}};
+            return std::vector<StarfieldSurfaceProjection>{q,single};
+        };
+        try {
+            auto out=export_load(p,*cdb);
+            check(failure!="index","an invalid index cannot be published");
+            auto view=make_lit_export_view(out);
+            check(view.draws.size()==2&&view.assets.front().surfaces.size()==1,
+                "bad surface does not hide the valid sibling or its alias");
+            const auto& a=*out.scene.models.front().asset;
+            const auto& notes=a.export_retention->unsupported_features;
+            check(a.base.surfaces.front().block_index==7&&notes.size()==1&&notes.front().starts_with("surface_not_drawn:block 4:"),
+                "degradation preserves original block identity");
+            if(failure=="rgba")check(notes.front().find("requires actual RGBA")!=std::string::npos,"exact original late RGBA failure is recorded");
+        } catch(const Error& error) {
+            if(failure!="index"||error.code()!="unsupported_feature"||
+                error.context().dump().find("index_out_of_range")==std::string::npos)
+                throw std::runtime_error(std::string(failure)+": "+error.code()+": "+error.what()+": "+error.context().dump());
+            ++checks;
+        }
+    }
+}
+void model_preflight_controls() {
+    const auto cdb=file("materials/export.cdb");auto p=mixed_fixture();
+    auto instances=export_instances;
+    // This legal affine placement overflows only after composition with the
+    // second surface's authored +4 X transform. The other alias still draws.
+    instances[1].transform.m[0]=std::numeric_limits<float>::max()/2;
+    auto out=load_starfield_lit_scene_for_export(p,*cdb,export_models,instances,{},policy());
+    check(out.scene.models.size()==1&&out.scene.instances.size()==1&&out.scene.draw_sources.size()==2,
+          "effective-transform failure skips its model alias, not the healthy alias");
+    check(out.scene.skipped.size()==1&&out.scene.skipped.front().find(":malformed_input:")!=std::string::npos,
+          "model placement failure retains the original error code");
+    p=mixed_fixture();LitSceneLimits cap;cap.max_draws=3;
+    bool limited=false;
+    try {(void)export_load(p,*cdb,cap);}catch(const Error& e){limited=e.code()=="resource_limit";}
+    check(limited,"scene-wide draw budget must fail rather than truncate models");
+}
 void shared_single_controls() {
     const auto cdb=file("materials/export.cdb");auto p=mixed_fixture();
     surface_batch_fixture=[](const FileData& db,std::span<const StarfieldLitMaterialRequest> requests) {
@@ -198,7 +248,8 @@ int main(int argc,char** argv) {
     try {
         degraded_tangent_controls();
         if(argc!=2||std::string_view(argv[1])!="--tangent-only") {
-            retention_controls();budget_and_absent_controls();shared_single_controls();
+            retention_controls();budget_and_absent_controls();model_local_admission_controls();
+            model_preflight_controls();shared_single_controls();
         }
         std::cout<<"PASS "<<checks<<" export retention controls\n";return 0;
     }

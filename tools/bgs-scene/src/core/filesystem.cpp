@@ -191,6 +191,15 @@ FrozenRootProvider::FrozenRootProvider(const fs::path& root, uint64_t max_file_b
     if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) fail("unsafe_path","Frozen root must be a directory",root_,0);
     if (!max_file_bytes_) throw Error("invalid_arguments","File byte limit must be positive");
 }
+bool FrozenRootProvider::contains(std::string_view logical) const {
+    const auto path=root_/path_from_utf8(normalize_logical_path(logical));
+    if(!exists_any(path))return false;
+    no_reparse(path);
+    const auto attrs=GetFileAttributesW(api_path(path).c_str());
+    if(attrs==INVALID_FILE_ATTRIBUTES)fail("io_error","Cannot inspect required resource",path);
+    if(attrs&FILE_ATTRIBUTE_DIRECTORY)fail("unsafe_path","Required resource is not a plain file",path,0);
+    return true;
+}
 std::shared_ptr<const FileData> FrozenRootProvider::read(std::string_view logical) {
     const auto normalized=normalize_logical_path(logical);
     const auto path=root_ / path_from_utf8(normalized);
