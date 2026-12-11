@@ -3393,6 +3393,7 @@ def _png_from_uncompressed_dds(raw):
     rgb_bits = struct.unpack_from("<I", raw, 88)[0]
     if height == 0 or width == 0 or fourcc != b"\x00\x00\x00\x00" or rgb_bits != 32:
         return None
+    alpha_mask = struct.unpack_from("<I", raw, 104)[0]
     payload = raw[128:]
     stride = width * 4
     if len(payload) < stride * height:
@@ -3406,7 +3407,7 @@ def _png_from_uncompressed_dds(raw):
             row[offset] = red
             row[offset + 1] = green
             row[offset + 2] = blue
-            row[offset + 3] = alpha
+            row[offset + 3] = alpha if alpha_mask else 255
         rows.append(bytes([0]) + bytes(row))
     def chunk(tag, data):
         body = tag + data

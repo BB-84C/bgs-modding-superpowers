@@ -70,8 +70,10 @@ static func attach(root: Node3D, bands: Array, pages: Dictionary) -> Dictionary:
 			var size := Vector2i(x1-x0,y1-y0)
 			if size.x <= 0 or size.y <= 0:
 				continue
-			image.convert(Image.FORMAT_RGBA8)
+			# Diffuse page alpha is not terrain coverage (e.g. unused X8 in stock Skyrim).
+			image.convert(Image.FORMAT_RGB8)
 			image.resize(size.x,size.y,Image.INTERPOLATE_BILINEAR)
+			image.convert(Image.FORMAT_RGBA8)
 			if i < bands.size()-1:
 				_edge_mask(image,clampi(roundi(float(mini(size.x,size.y))*0.16),4,32),x0,y0,atlas)
 			atlas.blend_rect(image,Rect2i(Vector2i.ZERO,size),Vector2i(x0,y0))

@@ -124,7 +124,9 @@ static func attach(parent: Node3D, layer: Dictionary) -> Dictionary:
 		var ref: Variant = plane.get("material")
 		var key := str(ref)+":"+str(plane.scope)
 		if not materials.has(key):
-			materials[key] = _material(shader, palette.get(ref,{}),plane.scope == "lod")
+			# In Skyrim an authored wet cell may span a real hole in BTR land (e.g. a lake basin).
+			var classic_lake: bool = str(layer.get("game", "")).begins_with("skyrim-")
+			materials[key] = _material(shader, palette.get(ref,{}),plane.scope == "lod" and not classic_lake)
 		if ref != null:
 			counts.authored_planes += 1
 		instance.material_override = materials[key]

@@ -26,6 +26,7 @@ class WaterTests(unittest.TestCase):
         wet = {'has': True, 'height': {'value': 5520, 'state': 'explicit'}, 'lodHeight': {'value': 450}}
         self.assertEqual(water._plane_height(wet), (5520, 'CELL.XCLW'))
         self.assertEqual(water._plane_height(wet, lod=True), (450, 'WRLD.NAM4'))
+        self.assertEqual(water._plane_height(wet, lod=True, prefer_world_lod=False), (5520, 'CELL.XCLW'))
         self.assertEqual(water._plane_height({**wet,'noLodWater':True}, lod=True), (None, 'no_lod_water'))
         self.assertEqual(water._plane_height({**wet,'lodHeight':{'value':0}}, lod=True), (0, 'WRLD.NAM4'))
 

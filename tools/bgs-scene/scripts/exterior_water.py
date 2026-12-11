@@ -72,13 +72,13 @@ def _element(pipe, locator, path):
     return _get(pipe, 'elements.get', {**locator, 'path': path, 'includeValueDetails': True}, optional=True)
 
 
-def _plane_height(metadata, *, lod=False):
+def _plane_height(metadata, *, lod=False, prefer_world_lod=True):
     if metadata.get('has') is not True:
         return None, 'dry_or_unknown'
     if lod:
         if metadata.get('noLodWater') is True:
             return None, 'no_lod_water'
-        value = (metadata.get('lodHeight') or {}).get('value')
+        value = (metadata.get('lodHeight') or {}).get('value') if prefer_world_lod else None
         if type(value) in (int,float) and math.isfinite(value) and abs(value) <= ALLOWED_ABS_BU:
             return value, 'WRLD.NAM4'
     local = metadata.get('height') or {}
@@ -221,7 +221,7 @@ def collect_water(pipe, land, extent_min, extent_max, lod, game, *, lod_extent=N
             metadata = row.get('water')
             if isinstance(metadata, dict):
                 source = cell
-                height, reason = _plane_height(metadata, lod=scope == 'lod')
+                height, reason = _plane_height(metadata, lod=scope == 'lod', prefer_world_lod=game == 'fallout4')
                 state = (metadata.get('height') or {}).get('state')
                 cell_type = metadata.get('waterType')
             else:
@@ -249,6 +249,6 @@ def collect_water(pipe, land, extent_min, extent_max, lod, game, *, lod_extent=N
                 observations[-1].update(water_type=selected, water_type_source=('CELL.XCWT' if selected and selected==cell_type else 'WRLD.NAM2' if selected else 'default'))
                 planes.append(dict(cell=[x,y], bounds_bu=[x*CELL_BU,(x+1)*CELL_BU,y*CELL_BU,(y+1)*CELL_BU],
                                    height_bu=height, scope=scope, source=reason, material=selected))
-    return dict(schema=SCHEMA, planes=planes, worldspace=wrld, default_water_bu=default,
+    return dict(schema=SCHEMA, planes=planes, worldspace=wrld, game=game, default_water_bu=default,
                 recorded_lod_water_bu=far_default, observations=observations,
                 materials={key:value for key,value in materials.items() if value is not None})
