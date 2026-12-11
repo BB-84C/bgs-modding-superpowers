@@ -277,6 +277,12 @@ std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface
 std::array<float,4> probe_lit_texel(const DdsTexture&,LitRole,uint32_t,uint32_t,uint32_t) {
     return {.4f,0,0,1}; // test double only; real scalar codec has its own native suite
 }
+StarfieldLitMaterial detail::project_starfield_layer0_for_export(const FileData& cdb,const StarfieldLitMaterialRequest&,
+    const std::shared_ptr<sfmat::Database>&) {
+    StarfieldLitMaterial flat;flat.base.source=cdb.source;
+    flat.bindings[0]={LitBindingKind::authored_constant,"",{.2f,.3f,.4f,1},{}};
+    return flat;
+}
 DdsTexture read_lit_dds(const FileData& f,LitRole role) {
     if(per_object_projection_proof) {
         check(object_proof.succeeded&&object_proof.nif==nif_seen&&

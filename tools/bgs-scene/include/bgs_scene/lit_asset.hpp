@@ -51,6 +51,9 @@ namespace detail {
 // The export request owns this cache and the immutable source outlives it.
 std::vector<StarfieldSurfaceProjection> project_starfield_object_surface_materials_cached(
     const FileData&,std::span<const StarfieldLitMaterialRequest>,std::shared_ptr<sfmat::Database>&);
+// Exact retained Layer0 preview used before enabling the richer material arm.
+StarfieldLitMaterial project_starfield_layer0_for_export(const FileData&,const StarfieldLitMaterialRequest&,
+    const std::shared_ptr<sfmat::Database>&);
 }
 StarfieldShadingMesh read_starfield_surface_mesh(const FileData&);
 // Optional export-only admission from the EXISTING wire pass. Counts describe
