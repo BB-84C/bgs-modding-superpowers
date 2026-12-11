@@ -37,7 +37,7 @@ const cases = [
     worldspace: "Starfield.esm:0017910E", explicit: true },
 ];
 const editCamera = { eye: [-738, -778, 165], look_at: [-655, -711, 30], up: [0, 0, 1], span: 200 };
-const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence dir>
+const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence dir> --overlay-patch <candidate patch>
   --tes5-data <Skyrim Classic Data> --fo4-data <Fallout 4 Data> --xedit <trusted exe>
   [--tes5-ng-data <Skyrim NG Data> (adds the NG exterior case)]
   [--mo2-data <Classic Data> --mo2-root <MO2 install> --mo2-profile <active profile>]
@@ -56,7 +56,7 @@ exclusive access to the selected Data directories and the render slot. By
 default only a small JSON report is kept; --keep-images saves the inline PNGs.`;
 
 function args(argv) {
-  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "mo2-data", "mo2-root", "mo2-profile", "mo2-owned-state", "starfield-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
+  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "mo2-data", "mo2-root", "mo2-profile", "mo2-owned-state", "starfield-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard", "overlay-patch"];
   const options = Object.fromEntries(strings.map(name => [name, { type: "string" }]));
   return parseArgs({ args: argv, options: { ...options, case: { type: "string", multiple: true }, "keep-images": { type: "boolean" }, help: { type: "boolean" } } }).values;
 }
@@ -266,28 +266,44 @@ export async function run(argv) {
   assert.ok(lstatSync(work).isDirectory(), "did not create private scratch");
   const temp = join(work, "tmp"), registry = join(work, "registry"), stock = join(work, "stock");
   for (const dir of [temp, registry, stock]) mkdirSync(dir);
-  // Inherit the Host's temporary-directory settings. Only the MCP may isolate
-  // its own workers; setting these here would mask production spawn defects.
-  const env = { ...process.env, PYTHONUTF8: "1",
+  const patchPath = requirePath(opt["overlay-patch"], "overlay-patch", "isFile");
+  const patchBytes = readFileSync(patchPath);
+  const overlayRows = JSON.parse(patchBytes.toString("utf8").replace(/^\ufeff/, "")).flatMap(row => row.insert ?? [row]);
+  const serverIds = ["bgs-xedit-mcp", "bgs-scene-mcp"];
+  const tempKeys = ["TEMP", "TMP", "TMPDIR"];
+  const declared = serverIds.map(id => {
+    const rows = overlayRows.filter(row => row.id === id && row.disabled !== true);
+    assert.equal(rows.length, 1, `expected one active overlay row for ${id}`);
+    const values = rows[0].config?.env;
+    assert.ok(values && tempKeys.every(key => typeof values[key] === "string" && isAbsolute(values[key]) && statSync(values[key]).isDirectory()),
+      `${id} requires three existing deployment temp directories`);
+    return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, String(value)]));
+  });
+  const xenv = { ...process.env, ...declared[0], PYTHONUTF8: "1",
     BGS_XEDIT_CLIENT_SCRIPT: launcher, BGS_XEDIT_STOCK_EXECUTABLE: xeditExe, BGS_XEDIT_STOCK_STATE_DIR: stock,
     BGS_XEDIT_ALLOWED_STOCK_ROOTS: JSON.stringify([...new Set(Object.values(paths).map(dirname))]),
     BGS_XEDIT_READY_TIMEOUT_SECONDS: String(ready), BGS_XEDIT_SESSION_REGISTRY: registry,
-    XEDIT_CLIENT_SESSION_BASE_PATH: join(temp, "client-sessions"),
-    BGS_XEDIT_CLIENT_SESSION_ROOT: join(temp, "client-sessions"),
+    BGS_XEDIT_MO2_WORKSPACE_ROOT: work, BGS_XEDIT_MO2_SCRATCH_PARENT: temp };
+  // Let the launcher allocate its own disjoint per-session directory under its
+  // declared TEMP. Registry, Stock state and MO2 lease remain private to smoke.
+  delete xenv.XEDIT_CLIENT_SESSION_BASE_PATH;
+  delete xenv.BGS_XEDIT_CLIENT_SESSION_ROOT;
+  if (ownedMo2State) xenv.BGS_MO2_PROFILE_STATE_DIR = ownedMo2State;
+  const senv = { ...process.env, ...declared[1], PYTHONUTF8: "1",
     BGS_SCENE_PRODUCT_ROOT: product, BGS_SCENE_SCRIPT: worker, BGS_SCENE_EXPORTER: exporter, BGS_SCENE_TERRAIN: terrain,
-    BGS_SCENE_ASSETS_ENGINE_SRC: join(tree, "tools", "mo2-assets-engine", "src"),
+    BGS_SCENE_ASSETS_ENGINE_SRC: join(tree, "tools", "mo2-assets-engine", "src"), BGS_XEDIT_SESSION_REGISTRY: registry,
     BGS_SCENE_WORK_ROOT: join(work, "scene"), BGS_SCENE_PYTHON: opt.python ?? "python", BGS_SCENE_GODOT: godot,
     BGS_SCENE_DEVICE: "hardware", BGS_SCENE_ADAPTER_INDEX: String(adapter), BGS_SCENE_DEVICE_NAME: opt["device-name"],
-    BGS_SCENE_WIDTH: "1280", BGS_SCENE_HEIGHT: "720", BGS_SCENE_MSAA: "0", BGS_SCENE_JOB_TIMEOUT_SECONDS: "1200" };
-  // Inherited mutable roots can cross-contaminate a standalone release probe.
-  delete env.BGS_SCENE_VIEW_CACHE;
-  delete env.BGS_MO2_ASSETS_CACHE;
-  if (ownedMo2State) env.BGS_MO2_PROFILE_STATE_DIR = ownedMo2State;
-  const tempKeys = ["TEMP", "TMP", "TMPDIR"];
-  const tempEnvironment = Object.fromEntries(tempKeys.map(key => [key, env[key] ?? null]));
-  assert.ok(tempKeys.every(key => env[key] === process.env[key]), "MCP temp overrides would invalidate release smoke");
-  const report = { schema: "bgs-scene-release-smoke/v1", release: tree, inheritedMcpTemp: true, tempEnvironment,
-    cases: [], cleanupErrors: [] };
+    BGS_SCENE_WIDTH: "1280", BGS_SCENE_HEIGHT: "720", BGS_SCENE_MSAA: "0" };
+  delete senv.BGS_SCENE_VIEW_CACHE;
+  delete senv.BGS_MO2_ASSETS_CACHE;
+  const environments = [xenv, senv];
+  const report = { schema: "bgs-scene-release-smoke/v1", release: tree,
+    overlayPatchSha256: createHash("sha256").update(patchBytes).digest("hex"),
+    mcpEnvironment: Object.fromEntries(serverIds.map((id, i) => [id, {
+      ...Object.fromEntries(tempKeys.map(key => [key, environments[i][key]])),
+      workRoot: i === 0 ? xenv.BGS_XEDIT_MO2_WORKSPACE_ROOT : senv.BGS_SCENE_WORK_ROOT,
+    }])), cases: [], cleanupErrors: [] };
   const clients = [];
   const call = (client, name, parameters = {}, timeout = 120_000) => client.callTool({ name, arguments: parameters }, undefined, { timeout });
   const pids = new Set();
@@ -296,7 +312,8 @@ export async function run(argv) {
   process.on("SIGINT", cancel);
   process.on("SIGTERM", cancel);
   try {
-    for (const entry of entries) {
+    for (const [i, entry] of entries.entries()) {
+      const env = environments[i];
       const client = new Client({name: "bgs-scene-release-smoke", version: "1.0.0"});
       clients.push(client);
       await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry], cwd: work, env, stderr: "inherit" }), { timeout: 60_000 });
@@ -649,7 +666,7 @@ export async function run(argv) {
         const closed = existsSync(done) ? JSON.parse(readFileSync(done, "utf8")) :
           JSON.parse((await promisify(execFile)("pwsh", ["-NoProfile", "-NonInteractive", "-File",
             join(tree, "tools", "mo2-vfs-launcher", "mo2-profile-launch.ps1"), "-Action", "Abort", "-Token", token],
-          { env, windowsHide: true, timeout: 35_000 })).stdout);
+          { env: xenv, windowsHide: true, timeout: 35_000 })).stdout);
         assert.ok(closed.ok && closed.slotReleased && ["restored", "unchanged"].includes(closed.restoration),
           `MO2 close/restore not confirmed: ${JSON.stringify(closed)}`);
         report.mo2Closeout = { profile: request.profile, pid: ready.pid, restoration: closed.restoration, slotReleased: true };
@@ -657,7 +674,7 @@ export async function run(argv) {
     }
     if (!unsafe) {
       try {
-        if (profileGuard) await promisify(execFile)(env.BGS_SCENE_PYTHON, ["-B", profileGuard, "check", work], { windowsHide: true, timeout: 90_000 });
+        if (profileGuard) await promisify(execFile)(senv.BGS_SCENE_PYTHON, ["-B", profileGuard, "check", work], { windowsHide: true, timeout: 90_000 });
         assert.ok(lstatSync(work).isDirectory(), "refused cleanup of a non-directory scratch root");
         assert.equal(dirname(realpathSync(work)), realpathSync(evidence), "refused cleanup outside this run");
         rmSync(work, { recursive: true, maxRetries: 3, retryDelay: 200 });
