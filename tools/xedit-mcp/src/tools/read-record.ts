@@ -45,9 +45,9 @@ async function readPlacement(adapter: DaemonAdapter, baseArgs: Record<string, un
     const raw = details?.roundTripText;
     const numeric = Number(raw ?? shown);
     if (!Number.isFinite(numeric)) return undefined;
-    // Native float details round-trip the stored bytes (radians). Without
-    // those details, xEdit displays angles in degrees; keep this block uniform.
-    values.push(path.startsWith("DATA\\Rotation\\") && raw == null ? numeric * Math.PI / 180 : numeric);
+    // Native float details round-trip stored radians. xEdit's display fallback
+    // is already in degrees, so normalize only the native rotation values.
+    values.push(path.startsWith("DATA\\Rotation\\") && raw != null ? numeric * 180 / Math.PI : numeric);
   }
   const scaleReply = await adapter.call({ command: "elements.get", args: { ...baseArgs, path: "XSCL", includeValueDetails: true } });
   if (scaleReply.ok) {
@@ -59,7 +59,7 @@ async function readPlacement(adapter: DaemonAdapter, baseArgs: Record<string, un
     position: { x: values[0], y: values[1], z: values[2] },
     rotation: { x: values[3], y: values[4], z: values[5] },
     scale,
-    unit: { position: "game units", rotation: "radians" },
+    unit: { position: "game units", rotation: "degrees" },
   };
 }
 

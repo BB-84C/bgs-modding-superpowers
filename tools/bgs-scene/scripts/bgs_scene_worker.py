@@ -3027,7 +3027,7 @@ def command_view(args):
                        workers=6 if args.game == "starfield" else 1, deadline=extraction_deadline)
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
-    if cell_view is not None and args.asset_source and not args.asset_source.startswith("data:"):
+    if cell_view is not None and args.asset_source and args.root is None and not args.asset_source.startswith("data:"):
         root = layout["work_root"] / (args.session_id + "-assets")
         root.mkdir(parents=True, exist_ok=True)
     if cell_view is not None:
@@ -3058,7 +3058,7 @@ def command_view(args):
             angle_mode = os.environ.get("BGS_SCENE_REFR_LIST_ANGLES", "radians")
             write_cell_refr_list(refr_list, instances, aliases, angle_mode)
             argv.extend(["--refr-list", str(refr_list)])
-        if args.asset_source and not args.asset_source.startswith("data:"):
+        if args.asset_source and args.root is None and not args.asset_source.startswith("data:"):
             roster_digest = _file_digest(refr_list)
             source_key = _cache_key("materialize", args.asset_source, roster_digest)
             materialized = cache_root / "materialized" / source_key
@@ -3082,7 +3082,8 @@ def command_view(args):
             root = materialized
             export_root = root
             argv[argv.index("--root") + 1] = str(export_root)
-            cell_view["asset_source"] = str(root)
+        if args.asset_source:
+            cell_view["asset_source"] = args.asset_source
     for row in read:
         if row["nif"] not in model_ids:
             model_ids[row["nif"]] = _model_id(row["nif"])

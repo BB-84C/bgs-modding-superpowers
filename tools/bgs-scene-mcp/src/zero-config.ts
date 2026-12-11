@@ -381,7 +381,10 @@ async function materializeInto(options: ResolveAssetsOptions, key: string, cache
   const root = cacheEntry;
   const pathsFile = join(workRoot, `${sessionKey}-frozen-paths.txt`);
   const reportPath = join(workRoot, `${sessionKey}-frozen-resolve.json`);
-  const useRealInstance = session.launchMode === "mo2" && session.moRoot && existsSync(join(session.moRoot, "ModOrganizer.ini"));
+  const useRealInstance = session.launchMode === "mo2";
+  if (useRealInstance && (!session.moRoot || !session.moProfile || !existsSync(join(session.moRoot, "ModOrganizer.ini")))) {
+    throw new Error(`MO2 session ${session.sessionId} must publish its instance root and profile; refusing to render with Stock assets`);
+  }
   if (!useRealInstance) {
     if (!session.dataPath) throw new Error(`session ${session.sessionId} has no Data directory to resolve assets from`);
     buildStockInstance({ instanceDir, game, dataPath: session.dataPath, pluginsFile: session.pluginsFile });
