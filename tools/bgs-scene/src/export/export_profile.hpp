@@ -10,10 +10,12 @@ namespace bgs::scene::export_profile {
 // so these are exclusive wall times; no timing enters the package or its receipt.
 enum class Phase { command, input_io, nif, geometry, cdb, material, assembly,
     scene_views, package_prepare, source_pin, texture_verify, manifest, write,
-    write_flush, write_readback, texture_mip_hash, count };
+    write_flush, write_readback, texture_mip_hash, placement_validation, object_evidence,
+    export_view, final_manifest, publication, count };
 inline constexpr std::array names{"command_other", "input_io", "nif", "geometry", "cdb", "material", "assembly",
     "scene_views", "package_prepare", "source_pin", "texture_verify", "manifest", "write",
-    "write_flush", "write_readback", "texture_mip_hash"};
+    "write_flush", "write_readback", "texture_mip_hash", "placement_validation", "object_evidence",
+    "export_view", "final_manifest", "publication"};
 static_assert(names.size()==size_t(Phase::count));
 using Clock=std::chrono::steady_clock;
 struct State {

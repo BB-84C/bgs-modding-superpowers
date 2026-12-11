@@ -142,9 +142,10 @@ LitScene detail::load_starfield_lit_scene_impl(ResourceProvider& provider,const 
     std::map<std::string_view,std::vector<const LitInstanceSpec*>,std::less<>> model_instances;
     for(const auto& instance:instances)model_instances[instance.model_id].push_back(&instance);
     auto validate_placements=[&](const LitAsset& asset,const LitModelSpec& spec) {
-        if(budget&&budget->admit_surface)
-            for(const auto* instance:model_instances.at(spec.id))
-                validate_export_placed_asset(asset,instance->transform);
+        if(!budget||!budget->admit_surface)return;
+        export_profile::Scope phase(export_profile::Phase::placement_validation);
+        for(const auto* instance:model_instances.at(spec.id))
+            validate_export_placed_asset(asset,instance->transform);
     };
     result.models.reserve(models.size());
     uint64_t draw_count=0;

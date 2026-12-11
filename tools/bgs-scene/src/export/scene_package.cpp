@@ -264,7 +264,10 @@ public:
     std::map<std::tuple<fs::path,uint64_t,std::string,bool,uint32_t,std::string>,size_t> texture_ids;
     std::set<const FileData*> verified_texture_bytes; // borrowed from scene-owned immutable bindings
     uint64_t geometry_bytes{},texture_bytes{},vertices{},indices{},surface_count{},file_count{},input_bytes{},max_input{};
-    Package(const LitExportScene& l,const ScenePackageContext& c,const ScenePackageLimits& caps):loaded(l),context(c),limits(caps),view(make_lit_export_view(l)),meter(budgets(caps,c.caller_limit_names)){}
+    Package(const LitExportScene& l,const ScenePackageContext& c,const ScenePackageLimits& caps):loaded(l),context(c),limits(caps),view([&]{
+        export_profile::Scope phase(export_profile::Phase::export_view);
+        return make_lit_export_view(l);
+    }()),meter(budgets(caps,c.caller_limit_names)){}
     std::string source(const SourceFile& s) {
         require(s.size>0&&s.size<=exact_integer,"Missing source byte identity");hash_string(s.sha256);
         require(!s.physical_path.empty()&&s.physical_path.is_absolute(),"Source lacks absolute physical identity","unsafe_path");
@@ -774,13 +777,18 @@ ScenePackageReceipt write_scene_package(const LitExportScene& scene,const SceneP
     try {
         package.emit(output);
         if(defer_admission)admitted_manifest_bytes=package.admit_manifest();
-        const auto text=package.manifest_text();
-        require(text.size()==admitted_manifest_bytes,"Real hashes changed admitted manifest length","internal_error");
-        Writer manifest(output.file_path("scene.json"));manifest.append(std::span(reinterpret_cast<const uint8_t*>(text.data()),text.size()));
-        const auto pin=manifest.finish();auto document=package.document();
-        // Json remains output-only; operator[] accesses our own builder, not parsed input.
-        ScenePackageReceipt receipt{output.destination_path()/"scene.json",pin.bytes,pin.sha256,document["counts"].to_core(),budget_json(package.meter).to_core()};
-        output.publish();return receipt;
+        auto receipt=[&] {
+            export_profile::Scope phase(export_profile::Phase::final_manifest);
+            const auto text=package.manifest_text();
+            require(text.size()==admitted_manifest_bytes,"Real hashes changed admitted manifest length","internal_error");
+            Writer manifest(output.file_path("scene.json"));manifest.append(std::span(reinterpret_cast<const uint8_t*>(text.data()),text.size()));
+            const auto pin=manifest.finish();auto document=package.document();
+            // Json remains output-only; operator[] accesses our own builder, not parsed input.
+            return ScenePackageReceipt{output.destination_path()/"scene.json",pin.bytes,pin.sha256,
+                document["counts"].to_core(),budget_json(package.meter).to_core()};
+        }();
+        {export_profile::Scope phase(export_profile::Phase::publication);output.publish();}
+        return receipt;
     }catch(const Error& original){auto ctx=original.context();try{output.cleanup();ctx["owned_staging_cleanup"]="complete";}
         catch(const std::exception& cleanup){ctx["owned_staging_residue"]=path_to_utf8(output.staging_path());ctx["cleanup_error"]=cleanup.what();}
         throw Error(original.code(),original.what(),std::move(ctx));
