@@ -99,6 +99,27 @@ func _check_land_layers() -> bool:
 	if not q.base2_page.is_empty() or not is_zero_approx(q.base2_weights[288]):
 		_fail("a different neighbor BTXT must not overwrite the quadrant base by default")
 		return false
+	var opt_in: Dictionary = Ring.near_cells_from_land_layers(doc, pages, {}, true)["6,-12"].surfaces[0]
+	if opt_in.base2_page != "snow" or opt_in.base2_weights[288] != 1.0:
+		_fail("explicit opt-in must restore the old quadrant ramp")
+		return false
+	var maps := Ring._near_weight_images(q.weights)
+	if maps[0].get_pixel(16, 16) != Color(1.0/64, 2.0/64, 3.0/64, 4.0/64) \
+			or maps[1].get_pixel(16, 16) != Color(5.0/64, 6.0/64, 7.0/64, 8.0/64) \
+			or maps[1].get_pixel(15, 16) != Color(0, 0, 0, 0):
+		_fail("weight maps must preserve each channel and leave missing samples zero")
+		return false
+	var parent := Node3D.new()
+	Ring.add_near(parent, {"6,-12": cell}, {})
+	var node := parent.get_child(0) as MeshInstance3D
+	var uv2: PackedVector2Array = node.mesh.surface_get_arrays(0)[Mesh.ARRAY_TEX_UV2]
+	var material := node.material_override as ShaderMaterial
+	var bound: bool = material.get_shader_parameter("weights_4_7") is ImageTexture
+	parent.free()
+	if not bound or not uv2[288].is_equal_approx(Vector2(16.5, 16.5) / 17.0) \
+			or not uv2[17].is_equal_approx(Vector2(0.5, 1.5) / 17.0):
+		_fail("the live material and UV2 must address both weight maps at texel centers")
+		return false
 	return true
 
 

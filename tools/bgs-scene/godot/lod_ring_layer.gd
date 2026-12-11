@@ -372,7 +372,22 @@ static func _surface(gx: int, gy: int, heights: Array, quadrant: int, span: Arra
 		"positions": positions, "indices": indices, "weights": weights}
 
 
-## Near LAND block: one mesh per cell quadrant, weights as vertex colours.
+## Preserve the authored floats in two linear RGBA maps, laid out like the VTXT index grid.
+static func _near_weight_images(weights: Array) -> Array[Image]:
+	var low := Image.create_empty(NEAR_WEIGHT_SIDE, NEAR_WEIGHT_SIDE, false, Image.FORMAT_RGBAF)
+	var high := Image.create_empty(NEAR_WEIGHT_SIDE, NEAR_WEIGHT_SIDE, false, Image.FORMAT_RGBAF)
+	for y in NEAR_WEIGHT_SIDE:
+		for x in NEAR_WEIGHT_SIDE:
+			var i := y * NEAR_WEIGHT_SIDE + x
+			var w: Array = weights[i] if i < weights.size() else []
+			low.set_pixel(x, y, Color(w[0] if w.size() > 0 else 0.0, w[1] if w.size() > 1 else 0.0,
+				w[2] if w.size() > 2 else 0.0, w[3] if w.size() > 3 else 0.0))
+			high.set_pixel(x, y, Color(w[4] if w.size() > 4 else 0.0, w[5] if w.size() > 5 else 0.0,
+				w[6] if w.size() > 6 else 0.0, w[7] if w.size() > 7 else 0.0))
+	return [low, high]
+
+
+## Near LAND block: one mesh per cell quadrant, UV2 addresses the weight maps.
 static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 		tiling_bu: float = 1024.0, use_layers: bool = true, normals: Dictionary = {},
 		block_rect: Array = []) -> Array:
@@ -390,11 +405,12 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			for i in positions.size():
 				var p: Array = positions[i]
 				vertices[i] = Vector3(float(p[0]), float(p[1]), float(p[2]))
-			var colors := PackedColorArray()
-			colors.resize(positions.size())
+			var weight_uv := PackedVector2Array()
+			weight_uv.resize(positions.size())
 			for i in positions.size():
-				var w: Array = weights[i] if i < weights.size() else [0.0, 0.0, 0.0, 0.0]
-				colors[i] = Color(float(w[0]), float(w[1]), float(w[2]), float(w[3]))
+				@warning_ignore("integer_division")
+				var row := i / NEAR_WEIGHT_SIDE
+				weight_uv[i] = (Vector2(i % NEAR_WEIGHT_SIDE, row) + Vector2(0.5, 0.5)) / NEAR_WEIGHT_SIDE
 			var index_array := PackedInt32Array()
 			index_array.resize(indices.size())
 			for i in indices.size():
@@ -409,8 +425,8 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 				base2_uv[i] = Vector2(float(ramp[i]) if i < ramp.size() else 0.0,
 					float(ramp_second[i]) if i < ramp_second.size() else 0.0)
 			arrays[Mesh.ARRAY_VERTEX] = vertices
-			arrays[Mesh.ARRAY_COLOR] = colors
 			arrays[Mesh.ARRAY_TEX_UV] = base2_uv
+			arrays[Mesh.ARRAY_TEX_UV2] = weight_uv
 			var near_normals := smooth_normals(vertices, index_array, true)
 			if not block_rect.is_empty() and near_normals.size() == vertices.size():
 				# The rim of the near block only has triangles on the inside, so its averaged
@@ -453,6 +469,9 @@ static func add_near(parent: Node3D, cells: Dictionary, textures: Dictionary,
 			for slot in MAX_ALPHA_LAYERS:
 				var page := str(layer_pages[slot]) if slot < layer_pages.size() else base_page
 				material.set_shader_parameter("layer%d_tex" % slot, textures.get(page, null))
+			var weight_images := _near_weight_images(weights)
+			material.set_shader_parameter("weights_0_3", ImageTexture.create_from_image(weight_images[0]))
+			material.set_shader_parameter("weights_4_7", ImageTexture.create_from_image(weight_images[1]))
 			material.set_shader_parameter("use_layers", use_layers and not layer_pages.is_empty())
 			material.set_shader_parameter("tiling_bu", tiling_bu)
 			node.material_override = material
