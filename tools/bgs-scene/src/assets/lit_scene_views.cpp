@@ -1,4 +1,4 @@
-#include "bgs_scene/lit_scene.hpp"
+#include "bgs_scene/lit_export_view.hpp"
 #include <cmath>
 #include <map>
 #include <set>
@@ -34,6 +34,16 @@ Json draw_context(const LitScene& scene,size_t flat,const LitSceneDrawSource& d)
 }
 }
 
+void detail::validate_export_placed_asset(const LitAsset& asset,const Mat4& placement) {
+    // Native data may be finite in NIF space but fail after this model's
+    // placement. Reject that model before adding its draws to the scene.
+    for(const auto& surface:asset.base.surfaces) {
+        validate_world(surface.world,"source.world");
+        const auto world=multiply(placement,surface.world);
+        validate_world(world,"effective.world");
+        for(const auto& vertex:surface.vertices)(void)transform_point(world,vertex.position);
+    }
+}
 std::vector<LitDrawView> lit_scene_draw_views(const LitScene& scene) {
     if(scene.models.size()>scene.limits.max_models||scene.instances.size()>scene.limits.max_instances)
         throw Error("resource_limit","Lit scene model or instance count exceeds effective limits");
