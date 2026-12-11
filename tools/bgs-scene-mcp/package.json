@@ -11,7 +11,7 @@
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
     "start": "node dist/index.js",
-    "test": "vitest run tests/unit && node --test tests/smoke/release-smoke.test.mjs",
+    "test": "vitest run tests/unit && node --test tests/smoke/release-smoke.test.mjs tests/smoke/failed-view-cleanup.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "files": [

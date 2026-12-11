@@ -203,7 +203,7 @@ export function sweepStaleSceneSessions(workRoot: string, alive = isPidAlive,
 
 /** Remove one session's work directory. Only ever called for this registry's own ids. */
 export function removeSessionWorkRoot(workRoot: string, id: string, outDir?: string): { removed: boolean; reason?: string } {
-  if (!/^sc_[0-9a-f]+$/.test(id)) return { removed: false, reason: "refused: session id is not a scene session id" };
+  if (!/^s[cv]_[0-9a-f]+$/.test(id)) return { removed: false, reason: "refused: id is not a scene work directory id" };
   const target = join(workRoot, id);
   if (!existsSync(target)) return { removed: false, reason: "already absent" };
   try {
