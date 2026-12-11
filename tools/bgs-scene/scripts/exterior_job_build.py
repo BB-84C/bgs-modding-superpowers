@@ -198,11 +198,18 @@ def terrain_pages(args, out, pages_dir, page_table):
     argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"),
             "terrain-pages", "--land", str(out / "land.json"), "--out", str(page_table),
             "--assets-out", str(pages_dir), "--file", args.file,
-            "--bgs-archive", str(args.bgs_archive)]
+            "--bgs-archive", str(args.bgs_archive), "--data-dir", str(args.data_dir)]
     if args.xedit_pid:
         argv.extend(["--xedit-pid", str(args.xedit_pid)])
-    for archive in GAMES[args.game]["textures"]:
-        argv.extend(["--asset-archive", str(args.data_dir / archive)])
+    # Materials carry an FO4 layer's diffuse (TXST has no direct path), and they arrive as BA2
+    # for some sets and as loose Data files for the rest; the worker resolves both.
+    for archive in list(GAMES[args.game]["textures"]) + ["Fallout4 - Materials.ba2"
+                                                         if args.game == "fallout4" else None]:
+        if archive is None:
+            continue
+        path = args.data_dir / archive
+        if path.is_file():
+            argv.extend(["--asset-archive", str(path)])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise SystemExit("terrain-pages failed:\n%s\n%s" % (done.stdout[-2000:], done.stderr[-2000:]))
