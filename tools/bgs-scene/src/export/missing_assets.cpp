@@ -16,6 +16,10 @@ std::set<std::string> projected_files(const StarfieldSurfaceProjection& projecti
     else {
         const auto& two=std::get<OpaqueTwoLayerProjection>(projection);
         for(const auto& l:two.layers)layer(l.bindings);
+        if(two.third_layer) {
+            layer(two.third_layer->layer.bindings);
+            if(two.third_layer->mask.kind==ScalarMaskKind::texture)files.insert(two.third_layer->mask.logical_path);
+        }
         for(const auto* m:{&two.blender_mask,&two.detail_mask})
             if(m->kind==ScalarMaskKind::texture)files.insert(m->logical_path);
     }

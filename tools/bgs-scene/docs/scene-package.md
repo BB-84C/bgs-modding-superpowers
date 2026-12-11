@@ -282,7 +282,21 @@ Instance parents remain identity. Indices, tangent sign, colors and UVs are not
 flipped. This is preview-space data, not a claim of meters or game-world/REFR
 coordinates. Absolute replacements recompute from immutable source matrices.
 
-Material kind is exclusively `single-layer-v1` or `fixed-opaque-two-layer-v1`.
+Material kind is `single-layer-v1`, `fixed-opaque-two-layer-v1`, or the
+export-only `fixed-opaque-n-layer-v1` arm. The N-layer arm currently accepts
+**exactly three** contiguous `3LayerStandard` layers and **two** qualified
+ordered `PositionContrast` stages; four or more retain the prior fallback,
+not a conjectured three-layer prefix. It has `raster`, `layers[]`, `blends[]`
+(each `{blender, blender_mask}`), `detail_mask`, and `detail_enabled`.
+Stage `j` mixes the accumulated result with layer `j+1` in order. IDs and UV
+owners use the same format as the two-layer arm. A mask's effective input is
+its linear red (or constant) multiplied by its enabled authored RGBA channel,
+qualified detail mask, and intensity. The [pinned reference shader](https://github.com/fo76utils/nifskope/blob/380631a408c54f82bfbd70786c75e8bfa4945ecb/res/shaders/stf_default.frag)
+defines `k=max(contrast*min(position,1-position),0.001)`,
+`q=(position-0.5)*3.17`, `c=(q*q+1)*q+0.5`, and
+`w=clamp((mask-(c-k))/(2*k),0,1)`; no second contrast inversion. Active
+height/parallax and unknown mixing are not admitted. Consumer sampler budget
+and end-to-end GPU acceptance are separate release prerequisites.
 Raster admission is opaque alpha=1, no blending/test, single-sided, z-test/write
 enabled. Single-layer keeps independent wrap-U/wrap-V, UV1, normal strength and
 typed identity/multiply/lerp color transform. Two-layer keeps both layers, four

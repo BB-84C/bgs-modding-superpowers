@@ -167,8 +167,9 @@ void append_two_layer_surface(LitAsset& result,Resources& resources,const Starfi
     unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
     admit(uint32_t(b.vertex_channel)<=3&&(b.normal_mode==TwoLayerNormalMode::additive_xy||b.normal_mode==TwoLayerNormalMode::normalized_lerp),"Unknown two-layer blend control");
     admit(projection.blender_mask.purpose==ScalarMaskPurpose::blender&&projection.detail_mask.purpose==ScalarMaskPurpose::global_detail,"Scalar mask purpose swap");
-    for(size_t layer=0;layer<2;++layer)try {
-        auto& p=projection.layers[layer];unit(p.normal_strength);validate_uv_stream(p.uv,shading);
+    const auto layer_count=projection.third_layer?starfield_preview_layer_cap:2u;
+    for(size_t layer=0;layer<layer_count;++layer)try {
+        auto& p=layer<2?projection.layers[layer]:projection.third_layer->layer;unit(p.normal_strength);validate_uv_stream(p.uv,shading);
         admit(p.color_transform.operation==LitColorOperation::identity||p.color_transform.operation==LitColorOperation::multiply||p.color_transform.operation==LitColorOperation::lerp,"Unknown color operation");
         for(float f:p.color_transform.linear_tint)unit(f);
         for(size_t role=0;role<5;++role)validate_channel(p.bindings[role],role);
@@ -176,12 +177,23 @@ void append_two_layer_surface(LitAsset& result,Resources& resources,const Starfi
     for(auto* mask:{&projection.blender_mask,&projection.detail_mask}) {
         validate_mask(*mask);validate_uv_stream(mask->uv,shading);
     }
+    if(const auto& third=projection.third_layer) {
+        admit(resources.texture_degradations!=nullptr,"Third layer is export-preview only");
+        const auto& blend=third->blender;
+        unit(blend.position);unit(blend.effective_contrast_uniform);unit(blend.mask_intensity);
+        admit(uint32_t(blend.vertex_channel)<=3&&uint32_t(blend.normal_mode)<=1,"Unknown third-layer blend controls");
+        admit(!blend.use_vertex_mask||streams.rgba8.size()==count,"Third layer requires authored vertex colors");
+        admit(third->mask.purpose==ScalarMaskPurpose::blender,"Third layer requires a blender-purpose mask");
+        validate_mask(third->mask);validate_uv_stream(third->mask.uv,shading);
+    }
     const auto bytes=surface_stream_bytes(streams);
     uint64_t total=geometry_bytes(count,shading.frames.size(),shading.mesh.indices.size());
     charge(total,bytes,resources.limits?resources.limits->max_geometry_bytes:std::numeric_limits<uint64_t>::max(),"Two-layer saved payload exceeds object budget");
     auto inputs=std::make_shared<OpaqueTwoLayerInputs>();
-    for(size_t layer=0;layer<2;++layer) {
-        auto& out=inputs->layers[layer];out.projection=std::move(projection.layers[layer]);
+    if(projection.third_layer)inputs->third_layer.emplace();
+    for(size_t layer=0;layer<layer_count;++layer) {
+        auto& out=layer<2?inputs->layers[layer]:inputs->third_layer->layer;
+        out.projection=std::move(layer<2?projection.layers[layer]:projection.third_layer->layer);
         for(size_t role=0;role<5;++role)try {out.textures[role]=bind_channel(resources,out.projection.bindings[role],role);}
         catch(const Error& e) {throw Error(e.code(),e.what(),Json::Object{{"layer_index",layer},{"role",role_names[role]},{"cause",e.context()}});}
         out.projection.evidence["all_required_channel_bindings_verified"]=true;
@@ -192,6 +204,11 @@ void append_two_layer_surface(LitAsset& result,Resources& resources,const Starfi
     inputs->blender_mask.projection=std::move(projection.blender_mask);
     inputs->detail_mask.texture=bind_scalar_mask(resources,projection.detail_mask);
     inputs->detail_mask.projection=std::move(projection.detail_mask);
+    if(inputs->third_layer) {
+        auto& t=*inputs->third_layer;auto& p=*projection.third_layer;
+        t.blender=std::move(p.blender);
+        t.mask.texture=bind_scalar_mask(resources,p.mask);t.mask.projection=std::move(p.mask);
+    }
     projection.evidence["all_required_channel_bindings_verified"]=true;
     projection.evidence["both_scalar_mask_purposes_verified"]=true;
     inputs->evidence=std::move(projection.evidence);

@@ -38,6 +38,25 @@ void complete_family_and_lifetime() {
     require(p.layers[1].evidence.dump().find("\"material_db_id\":108")!=std::string::npos,"Material-owned zero MaterialID disconnected the Layer link");
     require(p.evidence.dump().find("reference-not-game")!=std::string::npos&&p.evidence.dump().find("binding_verified\":false")!=std::string::npos,"DTO lifetime/qualification boundary not owned or honest");
 }
+void export_three_layer_order_and_bounds() {
+    const auto project=[&](bool wrong_second_mode,bool fourth) {
+        TwoLayerTiny f;f.object(112,3);f.object(113,2);
+        f.add(100,f.layer,word(112),2);f.add(112,f.material,word(TwoLayerTiny::second_material));
+        f.add(100,f.blender,word(113),1);f.add(113,f.blend_mode,string(wrong_second_mode?"Linear":"PositionContrast"));
+        f.add(113,f.mr,string("tests/upper-mask.dds"));f.shader_value(fourth?"4LayerStandard":"3LayerStandard");
+        if(fourth)f.add(100,f.layer,word(112),3);
+        auto file=f.build();const StarfieldLitMaterialRequest r{std::string(query),two_context()};
+        std::shared_ptr<sfmat::Database> cache;
+        rejects([&]{project_starfield_object_surface_materials(file,std::span(&r,1));});
+        return detail::project_starfield_object_surface_materials_cached(file,std::span(&r,1),cache).at(0);
+    };
+    const auto good=project(false,false);
+    const auto* t=std::get_if<OpaqueTwoLayerProjection>(&good);
+    require(t&&t->third_layer&&t->blender_mask.logical_path=="textures/tests/blender-mask.dds"&&
+        t->third_layer->mask.logical_path=="textures/tests/upper-mask.dds","three layers must keep both independent stage masks in the authored order");
+    require(std::holds_alternative<StarfieldLitMaterial>(project(true,false)),"unknown 3-layer stage must not masquerade as PositionContrast");
+    require(std::holds_alternative<StarfieldLitMaterial>(project(false,true)),"four authored layers stay outside the proven limit");
+}
 void export_two_layer_admission_and_fallback() {
     TwoLayerTiny f;
     const auto file=f.build();
@@ -316,7 +335,7 @@ void capture_cpu_colours(const std::filesystem::path& output_path,const std::fil
 int main(int argc,char** argv) {try {
     const bool capture=argc==4&&std::string_view(argv[1])=="--capture-cpu-colours";
     if(!(argc==1||capture))throw Error("invalid_arguments","Usage: bgs_scene_two_layer_material_tests [--capture-cpu-colours NEW_OUTPUT_DIR FROZEN_SOURCE_ROOT]");
-    complete_family_and_lifetime();export_two_layer_admission_and_fallback();constructors_and_ordered_handlers();replacement_and_tint_domains();disabled_nonzero_scalar_defaults();uv_flags_and_atomicity();legacy_is_not_widened();cpu_colour_normalization_regressions();
+    complete_family_and_lifetime();export_three_layer_order_and_bounds();export_two_layer_admission_and_fallback();constructors_and_ordered_handlers();replacement_and_tint_domains();disabled_nonzero_scalar_defaults();uv_flags_and_atomicity();legacy_is_not_widened();cpu_colour_normalization_regressions();
     const auto existing_checks=checks;
     if(capture)capture_cpu_colours(path_from_utf8(argv[2]),path_from_utf8(argv[3]));
     std::cout<<"PASS "<<existing_checks<<" two-layer material checks\n";return 0;
