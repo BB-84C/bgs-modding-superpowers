@@ -36,7 +36,7 @@ import re
 
 SCHEMA = "bgs-scene-lights/v1"
 LIGHT_ROW_SCHEMA = "bgs-scene-light-list/v1"
-FLAG_BITS = {"dynamic": 1, "negative": 2, "flicker": 4, "shadow": 8}
+FLAG_BITS = {"dynamic": 0x1, "negative": 0x4, "flicker": 0x8, "shadow": 0x1000}
 MAX_WALK_DEPTH = 5
 # A light REFR only contributes its XRDS radius override, which is a direct child of the
 # record: no recursion at all.
@@ -131,6 +131,13 @@ def color(fields, *words):
 
 
 # --------------------------------------------------------------------------- record parsing
+
+
+def _flags_text(bits):
+    """Element-style names for a raw LIGH flags bit set (contract 0.37 raw encoding)."""
+    names = [name for name, bit in (("Dynamic", 0x1), ("Negative", 0x4), ("Flicker", 0x8),
+                                    ("Shadow Omnidirectional", 0x1000)) if bits & bit]
+    return ", ".join(names)
 
 
 def parse_ligh(fields):
@@ -251,7 +258,31 @@ def collect(cell_refs, children, file, game="skyrim-se-classic", cache=None, max
         ligh_id = base.get("formId")
         if ligh_id not in ligh_cache:
             ligh_cache[ligh_id] = parse_ligh(fields_of(ligh_id))
-        data = ligh_cache[ligh_id]
+        data = dict(ligh_cache[ligh_id])
+        # Contract 0.37 can also carry the LIGH prototype (`baseLight`: RADIUS / COLOR /
+        # FLAGS / TIME of DATA) on the reference row. When it does, those are the authored
+        # values and the per-light children walk is not needed at all.
+        row_base = ref.get("baseLight")
+        if isinstance(row_base, dict):
+            if row_base.get("radius") is not None:
+                data["radius"] = float(row_base["radius"])
+            if row_base.get("flags") is not None:
+                data["flags"] = int(row_base["flags"])
+                data["flagsText"] = _flags_text(int(row_base["flags"]))
+            color = row_base.get("color")
+            if isinstance(color, list) and len(color) == 3:
+                data["color"] = [round(float(v), 6) for v in color]
+            if row_base.get("value") is not None:
+                data["value"] = float(row_base["value"])
+            if row_base.get("weight") is not None:
+                data["weight"] = float(row_base["weight"])
+            flicker = row_base.get("flicker") or {}
+            if flicker.get("period") is not None:
+                data["flickerPeriod"] = float(flicker["period"])
+            if flicker.get("intensityAmplitude") is not None:
+                data["flickerIntensity"] = float(flicker["intensityAmplitude"])
+            if flicker.get("movementAmplitude") is not None:
+                data["flickerMovement"] = float(flicker["movementAmplitude"])
         # Contract 0.35 can put the REFR's XRDS radius on the reference row itself
         # (`cell.references {includeLightRadius:true}`). When it is there the per-light children
         # walk disappears; when it is absent the walk below still yields the same number.

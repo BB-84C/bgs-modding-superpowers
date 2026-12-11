@@ -14,13 +14,17 @@ const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
 
 const OBJECT_SHADER := """shader_type spatial;
-render_mode cull_disabled, unshaded;
+render_mode cull_disabled;
 uniform sampler2D diffuse_tex : source_color, filter_linear_mipmap, repeat_enable;
-uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float ambient = 0.45;
+uniform sampler2D opacity_tex : filter_linear_mipmap, repeat_enable;
+uniform sampler2D normal_tex : filter_linear_mipmap, repeat_enable;
 uniform vec2 uv_scale = vec2(1.0, 1.0);
 uniform vec2 uv_offset = vec2(0.0, 0.0);
 uniform bool alpha_cut = false;
+uniform float alpha_threshold = 0.5;
+uniform bool has_opacity = false;
+uniform bool has_normal = false;
+uniform float normal_strength = 1.0;
 uniform vec3 tint = vec3(1.0);
 varying vec3 world_pos;
 void vertex() {
@@ -29,15 +33,31 @@ void vertex() {
 void fragment() {
 	vec2 uv = vec2(UV) * uv_scale + uv_offset;
 	vec4 sampled = texture(diffuse_tex, uv);
-	if (alpha_cut && sampled.a < 0.5) {
-		discard;
+	if (alpha_cut) {
+		// Starfield keeps leaf/branch cut-out in its own `_opacity` page rather than in the
+		// colour page's alpha channel, so the cut reads that map when the package provides one.
+		// TES5/FO4 foliage has no separate page: the coverage is the colour page's own alpha.
+		float coverage = has_opacity ? texture(opacity_tex, uv).r : sampled.a;
+		if (coverage < alpha_threshold) {
+			discard;
+		}
 	}
-	vec3 albedo = sampled.rgb;
-	// The package carries an authored shading frame, but the preview lights from the
-	// geometric face normal so a stale frame cannot black a surface out.
-	vec3 n = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
-	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
-	ALBEDO = albedo * tint * light;
+	// Light from the geometric face normal, oriented toward the camera. A package's authored
+	// shading frame is not trustworthy -- stale normals black whole surfaces out -- and with
+	// culling off a foliage card's back face would otherwise receive no light at all.
+	// NORMAL is view space in the fragment stage, so the world-space face is transformed once.
+	vec3 face = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+	if (dot(face, normalize(CAMERA_POSITION_WORLD - world_pos)) < 0.0) {
+		face = -face;
+	}
+	NORMAL = normalize((VIEW_MATRIX * vec4(face, 0.0)).xyz);
+	if (has_normal) {
+		NORMAL_MAP = mix(vec3(0.5, 0.5, 1.0), texture(normal_tex, uv).xyz, normal_strength);
+		NORMAL_MAP_DEPTH = 1.0;
+	}
+	ALBEDO = sampled.rgb * tint;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
 }
 """
 
@@ -52,6 +72,9 @@ var _wait: int = 0
 var _frames: Array = []
 var _terrain: Dictionary = {}
 var _terrain_source: String = "land_layers"
+var _object_shader: Shader
+var _surface_cache: Dictionary = {}
+var _material_cache: Dictionary = {}
 var _terrain_cells: Dictionary = {}
 var _objects: Dictionary = {}
 var _textures: Dictionary = {}
@@ -101,9 +124,6 @@ func _initialize() -> void:
 	_viewport.own_world_3d = true
 	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	root.add_child(_viewport)
-	# Agreed light defaults (starfield-world overrides through LodRingLayer.set_scene_light).
-	LodRingLayer.set_scene_light(Vector3(0.42, 0.79, 0.44), Vector3(1.0, 0.97, 0.90),
-		Vector3(0.34, 0.37, 0.42))
 	_world = Node3D.new()
 	_viewport.add_child(_world)
 	_build_environment()
@@ -127,8 +147,16 @@ func _build_environment() -> void:
 	material.ground_horizon_color = Color(0.64, 0.65, 0.62)
 	sky.sky_material = material
 	env.sky = sky
+	# A pure sky ambient paints every shadowed face blue, which is what the first lit exteriors
+	# looked like. Keep most of the sky's colour but blend it toward a neutral daylight grey.
+	var ambient_rgb: Array = _config.get("ambient_color", [0.68, 0.71, 0.76])
+	var ambient_colour := Color(float(ambient_rgb[0]), float(ambient_rgb[1]),
+		float(ambient_rgb[2]))
+	var ambient_energy := float(_config.get("ambient_energy", 0.55))
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = float(_config.get("ambient_energy", 0.8))
+	env.ambient_light_sky_contribution = float(_config.get("ambient_sky_contribution", 0.6))
+	env.ambient_light_color = ambient_colour
+	env.ambient_light_energy = ambient_energy
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_EXPONENTIAL
@@ -137,11 +165,42 @@ func _build_environment() -> void:
 	env.fog_sky_affect = 0.0
 	world_env.environment = env
 	_world.add_child(world_env)
+	# One afternoon sun for every exterior source: objects, near terrain and the LOD ring all
+	# light from this node, so a job cannot drift into a second light rig.
+	var sun_cfg: Dictionary = _config.get("sun", {})
 	var sun := DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-38.0, -128.0, 0.0)
-	sun.light_energy = float(_config.get("sun_energy", 1.5))
-	sun.light_color = Color(1.0, 0.96, 0.88)
+	var angles: Array = sun_cfg.get("angles", [-38.0, -128.0, 0.0])
+	sun.rotation_degrees = Vector3(float(angles[0]), float(angles[1]), float(angles[2]))
+	sun.light_energy = float(sun_cfg.get("energy", _config.get("sun_energy", 1.8)))
+	var colour: Array = sun_cfg.get("color", [1.0, 0.96, 0.88])
+	sun.light_color = Color(float(colour[0]), float(colour[1]), float(colour[2]))
+	# Shadow reach follows the near block: beyond it the cascade would only cost fill rate.
+	# TES5/FO4 world units are ~1.4 cm, Starfield's are metres, so one default cannot serve both:
+	# 420 BU would be a 6 m shadow box in Skyrim (nothing casts), and 15000 would be 15 km on
+	# Eleos (every texel a building). The job can always pin `shadow_distance`.
+	var default_shadow_distance := 420.0
+	if str(_config.get("terrain", {}).get("source", "land_layers")) != "btd_surface":
+		default_shadow_distance = 15000.0
+	sun.shadow_enabled = bool(sun_cfg.get("shadows", true))
+	sun.directional_shadow_max_distance = float(
+		sun_cfg.get("shadow_distance", default_shadow_distance))
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+	sun.directional_shadow_blend_splits = true
 	_world.add_child(sun)
+	# fo4-world's ring/near shaders are self-lit from one shared tuple; hand them the same sun the
+	# objects use so the three layers cannot drift apart. They own those materials, we only set it.
+	# Contract (fo4-world, 2026-12-10): world-space y-up unit vector pointing AT the sun, sun
+	# colour x energy, and the ambient sky colour -- all three linear RGB, at most ~1.5 each.
+	var to_sun := sun.transform.basis.z.normalized()
+	var sun_linear := Vector3(sun.light_color.r, sun.light_color.g, sun.light_color.b) \
+		* sun.light_energy
+	var ambient_linear := Vector3(ambient_colour.r, ambient_colour.g, ambient_colour.b) \
+		* ambient_energy
+	# Dynamic lookup: the setter lives in fo4-world's branch of lod_ring_layer.gd, so this file
+	# must still load against a tree that has not merged it yet.
+	var setter := Callable(LodRingLayer, "set_scene_light")
+	if setter.is_valid():
+		setter.call(to_sun, sun_linear, ambient_linear)
 
 
 func _load() -> void:
@@ -535,8 +594,16 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	LodRingLayer.flat_ring_normals = bool(ring_cfg.get("debug_flat_ring_normals", false))
 	if ring_cfg.has("levels"):
 		return _load_lod_ring_levels(near_cells)
+	return _load_ring_band(ring_cfg, near_cells, _near_block_rect(near_cells), true)
+
+
+## One clipped LOD band: its own footprint (the rectangle it is cut outside of), its own tiles
+## and pages, and its own triangle accounting. `require_near_match` is true only for the band
+## that borders the near block.
+func _load_ring_band(band: Dictionary, near_cells: Dictionary, expected: Array,
+		require_near_match: bool) -> Dictionary:
 	var loaded_textures := 0
-	for page in ring_cfg.get("textures", []):
+	for page in band.get("textures", []):
 		var name := str(page.get("page", ""))
 		var raw_page := _read(str(page.get("path", "")), int(page.get("bytes", 0)), 33554432)
 		if raw_page.is_empty() or _sha(raw_page) != str(page.get("sha256", "")):
@@ -557,10 +624,7 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var fallback_page := ""
 	if _images.has("exterior_neutral_ground"):
 		fallback_page = "exterior_neutral_ground"
-	var near_heights: Dictionary = {}
-	for key in near_cells.keys():
-		near_heights[key] = near_cells[key].get("heights", [])
-	var footprint: Array = ring_cfg.get("footprint", [])
+	var footprint: Array = band.get("footprint", [])
 	var ring_rect: Array = []
 	if footprint.size() == 4:
 		ring_rect = [float(footprint[0]), float(footprint[1]),
@@ -568,17 +632,20 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	# The footprint must match the near block's own bounding box. A wrong order (e.g.
 	# [x0, y0, x1, y1] instead of [x_min, x_max, y_min, y_max]) yields a degenerate rect that
 	# silently cuts nothing, so the coarse ring then interleaves with the near ground.
-	var expected := _near_block_rect(near_cells)
 	var degenerate := ring_rect.size() != 4 or float(ring_rect[1]) - float(ring_rect[0]) <= 0.0 \
 		or float(ring_rect[3]) - float(ring_rect[2]) <= 0.0
-	if degenerate or expected.is_empty() or not _rect_matches(ring_rect, expected):
+	if degenerate:
+		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect, "near_block_rect": expected}
+		_fail("footprint_degenerate", 65)
+		return {}
+	if require_near_match and (expected.is_empty() or not _rect_matches(ring_rect, expected)):
 		_fail_detail = {"footprint": footprint, "ring_rect": ring_rect,
 			"near_block_rect": expected}
 		_fail("footprint_degenerate", 65)
 		return {}
 	var tiles: Dictionary = {}
 	var skipped: Array = []
-	for entry in ring_cfg.get("tiles", []):
+	for entry in band.get("tiles", []):
 		var tile_name := str(entry.get("tile", ""))
 		var origin := _tile_origin(str(entry.get("logical_path", "")))
 		if origin.is_empty():
@@ -621,6 +688,18 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 			diffuse = fallback_page
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"triangle_count": int(data.get("triangle_count", 0)), "diffuse": diffuse, "normal": ""}
+	# A band that produced nothing must say so: an empty page table used to load every tile
+	# with no material, draw nothing and still report success.
+	if tiles.is_empty():
+		_fail_detail = {"level": int(band.get("level", 0)), "skipped": skipped,
+			"footprint": band.get("footprint", [])}
+		_fail("lod_ring_no_tiles", 65)
+		return {}
+	if loaded_textures == 0 and not (band.get("textures") as Array).is_empty():
+		_fail_detail = {"level": int(band.get("level", 0)),
+			"pages": (band.get("textures") as Array).size(), "skipped": skipped}
+		_fail("lod_ring_no_pages", 65)
+		return {}
 	# Downward skirt along the near block edge, textured with the near ground page: it fills the
 	# gap between the 128 BU near-edge polyline and the 2048 BU ring edge (that gap is what showed
 	# the background colour as a line). Hanging below the edge keeps it out of the block interior.
@@ -637,6 +716,9 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	# recorded as the next thing to attack by densifying the ring's clipped inner edge (128 BU
 	# sampling snapped to the near edge polyline).
 	var skirt_triangles := 0
+	var near_heights: Dictionary = {}
+	for key in near_cells.keys():
+		near_heights[key] = near_cells[key].get("heights", [])
 	var report := LodRingLayer.add_ring(_world, tiles, ring_rect, _images, near_heights, false)
 	var drawn := 0
 	var triangles_in := 0
@@ -645,7 +727,7 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 		drawn += int(row.get("triangles_drawn", 0))
 		triangles_in += int(row.get("triangles_in", 0))
 		inside += int(row.get("triangles_inside", 0))
-	# The ring is cut around the near block; a surviving triangle means the clip failed.
+	# The band is cut around its footprint; a surviving triangle means the clip failed.
 	if inside != 0:
 		_fail_detail = {"triangles_inside": inside, "footprint": footprint}
 		_fail("lod_ring_inside_near_block", 65)
@@ -852,15 +934,21 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 	for draw in draw_rows:
 		var surface: Dictionary = surfaces[str(draw.surface_id)]
 		var material_row: Dictionary = surface.material
-		var mesh := _surface_mesh(surface, files, material_row)
+		# One mesh and one material per surface, shared by every instance: a 15k-draw exterior
+		# exhausts the renderer's RID pool when each draw allocates its own mesh and shader.
+		var mesh: ArrayMesh = _surface_cache.get(str(draw.surface_id))
 		if mesh == null:
-			missing += 1
-			continue
+			mesh = _surface_mesh(surface, files, material_row)
+			if mesh == null:
+				missing += 1
+				continue
+			_surface_cache[str(draw.surface_id)] = mesh
 		var instance := str(draw.instance_id)
 		var offset := float(offsets.get(instance, 0.0)) if bool(_config.get("ground_objects", true)) else 0.0
 		var positioned := _translate(draw.effective_world_source, 0.0, 0.0, offset)
 		var node := MeshInstance3D.new()
 		node.mesh = mesh
+		node.material_override = _object_material(material_row)
 		node.transform = _basis(positioned)
 		root.add_child(node)
 		drawn += 1
@@ -920,20 +1008,91 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 	arrays[Mesh.ARRAY_INDEX] = indices
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	var material := ShaderMaterial.new()
-	var shader := Shader.new()
-	shader.code = OBJECT_SHADER
-	material.shader = shader
-	var texture := _diffuse_texture(material_row)
-	if texture != null:
-		material.set_shader_parameter("diffuse_tex", texture)
-	else:
-		# A surface with no colour page (synthesized constant material) draws in the
-		# authored mid grey instead of sampling an unbound texture as black.
-		material.set_shader_parameter("tint", Color(0.45, 0.45, 0.45))
-	material.set_shader_parameter("alpha_cut", bool(material_row.raster.get("alpha_test", false)))
-	mesh.surface_set_material(0, material)
 	return mesh
+
+
+## One shader and one material per (texture, alpha-cut) pair, shared by every instance: a
+## 15k-draw exterior exhausts the renderer's RID pool when each draw owns its own mesh/shader.
+func _object_material(material_row: Dictionary) -> ShaderMaterial:
+	var alpha_cut := bool(material_row.raster.get("alpha_test", false))
+	var texture := _diffuse_texture(material_row)
+	var texture_key := "none"
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
+			texture_key = str(binding.texture_id)
+			break
+	var opacity := _opacity_texture(material_row)
+	var opacity_key := "none"
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "opacity" and binding.get("texture_id") != null:
+			opacity_key = str(binding.texture_id)
+			break
+	var threshold := float(material_row.raster.get("alpha_threshold", 0.5))
+	var tint := _material_tint(material_row)
+	# Every value that reaches a shader uniform belongs in the key: sharing one material
+	# between two tints is invisible in code and obvious only in the rendered frame.
+	var key := "%s|%s|%.2f|%s|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), threshold,
+		opacity_key, tint.r, tint.g, tint.b]
+	if _material_cache.has(key):
+		return _material_cache[key]
+	if _object_shader == null:
+		_object_shader = Shader.new()
+		_object_shader.code = OBJECT_SHADER
+	var material := ShaderMaterial.new()
+	material.shader = _object_shader
+	material.set_shader_parameter("diffuse_tex", texture if texture != null else _neutral_page())
+	if opacity != null:
+		material.set_shader_parameter("opacity_tex", opacity)
+	# Whether a cut-out surface owns a separate opacity page decides where the shader reads
+	# coverage from, so it is a shader input and not something the shader can infer.
+	material.set_shader_parameter("has_opacity", opacity != null)
+	material.set_shader_parameter("tint", tint)
+	material.set_shader_parameter("alpha_cut", alpha_cut)
+	material.set_shader_parameter("alpha_threshold", threshold)
+	_material_cache[key] = material
+	return material
+
+
+## Tint from the package: a constant-colour surface carries its authored linear colour, and a
+## surface with neither a colour page nor a tint keeps the mid-grey fill the viewer always used.
+func _material_tint(material_row: Dictionary) -> Color:
+	var raw: Variant = material_row.get("tint")
+	if raw == null:
+		raw = material_row.get("constant_color")
+	if raw is Array and (raw as Array).size() >= 3:
+		var values: Array = raw
+		var alpha := float(values[3]) if values.size() > 3 else 1.0
+		return Color(float(values[0]), float(values[1]), float(values[2]), alpha)
+	if raw is Color:
+		return raw
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) == "color" and binding.get("texture_id") != null:
+			return Color(1.0, 1.0, 1.0)
+	return Color(0.45, 0.45, 0.45)
+
+
+func _neutral_page() -> Texture2D:
+	if _images.has("object_neutral") and _images["object_neutral"] != null:
+		return _images["object_neutral"]
+	var image := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	image.fill(Color(1.0, 1.0, 1.0))
+	var texture := ImageTexture.create_from_image(image)
+	_images["object_neutral"] = texture
+	return texture
+
+
+func _opacity_texture(material_row: Dictionary) -> Texture2D:
+	for binding in material_row.get("bindings", []):
+		if str(binding.get("role", "")) != "opacity":
+			continue
+		var texture_id: Variant = binding.get("texture_id")
+		if texture_id == null:
+			return null
+		var key := str(texture_id)
+		if _images.has(key):
+			return _images[key]
+		return null
+	return null
 
 
 func _tangent_stream(tangents: PackedVector3Array, normals: PackedVector3Array) -> PackedFloat32Array:
@@ -1088,8 +1247,9 @@ func _shoot() -> void:
 ## and draws them with one two-layer shader. Pins are bytes+sha256 like every other input.
 
 const BTD_TERRAIN_SHADER := """shader_type spatial;
-render_mode cull_disabled, unshaded;
+render_mode cull_disabled;
 uniform sampler2D index_tex : filter_nearest;
+uniform sampler2D weight_tex : filter_linear;
 uniform sampler2D tex0 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex1 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex2 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
@@ -1101,8 +1261,6 @@ uniform float grid_size = 640.0;
 uniform float world_origin = -200.0;
 uniform float sample_step = 0.78125;
 uniform float tiling = 10.0;
-uniform vec3 sun_direction = vec3(0.42, 0.79, 0.44);
-uniform float ambient = 0.45;
 varying vec3 wp;
 vec3 pick(float idx, vec2 uv) {
 	vec3 c = texture(tex0, uv).rgb;
@@ -1120,14 +1278,20 @@ void fragment() {
 	vec2 native = vec2(wp.x, -wp.z);
 	vec2 idx_uv = (native - vec2(world_origin)) / (sample_step * grid_size);
 	vec4 layers = texture(index_tex, idx_uv);
+	// Layer indices stay per-sample, but the blend weight is read from its own linearly filtered
+	// page so the two materials cross-fade between samples instead of stepping between squares.
+	float weight = texture(weight_tex, idx_uv).r;
 	vec2 uv_tile = native / tiling;
 	vec3 albedo = mix(pick(floor(layers.r * 255.0 + 0.5), uv_tile),
-		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), layers.b);
-	// Same unshaded model as the object shader: geometric face normal against a fixed sun,
-	// so the viewer needs no light rig for either input.
+		pick(floor(layers.g * 255.0 + 0.5), uv_tile * 1.7), weight);
+	// Lit by the scene's sun like the objects: the terrain no longer carries its own light
+	// direction, so shadows and brightness stay consistent across both inputs.
 	vec3 n = normalize(cross(dFdx(wp), dFdy(wp)));
-	float light = ambient + (1.0 - ambient) * max(abs(dot(n, normalize(sun_direction))), 0.0);
-	ALBEDO = albedo * light;
+	if (dot(n, CAMERA_POSITION_WORLD - wp) < 0.0) { n = -n; }
+	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
+	ALBEDO = albedo;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
 }
 """
 
@@ -1145,6 +1309,9 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 		return {}
 	var index_raw := _pinned(index_pin, "btd_index")
 	if index_raw.is_empty():
+		return {}
+	var weight_raw := _pinned(cfg.get("weight", {}), "btd_weight")
+	if weight_raw.is_empty():
 		return {}
 	var heights_raw := _pinned(heights_pin, "btd_heights")
 	if heights_raw.is_empty():
@@ -1219,6 +1386,15 @@ func _load_btd_terrain(cfg: Dictionary) -> Dictionary:
 		_fail("btd_index_image", 65)
 		return {}
 	material.set_shader_parameter("index_tex", ImageTexture.create_from_image(image))
+	if weight_raw.size() != width * height:
+		_fail("btd_weight_size", 65)
+		return {}
+	var weight_image := Image.create_from_data(width, height, false, Image.FORMAT_R8, weight_raw)
+	if weight_image == null or weight_image.is_empty():
+		_fail("btd_weight_image", 65)
+		return {}
+	material.set_shader_parameter("weight_tex",
+		ImageTexture.create_from_image(weight_image))
 	var pages: Array = cfg.get("materials", [])
 	for slot in mini(pages.size(), 7):
 		var page_raw := _pinned(pages[slot], "btd_material")
