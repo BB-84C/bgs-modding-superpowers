@@ -80,6 +80,7 @@ var _objects: Dictionary = {}
 var _textures: Dictionary = {}
 var _package_dir: String = ""
 var _images: Dictionary = {}
+var _package_images: Dictionary = {}
 var _fail_code: int = 0
 var _loaded: bool = false
 var _fail_detail: Dictionary = {}
@@ -210,8 +211,9 @@ func _load() -> void:
 		_terrain = _load_btd_terrain(terrain_cfg)
 		if _fail_code != 0:
 			return
-		var btd_package_cfg: Dictionary = _config.get("package", {})
-		_objects = _load_objects(btd_package_cfg) if not btd_package_cfg.is_empty() else {"instances": 0}
+		_objects = _load_object_packages()
+		if _fail_code != 0:
+			return
 		_loaded = true
 		_pose_index = 0
 		_begin_pose()
@@ -249,11 +251,9 @@ func _load() -> void:
 		_terrain["ring"] = ring
 	_apply_debug_colors()
 
-	var package_cfg: Dictionary = _config.get("package", {})
-	if not package_cfg.is_empty():
-		_objects = _load_objects(package_cfg)
-	else:
-		_objects = {"instances": 0}
+	_objects = _load_object_packages()
+	if _fail_code != 0:
+		return
 
 	_loaded = true
 	_pose_index = 0
@@ -834,7 +834,34 @@ func _resolved_pages(doc: Dictionary, size: int) -> Dictionary:
 	return pages
 
 
-func _load_objects(package_cfg: Dictionary) -> Dictionary:
+func _load_object_packages() -> Dictionary:
+	var pins: Array = _config.get("packages", [])
+	if _config.has("package"):
+		pins = [_config["package"]]
+	if pins.is_empty():
+		return {"instances": 0}
+	var seen_instances: Dictionary = {}
+	var total := {"instances": 0, "grounded": 0, "alpha_cut": 0, "missing": 0, "texture_count": 0}
+	var parts: Array = []
+	for pin in pins:
+		# File, texture and surface IDs are only meaningful inside their own scene.json.
+		# Existing bound resources stay alive through MeshInstance3D, not through the cache.
+		_surface_cache.clear()
+		_material_cache.clear()
+		_package_images.clear()
+		var part := _load_objects(pin, seen_instances)
+		if _fail_code != 0:
+			return {}
+		parts.append(part)
+		for key in total:
+			total[key] += int(part.get(key, 0))
+	total["package_count"] = pins.size()
+	total["unique_placements"] = seen_instances.size()
+	total["parts"] = parts
+	return total
+
+
+func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dictionary:
 	var raw := _read(str(package_cfg.path), int(package_cfg.bytes), 268435456)
 	if raw.is_empty() or _sha(raw) != str(package_cfg.sha256):
 		_fail("package_pin", 65)
@@ -850,9 +877,16 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 		files[str(row.file_id)] = {"path": str(row.path), "bytes": int(row.get("bytes", 0))}
 	for row in scene.get("textures", []):
 		_load_package_texture(row, files)
-	var source_textures: Dictionary = {}
-	for row in scene.get("textures", []):
-		source_textures[str(row.texture_id)] = row
+	var local_instances: Dictionary = {}
+	for draw in scene.get("draws", []):
+		var identity := str(draw.instance_id).to_lower()
+		if seen_instances.has(identity):
+			_fail_detail = {"instance_id": identity, "package": str(package_cfg.path),
+				"first_package": seen_instances[identity]}
+			_fail("package_duplicate_instance", 65)
+			return {}
+		local_instances[identity] = str(package_cfg.path)
+	seen_instances.merge(local_instances)
 	var surfaces: Dictionary = {}
 	for row in scene.get("surfaces", []):
 		surfaces[str(row.surface_id)] = row
@@ -941,7 +975,8 @@ func _load_objects(package_cfg: Dictionary) -> Dictionary:
 		if bool(material_row.raster.get("alpha_test", false)):
 			alpha_cut += 1
 	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
-		"missing": missing, "texture_count": _images.size()}
+		"missing": missing, "texture_count": _package_images.size(),
+		"unique_placements": local_instances.size()}
 
 
 func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Dictionary) -> ArrayMesh:
@@ -1079,9 +1114,7 @@ func _opacity_texture(material_row: Dictionary) -> Texture2D:
 		if texture_id == null:
 			return null
 		var key := str(texture_id)
-		if _images.has(key):
-			return _images[key]
-		return null
+		return _package_images.get(key)
 	return null
 
 
@@ -1104,10 +1137,7 @@ func _diffuse_texture(material_row: Dictionary) -> Texture2D:
 		if texture_id == null:
 			break
 		var key := str(texture_id)
-		if _images.has(key):
-			return _images[key]
-		var row: Dictionary = _config.get("_textures", {}).get(key, {})
-		return null
+		return _package_images.get(key)
 	return null
 
 
@@ -1135,7 +1165,7 @@ func _read_whole(relative: String) -> PackedByteArray:
 
 func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
 	var key := str(row.get("texture_id", ""))
-	if key.is_empty() or _images.has(key):
+	if key.is_empty() or _package_images.has(key):
 		return
 	var file_row: Dictionary = files.get(str(row.get("file_id", "")), {})
 	var bytes := _read_whole(str(file_row.get("path", "")))
@@ -1154,7 +1184,7 @@ func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
 		bytes.slice(0, level_zero))
 	if image == null or image.is_empty():
 		return
-	_images[key] = ImageTexture.create_from_image(image)
+	_package_images[key] = ImageTexture.create_from_image(image)
 
 
 func _transform(matrix: Array, point: Vector3) -> Vector3:

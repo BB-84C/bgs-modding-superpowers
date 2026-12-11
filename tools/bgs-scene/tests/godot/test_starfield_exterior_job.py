@@ -4,6 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import bgs_scene_worker as worker
+import exterior_job_build as builder
 import starfield_exterior_view as sf
 
 
@@ -22,6 +23,40 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual(list(raw), [1, 1, 0, 255, 1, 0, 128, 255,
                                      1, 1, 0, 255, 1, 1, 0, 255])
         self.assertEqual(unresolved, 1)
+
+    def test_spatial_batches_own_every_placement_once(self):
+        def instance(ref, x, y):
+            return {'refr': ref, 'translation': [x, y, 12.0]}
+
+        rows = [instance('refr-00000005', 1.0, 0.0),
+                instance('refr-00000002', -0.01, 0.0),
+                instance('refr-00000003', 0.0, 0.0),
+                instance('refr-00000001', -100.0, 0.0),
+                instance('refr-00000004', 0.0, 0.0)]
+        packages = builder.partition_starfield_placements(rows, 2)
+        self.assertEqual([[r['refr'] for r in p] for p in packages],
+                         [['refr-00000001', 'refr-00000002'],
+                          ['refr-00000003', 'refr-00000004'], ['refr-00000005']])
+        self.assertEqual(builder.partition_starfield_placements(reversed(rows), 2), packages)
+        self.assertEqual(builder.partition_starfield_placements([], 2), [])
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            builder.partition_starfield_placements(rows + [rows[0]], 2)
+
+    def test_under_limit_preserves_single_package_input_order(self):
+        rows = [{'refr': 'refr-00000002', 'translation': [100, 0, 0]},
+                {'refr': 'refr-00000001', 'translation': [-1, 0, 0]}]
+        self.assertEqual(builder.partition_starfield_placements(rows, 2), [rows])
+
+    def test_exterior_package_forms_are_exclusive(self):
+        a = {'path': '/input/a/scene.json', 'bytes': 8, 'sha256': '0' * 64}
+        b = {'path': '/input/b/scene.json', 'bytes': 8, 'sha256': '1' * 64}
+        self.assertEqual(worker.exterior_package_pins({'package': a}), [a])
+        self.assertEqual(worker.exterior_package_pins({'packages': [a, b]}), [a, b])
+        self.assertEqual(worker.exterior_package_pins({}), [])
+        for bad in ({'package': a, 'packages': [b]}, {'packages': [a, a]},
+                    {'packages': []}, {'packages': [None]}):
+            with self.subTest(bad=bad), self.assertRaises(worker.WorkerError):
+                worker.exterior_package_pins(bad)
 
 
 if __name__ == '__main__':

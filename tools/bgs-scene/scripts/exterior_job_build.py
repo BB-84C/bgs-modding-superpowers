@@ -316,6 +316,79 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
     return final / "scene.json", skipped
 
 
+# The native exporter independently enforces this per package; do not raise its hard ceiling.
+STARFIELD_PACKAGE_PLACEMENTS = 4096
+
+
+def partition_starfield_placements(instances, limit=STARFIELD_PACKAGE_PLACEMENTS):
+    """Keep whole REFRs in deterministic spatial batches without changing their transforms."""
+    if not 1 <= limit <= STARFIELD_PACKAGE_PLACEMENTS:
+        raise ValueError("invalid Starfield package placement limit")
+    rows = list(instances)
+    if len({item["refr"].casefold() for item in rows}) != len(rows):
+        raise ValueError("Duplicate REFR in the Starfield package roster")
+    if len(rows) <= limit:
+        return [rows] if rows else []
+    cells = {}
+    for row in rows:
+        x, y = row["translation"][:2]
+        cell = (math.floor(y / SF.BTD.BTD_CELL_UNITS), math.floor(x / SF.BTD.BTD_CELL_UNITS))
+        cells.setdefault(cell, []).append(row)
+    batches, current = [], []
+    for cell in sorted(cells):
+        group = sorted(cells[cell], key=lambda item: item["refr"].casefold())
+        for start in range(0, len(group), limit):
+            part = group[start:start + limit]
+            if len(current) + len(part) > limit:
+                batches.append(current)
+                current = []
+            current.extend(part)
+    if current:
+        batches.append(current)
+    return batches
+
+
+def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid):
+    package = out / label
+    placements = out / (label + "-placements.txt")
+    models = {item["logical"]: models[item["logical"]] for item in batch}
+    W.write_place_matrix_file(placements, models, batch)
+    manifest = out / (label + "-source.json")
+    manifest.write_text(json.dumps({"schema": W.SCHEMA_VIEW_MANIFEST, "game": "starfield",
+                                    "xedit": {"pid": args.xedit_pid, "files": [args.file]},
+                                    "worldspace": {"formId": args.worldspace, "grid": grid},
+                                    "part": label, "placements": len(batch)}), encoding="utf-8")
+    attempt = 0
+    started = time.monotonic()
+
+    def run_export():
+        nonlocal attempt
+        attempt += 1
+        if package.exists():
+            shutil.rmtree(package)
+        return W._exporter_payload(args.exporter, [
+            "export-scene-package", "--game", "starfield", "--root", str(root),
+            "--cdb", str(args.cdb or root / SF.CDB), "--out", str(package), "--work-root", str(out),
+            "--dataset-id", "wrld-" + args.worldspace + "-" + label, "--revision", "1", "--json",
+            "--source-manifest", str(manifest), "--place-matrix-file", str(placements),
+            "--max-scene-models", str(STARFIELD_PACKAGE_PLACEMENTS),
+            "--max-scene-instances", str(STARFIELD_PACKAGE_PLACEMENTS), "--max-scene-draws", "65536"])
+
+    def freeze_dependencies(paths):
+        print("Starfield %s round %d: freezing %d named dependencies" % (label, attempt, len(paths)),
+              flush=True)
+        freeze(paths)
+
+    before = len(unavailable)
+    payload, skipped, dependencies = W.materialize_until_complete(run_export, root, freeze_dependencies)
+    info = {"part": label, "placements": len(batch), "models": len(models),
+            "counts": payload.get("data", {}).get("counts"), "skipped": len(skipped),
+            "skippedExamples": skipped[:8], "attempts": attempt,
+            "requestedDependencies": len(dependencies), "unavailable": len(unavailable) - before,
+            "elapsed_s": round(time.monotonic() - started, 2)}
+    return pin(package / "scene.json"), info
+
+
 def build_starfield(args):
     """Same exterior job shape; BTD replaces LAND, not the roster or renderer."""
     import time
@@ -375,48 +448,19 @@ def build_starfield(args):
     models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True)
     roster = {"rows": len(rows), "models": len(models), "instances": len(instances),
               "markers": markers, "effects": effects}
-    if len(instances) > 4096 or len(models) > 4096:
-        raise ValueError("Grid has %d placements and %d models; the native scene budget is 4096 each. "
-                         "Request a smaller grid." % (len(instances), len(models)))
+    batches = partition_starfield_placements(instances)
     t = time.monotonic()
     freeze(models)
     model_freeze_s = round(time.monotonic() - t, 2)
-    package = out / "package"
-    package_info = {}
-    if instances:
-        placements = out / "placements.txt"
-        W.write_place_matrix_file(placements, models, instances)
-        manifest = out / "source-manifest.json"
-        manifest.write_text(json.dumps({"schema": W.SCHEMA_VIEW_MANIFEST, "game": "starfield",
-                                        "xedit": {"pid": args.xedit_pid, "files": [args.file]},
-                                        "worldspace": {"formId": args.worldspace, "grid": grid}}),
-                            encoding="utf-8")
-        attempt = 0
-
-        def run_export():
-            nonlocal attempt
-            attempt += 1
-            # Each attempt owns its output. The exporter publishes atomically on success.
-            if package.exists():
-                shutil.rmtree(package)
-            return W._exporter_payload(args.exporter, [
-                "export-scene-package", "--game", "starfield", "--root", str(root),
-                "--cdb", str(args.cdb or root / SF.CDB), "--out", str(package), "--work-root", str(out),
-                "--dataset-id", "wrld-" + args.worldspace, "--revision", "1", "--json",
-                "--source-manifest", str(manifest), "--place-matrix-file", str(placements),
-                "--max-scene-models", "4096", "--max-scene-instances", "4096",
-                "--max-scene-draws", "65536"])
-
-        def freeze_dependencies(paths):
-            print("Starfield export round %d: freezing %d named dependencies" % (attempt, len(paths)),
-                  flush=True)
-            freeze(paths)
-
-        payload, skipped, dependencies = W.materialize_until_complete(
-            run_export, root, freeze_dependencies)
-        package_info = {"counts": payload.get("data", {}).get("counts"), "skipped": len(skipped),
-                        "skippedExamples": skipped[:8], "attempts": attempt,
-                        "requestedDependencies": len(dependencies), "unavailable": len(unavailable)}
+    t = time.monotonic()
+    package_pins, parts = [], []
+    for ordinal, batch in enumerate(batches, start=1):
+        label = "package" if len(batches) == 1 else "package-%03d" % ordinal
+        package_pin, info = export_starfield_batch(args, out, root, freeze, unavailable,
+                                                   models, batch, label, grid)
+        package_pins.append(package_pin)
+        parts.append(info)
+    package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
     export_s = round(time.monotonic() - t, 2)
     # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.
     x0, y0, x1, y1 = grid
@@ -433,8 +477,10 @@ def build_starfield(args):
            "poses": [{"id": "starfield-exterior", "camera": {
                "eye": args.eye or [cx - span * .35, z + span * .35, -cy + span * .45],
                "look_at": args.look_at or [cx, z, -cy], "up": [0, 1, 0], "fov": args.fov}}]}
-    if instances:
-        job["package"] = pin(package / "scene.json")
+    if len(package_pins) == 1:
+        job["package"] = package_pins[0]
+    elif package_pins:
+        job["packages"] = package_pins
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary = {"job": str(out / "job.json"), "roster": roster, "btd": terrain_receipt,
                "package": package_info, "timings": {"archive_index_s": index_s, "roster_s": roster_s,
