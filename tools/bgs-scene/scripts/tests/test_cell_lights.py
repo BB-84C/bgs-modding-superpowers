@@ -3,7 +3,9 @@
 Run: python -m unittest discover -s tools/bgs-scene/scripts/tests -v
 (or `python tools/bgs-scene/scripts/tests/test_cell_lights.py`)
 """
+import json
 import os
+from pathlib import Path
 import sys
 import unittest
 
@@ -139,7 +141,7 @@ class ParseTests(unittest.TestCase):
         fields = cell_lights._flatten(self.children, "Skyrim.esm", "00059A93")
         data = cell_lights.parse_ligh(fields)
         self.assertEqual(data["flagsText"], "Dynamic, Flicker")
-        self.assertEqual(data["flags"], cell_lights.FLAG_BITS["dynamic"] | cell_lights.FLAG_BITS["flicker"])
+        self.assertIsNone(data["flags"])  # The legacy walk supplies names, not raw bits.
         self.assertEqual(data["radius"], 512.0)
         self.assertEqual(data["color"], [round(198 / 255.0, 6), round(162 / 255.0, 6), round(100 / 255.0, 6)])
         self.assertEqual(data["flickerPeriod"], 0.0033)
@@ -193,7 +195,7 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(columns[2], "0005ED8F")
         self.assertEqual(columns[3], "00059A93")
         self.assertAlmostEqual(float(columns[12]), 260.991913, places=6)
-        self.assertEqual(int(columns[16]), cell_lights.FLAG_BITS["dynamic"] | cell_lights.FLAG_BITS["flicker"])
+        self.assertEqual(int(columns[16]), 0)  # Legacy text format requires an integer.
         self.assertAlmostEqual(float(columns[17]), 0.0033, places=6)
         self.assertTrue(any(line.startswith("cell ambient ") for line in text.splitlines()))
 
@@ -286,6 +288,54 @@ class CacheTests(unittest.TestCase):
         for light in document["lights"]:
             self.assertFalse(light.get("radiusFromRow"),
                              "without the option the radius still comes from the walk")
+
+
+class DaemonLightingTests(unittest.TestCase):
+    def test_fo4_recorded_response_needs_no_element_walk(self):
+        # Lighting-only projection of 0.38 cell.references for Earl Sterling's House;
+        # the 14 LIGH rows and cellLighting block retain their original values.
+        path = Path(__file__).with_name("fixtures") / "fo4-cell-00001E44-lights.json"
+        reply = json.loads(path.read_text(encoding="utf-8"))
+        calls = []
+
+        def call(command, args):
+            calls.append((command, args))
+            return reply
+
+        def unexpected_walk(*args):
+            self.fail(f"inline lighting must not walk elements: {args}")
+
+        refs = cell_lights.fetch_cell_references(call, "Fallout4.esm", "00001E44")
+        document = cell_lights.collect(refs, unexpected_walk, "Fallout4.esm", game="fallout4")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "cell.references")
+        self.assertIs(calls[0][1]["includeLightRadius"], True)
+        self.assertTrue(document["cell"]["interior"])
+        self.assertEqual(document["cellLighting"], reply["result"]["cellLighting"])
+        self.assertEqual(document["cellLighting"]["effective"]["nearHeightRange"], 10000.0)
+        self.assertEqual(document["cellLighting"]["effective"]["fogColorHighNear"],
+                         [0.294118, 0.388235, 0.380392])
+        self.assertEqual(len(document["lights"]), 14)
+        cool, warm = document["lights"][:2]
+        self.assertEqual((cool["flags"], cool["flagsBinary"]), (12289, "10000000000011"))
+        self.assertEqual(cool["radius"], 343.336365)
+        self.assertEqual(warm["radius"], 116.166001)
+        self.assertEqual(cool["fadeTime"], -1.0)
+        self.assertEqual(len([line for line in cell_lights.render_text(document).splitlines()
+                              if line.startswith("light ")]), 14)
+
+    def test_explicitly_absent_radius_uses_base_and_effective_wins(self):
+        reply = {"cell": CELL_REFS["cell"], "references": [{**CELL_REFS["references"][0],
+                 "lightRadius": {"present": False},
+                 "baseLight": {"radius": 512.0, "color": [1.0, 0.0, 0.0],
+                               "flags": 9, "flagsBinary": "1001"}}],
+                 "cellLighting": {"local": {"fogFar": 10}, "effective": {"fogFar": 30}}}
+        def unexpected_walk(*args):
+            self.fail(f"an explicitly absent XRDS does not require a re-read: {args}")
+        document = cell_lights.collect(reply, unexpected_walk, "Skyrim.esm")
+        self.assertEqual(document["lights"][0]["radius"], 512.0)
+        self.assertIn("cell fog 0.000000 0.000000 0.000000 0.0000 30.0000 1.0000",
+                      cell_lights.render_text(document))
 
 
 if __name__ == "__main__":
