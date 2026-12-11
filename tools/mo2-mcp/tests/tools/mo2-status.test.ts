@@ -77,6 +77,25 @@ describe("mo2_status", () => {
     expect(result.result.counts?.plugins_enabled).toBe(1);
   });
 
+  it("reads counts for the broker's live profile unless a profile was requested explicitly", async () => {
+    const root = await _setupMo2Root();
+    await mkdir(join(root, "Other"), { recursive: true });
+    await mkdir(join(root, "profiles", "ProfileB"), { recursive: true });
+    await writeFile(join(root, "profiles", "ProfileB", "modlist.txt"), "+ModA\n");
+    await writeFile(join(root, "profiles", "ProfileB", "plugins.txt"), "*Fallout4.esm\n*Patch.esp\n");
+    const ctx = _buildCtx(root);
+    ctx.pipeClient = {
+      isConnected: () => true,
+      call: async (method: string) => {
+        expect(method).toBe("profile.active");
+        return { ok: true, result: { name: "ProfileB" } };
+      },
+    } as ToolContext["pipeClient"];
+    const tool = getTool("mo2_status")!;
+    await expect(tool.handler({}, ctx)).resolves.toMatchObject({ result: { profile: "ProfileB", counts: { plugins_enabled: 2 } } });
+    await expect(tool.handler({ profile: "Default" }, ctx)).resolves.toMatchObject({ result: { profile: "Default", counts: { plugins_enabled: 1 } } });
+  });
+
   it("reports the startup-diagnostics surface without failing when the watchdog has no snapshot", async () => {
     // Point the reader at an empty state dir: no snapshot and no probe.ps1, so the
     // test never depends on this machine's live watchdog state.

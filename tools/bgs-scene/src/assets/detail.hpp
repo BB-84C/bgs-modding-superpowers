@@ -89,4 +89,10 @@ struct Nif {
     std::vector<std::string> unsupported,unconsumed;
 };
 Nif read_nif(const FileData&,NifDialect dialect=NifDialect::Fo4Bs130);
+struct NifTextureDependencies {
+    std::vector<std::string> materials, textures;
+    std::vector<Error> skipped;
+};
+NifTextureDependencies read_nif_texture_dependencies(const FileData&,NifDialect);
+std::vector<std::string> read_fo4_material_texture_slots(const FileData&);
 } // namespace bgs::scene::assets

@@ -1501,6 +1501,38 @@ Nif read_nif(const FileData& file,NifDialect dialect) {
     p.resolve_inline_materials();
     p.graph();return std::move(p.out);
 }
+NifTextureDependencies read_nif_texture_dependencies(const FileData& file,NifDialect dialect) {
+    Parser p(file,dialect);p.read_table();
+    NifTextureDependencies out;
+    // Inventory declared bindings, not just the drawable subset. A bad or
+    // unsupported geometry, shader tail, or sibling binding must not hide
+    // its texture set. Never inspect arbitrary strings or decode triangles.
+    for(const auto& b:p.blocks) {
+        Reader r(std::span(file.bytes).subspan(b.offset,b.size),b.type);
+        try {
+            if(b.type=="BSShaderTextureSet") {
+                const auto n=r.u32();count(r,n,4,"texture-set slots",32);
+                for(uint32_t i=0;i<n;++i) {
+                    auto raw=r.sized_string();
+                    if(!raw.empty()&&raw.back()=='\0')raw.pop_back();
+                    if(!raw.empty())out.textures.push_back(std::move(raw));
+                }
+            } else if(dialect==NifDialect::Fo4Bs130&&
+                      (b.type=="BSLightingShaderProperty"||b.type=="BSEffectShaderProperty")) {
+                if(b.type=="BSLightingShaderProperty")r.skip(4); // BS130 shader type before NiObjectNET
+                auto raw=p.name(r,b.offset);
+                // A NiObjectNET name can also be a label, not a material path.
+                auto folded=raw;
+                for(char& c:folded)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+                if(folded.ends_with(".bgsm")||folded.ends_with(".bgem"))out.materials.push_back(std::move(raw));
+            }
+        } catch(const Error& e) {
+            if(e.code()=="resource_limit")throw;
+            out.skipped.emplace_back(e.code(),e.what(),Json::Object{{"block_type",b.type},{"offset",b.offset}});
+        }
+    }
+    return out;
+}
 } // namespace bgs::scene::assets
 
 namespace bgs::scene {

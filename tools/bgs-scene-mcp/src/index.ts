@@ -7,6 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ExteriorStream, streamCamera } from "./exterior-stream.js";
 
 import {
   buildWorkerArgv,
@@ -29,6 +30,7 @@ import {
   readRoster,
   readXeditSession,
   resolveViewGame,
+  xeditSourceIdentity,
   xeditRegistryRoot,
   type ViewGame,
   type XeditSessionRecord,
@@ -47,6 +49,7 @@ import {
 } from "./registry.js";
 import {
   buildRecordBatch,
+  mergeRecordSelectors,
   framePosition,
   isRecordSelector,
   moveCamera,
@@ -127,10 +130,14 @@ class SceneSession implements SessionLike {
   adopted = false;
   /** False for an exterior job: one finite render, no resident worker to drive. */
   resident = true;
+  stream?: ExteriorStream;
   /** Zero-config session facts: the xEdit session it renders, and its preset/last camera. */
   xeditSession?: string;
   game?: string;
   xeditPid?: number;
+  xeditSource?: string;
+  trackedRecords: string[] = [];
+  recordUpdatePending = false;
   presetInterior?: Camera;
   lastCamera?: Camera;
   cellFile?: string;
@@ -176,6 +183,15 @@ class SceneSession implements SessionLike {
     return this.closed;
   }
 
+  xeditStatus(): Record<string, unknown> | null {
+    if (!this.xeditSession) return null;
+    const record = readXeditSession(this.xeditSession);
+    const connected = !!record && record.daemonPid === this.xeditPid && isPidAlive(record.daemonPid)
+      && (!this.xeditSource || xeditSourceIdentity(record) === this.xeditSource);
+    return { status: connected ? "connected" : "disconnected", session: this.xeditSession,
+      pid: this.xeditPid ?? null, trackedRecords: this.trackedRecords.length };
+  }
+
   snapshot(): unknown {
     return {
       sessionId: this.id,
@@ -190,6 +206,8 @@ class SceneSession implements SessionLike {
       outDir: this.outDir ?? null,
       adopted: this.adopted,
       resident: this.resident,
+      xedit: this.xeditStatus(),
+      streaming: !!this.stream,
     };
   }
 
@@ -210,6 +228,8 @@ class SceneSession implements SessionLike {
       xeditSession: this.xeditSession,
       game: this.game,
       xeditPid: this.xeditPid,
+      xeditSource: this.xeditSource,
+      trackedRecords: this.trackedRecords,
       outDir: this.outDir,
       resident: this.resident,
     };
@@ -287,8 +307,11 @@ function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Paramet
   });
 }
 
-function newSessionId(): string {
-  return `sc_${Math.random().toString(16).slice(2, 10)}`;
+interface SceneCallWork {
+  id?: string;
+  worker?: RunOutcome;
+  releaseAssets?: () => void;
+  keep?: boolean;
 }
 
 /**
@@ -335,6 +358,8 @@ const TOOL_DEFINITIONS = [
         out: { type: "string", description: "Absolute directory that receives captured PNGs. Default: a folder inside the session work root, which scene_close deletes — pass this when the image must outlive the session." },
         receipt: { type: "string", enum: ["file", "inline"], description: "Use inline to write only the first PNG to out. The receipt still appears in the response. Default: file (also writes a JSON sidecar when starting from xEdit)." },
         worldspace: { type: "string", description: "WRLD form id (e.g. \"0000003C\" for Tamriel): render an exterior cell grid of that worldspace in one call. Also accepted by scene_start." },
+        stream: { type: "boolean", description: "FO4 Stock: keep a resident exterior with streaming LAND and objects." },
+        windowSize: { type: "integer", minimum: 1, maximum: 9, description: "Odd near-window side length, default 5 (stream only)." },
         grid: { type: "array", items: { type: "number" }, description: "Inclusive cell grid [x0, y0, x1, y1] for worldspace, e.g. [4, -12, 6, -10]." },
         ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document; the chain builds LOD 4 and 16 bands itself when omitted." },
         cameraHeight: { type: "number", description: "Exterior overview eye height above the ground in game units (default 750)." },
@@ -381,6 +406,7 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         records: { type: "array", items: { type: "string" }, description: "FILE:FORMID records to re-read from the xEdit session and push into the resident worker (zero-config apply)." },
+        xeditSession: { type: "string", description: "Rebind this resident scene to a live xEdit session on the same game/Data. Re-read previously applied records from the replacement session without restarting Godot." },
         batch: { type: "object", description: "Inline record update batch object." },
         batchPath: { type: "string", description: "Absolute path to a record update batch JSON file instead of `batch`." },
       },
@@ -468,7 +494,8 @@ function exteriorCamera(args: Record<string, unknown>): Record<string, unknown> 
 }
 
 /** The exterior overview knobs, forwarded to the worker's own camera selection. */
-function stockCellAssetSource(record: XeditSessionRecord): string | undefined {
+function cellAssetSource(record: XeditSessionRecord): string | undefined {
+  if (record.launchMode === "mo2" && record.moRoot && record.moProfile) return `mo2:${record.moRoot}:${record.moProfile}`;
   if (!record.dataPath || !["stock-read-only", "stock-owned-edit"].includes(record.launchMode)) return undefined;
   return `data:${record.dataPath}${record.pluginsFile ? `|${record.pluginsFile}` : ""}`;
 }
@@ -482,8 +509,7 @@ function overviewKnobs(args: Record<string, unknown>): { height?: number; distan
 }
 
 function viewWorkMayBeActive(workRoot: string, id: string, outcome?: RunOutcome): boolean {
-  if (!outcome || outcome.ok) return false;
-  if (outcome.code === "worker_timeout") return true;
+  if (outcome?.code === "worker_timeout") return true;
   const dir = join(workRoot, id);
   try {
     const control = join(dir, "control.json");
@@ -571,6 +597,8 @@ async function main(): Promise<void> {
     session.xeditSession = record.xeditSession;
     session.game = record.game;
     session.xeditPid = record.xeditPid;
+    session.xeditSource = record.xeditSource;
+    session.trackedRecords = record.trackedRecords ?? [];
     session.outDir = record.outDir;
     if (record.resident === false) {
       // A finite exterior job has no worker to re-attach: drop its record and its frames.
@@ -606,7 +634,7 @@ async function main(): Promise<void> {
     }, true);
   }
 
-  function failure(tool: string, outcome: RunOutcome) {
+  function failure(tool: string, outcome: RunOutcome, resolved?: Record<string, unknown>) {
     return jsonResult({
       ok: false,
       tool,
@@ -614,12 +642,26 @@ async function main(): Promise<void> {
       summary: outcome.message ?? "scene worker command failed",
       exitCode: outcome.exitCode ?? null,
       detail: outcome.detail ?? null,
+      ...(resolved ? { resolved } : {}),
     }, true);
   }
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 
-  async function callTool(name: string, args: Record<string, unknown>) {
+  async function callTool(name: string, args: Record<string, unknown>, scratch: SceneCallWork = {}) {
+    function allocateWork(prefix: "sc" | "sv") {
+      const id = `${prefix}_${randomBytes(8).toString("hex")}`;
+      const workRoot = join(settings.workRoot, id);
+      // No recursive creation: an existing directory is never ours to remove.
+      mkdirSync(workRoot);
+      scratch.id = id;
+      return { id, workRoot };
+    }
+    const runCapture = async (...parameters: Parameters<typeof runWorker>) => {
+      const outcome = await runWorker(...parameters);
+      scratch.worker = outcome;
+      return outcome;
+    };
     if ((name === "scene_start" || name === "scene_view") && args.receipt !== undefined &&
         args.receipt !== "inline" && args.receipt !== "file") {
       return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: 'receipt must be "file" or "inline"' }, true);
@@ -667,9 +709,7 @@ async function main(): Promise<void> {
         try { outDir = resolveOutDir(args.out); } catch (error) {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
         }
-        const id = newSessionId();
-        const workRoot = join(settings.workRoot, id);
-        mkdirSync(workRoot, { recursive: true });
+        const { id, workRoot } = allocateWork("sc");
         const config: WorkerConfig = {
           python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,
           workRoot, sessionId: id, timeoutSeconds: settings.timeoutSeconds, device: settings.device,
@@ -677,7 +717,53 @@ async function main(): Promise<void> {
           height: settings.height, msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
           exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
         };
-        const outcome = await runWorker(config, "view", {
+        if (args.stream === true) {
+          let stream: ExteriorStream | undefined;
+          try {
+            if (game !== "fallout4" || xsession.launchMode !== "stock-read-only" || xsession.gameMode !== "Fallout4") {
+              throw new Error("streaming currently requires a Fallout4 stock-read-only xEdit session");
+            }
+            const worldspace = String(args.worldspace).trim().toUpperCase();
+            if (!/^(FALLOUT4\.ESM:)?0{0,6}3C$/.test(worldspace)) throw new Error("FO4 streaming currently supports Commonwealth (0000003C)");
+            if (grid[2] < grid[0] || grid[3] < grid[1] || grid[2] - grid[0] >= 32 || grid[3] - grid[1] >= 32) {
+              throw new Error("streaming grid must be ordered and at most 32x32 cells");
+            }
+            const size = args.windowSize ?? 5;
+            if (typeof size !== "number" || !Number.isInteger(size) || size < 1 || size > 9 || size % 2 === 0) throw new Error("windowSize must be odd, in 1..9");
+            const x = (grid[0] + grid[2] + 1) * 2048;
+            const z = -(grid[1] + grid[3] + 1) * 2048;
+            const camera = streamCamera(args.camera ?? { eye: [x, 0, z], look_at: [x + 800, -28, z], fov: args.fov ?? 68 });
+            for (const key of ["width", "height"] as const) {
+              if (args[key] === undefined) continue;
+              const n = args[key];
+              if (typeof n !== "number" || !Number.isInteger(n) || n < 64 || n > 4096) throw new Error(`${key} must be an integer in 64..4096`);
+              config[key] = n;
+            }
+            stream = new ExteriorStream(config, { worldspace: "0000003C", grid, size, camera, dataDir: xsession.dataPath,
+              xeditPid: xsession.daemonPid, exporter: settings.exporter, terrain: process.env.BGS_SCENE_TERRAIN,
+              archive: process.env.BGS_SCENE_BGS_ARCHIVE || process.env.BGS_ARCHIVE_EXE || "D:\\RE\\.dsh\\tools\\bgs-archive\\bgs-archive.exe" });
+            const ready = await stream.ready;
+            if (typeof ready.pid !== "number" || !isPidAlive(ready.pid)) throw new Error("stream renderer PID is not live");
+            const session = sessions.add(new SceneSession({ id, workRoot, scenePath: "", pid: ready.pid,
+              sessionDir: join(workRoot, id), captureSize: [config.width ?? 1280, config.height ?? 720], deviceName: config.deviceName }));
+            session.stream = stream;
+            session.xeditSession = xeditSelector;
+            session.xeditPid = xsession.daemonPid;
+            session.outDir = outDir;
+            session.game = game;
+            stream.exited.then(() => {
+              sessions.delete(id);
+              removeSessionWorkRoot(settings.workRoot, id);
+            });
+            // Stdio EOF closes this owner-bound session; no legacy resident re-adoption.
+            return jsonResult({ ok: true, tool: name, sessionId: id, data: { ...ready, session: session.snapshot() } });
+          } catch (error) {
+            if (stream) { try { await stream.close(60_000); } catch { /* preserve in-flight diagnostics */ } }
+            if (!stream?.active) removeSessionWorkRoot(settings.workRoot, id);
+            return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: (error as Error).message }, true);
+          }
+        }
+        const outcome = await runCapture(config, "view", {
           game, xeditPid: xsession.daemonPid, worldspace: String(args.worldspace).trim(), grid,
           ring: typeof args.ring === "string" ? args.ring : undefined, dataDir: xsession.dataPath,
           exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
@@ -718,6 +804,9 @@ async function main(): Promise<void> {
         }
         const game = (typeof args.game === "string" ? args.game : resolveViewGame(xsession)) as ViewGame | undefined;
         if (!game) return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: `gameMode "${xsession.gameMode}" has no scene product profile.` }, true);
+        if (typeof args.preset === "string" && args.preset !== "interior") {
+          return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: `unknown preset "${args.preset}" (supported: interior)` }, true);
+        }
         const xeditPid = xsession.daemonPid;
         const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
         const wantsWorldspace = typeof args.worldspace === "string" && args.worldspace.trim() !== "";
@@ -735,13 +824,10 @@ async function main(): Promise<void> {
         try { outDir = resolveOutDir(args.out); } catch (error) {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
         }
-        const id = newSessionId();
-        const workRoot = join(settings.workRoot, id);
-        mkdirSync(workRoot, { recursive: true });
+        const { id, workRoot } = allocateWork("sc");
         let root: string;
         let rosterNifs = 0;
         let assetsCached = false;
-        let releaseAssets: (() => void) | undefined;
         try {
           const roster = await readRoster({
             python: settings.python, script: settings.script, game,
@@ -753,7 +839,7 @@ async function main(): Promise<void> {
             workRoot, cacheRoot: settings.workRoot, sessionKey: id, game, session: xsession,
             nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
           });
-          releaseAssets = materialized.release;
+          scratch.releaseAssets = materialized.release;
           root = materialized.root;
           rosterNifs = roster.nifs.length;
           assetsCached = materialized.cached;
@@ -769,23 +855,17 @@ async function main(): Promise<void> {
         };
         if (typeof args.width === "number") config.width = args.width;
         if (typeof args.height === "number") config.height = args.height;
-        const outcome = await runWorker(config, "view", {
+        const outcome = await runCapture(config, "view", {
           game, xeditPid, records, cell: wantsCell ? String(args.cell).trim() : undefined,
           root, exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
-          assetSource: wantsCell ? stockCellAssetSource(xsession) : undefined,
+          assetSource: wantsCell ? cellAssetSource(xsession) : undefined,
           camera: preset, keepSession: true,
-        }).finally(() => {
-          releaseAssets?.();
-          maintainFrozenCache();
         });
         if (!outcome.ok) return failure(name, outcome);
         const data = outcome.data ?? {};
         const receiptCamera = (data as { camera?: unknown }).camera;
         let startCamera: Camera | undefined;
         try { startCamera = normalizeCamera(receiptCamera); } catch { startCamera = preset; }
-        if (typeof args.preset === "string" && args.preset !== "interior") {
-          return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: `unknown preset "${args.preset}" (supported: interior)` }, true);
-        }
         const session = sessions.add(new SceneSession({
           id, workRoot, scenePath: (data.package as { path?: string } | undefined)?.path ?? join(workRoot, `${id}-pkg`, "scene.json"),
           pid: (data.worker as { start?: { pid?: number } } | undefined)?.start?.pid ?? null,
@@ -796,6 +876,7 @@ async function main(): Promise<void> {
         session.xeditSession = xeditSelector;
         session.game = game;
         session.xeditPid = xeditPid;
+        session.xeditSource = xeditSourceIdentity(xsession);
         const startedCell = (data as { cell?: { file?: unknown } }).cell?.file;
         if (typeof startedCell === "string" && startedCell) session.cellFile = startedCell;
         session.presetInterior = startCamera;
@@ -817,9 +898,7 @@ async function main(): Promise<void> {
       try { packageOutDir = resolveOutDir(args.out); } catch (error) {
         return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
       }
-      const id = newSessionId();
-      const workRoot = join(settings.workRoot, id);
-      mkdirSync(workRoot, { recursive: true });
+      const { id, workRoot } = allocateWork("sc");
       const deviceName = typeof args.deviceName === "string" && args.deviceName.trim() ? args.deviceName.trim() : settings.deviceName;
       const adapterIndex = typeof args.adapterIndex === "number" && Number.isFinite(args.adapterIndex) ? args.adapterIndex : settings.adapterIndex;
       const config: WorkerConfig = {
@@ -846,7 +925,7 @@ async function main(): Promise<void> {
       } catch (error) {
         return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
       }
-      const outcome = await runWorker(config, "start", { scene: packagePath, camera });
+      const outcome = await runCapture(config, "start", { scene: packagePath, camera });
       if (!outcome.ok) return failure(name, outcome);
       const data = outcome.data ?? {};
       const session = sessions.add(new SceneSession({
@@ -909,14 +988,8 @@ async function main(): Promise<void> {
     if (name === "scene_view") {
       const invalidSize = [args.width, args.height].some(n => n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n <= 0));
       if (invalidSize) return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "width and height must be positive integers" }, true);
-      const id = `sv_${randomBytes(8).toString("hex")}`;
-      const workRoot = join(settings.workRoot, id);
-      // Only remove the private directory we successfully created for this call.
-      mkdirSync(workRoot);
-      let releaseAssets: (() => void) | undefined;
-      let outcome: RunOutcome | undefined;
+      const { id, workRoot } = allocateWork("sv");
       const keepSession = args.keepSession === true && !args.worldspace;
-      try {
       const records = Array.isArray(args.record) ? args.record.filter((entry): entry is string => typeof entry === "string" && entry.includes(":")) : [];
       const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
       const wantsWorldspace = typeof args.worldspace === "string" && args.worldspace.trim() !== "";
@@ -967,9 +1040,9 @@ async function main(): Promise<void> {
               workRoot, cacheRoot: settings.workRoot, sessionKey: id, game: resolvedGame as ViewGame, session: sessionRecord,
               nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
             });
-            releaseAssets = materialized.release;
+            scratch.releaseAssets = materialized.release;
             resolvedRoot = materialized.root;
-            if (wantsCell) assetSource = stockCellAssetSource(sessionRecord);
+            if (wantsCell) assetSource = cellAssetSource(sessionRecord);
             derived = {
               ...derived,
               assets: {
@@ -1008,7 +1081,7 @@ async function main(): Promise<void> {
         msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
         exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
       };
-      outcome = await runWorker(config, "view", {
+      const outcome = await runCapture(config, "view", {
         game: resolvedGame,
         xeditPid: resolvedPid,
         records,
@@ -1032,10 +1105,8 @@ async function main(): Promise<void> {
         keepSession,
         keepPackage: args.keepPackage === true,
       });
-      if (!outcome.ok) {
-        const failed = failure(name, outcome);
-        return derived ? jsonResult({ ok: false, tool: name, code: (outcome as { code?: string }).code, summary: (outcome as { message?: string }).message, resolved: derived }, true) : failed;
-      }
+      if (!outcome.ok) return failure(name, outcome, derived);
+      scratch.keep = keepSession || args.keepPackage === true;
       const data: Record<string, unknown> = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
       const png = (data.png as { path?: string } | undefined)?.path;
       if (typeof png === "string") {
@@ -1046,18 +1117,7 @@ async function main(): Promise<void> {
         }
       }
       return jsonResult({ ok: true, tool: name, data });
-      } finally {
-        releaseAssets?.();
-        // JS evaluates the return (including the inline PNG read) before finally.
-        // Named output directories are outside this private root. Keep explicit
-        // retention requests and a failed worker whose exit cannot be confirmed.
-        const retained = outcome?.ok && (keepSession || args.keepPackage === true);
-        if (!retained && !viewWorkMayBeActive(workRoot, id, outcome)) {
-          try { rmSync(workRoot, { recursive: true, force: true, maxRetries: 3 }); }
-          catch (error) { console.error(`scene_view ${id} cleanup failed: ${String(error)}`); }
-        }
-        maintainFrozenCache();
-      }
+
     }
 
     reapClosed();
@@ -1097,6 +1157,41 @@ async function main(): Promise<void> {
     const session = picked.session;
     if (session.isClosed) return jsonResult({ ok: false, tool: name, code: "session_closed", summary: `Session ${session.id} is already closed.` }, true);
     const config = session.config();
+
+    if (session.stream) {
+      try {
+        if (name === "scene_camera") {
+          const camera = streamCamera(args.camera ?? { eye: args.eye, look_at: args.look_at, up: args.up, fov: args.fov });
+          const data = await session.stream.request("camera", { camera });
+          return jsonResult({ ok: true, tool: name, sessionId: session.id, data });
+        }
+        if (name === "scene_status") {
+          const details = await session.stream.request("status");
+          return jsonResult({ ok: true, tool: name, sessionId: session.id, data: { ...details, session: session.snapshot() } });
+        }
+        if (name === "scene_capture") {
+          const out = resolveOutDir(args.out) ?? session.outDir;
+          const data = await session.stream.request("capture");
+          const frame = data.frame as { path: string };
+          let outFile: string | undefined;
+          if (out) {
+            outFile = join(out, `${session.id}-shot-${String(data.seq)}.png`);
+            copyFileSync(frame.path, outFile);
+          }
+          return imageEnvelope(frame.path, { ok: true, tool: name, sessionId: session.id, data: { ...data, outFile } });
+        }
+        if (name === "scene_close") {
+          const exitCode = await session.stream.close(settings.exitTimeoutSeconds * 1000);
+          if (exitCode !== 0 || (session.pid !== null && isPidAlive(session.pid))) throw new Error("exterior renderer did not confirm orderly close");
+          sessions.delete(session.id);
+          const cleanup = removeSessionWorkRoot(settings.workRoot, session.id);
+          return jsonResult({ ok: true, tool: name, sessionId: session.id, data: { status: "closed", exitCode, cleanup } });
+        }
+        throw new Error("streaming supports perspective camera, capture, status and close; record edits are not live in this cache");
+      } catch (error) {
+        return jsonResult({ ok: false, tool: name, code: "exterior_stream", summary: (error as Error).message }, true);
+      }
+    }
 
     if (!session.resident) {
       // An exterior job posed and captured once and exited; there is no worker to drive.
@@ -1235,28 +1330,55 @@ async function main(): Promise<void> {
         const applySelectors = Array.isArray(args.records)
           ? args.records.filter((entry): entry is string => typeof entry === "string" && entry.includes(":"))
           : [];
-        if (applySelectors.length > 0) {
-          if (!session.xeditSession || !session.game || session.xeditPid === undefined) {
-            return jsonResult({ ok: false, tool: name, code: "not_zero_config", summary: "records: needs a session started from an xEdit session" }, true);
+        const rebind = typeof args.xeditSession === "string" ? args.xeditSession.trim() : undefined;
+        if (applySelectors.length > 0 || rebind !== undefined) {
+          const reject = (code: string, summary: string) => jsonResult({ ok: false, tool: name, code, summary }, true);
+          if (!session.xeditSession || !session.game || session.xeditPid === undefined || !session.resident) {
+            return reject("not_zero_config", "Record updates need a resident scene started from xEdit");
           }
-          let batch;
+          if (args.batch !== undefined || args.batchPath !== undefined) return reject("invalid_request", "Use records/xeditSession or a batch, not both");
+          if (session.recordUpdatePending) return reject("record_update_busy", "A record update is already in progress");
+          const selector = rebind ?? session.xeditSession;
+          if (!/^xs_[a-f0-9]+$/.test(selector)) return reject("invalid_request", "xeditSession must be an xs_ session id");
+          const target = readXeditSession(selector);
+          const changing = selector !== session.xeditSession;
+          if (!target || !isPidAlive(target.daemonPid) || (!changing && target.daemonPid !== session.xeditPid)) {
+            return reject("xedit_disconnected", `xEdit session ${selector} is disconnected; supply a live replacement session`);
+          }
+          if (changing && (!session.xeditSource || xeditSourceIdentity(target) !== session.xeditSource)) {
+            return reject("xedit_incompatible", "Replacement must use the same game, Data directory and asset profile as the resident scene");
+          }
+          const previous = session.xeditSession;
+          session.recordUpdatePending = true;
           try {
-            const roster = await readRoster({
-              python: settings.python, script: settings.script, game: session.game as ViewGame,
-              xeditPid: session.xeditPid, record: applySelectors,
-            });
-            const status = await runWorker(config, "status");
-            if (!status.ok) return failure(name, status);
-            const revision = Number((status.data as { state_revision?: unknown })?.state_revision ?? 0);
-            batch = buildRecordBatch((roster.records ?? []) as unknown as RosterRecord[], Number.isFinite(revision) ? revision : 0);
+            const refresh = mergeRecordSelectors(applySelectors, changing ? session.trackedRecords : []);
+            let applied: Record<string, unknown> | undefined;
+            let extra: Record<string, unknown> = {};
+            if (refresh.length) {
+              const status = await runWorker(config, "status");
+              if (!status.ok) return failure(name, status);
+              const revision = Number(status.data?.state_revision ?? 0);
+              const roster = await readRoster({ python: settings.python, script: settings.script, game: session.game as ViewGame,
+                xeditPid: target.daemonPid, record: refresh, winning: true });
+              const batch = buildRecordBatch((roster.records ?? []) as unknown as RosterRecord[], revision);
+              const file = join(session.workRoot, `batch-records-${randomBytes(8).toString("hex")}.json`);
+              writeFileSync(file, JSON.stringify(batch, null, 2), { flag: "wx" });
+              const outcome = await runWorker(config, "apply-records", { batch: file });
+              if (!outcome.ok) return failure(name, outcome);
+              applied = outcome.data;
+              extra = { batchPath: file, batch };
+              session.trackedRecords = mergeRecordSelectors(batch.updates.map(({ record }) => `${record.file}:${record.formId}`), session.trackedRecords);
+            }
+            session.xeditSession = selector;
+            session.xeditPid = target.daemonPid;
+            persist(session);
+            return jsonResult({ ok: true, tool: name, sessionId: session.id, ...extra,
+              data: { ...applied, xedit: session.xeditStatus(),
+                ...(changing ? { reboundFrom: previous, refreshedRecords: refresh,
+                  refreshScope: "placements previously applied via records, plus requested records; other geometry and raw batches were not refreshed" } : {}) } });
           } catch (error) {
-            return jsonResult({ ok: false, tool: name, code: "batch", summary: `Could not build the record batch: ${(error as Error).message}` }, true);
-          }
-          const file = join(session.workRoot, `batch-records-${Date.now()}.json`);
-          writeFileSync(file, JSON.stringify(batch, null, 2), { flag: "wx" });
-          const outcome = await runWorker(config, "apply-records", { batch: file });
-          if (!outcome.ok) return failure(name, outcome);
-          return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data, batchPath: file, batch });
+            return reject("batch", `Could not refresh records: ${(error as Error).message}`);
+          } finally { session.recordUpdatePending = false; }
         }
         const batchPath = args.batchPath
           ? requireAbsoluteFile(args.batchPath, "batchPath")
@@ -1281,6 +1403,7 @@ async function main(): Promise<void> {
           ok: true, tool: name, sessionId: session.id,
           data: {
             ...(outcome.data ?? {}),
+            xedit: session.xeditStatus(),
             adopted: session.adopted,
             adoptedAtStartup: adoptedSessions,
             reclaimedAtStartup: reclaimedSessions,
@@ -1318,9 +1441,38 @@ async function main(): Promise<void> {
     }
   }
 
+  async function captureTool(name: string, args: Record<string, unknown>) {
+    const scratch: SceneCallWork = {};
+    let result: Awaited<ReturnType<typeof callTool>>;
+    let cleanup: ReturnType<typeof removeSessionWorkRoot> | undefined;
+    try {
+      result = await callTool(name, args, scratch);
+    } catch (error) {
+      if (!scratch.id) throw error;
+      result = jsonResult({ ok: false, tool: name, code: "capture_failed", summary: String(error) }, true);
+    } finally {
+      scratch.releaseAssets?.();
+      if (scratch.id && !sessions.get(scratch.id) && !scratch.keep) {
+        const root = join(settings.workRoot, scratch.id);
+        cleanup = viewWorkMayBeActive(root, scratch.id, scratch.worker)
+          ? { removed: false, reason: "worker exit not confirmed" }
+          : removeSessionWorkRoot(settings.workRoot, scratch.id, typeof args.out === "string" ? args.out.trim() : undefined);
+      }
+    }
+    // The PNG has been read into the response before the private work is removed.
+    // An explicit out and the sibling frozen cache are not owned by this attempt.
+    if (cleanup && "isError" in result && result.isError) {
+      const text = result.content.find(row => row.type === "text");
+      if (text) text.text = JSON.stringify({ ...JSON.parse(text.text), cleanup });
+    }
+    if (scratch.worker?.ok) maintainFrozenCache();
+    return result;
+  }
+
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name } = request.params;
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+    if (name === "scene_view") return captureTool(name, args);
     if (name !== "scene_status" && name !== "scene_start") return callTool(name, args);
     const stale = [...staleAtStartup.splice(0), ...sweepStaleSceneSessions(settings.workRoot)];
     for (const row of stale) sessions.delete(row.id);
@@ -1328,7 +1480,7 @@ async function main(): Promise<void> {
     if (name === "scene_status" && requested) {
       return jsonResult({ ok: true, tool: name, sessionId: requested.id, data: { ...requested, reclaimed: stale } });
     }
-    const result = await callTool(name, args);
+    const result = name === "scene_start" ? await captureTool(name, args) : await callTool(name, args);
     const text = result.content.find(row => row.type === "text");
     if (text && stale.length) {
       const body = JSON.parse(text.text);
