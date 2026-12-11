@@ -18,7 +18,6 @@ Usage from the command line:
         --path meshes/...nif [--path ...]
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -132,6 +131,59 @@ class ArchiveIndex:
                 return [path for path in pool.map(pull, missing.values()) if path is not None]
         return [created for path in missing.values() if (created := pull(path)) is not None]
 
+
+    def ensure_grouped(self, root, logical_paths, *, workers=1):
+        """One archive read per bounded group of exact winning-member names."""
+        root = Path(root)
+        by_archive = {}
+        for key in sorted({path.replace('\\', '/').lower() for path in logical_paths}):
+            if (root / key).is_file():
+                continue
+            archive = self.found.get(key)
+            if archive is None:
+                raise RuntimeError('Group extraction requires a prefilled index: ' + key)
+            spelling = self.spelling.get(key, key)
+            # Group predicates are literal alternatives, never broad prefix matches.
+            if any(c in spelling for c in '*?[]{},\\'):
+                raise RuntimeError('Invalid literal archive filter: ' + spelling)
+            by_archive.setdefault(archive, []).append((key, spelling))
+
+        work = []
+        for archive, paths in by_archive.items():
+            group, chars = [], 0
+            for item in paths:
+                # Leave room for Windows argv escaping, the executable, archive and destination.
+                count = len(item[1].encode('utf-16-le')) // 2 + 1
+                if group and (chars + count > 12000 or len(group) == 160):
+                    work.append((archive, group))
+                    group, chars = [], 0
+                group.append(item)
+                chars += count
+            if group:
+                work.append((archive, group))
+
+        def pull(task):
+            archive, members = task
+            spellings = [s for _, s in members]
+            pattern = spellings[0] if len(spellings) == 1 else '{' + ','.join(spellings) + '}'
+            result = _run([self.bgs_archive, '--json', 'extract', archive, '--filter', pattern,
+                           '--out', str(root), '--allow-game-data'])
+            try:
+                payload = json.loads(result.stdout)
+            except ValueError:
+                payload = {}
+            requested = {key for key, _ in members}
+            extracted = {p.replace('\\', '/').lower() for p in (payload.get('data') or {}).get('paths', [])}
+            if (result.returncode or not payload.get('ok') or requested != extracted or
+                    any(not (root / key).is_file() for key in requested)):
+                raise RuntimeError('Archive group did not extract exactly its pinned members: %s (%s)' %
+                                   (archive, (result.stderr or result.stdout)[:350]))
+            return sorted(requested)
+
+        if not work:
+            return []
+        with ThreadPoolExecutor(max_workers=min(workers, len(work))) as pool:
+            return [name for batch in pool.map(pull, work) for name in batch]
 
     def prefill(self):
         """List every archive once so later lookups are dictionary hits.
