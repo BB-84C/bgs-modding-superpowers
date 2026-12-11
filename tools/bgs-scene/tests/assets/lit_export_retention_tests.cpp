@@ -14,8 +14,13 @@ Provider mixed_fixture() {
     g.name="second-single";g.serialized_transform.m[3]=4;retained.geometries.push_back(g);
     auto b=selected.at(4);b.geometry_block=7;b.shader_block=8;b.name=g.name;b.nif_root_transform=g.serialized_transform;
     b.logical_material="materials/second-single.mat";selected[7]=b;
+    // A budget-rejected asset is not entered in the scene cache. The alias may
+    // attempt the load again; prove cache reuse inside each attempt, not globally.
+    per_object_projection_proof=true;
     surface_batch_fixture=[](const FileData& cdb,std::span<const StarfieldLitMaterialRequest> requests) {
-        ++batches;check(mesh_decodes==1&&requests.size()==2,"shared wire mesh parsed once before full batch");
+        ++batches;
+        check(mesh_decodes-object_proof.mesh_begin==1&&requests.size()==2,
+              "shared wire mesh parsed once per full object batch");
         StarfieldLitMaterial single;single.base.source=cdb.source;
         single.bindings[0]={LitBindingKind::authored_constant,"",{.3f,.2f,.1f,1},Json{}};
         return std::vector<StarfieldSurfaceProjection>{projected_two(cdb),single};
@@ -133,7 +138,11 @@ void budget_and_absent_controls() {
     p=mixed_fixture();surface_stream_fixture=[](auto& s){s.mesh.vertices.resize(6);s.frames.resize(6);s.mesh.uv1_count=6;};
     bool count_rejected=false;
     try {(void)export_load(p,*cdb);}
-    catch(const Error& e){check(e.code()=="geometry_count_mismatch","assembler must use actual-count admission against NIF");count_rejected=true;}
+    catch(const Error& e){
+        check(e.code()=="unsupported_feature"&&e.context().dump().find("meshes/object.nif:geometry_count_mismatch:")!=std::string::npos,
+            "the all-skipped export retains the individual actual-count mismatch");
+        count_rejected=true;
+    }
     check(count_rejected&&batches==0,"count admission must precede material projection");
     p=mixed_fixture();auto huge=std::make_shared<FileData>(*p.files.at("geometries/part0.mesh"));huge->bytes.resize(1025);huge->source.size=1025;huge->source.sha256=sha256(huge->bytes);p.files["geometries/part0.mesh"]=huge;
     rejected([&]{export_load(p,*cdb);},"provider returned oversized file accepted");check(mesh_decodes==0,"file cap checked before mesh decode");

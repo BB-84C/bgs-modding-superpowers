@@ -255,6 +255,16 @@ Any owner selecting UV2 requires the real complete UV2 stream, even when that
 owner/channel is inactive. A vertex mask requires actual RGBA. Missing authored
 color is not replaced with a default texture. Constants remain uniforms.
 
+TES5 Classic/NG single-layer materials may carry `tes5_specular`: authored f32
+`glossiness`, `specularStrength`, and `specularColor` (RGB). `source.kind` is
+`BSLightingShaderProperty`, `source.block` is the zero-based shader block, and
+`source.offset` is the NIF byte offset of the consecutive 20-byte glossiness,
+RGB, strength span. The NIF identity is the surface's existing `mesh_source_id`.
+The reader validates the optional record without applying it to shading. Values
+are not rescaled, clamped to PBR ranges, or supplied for synthesized materials;
+Starfield and FO4 do not emit this field. Ship the updated admission with the
+producer: older strict v1 admission rejects unknown material fields.
+
 | Qualified role | Supported source decoder formats | Export / Godot Image |
 |---|---|---|
 | lit-role/color | BC1, BC3, RGBA8, including qualified DX10 BC1-sRGB | linear RGBA / RGBAF |
