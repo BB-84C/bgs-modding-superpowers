@@ -137,10 +137,16 @@ int main(int argc,char** argv) {
         const auto before=pin_scene_package_file(f.root/"materials.cdb",1024);
         package_test::reset();
         auto receipt=export_to("ok");
+        constexpr uint64_t geometry_bytes=360;
+        // The fixture's legacy headers are 128 B. Every mip here fits one block:
+        // two BC1 mips, one BC5_SNORM mip, and three BC4 mips for EACH mask purpose.
+        constexpr uint64_t color_bytes=2*8,normal_bytes=16,mask_bytes=3*8;
+        constexpr uint64_t texture_bytes=color_bytes+normal_bytes+2*mask_bytes;
+        constexpr uint64_t payload_bytes=geometry_bytes+texture_bytes;
         check(package_test::staging_entries==1&&package_test::emission_entries==1,"real output boundary observers were not exercised");
-        check(package_test::written_bytes==616,"payload observer must measure actual file write/readback");
+        check(package_test::written_bytes==payload_bytes,"payload observer must measure actual BC and geometry write/readback");
         check(receipt.counts["assets"]==Json(1u)&&receipt.counts["models"]==Json(2u)&&receipt.counts["draws"]==Json(4u),"alias/shared/draw populations conflated");
-        check(receipt.counts["textures"]==Json(4u)&&receipt.counts["geometry_bytes"]==Json(360u)&&receipt.counts["texture_bytes"]==Json(256u),"purpose/all-mip accounting mismatch");
+        check(receipt.counts["textures"]==Json(4u)&&receipt.counts["geometry_bytes"]==Json(geometry_bytes)&&receipt.counts["texture_bytes"]==Json(texture_bytes),"purpose/all-mip accounting mismatch");
         check(receipt.scene_bytes==fs::file_size(receipt.scene_path),"manifest byte count");
         check(pin_scene_package_file(receipt.scene_path,limits.max_manifest_bytes).sha256==receipt.scene_sha256,"manifest readback pin");
         check(bytes(owned/"ok/geometry/s0.rgba8.bin")==Bytes({0,17,128,255,1,2,3,4,255,128,64,0}),"single source RGBA was lost or modulated");
@@ -151,14 +157,20 @@ int main(int argc,char** argv) {
         const auto text=bytes(receipt.scene_path);const std::string json(text.begin(),text.end());
         check(json.find("\"effective_world_source\":[1,0,0,12,")!=std::string::npos,"placement/root applied incorrectly");
         check(json.find("\"global_detail\"")!=std::string::npos&&json.find("\"blender\"")!=std::string::npos,"mask purposes lost");
-        check(fs::file_size(owned/"ok/textures/t0.f32le")==80,"full color mip chain lost");
-        auto normal_bytes=bytes(owned/"ok/textures/t1.f32le");Reader nr(normal_bytes);
-        check(nr.f32()>0&&nr.f32()==-1,"signed normal was remapped or truncated");
-        check(fs::file_size(owned/"ok/textures/t2.f32le")==84&&fs::file_size(owned/"ok/textures/t3.f32le")==84,"both purpose-qualified all-mip masks required");
-        check(bytes(owned/"ok/textures/t2.f32le")==bytes(owned/"ok/textures/t3.f32le"),"same source masks must retain identical decoded values without merging purposes");
-        limits.max_decoded_texture_bytes=256;limits.max_decode_scratch_bytes=32;limits.scene.max_unique_geometry_bytes=360;
+        auto authored_payload=[&](const char* path,uint64_t expected) {
+            const auto dds_file=bytes(f.root/"textures"/path);
+            check(dds_file.size()==128+expected,"synthetic DDS does not match its stipulated BC mip layout");
+            return Bytes(dds_file.begin()+128,dds_file.end());
+        };
+        check(bytes(owned/"ok/textures/t0.bc")==authored_payload("color.dds",color_bytes),"full authored BC1 mip chain lost");
+        check(bytes(owned/"ok/textures/t1.bc")==authored_payload("normal.dds",normal_bytes),"signed BC5 blocks were remapped or truncated");
+        check(json.find("\"source_format\":\"BC5_SNORM\"")!=std::string::npos,"signed normal qualifier lost");
+        const auto mask=authored_payload("mask.dds",mask_bytes);
+        check(bytes(owned/"ok/textures/t2.bc")==mask&&bytes(owned/"ok/textures/t3.bc")==mask,
+            "both purpose-qualified BC4 mip chains must retain the exact authored bytes");
+        limits.max_decoded_texture_bytes=texture_bytes;limits.max_decode_scratch_bytes=32;limits.scene.max_unique_geometry_bytes=geometry_bytes;
         (void)export_to("exact-caps");
-        limits.max_decoded_texture_bytes=255;rejects("resource_limit",[&]{export_to("one-over");});limits=ScenePackageLimits{};
+        limits.max_decoded_texture_bytes=texture_bytes-1;rejects("resource_limit",[&]{export_to("one-over");});limits=ScenePackageLimits{};
         check(SetFileAttributesW((f.root/"materials.cdb").c_str(),FILE_ATTRIBUTE_READONLY)!=0,"read-only fixture setup failed");
         (void)export_to("readonly-input");
         check(pin_scene_package_file(f.root/"materials.cdb",1024).sha256==before.sha256,"read-only source mutation");
@@ -176,12 +188,12 @@ int main(int argc,char** argv) {
             try{export_to(name);throw std::runtime_error("Missing manifest preflight rejection");}
             catch(const Error& e){check(e.code()=="resource_limit","wrong preflight error");auto c=e.context();
                 check(c["name"]==Json(budget),"wrong preflight budget");
-                const uint64_t used=std::string_view(budget)=="manifest_bytes"?1:616;
+                const uint64_t used=std::string_view(budget)=="manifest_bytes"?1:payload_bytes;
                 check(c["observed"]==Json(used)&&c["requested"]==Json(used+1),"bounded serializer must stop at first over-cap byte, not dump entire JSON first");
                 if(late)check(c["owned_staging_cleanup"]==Json("complete"),"counterfactual did not traverse actual staging cleanup");}
             check(package_test::staging_entries==(late?1u:0u)&&package_test::emission_entries==(late?1u:0u),
                 "manifest/output cap allowed staging or payload emission before admission");
-            check(package_test::written_bytes==(late?616u:0u),"preflight/late-order discriminator must observe actual payload bytes");
+            check(package_test::written_bytes==(late?payload_bytes:0),"preflight/late-order discriminator must observe actual payload bytes");
             check(!fs::exists(owned/name),"rejected package was published");package_test::reset();
         };
         limits.max_manifest_bytes=1;
@@ -189,7 +201,7 @@ int main(int argc,char** argv) {
         // Reconstruct the reviewed OLD ordering in this test-only build: same
         // real writer and DDS paths, then late admission. Observers MUST trip.
         admission_case("late-manifest-control","manifest_bytes",true);
-        limits=ScenePackageLimits{};limits.max_output_bytes=616; // exact payload, zero room for manifest
+        limits=ScenePackageLimits{};limits.max_output_bytes=payload_bytes; // exact payload, zero room for manifest
         admission_case("payload-only-cap","output_bytes",false);
         admission_case("late-output-control","output_bytes",true);
         limits=ScenePackageLimits{};
@@ -212,8 +224,20 @@ int main(int argc,char** argv) {
         rejects("unsafe_path",[&]{write_scene_package(f.loaded,f.context,limits,f.root/"bad",protected_inputs);});
         rejects("unsafe_path",[&]{validate_scene_package_destination(work,work,{});});
         Fixture partial(owned/"partial-inputs",2);
-        rejects("unsupported_mip_chain",[&]{write_scene_package(partial.loaded,partial.context,limits,owned/"partial",std::vector<fs::path>{partial.root});});
-        check(!fs::exists(owned/"partial")&&!fs::exists(owned/"manifest-cap"),"failed package published");
+        auto prefix=write_scene_package(partial.loaded,partial.context,limits,owned/"partial",std::vector<fs::path>{partial.root});
+        check(prefix.counts["texture_bytes"]==Json(color_bytes+normal_bytes+2*16),"contiguous prefixes must not synthesize a tail mip");
+        const auto short_mask=bytes(partial.root/"textures/mask.dds");
+        check(short_mask.size()==128+16&&bytes(owned/"partial/textures/t2.bc")==Bytes(short_mask.begin()+128,short_mask.end()),
+              "contiguous BC4 prefix must preserve the two authored blocks");
+        const auto original_input=partial.asset->inputs[1].two_layer;
+        auto malformed=std::make_shared<OpaqueTwoLayerInputs>(*original_input);
+        auto noncontiguous=std::make_shared<DdsTexture>(*malformed->blender_mask.texture);
+        ++noncontiguous->mips.at(1).offset;
+        malformed->blender_mask.texture=noncontiguous;
+        partial.asset->inputs[1].two_layer=malformed;
+        rejects("malformed_input",[&]{write_scene_package(partial.loaded,partial.context,limits,owned/"noncontiguous",std::vector<fs::path>{partial.root});});
+        partial.asset->inputs[1].two_layer=original_input;
+        check(!fs::exists(owned/"noncontiguous")&&!fs::exists(owned/"manifest-cap"),"failed package published");
         auto bad=f.asset->inputs[1].two_layer;auto swapped=std::make_shared<OpaqueTwoLayerInputs>(*bad);
         swapped->detail_mask.projection.purpose=ScalarMaskPurpose::blender;f.asset->inputs[1].two_layer=swapped;
         rejects("invalid_lit_binding",[&]{export_to("swapped");});f.asset->inputs[1].two_layer=bad;
