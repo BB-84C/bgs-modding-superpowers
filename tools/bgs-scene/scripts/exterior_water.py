@@ -72,9 +72,15 @@ def _element(pipe, locator, path):
     return _get(pipe, 'elements.get', {**locator, 'path': path, 'includeValueDetails': True}, optional=True)
 
 
-def _plane_height(metadata):
+def _plane_height(metadata, *, lod=False):
     if metadata.get('has') is not True:
         return None, 'dry_or_unknown'
+    if lod:
+        if metadata.get('noLodWater') is True:
+            return None, 'no_lod_water'
+        value = (metadata.get('lodHeight') or {}).get('value')
+        if type(value) in (int,float) and math.isfinite(value) and abs(value) <= ALLOWED_ABS_BU:
+            return value, 'WRLD.NAM4'
     local = metadata.get('height') or {}
     if local.get('state') == 'explicit':
         value, reason = local.get('value'), 'CELL.XCLW'
@@ -215,9 +221,7 @@ def collect_water(pipe, land, extent_min, extent_max, lod, game, *, lod_extent=N
             metadata = row.get('water')
             if isinstance(metadata, dict):
                 source = cell
-                height, reason = _plane_height(metadata)
-                if scope == 'lod' and metadata.get('noLodWater') is True:
-                    height, reason = None, 'no_lod_water'
+                height, reason = _plane_height(metadata, lod=scope == 'lod')
                 state = (metadata.get('height') or {}).get('state')
                 cell_type = metadata.get('waterType')
             else:

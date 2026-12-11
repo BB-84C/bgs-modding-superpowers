@@ -10,6 +10,7 @@ extends SceneTree
 const JsonAdmission = preload("res://scene_json_admission.gd")
 const LodRingLayer = preload("res://lod_ring_layer.gd")
 const WaterLayer = preload("res://exterior_water_layer.gd")
+const OverviewColor = preload("res://exterior_overview_color.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
@@ -439,7 +440,8 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var profiles: Array = []
 	var previous_rect: Array = []
 	var previous_native: Array = []
-	var occupied: Array = [expected]
+	var occupied: Array = []
+	var color_bands: Array = []
 	var drawn := 0
 	var triangles_in := 0
 	var inside := 0
@@ -464,6 +466,8 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 					"near_block_rect": expected}
 				_fail("footprint_degenerate", 65)
 				return {}
+			# `expected` is native XY; clipping takes Godot XZ. Never cut the mirrored block.
+			occupied.append(ring_rect)
 		elif not previous_native.is_empty() and not _rect_matches(ring_rect, previous_native):
 			_fail_detail = {"level": int(level_cfg.get("level", 0)), "footprint": footprint,
 				"previous_world_rect": previous_native}
@@ -483,6 +487,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 			profiles if stitch_here else [], feather_bu if stitch_here else 0.0,
 			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU if index == 0 else 0.0, occupied if index > 0 else [])
 		occupied.append_array(LodRingLayer.tile_rectangles(tiles))
+		color_bands.append(tiles)
 		var level_drawn := 0
 		var level_in := 0
 		var level_inside := 0
@@ -517,6 +522,12 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		_fail_detail = {"triangles_inside": inside}
 		_fail("lod_ring_inside_near_block", 65)
 		return {}
+	if _config.has("world_overview"):
+		_terrain["overview_color"] = OverviewColor.attach(_world,color_bands,_images)
+		if not _terrain["overview_color"].ok:
+			_fail_detail = _terrain["overview_color"]
+			_fail("world_overview_color",65)
+			return {}
 	var first_footprint: Array = levels[0].get("footprint", []) if not levels.is_empty() else []
 	return {"levels": level_reports, "page_gaps": _ring_page_gaps,
 		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),

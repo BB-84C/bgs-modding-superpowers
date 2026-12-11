@@ -22,6 +22,13 @@ class WaterTests(unittest.TestCase):
         self.assertEqual(water.effective_height('Has Water', {'valueDetails':{'bitsHex':'FF7FFFFF'}}, 450), (None, 'height_unavailable'))
         self.assertEqual(water.effective_height('Has Water', {}, 450), (450, 'WRLD.DNAM'))
 
+    def test_far_water_obeys_lod_flag_and_height_without_touching_near(self):
+        wet = {'has': True, 'height': {'value': 5520, 'state': 'explicit'}, 'lodHeight': {'value': 450}}
+        self.assertEqual(water._plane_height(wet), (5520, 'CELL.XCLW'))
+        self.assertEqual(water._plane_height(wet, lod=True), (450, 'WRLD.NAM4'))
+        self.assertEqual(water._plane_height({**wet,'noLodWater':True}, lod=True), (None, 'no_lod_water'))
+        self.assertEqual(water._plane_height({**wet,'lodHeight':{'value':0}}, lod=True), (0, 'WRLD.NAM4'))
+
     def test_authored_material_preserves_game_specific_alpha_and_zero(self):
         def fields(**rows):
             return [dict(name=name.replace('_',' '), value=value, summary=value) for name, value in rows.items()]

@@ -13,6 +13,7 @@ uniform float depth_bu = 512.0;
 uniform float reflectivity = 0.70;
 uniform float fresnel_base = 0.17;
 uniform float fog_amount = 1.0;
+uniform bool lod_scope = false;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
@@ -23,6 +24,8 @@ void fragment() {
 	vec3 n = normalize(vec3(0.028 * ripple.x, 1.0, 0.028 * ripple.y));
 	float reflectance = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 3.0);
 	float depth = texture(scene_depth, SCREEN_UV).r;
+	// Far rectangles are carriers for water; only pixels above opaque terrain are part of the shore.
+	if (lod_scope && depth <= 0.0) { discard; }
 	vec4 solid = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, depth, 1.0);
 	float distance_bu = depth <= 0.0 ? depth_bu : max(0.0, -solid.z / solid.w + VERTEX.z);
 	// Optical path is a viewport preview approximation, not the game water shader.
@@ -46,9 +49,10 @@ static func _color(rgb: Array, alpha: float) -> Color:
 	return Color(float(rgb[0])/255.0, float(rgb[1])/255.0, float(rgb[2])/255.0, alpha)
 
 
-static func _material(shader: Shader, row: Dictionary) -> ShaderMaterial:
+static func _material(shader: Shader, row: Dictionary, lod_scope: bool) -> ShaderMaterial:
 	var material := ShaderMaterial.new()
 	material.shader = shader
+	material.set_shader_parameter("lod_scope",lod_scope)
 	if not row.is_empty():
 		material.set_shader_parameter("shallow", _color(row["shallow_rgb"], float(row.get("shallow_alpha", 0.65))))
 		material.set_shader_parameter("deep", _color(row["deep_rgb"], float(row.get("deep_alpha", 0.86))))
@@ -106,7 +110,7 @@ static func attach(parent: Node3D, layer: Dictionary) -> Dictionary:
 	node.name = "water_planes"
 	var shader := Shader.new()
 	shader.code = SHADER
-	var materials := {null: _material(shader, {})}
+	var materials := {}
 	var counts := {"ok": true, "near": 0, "lod": 0, "heights_bu": [], "authored_planes": 0}
 	for plane in layer.planes:
 		var b: Array = plane.bounds_bu
@@ -117,10 +121,11 @@ static func attach(parent: Node3D, layer: Dictionary) -> Dictionary:
 		instance.position = Vector3((float(b[0]) + float(b[1])) * 0.5,
 			float(plane.height_bu), -(float(b[2]) + float(b[3])) * 0.5)
 		instance.mesh = mesh
-		var key: Variant = plane.get("material")
+		var ref: Variant = plane.get("material")
+		var key := str(ref)+":"+str(plane.scope)
 		if not materials.has(key):
-			materials[key] = _material(shader, palette[key])
-		if key != null:
+			materials[key] = _material(shader, palette.get(ref,{}),plane.scope == "lod")
+		if ref != null:
 			counts.authored_planes += 1
 		instance.material_override = materials[key]
 		instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF

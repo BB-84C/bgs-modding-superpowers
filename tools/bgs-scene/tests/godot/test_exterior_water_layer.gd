@@ -14,7 +14,9 @@ func _initialize() -> void:
 	var ok: bool = receipt.ok and receipt.near == 1 and receipt.lod == 1 \
 		and a.position == Vector3(2048,-250,2048) and b.position == Vector3(6144,0,2048) \
 		and (a.mesh as PlaneMesh).size == Vector2(4096,4096) \
-		and a.material_override == b.material_override \
+		and a.material_override.shader == b.material_override.shader \
+		and not a.material_override.get_shader_parameter("lod_scope") \
+		and b.material_override.get_shader_parameter("lod_scope") \
 		and a.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF \
 		and not malformed.ok and malformed.code == "duplicate_plane" and parent.get_child_count() == 1
 	parent.free()
