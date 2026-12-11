@@ -9,5 +9,12 @@ func _initialize() -> void:
 		printerr("expected near exclusion, finer priority, and coarse sparse fallback")
 		quit(1)
 		return
-	print("PASS: independent object mask excludes near LAND and keeps available coarse BTOs under finer holes")
+	var tiles := [{"level":4,"x":0,"y":0}]
+	var waiting := ObjectLOD.ownership([0,0,3,3],[1,1,0,0],tiles)
+	var mounted := ObjectLOD.ownership([0,0,3,3],[1,1,0,0],tiles,{"1,1":true})
+	if roundi(waiting.get_pixel(1,1).r*255.0)!=4 or mounted.get_pixel(1,1).r!=0.0 or roundi(mounted.get_pixel(1,0).r*255.0)!=4:
+		printerr("stream BTOs must cover pending cells and yield only where live placements mounted")
+		quit(1)
+		return
+	print("PASS: finite near exclusion, dynamic resident exclusion, and sparse BTO fallback")
 	quit(0)

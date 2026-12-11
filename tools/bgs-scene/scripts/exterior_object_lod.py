@@ -1,6 +1,6 @@
 """Freeze native object-LOD packets and their authored diffuse atlases for one overview."""
 import json
-import re
+import time
 from pathlib import Path
 
 SCHEMA = 'bgs-scene-object-lod-layer/v1'
@@ -19,17 +19,40 @@ def atlas_keys(data):
                    and keys[0].startswith('textures/') and keys[0].endswith('.dds') and '..' not in keys[0].split('/')})
 
 
-def build(args, out, root, index, plan, map_bounds):
+
+def local_plan(world_bounds, near, levels=(4, 16), *, moving=False):
+    """Select nearby authored object tiles inside the fixed terrain bands."""
+    x0,y0,x1,y1 = near
+    cx,cy = (x0+x1+1)/2, (y0+y1+1)/2
+    output = {}
+    for level, rect in zip(levels, world_bounds):
+        lo_x,hi_x,lo_y,hi_y = (int(v)//4096 for v in rect)
+        coords = [(x,y) for x in range(lo_x//level*level,hi_x,level)
+                  for y in range(lo_y//level*level,hi_y,level)
+                  if moving or not (x0<=x and y0<=y and x+level-1<=x1 and y+level-1<=y1)]
+        output[level] = sorted(coords, key=lambda p:(max(abs(p[0]+level/2-cx),abs(p[1]+level/2-cy)),p))[:(9 if level==4 else 6)]
+    return output
+
+
+def inclusive_bounds(rect):
+    x0,x1,y0,y1 = (int(v)//4096 for v in rect)
+    return [x0,y0,x1-1,y1-1]
+
+def build(args, out, root, index, plan, map_bounds, *, local=False, materialize=None):
     import bgs_scene_worker as W
+    started = time.perf_counter()
     layer = Path(out) / 'object-lod'
     layer.mkdir()
     admitted, skipped, textures = [], [], {}
     missing_textures = set()
     triangles = total_bytes = 0
+    if materialize is not None:
+        materialize([object_key(args.worldspace_name, level, x, y) for level,coords in plan.items() for x,y in coords])
     for level, coords in plan.items():
         for x,y in coords:
             logical = object_key(args.worldspace_name,level,x,y)
-            if logical not in index.found and not (args.data_dir/logical).is_file():
+            available = (root/logical).is_file() if materialize is not None else logical in index.found or (args.data_dir/logical).is_file()
+            if not available:
                 continue  # Unauthored world texture is empty rather than an inspection failure.
             try:
                 if not (root/logical).is_file():
@@ -57,7 +80,7 @@ def build(args, out, root, index, plan, map_bounds):
                     continue
                 data = reply['data']
                 count = sum(part['triangle_count'] for part in data['parts'])
-                if not count or triangles+count > TRIANGLES or total_bytes+len(proc.stdout)>TOTAL_BYTES:
+                if not count or triangles+count > (240_000 if local else TRIANGLES) or total_bytes+len(proc.stdout) > (48*1024**2 if local else TOTAL_BYTES):
                     skipped.append(dict(tile=logical,reason='budget_or_no_visible_parts',triangles=count))
                     continue
                 keys = atlas_keys(data)
@@ -70,7 +93,12 @@ def build(args, out, root, index, plan, map_bounds):
                     try:
                         source = root/key
                         if not source.is_file():
-                            source=index.extract(root,key)
+                            if materialize is not None:
+                                materialize([key])
+                                if not source.is_file():
+                                    raise FileNotFoundError(key)
+                            else:
+                                source=index.extract(root,key)
                         texture = W._png_from_uncompressed_dds(source.read_bytes())
                         if texture is not None:
                             source = layer/f'atlas-{len(textures)}.png'
@@ -91,5 +119,6 @@ def build(args, out, root, index, plan, map_bounds):
     path=layer/'layer.json'
     W.write_new_json(path,dict(schema=SCHEMA,game=args.game,near=[*args.grid_min,*args.grid_max],
                               bounds=list(map_bounds),tiles=admitted,textures=textures,skipped=skipped,
-                              missing_textures=sorted(missing_textures),triangles=triangles,packet_bytes=total_bytes))
+                              missing_textures=sorted(missing_textures),triangles=triangles,packet_bytes=total_bytes,
+                              build_ms=round((time.perf_counter()-started)*1000,1)))
     return W.pin(path)

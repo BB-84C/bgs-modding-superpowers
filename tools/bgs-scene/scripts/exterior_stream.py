@@ -158,6 +158,13 @@ class StockBuilder:
             previous = rectangle
         return dict(levels=bands)
 
+    def object_lod(self, bands, lo, hi):
+        import exterior_object_lod as BTO
+        rects = [b['world_rect'] for b in bands['levels']]
+        plan = BTO.local_plan(rects,[*lo,*hi],tuple(b['level'] for b in bands['levels']),moving=True)
+        return BTO.build(self.args,self.directory,self.root,self.index,plan,BTO.inclusive_bounds(rects[-1]),
+                         local=True,materialize=self.freeze if self.args.asset_source else None)
+
     def freeze(self, paths):
         if not self.args.asset_source:
             return self.classic.freeze_paths(self.args, self.index, self.root, sorted(paths))
@@ -340,7 +347,7 @@ class StockBuilder:
 
 
 class Renderer:
-    def __init__(self, args, layout, lod, product):
+    def __init__(self, args, layout, lod, product, object_lod=None):
         import bgs_scene_worker as W
         self.W, self.layout, self.seq = W, layout, 0
         self.root = layout['session_dir']
@@ -351,6 +358,8 @@ class Renderer:
         job = dict(schema='bgs-scene-exterior-view/v1', stream_control=str(self.control),
                    resolution=dict(width=args.width, height=args.height), output=str(self.output),
                    device_name=args.device_name, lod_ring=lod, frames_per_pose=3, ground_objects=True)
+        if object_lod:
+            job['object_lod'] = object_lod
         config = W.write_new_json(layout['staged_config'], job)
         W.stage_project(product, layout['stage'], W.EXTERIOR_CLOSURE)
         W.prepare_profile(layout)
@@ -360,6 +369,7 @@ class Renderer:
         try:
             W.hide_process_windows(self.process.pid)
             ready = self._await(self.control/'ready.json', 90)
+            self.ready = ready
             if ready['pid'] != self.process.pid or ready['adapter'] != args.device_name:
                 raise RuntimeError('stream renderer readiness identity mismatch')
         except BaseException:
@@ -515,7 +525,10 @@ def run(args):
         os.environ[key] = str(scratch)
     builder = StockBuilder(args, layout['session_dir'])
     lod = builder.lod(lo, hi)
-    renderer = Renderer(args, layout, lod, args.product_root)
+    requested = getattr(args,'object_lod',None)
+    objects = builder.object_lod(lod,lo,hi) if requested is True else None
+    renderer = Renderer(args, layout, lod, args.product_root, objects)
+    renderer.object_lod = {"requested":requested,"enabled":bool(objects),**renderer.ready.get('object_lod',{})}
     result = dict(schema='bgs-scene-exterior-stream-result/v1', window_size=size, pid=renderer.process.pid,
                   session_id=args.session_id, scan=builder.can_scan, frames=[], transitions=[], exports=[])
     try:

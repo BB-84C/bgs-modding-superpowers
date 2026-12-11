@@ -86,6 +86,7 @@ var _ready_ms: float = 0.0
 var _applied_camera: Dictionary = {}
 var _pose_ground: Dictionary = {}
 var _ground_meshes: Array[MeshInstance3D] = []
+var _stream_object_lod: Dictionary = {}
 var _stream_directory := ""
 var _stream_cell_roots: Dictionary = {}
 var _stream_pending: Dictionary = {}
@@ -315,7 +316,7 @@ func _load() -> void:
 		var object_lod := _pinned(_config.object_lod,"object_lod")
 		if _fail_code != 0:
 			return
-		_terrain["object_lod"] = ObjectLOD.attach(_world,object_lod)
+		_terrain["object_lod"] = ObjectLOD.attach(_world,object_lod,_stream_object_lod,not _stream_directory.is_empty())
 		if not _terrain["object_lod"].ok:
 			_fail_detail = _terrain["object_lod"]
 			_fail("object_lod",65)
@@ -1401,9 +1402,18 @@ func _stream_load() -> void:
 	for node in _world.get_children():
 		if node is MeshInstance3D and str(node.name).begins_with("LOD"):
 			_stream_ring_materials.append(node.material_override)
+	if _config.has("object_lod"):
+		var bytes := _pinned(_config.object_lod,"object_lod")
+		if _fail_code != 0:
+			return
+		_terrain["object_lod"] = ObjectLOD.attach(_world,bytes,_stream_object_lod,true)
+		if not _terrain["object_lod"].ok:
+			_fail_detail = _terrain["object_lod"]
+			_fail("object_lod",65)
+			return
 	_loaded = true
 	_stream_publish("ready.json", {"pid": OS.get_process_id(), "adapter": RenderingServer.get_video_adapter_name(),
-		"viewport": _viewport.get_instance_id(), "ring": _terrain.ring})
+		"viewport": _viewport.get_instance_id(), "ring": _terrain.ring,"object_lod":_terrain.get("object_lod",{})})
 
 
 func _stream_mount(key: String, spec: Dictionary) -> void:
@@ -1452,6 +1462,8 @@ func _stream_apply(message: Dictionary) -> void:
 			_stream_mount(str(key), entries[key])
 			if _fail_code != 0:
 				return
+	if not entries.is_empty() or not message.get("drop", []).is_empty():
+		ObjectLOD.update_resident(_stream_object_lod,_stream_cell_roots)
 	_ground_meshes.clear()
 	if _stream_skirts == null or not entries.is_empty() or not message.get("drop", []).is_empty():
 		if _stream_skirts != null:

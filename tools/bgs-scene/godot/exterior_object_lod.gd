@@ -67,7 +67,7 @@ static func _inside(x: int, y: int, r: Array) -> bool:
 	return x >= int(r[0]) and y >= int(r[1]) and x <= int(r[2]) and y <= int(r[3])
 
 
-static func ownership(bounds: Array, near: Array, tiles: Array) -> Image:
+static func ownership(bounds: Array, near: Array, tiles: Array, resident: Dictionary = {}) -> Image:
 	var origin := Vector2i(int(bounds[0]), int(bounds[1]))
 	var extent := Vector2i(int(bounds[2])+1, int(bounds[3])+1)-origin
 	var image := Image.create_empty(extent.x,extent.y,false,Image.FORMAT_R8)
@@ -75,7 +75,7 @@ static func ownership(bounds: Array, near: Array, tiles: Array) -> Image:
 		var level := int(row.level)
 		for y in range(int(row.y),int(row.y)+level):
 			for x in range(int(row.x),int(row.x)+level):
-				if _inside(x,y,bounds) and not _inside(x,y,near):
+				if _inside(x,y,bounds) and not _inside(x,y,near) and (resident.is_empty() or not resident.has("%d,%d" % [x,y])):
 					var local := Vector2i(x,y)-origin
 					var old := image.get_pixel(local.x,local.y).r
 					if old == 0.0 or int(round(old*255.0)) > level:
@@ -96,13 +96,13 @@ static func _pin(row: Variant, cap: int) -> PackedByteArray:
 	return data if ctx.finish().hex_encode() == row.sha256 else PackedByteArray()
 
 
-static func attach(root: Node3D, bytes: PackedByteArray) -> Dictionary:
+static func attach(root: Node3D, bytes: PackedByteArray, stream_state: Dictionary = {}, streaming: bool = false) -> Dictionary:
 	var parsed := Admit.new().admit(bytes,2097152)
 	if not parsed.ok or not parsed.value is Dictionary or parsed.value.get("schema") != SCHEMA:
 		return {"ok":false,"code":"object_lod_manifest"}
 	var layer: Dictionary = parsed.value
 	var bounds: Array = layer.bounds
-	var near: Array = layer.near
+	var near: Array = [1,1,0,0] if streaming else layer.near
 	if bounds.size()!=4 or near.size()!=4 or int(bounds[2])-int(bounds[0]) not in range(0,256) or int(bounds[3])-int(bounds[1]) not in range(0,256):
 		return {"ok":false,"code":"object_lod_extent"}
 	if layer.tiles.size() > 192 or layer.textures.size() > 24:
@@ -196,6 +196,8 @@ static func attach(root: Node3D, bytes: PackedByteArray) -> Dictionary:
 			material.set_shader_parameter("snow_variant", layer.game in ["skyrim-se-classic", "skyrim-ng"] and str(part.get("name", "")).to_lower().begins_with("objsnow"))
 			nodes.append([mesh,material,level])
 	var mask := ImageTexture.create_from_image(ownership(bounds,near,accepted))
+	if streaming:
+		stream_state.merge({"mask":mask,"tiles":accepted,"bounds":bounds,"near":near})
 	var container := Node3D.new()
 	container.name = "OBJECT_LOD"
 	for item in nodes:
@@ -209,5 +211,10 @@ static func attach(root: Node3D, bytes: PackedByteArray) -> Dictionary:
 		container.add_child(node)
 	root.add_child(container)
 	return {"ok":true,"tiles":accepted.size(),"levels":stats,"triangles":triangles,"parts":nodes.size(),
-		"authored_atlas_parts":authored_parts,"texture_gaps":texture_gaps.keys(),"skipped":skipped,
+		"build_ms":layer.get("build_ms"),"packet_bytes":layer.get("packet_bytes"),"authored_atlas_parts":authored_parts,"texture_gaps":texture_gaps.keys(),"skipped":skipped,
 		"omissions":accepted.reduce(func(t,row): return t+int(row.omitted),0)}
+
+
+static func update_resident(state: Dictionary, resident: Dictionary) -> void:
+	if not state.is_empty():
+		state.mask.update(ownership(state.bounds,state.near,state.tiles,resident))

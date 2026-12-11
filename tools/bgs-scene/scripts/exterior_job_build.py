@@ -790,14 +790,14 @@ def main(argv=None):
     parser.add_argument("--ring-levels", default="4,16",
                         help="LOD levels of the far ring, innermost first (default 4,16)")
     parser.add_argument("--no-ring", action="store_true", help="build without the far LOD ring")
-    parser.add_argument("--world-overview", action="store_true", help="render a 5x5 LAND block with LOD4/8/16/32 to winning WRLD map bounds")
-    parser.add_argument("--object-lod", action="store_true", help="attach archive object BTOs to the world overview")
+    parser.add_argument("--world-overview", action="store_true", help="expand terrain to winning WRLD map bounds (up to 5x5 near LAND)")
+    parser.add_argument("--object-lod", action="store_true", help="attach archived object BTOs")
     parser.add_argument("--fov", type=float, default=68.0)
     parser.add_argument("--eye", type=float, nargs=3, default=None)
     parser.add_argument("--look-at", type=float, nargs=3, default=None)
     args = parser.parse_args(argv)
-    if args.object_lod and not args.world_overview:
-        parser.error("--object-lod requires --world-overview")
+    if args.object_lod and args.no_ring:
+        parser.error("--object-lod requires native terrain rings")
     if args.game == "starfield":
         return build_starfield(args)
     if args.file is None:
@@ -806,9 +806,8 @@ def main(argv=None):
         args.worldspace_name = GAMES[args.game]["worldspace"]
     args.ring_levels = [] if args.no_ring else parse_levels(args.ring_levels)
     if args.world_overview:
-        if args.no_ring or not args.xedit_pid or len(block_grids(args.grid_min,args.grid_max)) != 25 or any(
-                args.grid_max[i] - args.grid_min[i] != 4 for i in (0,1)):
-            raise ValueError('--world-overview requires live xEdit and an ordered 5x5 LAND grid')
+        if args.no_ring or not args.xedit_pid or any(not 0 <= args.grid_max[i] - args.grid_min[i] <= 4 for i in (0,1)):
+            raise ValueError('--world-overview requires live xEdit and an ordered near grid up to 5x5')
         args.ring_levels = [4,8,16,32]
 
     out = args.out
@@ -1014,10 +1013,16 @@ def main(argv=None):
         job['world_overview'] = dict(cell_bounds=map_bounds, asset_envelope=coverage)
         summary['world_overview'] = job['world_overview']
         job['poses'] = overview_cameras(map_bounds,args.grid_min,args.grid_max)
-        if args.object_lod:
-            import exterior_object_lod
-            job['object_lod'] = exterior_object_lod.build(args,out,root,FREEZE_INDEX,tile_plan,map_bounds)
-            summary['object_lod'] = job['object_lod']
+    if args.object_lod and bands:
+        import exterior_object_lod as BTO
+        if map_bounds:
+            selection, bounds = tile_plan, map_bounds
+        else:
+            selection = BTO.local_plan([b['world_rect'] for b in bands],
+                [*args.grid_min,*args.grid_max], tuple(b['level'] for b in bands))
+            bounds = BTO.inclusive_bounds(outer_rect)
+        job['object_lod'] = BTO.build(args,out,root,FREEZE_INDEX,selection,bounds,local=not map_bounds)
+        summary['object_lod'] = job['object_lod']
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")

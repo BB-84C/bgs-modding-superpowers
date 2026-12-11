@@ -2768,6 +2768,12 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
         argv.append("--no-ring")
     else:
         argv.extend(["--ring-levels", str(getattr(args, "ring_levels", None) or "4,16")])
+    if game != "starfield" and not ring:
+        if getattr(args,"overview",False):
+            argv.append("--world-overview")
+        object_lod = getattr(args,"object_lod",None)
+        if object_lod is True or (object_lod is None and getattr(args,"overview",False)):
+            argv.append("--object-lod")
     if game == "starfield":
         if getattr(args, "diagnostic", None):
             argv.extend(["--diagnostic", str(args.diagnostic)])
@@ -2942,6 +2948,14 @@ def command_worldspace_view(args):
                                {"file": worldspace_file, "formId": worldspace_id},
                                "worldspace identity")
     ring = getattr(args, "ring", None) or []
+    overview = getattr(args,"overview",False)
+    object_lod_requested = getattr(args,"object_lod",None)
+    require(not (starfield or ring) or (not overview and object_lod_requested is None),
+            "worldspace_lod", "Object LOD and overview require the native Fallout 4/Skyrim terrain rings")
+    if overview:
+        require(all(grid_max[i]-grid_min[i]<5 for i in (0,1)),"worldspace_grid","Overview near grid must fit 5x5 cells")
+        require(not any(getattr(args,k,None) is not None for k in ("camera_height","camera_distance","camera_yaw")),
+                "worldspace_lod","Overview accepts an explicit camera, not the local camera knobs")
     if starfield:
         require(not ring, "worldspace_ring", "Starfield BTD has no classic LOD ring")
         terrain = Path(getattr(args, "terrain", None) or os.environ.get("BGS_SCENE_BTD")
@@ -2979,6 +2993,12 @@ def command_worldspace_view(args):
                                    height=getattr(args, "camera_height", None),
                                    distance=getattr(args, "camera_distance", None),
                                    yaw=getattr(args, "camera_yaw", None), water=water)
+        if overview and override is None:
+            camera = dict(job["poses"][-1]["camera"],source="worldspace-overview")
+            if args.width and args.height:
+                bounds = job["world_overview"]["cell_bounds"]
+                camera["span"] = 1.08*WORLDSPACE_CELL_UNITS*max(bounds[3]-bounds[1]+1,
+                    (bounds[2]-bounds[0]+1)*args.height/args.width)
         if override is None and camera.get("bearing_candidates") and all(getattr(args, key, None) is None
                                     for key in ("camera_height", "camera_distance", "camera_yaw")):
             # The worker can test the actual staged geometry after renderer transforms
@@ -3021,6 +3041,9 @@ def command_worldspace_view(args):
                        "grid": {"min": grid_min, "max": grid_max},
                        "identity": identity.get("object")},
         "camera": camera,
+        "overview": job.get("world_overview"),
+        "object_lod": {"requested":object_lod_requested,"enabled":bool(job.get("object_lod")),
+                        **((result.get("terrain") or {}).get("object_lod") or {})},
         "roster": built.get("roster") or {},
         "land": built.get("land") or {},
         "pages": dict(built.get("pages") or {}, **({"fallback": page_summary}
@@ -4235,6 +4258,7 @@ def build_parser():
     world.add_argument("--dry-run", action="store_true", help="validate config/world/stage only; launch nothing")
 
     stream = commands.add_parser("stream-exterior", help="capture from one resident native exterior with a moving near window")
+    stream.add_argument("--object-lod", action=argparse.BooleanOptionalAction, default=None)
     _add_session_arguments(stream)
     stream.add_argument("--config", type=Path, required=True)
     stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")
@@ -4285,6 +4309,8 @@ def build_parser():
                            "first; repeat for several levels (default: the chain builds levels 4,16)")
     view.add_argument("--ring-levels", default="4,16",
                       help="far-LOD levels the chain builds when --ring is not given (default 4,16)")
+    view.add_argument("--overview", action="store_true", help="Expand the native terrain to the WRLD map bounds")
+    view.add_argument("--object-lod", action=argparse.BooleanOptionalAction, default=None)
     view.add_argument("--camera-height", type=float,
                       help="exterior overview eye height above the sampled ground (default 750)")
     view.add_argument("--camera-distance", type=float,
