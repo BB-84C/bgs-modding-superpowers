@@ -2999,7 +2999,8 @@ def command_view(args):
             "asset_convergence", "asset limits must be 1..100 rounds and 0..1800 seconds (exclusive zero)")
     convergence_deadline = time.monotonic() + convergence_seconds
     scan_supported = cell_view is not None and args.game == "starfield" and b"--collect-missing" in exporter.read_bytes()
-    scan_deadline = convergence_deadline - min(35.0, convergence_seconds * 0.20)
+    # Leave time for Starfield's package publication after the read-only asset scan.
+    scan_deadline = convergence_deadline - min(75.0, convergence_seconds * 0.35)
     extraction_deadline = scan_deadline if scan_supported else convergence_deadline
     if cell_view is not None and args.asset_archive:
         import scene_asset_freeze
