@@ -18,11 +18,13 @@ Usage from the command line:
         --path meshes/...nif [--path ...]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import sys
+import time
 from pathlib import Path
 
 
@@ -111,41 +113,24 @@ class ArchiveIndex:
                 landed = True
         return landed
 
-    def ensure(self, root, logical_paths):
-        """Extract every missing logical path; returns the list that was extracted."""
-        created = []
-        missing = []
+    def ensure(self, root, logical_paths, *, workers=1, deadline=None):
+        """Extract distinct outputs; use parallel reads only with an already populated index."""
+        missing = {}
+        root = Path(root)
         for logical in logical_paths:
-            target = Path(root) / logical.replace("\\", "/")
-            if target.is_file():
-                continue
-            missing.append(logical.replace("\\", "/").lower())
-        if not missing:
-            return created
-        # One bgs-archive process per dependency dominates the wall clock (a whole Starfield cell
-        # names a thousand external geometries). The archive file table is already indexed here,
-        # so extract in parallel: each path is a distinct target, and the count is bounded by the
-        # caller's dependency list rather than by the archive size.
-        workers = max(1, min(16, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "12"))))
-        errors = []
-
-        def pull(logical):
-            try:
-                self.extract(root, logical)
-                return logical
-            except Exception as error:  # recorded below; one bad path must not stop the rest
-                errors.append((logical, str(error)))
+            logical = logical.replace("\\", "/")
+            if not (root / logical).is_file():
+                missing.setdefault(logical.lower(), logical)
+        def pull(path):
+            if deadline is not None and time.monotonic() >= deadline:
                 return None
+            self.extract(root, path)
+            return path
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for logical in pool.map(pull, missing):
-                if logical is not None:
-                    created.append(logical)
-        if errors:
-            logical, message = errors[0]
-            raise RuntimeError("%d dependencies could not be extracted; first: %s: %s"
-                               % (len(errors), logical, message[:200]))
-        return created
+        if workers > 1 and len(missing) > 1 and all(path in self.found for path in missing):
+            with ThreadPoolExecutor(max_workers=min(workers, len(missing))) as pool:
+                return [path for path in pool.map(pull, missing.values()) if path is not None]
+        return [created for path in missing.values() if (created := pull(path)) is not None]
 
 
     def prefill(self):
