@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,8 +31,9 @@ const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence di
   --tes5-data <Skyrim Classic Data> --fo4-data <Fallout 4 Data> --xedit <trusted exe>
   [--tes5-ng-data <Skyrim NG Data> (adds the NG exterior case)]
   [--mo2-data <Classic Data> --mo2-root <MO2 install> --mo2-profile <active profile>]
-  The MO2 case requires that the caller already owns the MO2, Data and render slots
-  and has started the selected profile. It does not switch or close MO2.
+  MO2 must be started on the selected profile, or pass --mo2-owned-state <empty private directory>
+  for a cold canonical launch by xEdit. Hold the Data and render slots. The helper
+  acquires the MO2 slot for cold starts and restores the prior profile after exit.
   [--case starfield-eleos|starfield-cell --starfield-data <Starfield Data>]
   Starfield checks are separate and explicit; starfield-cell requires a release with
   automatic interior CDB support.
@@ -45,7 +46,7 @@ exclusive access to the selected Data directories and the render slot. By
 default only a small JSON report is kept; --keep-images saves the inline PNGs.`;
 
 function args(argv) {
-  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "mo2-data", "mo2-root", "mo2-profile", "starfield-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
+  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "mo2-data", "mo2-root", "mo2-profile", "mo2-owned-state", "starfield-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
   const options = Object.fromEntries(strings.map(name => [name, { type: "string" }]));
   return parseArgs({ args: argv, options: { ...options, case: { type: "string", multiple: true }, "keep-images": { type: "boolean" }, help: { type: "boolean" } } }).values;
 }
@@ -210,8 +211,13 @@ export async function run(argv) {
     assert.ok(existsSync(join(path, c.file)), `missing ${c.file} in ${path}`);
     return [c.cli, path];
   }));
-  let mo2Target;
+  let mo2Target, ownedMo2State;
   if (selected.some(c => c.mo2)) {
+    if (opt["mo2-owned-state"]) {
+      ownedMo2State = requirePath(opt["mo2-owned-state"], "mo2-owned-state", "isDirectory");
+      assert.equal(readdirSync(ownedMo2State).length, 0, "owned MO2 state must start empty");
+      assert.ok(process.env.BGS_MO2_DESKTOP_LAUNCHER, "cold MO2 requires a canonical desktop launcher");
+    }
     const moRoot = requirePath(opt["mo2-root"], "mo2-root", "isDirectory");
     const moProfile = opt["mo2-profile"];
     assert.ok(typeof moProfile === "string" && moProfile.trim() && !/[\\/:\x00-\x1f]/.test(moProfile) &&
@@ -246,6 +252,7 @@ export async function run(argv) {
   // Inherited mutable roots can cross-contaminate a standalone release probe.
   delete env.BGS_SCENE_VIEW_CACHE;
   delete env.BGS_MO2_ASSETS_CACHE;
+  if (ownedMo2State) env.BGS_MO2_PROFILE_STATE_DIR = ownedMo2State;
   const report = { schema: "bgs-scene-release-smoke/v1", release: tree, cases: [], cleanupErrors: [] };
   const clients = [];
   const call = (client, name, parameters = {}, timeout = 120_000) => client.callTool({ name, arguments: parameters }, undefined, { timeout });
@@ -280,14 +287,19 @@ export async function run(argv) {
         const deadline = Date.now() + (ready + 45) * 1000;
         while (true) {
           const status = unwrap(await call(xedit, "xedit_status", { session }, 20_000), "xedit_status").data;
-          if (status.status === "ready") { assert.ok(status.pid > 0, "ready session did not name its pid"); pids.add(status.pid); break; }
+          if (status.status === "ready") {
+            assert.ok(status.pid > 0, "ready session did not name its pid");
+            pids.add(status.pid);
+            if (mo2) assert.equal(status.launchMode, "mo2", "xEdit did not use the MO2 route");
+            break;
+          }
           assert.equal(status.status, "starting", `xEdit failed: ${JSON.stringify(status)}`);
           if (Date.now() >= deadline) { unsafe = true; throw new Error("xEdit readiness deadline exceeded"); }
           await sleep(1000);
         }
         const identity = unwrap(await call(xedit, "xedit_session", { session }), "xedit_session");
         assert.equal(identity.data?.consentEnabled, Boolean(edit), "unexpected edit consent");
-        if (mo2) assert.equal(identity.data?.launchMode, "mo2", "xEdit did not use the MO2 route");
+        if (mo2) assert.ok(positive(identity.data?.loadOrderSize), "MO2 xEdit did not load its profile");
       };
       try {
         await startXedit();
@@ -500,6 +512,30 @@ export async function run(argv) {
     if (residual.length) { unsafe = true; report.cleanupErrors.push(`recorded PIDs still alive: ${residual.join(", ")}`); }
     const records = readdirSync(registry).filter(name => name.endsWith(".json"));
     if (records.length) { unsafe = true; report.cleanupErrors.push(`xEdit registry still populated: ${records.join(", ")}`); }
+    if (!unsafe && ownedMo2State) {
+      try {
+        const leases = readdirSync(ownedMo2State);
+        assert.equal(leases.length, 1, "expected one owned MO2 profile lease");
+        const [token] = leases;
+        assert.match(token, /^[a-f0-9]{32}$/, "invalid MO2 lease identifier");
+        const lease = join(ownedMo2State, token);
+        assert.equal(realpathSync(lease), lease, "refused a redirected MO2 lease directory");
+        const request = JSON.parse(readFileSync(join(lease, "request.json"), "utf8"));
+        assert.equal(request.root.toLowerCase(), mo2Target.moRoot.toLowerCase(), "wrong MO2 lease root");
+        assert.equal(request.profile, mo2Target.moProfile, "wrong MO2 lease profile");
+        assert.equal(request.action, "Ensure", "not a cold profile launch");
+        const ready = JSON.parse(readFileSync(join(lease, "ready.json"), "utf8"));
+        assert.ok(!ready.reused, "refused to close a reused MO2");
+        const done = join(lease, "done.json");
+        const closed = existsSync(done) ? JSON.parse(readFileSync(done, "utf8")) :
+          JSON.parse((await promisify(execFile)("pwsh", ["-NoProfile", "-NonInteractive", "-File",
+            join(tree, "tools", "mo2-vfs-launcher", "mo2-profile-launch.ps1"), "-Action", "Abort", "-Token", token],
+          { env, windowsHide: true, timeout: 35_000 })).stdout);
+        assert.ok(closed.ok && closed.slotReleased && ["restored", "unchanged"].includes(closed.restoration),
+          `MO2 close/restore not confirmed: ${JSON.stringify(closed)}`);
+        report.mo2Closeout = { profile: request.profile, pid: ready.pid, restoration: closed.restoration, slotReleased: true };
+      } catch (error) { unsafe = true; report.cleanupErrors.push(error.message); }
+    }
     if (!unsafe) {
       try {
         if (profileGuard) await promisify(execFile)(env.BGS_SCENE_PYTHON, ["-B", profileGuard, "check", work], { windowsHide: true, timeout: 90_000 });
