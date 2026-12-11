@@ -239,6 +239,13 @@ func _load() -> void:
 		_objects = _load_object_packages()
 		if _fail_code != 0:
 			return
+		if bool(_config.get("release_packages_on_load", false)):
+			var ready := FileAccess.open(str(_config["output"]).path_join("packages-loaded"), FileAccess.WRITE)
+			if ready == null:
+				_fail("package_release_receipt", 65)
+				return
+			ready.store_string("loaded\n")
+			ready.close()
 		_loaded = true
 		_pose_index = 0
 		_begin_pose()

@@ -62,6 +62,7 @@ export interface CommandExtras {
   ring?: string;
   assetSource?: string;
   dataDir?: string;
+  frozenMembers?: string;
   cameraHeight?: number;
   cameraDistance?: number;
   cameraYaw?: number;
@@ -145,6 +146,7 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
         argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid),
           "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
         argv.push("--exporter", String(extras.exporter), "--data-dir", extras.dataDir);
+        if (extras.frozenMembers) argv.push("--frozen-members", extras.frozenMembers);
         if (extras.cdb) argv.push("--cdb", extras.cdb);
         if (extras.diagnostic) argv.push("--diagnostic", extras.diagnostic);
         if (extras.ring) argv.push("--ring", extras.ring);

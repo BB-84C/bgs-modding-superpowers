@@ -213,9 +213,46 @@ export function frozenCacheKey(game: ViewGame, session: XeditSessionRecord, nifs
     launchMode: session.launchMode,
     moRoot: (session.moRoot ?? "").toLowerCase(),
     moProfile: session.moProfile ?? "",
-    nifs: [...nifs].map((entry) => entry.toLowerCase()).sort(),
+    archiveSource: stockArchiveSourceId(game, session),
+    nifs: [...new Set(nifs.map((entry) => entry.toLowerCase()))].sort(),
   });
   return createHash("sha256").update(material).digest("hex").slice(0, 20);
+}
+
+/** Same on-disk namespace/lease as snapshot roots. Stock member keys are scoped
+ * by Data identity and the archive revision; each relative member path is a leaf.
+ * MO2 continues through its profile-aware snapshot path. */
+export function stockArchiveSourceId(game: ViewGame, session: XeditSessionRecord): string | undefined {
+  if (!session.dataPath || session.launchMode === "mo2" || !existsSync(session.dataPath)) return undefined;
+  const dir = session.dataPath;
+  const archives = readdirSync(dir, { withFileTypes: true })
+    .filter((row) => row.isFile() && /\.(ba2|bsa)$/i.test(row.name))
+    .map((row) => {
+      const info = lstatSync(join(dir, row.name));
+      return [row.name.toLowerCase(), info.size, info.mtimeMs];
+    }).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  if (!archives.length) return undefined;
+  return createHash("sha256").update(JSON.stringify([game, dir.toLowerCase(), archives])).digest("hex");
+}
+
+const CONTENT_ENTRY = /^(stock-[0-9a-f]{64}|snapshot-[0-9a-f]{20})$/;
+
+export function leaseExteriorMembers(workRoot: string, game: ViewGame, session: XeditSessionRecord) {
+  const key = stockArchiveSourceId(game, session);
+  if (!key || game !== "starfield") return undefined;
+  const shared = frozenCacheRoot(workRoot);
+  mkdirSync(shared, { recursive: true });
+  if (!lstatSync(shared).isDirectory()) throw new Error("Frozen cache root must be an ordinary directory");
+  const root = join(shared, `stock-${key}`);
+  const release = tryLeaseCacheEntry(root);
+  if (!release) return undefined;
+  try {
+    mkdirSync(root, { recursive: true });
+    if (!lstatSync(root).isDirectory()) throw new Error("Frozen stock member root must be ordinary");
+    const marker = join(root, ".complete.json");
+    writeFileSync(marker, JSON.stringify({ key, game, kind: "archive-member-cache" }), "utf8");
+    return { root, release };
+  } catch (error) { release(); throw error; }
 }
 
 export const FROZEN_CACHE_MAX_BYTES = 2 * 1024 ** 3;
@@ -282,12 +319,21 @@ export function pruneFrozenCache(workRoot: string, liveSessionIds: Set<string> |
   };
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     const match = CACHE_ENTRY.exec(entry.name);
-    if (!entry.isDirectory() || !match) continue;
+    const content = CONTENT_ENTRY.test(entry.name);
+    if (!entry.isDirectory() || (!match && !content)) continue;
     const path = join(root, entry.name);
     try {
       const orphan = join(path, ".orphaned");
       const marked = existsSync(orphan);
-      if (liveSessionIds && (marked || !liveSessionIds.has(match[1]))) {
+      if (content && now - access(path) >= ORPHAN_GRACE_MS) {
+        const release = tryLeaseCacheEntry(path);
+        if (release) {
+          try {
+            if (now - access(path) >= ORPHAN_GRACE_MS) { drop(entry.name, path); continue; }
+          } finally { release(); }
+        }
+      }
+      if (match && liveSessionIds && (marked || !liveSessionIds.has(match[1]))) {
         const release = tryLeaseCacheEntry(path);
         if (release) {
           try {
@@ -351,8 +397,9 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs:
 export async function materializeAssetRoot(options: ResolveAssetsOptions): Promise<FrozenRootResult> {
   const { workRoot, game, session, nifs } = options;
   const key = frozenCacheKey(game, session, nifs);
-  const name = `${session.sessionId}-${key}`;
-  if (!CACHE_ENTRY.test(name)) throw new Error("Invalid xEdit cache session id");
+  const legacyName = `${session.sessionId}-${key}`;
+  if (!CACHE_ENTRY.test(legacyName)) throw new Error("Invalid xEdit cache session id");
+  const name = stockArchiveSourceId(game, session) ? `snapshot-${key}` : legacyName;
   const shared = frozenCacheRoot(options.cacheRoot ?? workRoot);
   mkdirSync(shared, { recursive: true });
   if (!lstatSync(shared).isDirectory()) throw new Error("Frozen cache root must be an ordinary directory");

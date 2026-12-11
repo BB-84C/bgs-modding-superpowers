@@ -508,15 +508,17 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
             "--max-scene-models", str(STARFIELD_PACKAGE_PLACEMENTS),
             "--max-scene-instances", str(STARFIELD_PACKAGE_PLACEMENTS), "--max-scene-draws", "65536"]
 
+    native_collect = b"--collect-missing" in args.exporter.read_bytes()
+
     def run_export():
         nonlocal attempt, native_s
         attempt += 1
         # Keep the last usable output until native publication of its replacement.
-        candidate = out / (label + "-candidate")
+        candidate = package if native_collect else out / (label + "-candidate")
         tick = time.monotonic()
         payload = W._exporter_payload(args.exporter, argv + ["--out", str(candidate)])
         native_s += time.monotonic() - tick
-        if payload.get("ok") is True:
+        if payload.get("ok") is True and not native_collect:
             if package.exists():
                 shutil.rmtree(package)
             candidate.rename(package)
@@ -596,6 +598,8 @@ def build_starfield(args):
     index.prefill()
     index_s = round(time.monotonic() - started, 2)
     unavailable = set()
+    member_cache = args.frozen_members
+    reuse = dict(hits=0, published=0, bypassed=0, extraction_s=0.0)
 
     def freeze(paths, *, required=False):
         archived = []
@@ -612,11 +616,37 @@ def build_starfield(args):
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 W._link_or_copy(loose, root / path)
             elif path in index.found:
+                cached = member_cache / path if member_cache else None
+                if cached is not None and cached.is_file():
+                    target = root / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.link(cached, target)
+                        reuse["hits"] += 1
+                        continue
+                    except OSError:
+                        reuse["bypassed"] += 1
                 archived.append(path)
             else:
                 unavailable.add(path)
-        index.ensure_grouped(root, archived,
-                             workers=max(1, min(12, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "6")))))
+        if archived:
+            tick = time.monotonic()
+            index.ensure_grouped(root, archived,
+                                 workers=max(1, min(12, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "6")))))
+            reuse["extraction_s"] += time.monotonic() - tick
+        if member_cache:
+            # Only fully extracted files enter the leased sibling cache. A
+            # cross-volume setup bypasses the cache, never copies twice.
+            for path in archived:
+                target = member_cache / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(root / path, target)
+                    reuse["published"] += 1
+                except FileExistsError:
+                    pass
+                except OSError:
+                    reuse["bypassed"] += 1
         if required and any(not (root / path).is_file() for path in paths):
             raise ValueError("Required Starfield terrain assets are missing: %s" %
                              [path for path in paths if not (root / path).is_file()])
@@ -668,6 +698,8 @@ def build_starfield(args):
     export_wall_s = round(time.monotonic() - export_tick, 2)
     package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
     package_info["dependencyClosure"] = discovery
+    reuse["extraction_s"] = round(reuse["extraction_s"], 3)
+    package_info["frozenMembers"] = reuse
     package_info["exportWorkers"] = min(parallel, len(batches))
     package_info["bytePlan"] = {"estimatedBytes": estimates, "initialPackages": len(batches),
                                 "nativeSpillPackages": len(parts) - len(batches)}
@@ -706,6 +738,7 @@ def main(argv=None):
     parser.add_argument("--roster-json", type=Path, default=None)
     parser.add_argument("--game", default="skyrim-se-classic", choices=sorted(GAMES))
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--frozen-members", type=Path)
     parser.add_argument("--bgs-archive", type=Path, required=True)
     parser.add_argument("--exporter", type=Path, required=True)
     parser.add_argument("--terrain", type=Path, required=True)
