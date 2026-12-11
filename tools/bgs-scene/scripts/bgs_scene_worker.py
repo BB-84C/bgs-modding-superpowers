@@ -2534,6 +2534,53 @@ def exterior_ring_pins(ring):
         pins.extend(entry for entry in (band.get("textures") or []) if isinstance(entry, dict))
     return pins
 
+def fill_unresolved_pages(page_table_path):
+    """Give every unresolved land layer a real page instead of letting the frame paint it white.
+
+    A `terrain.land_layers` cell names a texture set per quadrant; when that set's diffuse cannot
+    be resolved (an FO4 material BGSM that is not on disk, a missing stock page) the renderer's
+    own fallback name is not in the frozen root either, so the quadrant renders blank. The
+    nearest honest thing a frame can do is reuse the page the rest of the block actually uses --
+    that is what a degraded bake looks like, and the receipt says how many keys were filled.
+    """
+    path = Path(page_table_path)
+    if not path.is_file():
+        return None
+    table = read_json(path)
+    rows = table.get("pages")
+    if not isinstance(rows, dict) or not rows:
+        return None
+    counts = {}
+    for row in rows.values():
+        page = (row or {}).get("page")
+        if (row or {}).get("status") == "resolved" and page:
+            counts[str(page)] = counts.get(str(page), 0) + 1
+    if not counts:
+        return {"resolved": 0, "filled": 0}
+    first = {}
+    for row in rows.values():
+        page = (row or {}).get("page")
+        if (row or {}).get("status") == "resolved" and page and page not in first:
+            first[page] = row
+    fallback_page = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+    template = first[fallback_page]
+    filled = 0
+    for row in rows.values():
+        if (row or {}).get("status") == "resolved" and row.get("page"):
+            continue
+        # Same page name, same pinned file: the frame samples one real texture instead of a
+        # missing one, and the receipt says how many keys were filled.
+        for key in ("page", "path", "bytes", "format"):
+            if key in template:
+                row[key] = template[key]
+        row["status"] = "resolved"
+        row["source"] = "block-fallback"
+        filled += 1
+    if filled:
+        write_atomic_json(path, table)
+    return {"resolved": len(counts), "filled": filled, "fallback": fallback_page}
+
+
 def command_worldspace_view(args):
     """One command for a zero-config exterior frame: the chain in, a pinned job and one PNG out."""
     if args.game is not None and args.game not in VIEW_GAMES:
@@ -2583,6 +2630,7 @@ def command_worldspace_view(args):
     rows = read_json(build_dir / "roster.json")
     require(bool(land.get("cells")), "worldspace_terrain",
             "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
+    page_summary = fill_unresolved_pages(build_dir / "pages.json")
     camera = worldspace_camera(land, grid_min, grid_max,
                                [row for row in rows if row.get("model")],
                                exterior_camera_argument(getattr(args, "camera", None)),
@@ -2596,6 +2644,10 @@ def command_worldspace_view(args):
     job["device"] = {"kind": args.device}
     job["device_name"] = args.device_name
     job["poses"] = [{"id": args.session_id, "camera": camera}]
+    if page_summary and page_summary.get("filled"):
+        # The table was rewritten after the chain pinned it: re-pin, or the job's own pin check
+        # (and the renderer) would read a stale byte count.
+        job["terrain_pages"] = pin(build_dir / "pages.json")
     ring = getattr(args, "ring", None) or []
     if ring:
         job["lod_ring"] = ring_bands_from_documents(ring, grid_min, grid_max)
@@ -2619,7 +2671,8 @@ def command_worldspace_view(args):
         "camera": camera,
         "roster": built.get("roster") or {},
         "land": built.get("land") or {},
-        "pages": built.get("pages") or {},
+        "pages": dict(built.get("pages") or {}, **({"fallback": page_summary}
+                                                    if page_summary else {})),
         "package": built.get("package") or {},
         "ring": built.get("lod_ring") or job.get("lod_ring") or {},
         "png": {"path": str(png), "bytes": png.stat().st_size},
@@ -3154,6 +3207,7 @@ def command_lod_tiles(args):
     tiles = []
     textures = {}
     skipped = []
+    page_index = None
     for gx, gy in coords:
         name = "%s.%d.%d.%d" % (args.worldspace, level, gx, gy)
         logical = "meshes/terrain/%s/%s.btr" % (args.worldspace, name)
@@ -3192,31 +3246,37 @@ def command_lod_tiles(args):
                 page_format = "png"
         if not source.is_file() and args.bgs_archive and args.archive:
             # The frozen root often carries the BTRs but not their atlases. Pull the page out
-            # of the stock archives here so the ring is self-contained either way.
-            for archive in args.archive:
-                proc = subprocess.run([str(args.bgs_archive), "extract", str(archive),
-                                       "--out", str(out / "extracted"), "--filter", page,
-                                       "--allow-game-data", "--json"],
-                                      capture_output=True, timeout=1800)
-                try:
-                    payload = json.loads(proc.stdout.decode("utf-8", "replace"))
-                except ValueError:
-                    payload = {}
-                if (payload.get("data") or {}).get("extracted_count"):
-                    source = out / "extracted" / page
-                    page_format = "dds"
-                    break
+            # of the stock archives here so the ring is self-contained either way. The archive's
+            # own spelling decides the match (`bgs-archive --filter` is case-sensitive, and FO4
+            # ships `Textures/Terrain/Commonwealth/Commonwealth.<L>.<x>.<y>.DDS`), so the shared
+            # freezer index resolves the lower-cased logical path for us.
+            if page_index is None:
+                import scene_asset_freeze
+                page_index = scene_asset_freeze.ArchiveIndex(args.bgs_archive, list(args.archive))
+                page_index.prefill()
+            try:
+                extracted = page_index.extract(out / "extracted", page)
+            except RuntimeError:
+                extracted = None
+            if extracted is not None and Path(extracted).is_file():
+                source = Path(extracted)
+                page_format = "dds"
         if not source.is_file():
             skipped.append({"tile": name, "reason": "page_missing", "page": page})
             continue
         if page_format == "dds" and args.page_format == "png":
             converted = _png_from_uncompressed_dds(source.read_bytes())
             if converted is None:
-                skipped.append({"tile": name, "reason": "page_convert_failed", "page": page})
-                continue
-            target_page = pages_dir / (Path(page).stem + ".png")
-            target_page.write_bytes(converted)
-            page_format = "png"
+                # Not an uncompressed surface: a shipped BC1/BC3 page is something Godot's own
+                # `load_dds_from_buffer` reads, so ship the DDS rather than dropping the band's
+                # texture (FO4 LOD atlases are compressed; TES5's are not).
+                target_page = pages_dir / (Path(page).stem + Path(source).suffix)
+                shutil.copyfile(source, target_page)
+                page_format = "dds"
+            else:
+                target_page = pages_dir / (Path(page).stem + ".png")
+                target_page.write_bytes(converted)
+                page_format = "png"
         else:
             target_page = pages_dir / (Path(page).stem + Path(source).suffix)
             shutil.copyfile(source, target_page)
@@ -3264,14 +3324,28 @@ def command_terrain_pages(args):
         import scene_asset_freeze
         freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, [str(path) for path in args.asset_archive])
         freezer.prefill()
+    loose_root = Path(godot_session.ordinary_path(str(args.data_dir))) if args.data_dir else None
 
     def extract(logical):
-        if freezer is None:
-            return None
-        try:
-            return str(freezer.extract(assets, logical))
-        except RuntimeError:
-            return None
+        """A material/texture the layer needs: the archives first, then the game's loose files.
+
+        FO4 ships its landscape `.bgsm` materials loose under `Data\\Materials`, and a TXST's
+        diffuse is only reachable through that material (`MNAM`), so archive-only extraction
+        leaves most Commonwealth layers unresolved.
+        """
+        if freezer is not None:
+            try:
+                return str(freezer.extract(assets, logical))
+            except RuntimeError:
+                pass
+        if loose_root is not None:
+            source = loose_root / logical.replace("\\", "/")
+            if source.is_file():
+                target = assets / logical.replace("\\", "/")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                return str(target)
+        return None
 
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         _xedit_call(pipe, "system.ping", {}, "xEdit session")
@@ -3577,6 +3651,8 @@ def build_parser():
                        help="directory the resolved DDS pages are materialised into")
     pages.add_argument("--file", help="plugin holding the LTEX records (default: the document's own)")
     pages.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
+    pages.add_argument("--data-dir", type=Path,
+                       help="game Data directory: loose materials (FO4 .bgsm) the archives do not hold")
     pages.add_argument("--asset-archive", action="append", type=Path,
                        help="archive searched for the resolved DDS pages (repeatable)")
 

@@ -2,7 +2,8 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { spawn } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +22,7 @@ import {
   type WorkerConfig,
 } from "./worker.js";
 import {
-  frozenCacheRoot,
+  FROZEN_CACHE_MAX_BYTES,
   isPidAlive,
   materializeAssetRoot,
   pruneFrozenCache,
@@ -64,7 +65,9 @@ const settings = (() => {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : null;
   };
+  const cacheBytes = number(env.BGS_SCENE_FROZEN_CACHE_MAX_BYTES, FROZEN_CACHE_MAX_BYTES);
   return {
+    cacheMaxBytes: Number.isSafeInteger(cacheBytes) && cacheBytes >= 0 ? cacheBytes : FROZEN_CACHE_MAX_BYTES,
     productRoot,
     script: env.BGS_SCENE_SCRIPT?.trim() || join(productRoot, "scripts", "bgs_scene_worker.py"),
     python: env.BGS_SCENE_PYTHON?.trim() || "python",
@@ -257,8 +260,12 @@ function runWorker(config: WorkerConfig, command: WorkerCommand, extras: Paramet
       clearTimeout(timer);
       resolve({ ok: false, code: "worker_process", message: `failed to start ${config.python}: ${error.message}` });
     });
-    child.once("exit", (code) => {
+    child.once("close", (code) => {
       clearTimeout(timer);
+      if (command === "view" && config.sessionId.startsWith("sv_")) {
+        try { rmSync(spawnTemp, { recursive: true, force: true, maxRetries: 3 }); }
+        catch (error) { console.error(`scene_view ${config.sessionId} temp cleanup failed: ${String(error)}`); }
+      }
       if (code === 0) {
         const parsed = parseWorkerStdout(stdout);
         if (!parsed) {
@@ -451,6 +458,18 @@ function overviewKnobs(args: Record<string, unknown>): { height?: number; distan
   return { height: number("cameraHeight"), distance: number("cameraDistance"), yaw: number("cameraYaw") };
 }
 
+function viewWorkMayBeActive(workRoot: string, id: string, outcome?: RunOutcome): boolean {
+  if (!outcome || outcome.ok) return false;
+  if (outcome.code === "worker_timeout") return true;
+  const dir = join(workRoot, id);
+  try {
+    const control = join(dir, "control.json");
+    if (!existsSync(control)) return existsSync(join(dir, "startup.json"));
+    const { pid } = JSON.parse(readFileSync(control, "utf8")) as { pid?: number };
+    return !pid || !Number.isSafeInteger(pid) || pid < 0 || isPidAlive(pid);
+  } catch { return true; }
+}
+
 function imageEnvelope(pngPath: string, meta: Record<string, unknown>) {
   const raw = readFileSync(pngPath);
   return {
@@ -466,19 +485,28 @@ async function main(): Promise<void> {
   const sessions = new SessionTable<SceneSession>();
   const inputs = join(settings.workRoot, "inputs");
   mkdirSync(inputs, { recursive: true });
-  // A closed xEdit session must not keep its materialized assets on disk.
-  const pruneClosedSessions = () => {
+  const maintainFrozenCache = () => {
     try {
-      const live = new Set<string>();
-      for (const entry of readRegistryDir(xeditRegistryRoot())) {
-        if (entry.endsWith(".json")) live.add(entry.slice(0, -5));
+      let live: Set<string> | undefined;
+      try {
+        live = new Set<string>();
+        for (const entry of readRegistryDir(xeditRegistryRoot())) {
+          if (!/^xs_[0-9a-f]+\.json$/.test(entry)) continue;
+          const id = entry.slice(0, -5);
+          const record = readXeditSession(id);
+          // Treat an unreadable registry row as unknown, not as a death signal.
+          if (!record || !Number.isSafeInteger(record.daemonPid) || record.daemonPid <= 0 || isPidAlive(record.daemonPid)) live.add(id);
+        }
+      } catch (error) {
+        live = (error as NodeJS.ErrnoException).code === "ENOENT" ? new Set() : undefined;
       }
-      pruneFrozenCache(settings.workRoot, live);
+      pruneFrozenCache(settings.workRoot, live, { maxBytes: settings.cacheMaxBytes });
     } catch {
-      // Best effort: a missing registry or a locked directory is retried next call.
+      // Maintenance is best-effort: a locked entry is retried next sweep.
     }
   };
-  pruneClosedSessions();
+  maintainFrozenCache();
+  setInterval(maintainFrozenCache, 60_000).unref();
 
   // A worker outlives the MCP that launched it. Persist what the next process needs
   // to re-attach the same sc_ session, and adopt (or reclaim) leftovers at startup.
@@ -668,6 +696,7 @@ async function main(): Promise<void> {
         let root: string;
         let rosterNifs = 0;
         let assetsCached = false;
+        let releaseAssets: (() => void) | undefined;
         try {
           const roster = await readRoster({
             python: settings.python, script: settings.script, game,
@@ -679,6 +708,7 @@ async function main(): Promise<void> {
             workRoot, cacheRoot: settings.workRoot, sessionKey: id, game, session: xsession,
             nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
           });
+          releaseAssets = materialized.release;
           root = materialized.root;
           rosterNifs = roster.nifs.length;
           assetsCached = materialized.cached;
@@ -696,6 +726,9 @@ async function main(): Promise<void> {
           game, xeditPid, records, cell: wantsCell ? String(args.cell).trim() : undefined,
           root, exporter: settings.exporter, out: outDir ?? join(workRoot, "out"),
           camera: preset, keepSession: true,
+        }).finally(() => {
+          releaseAssets?.();
+          maintainFrozenCache();
         });
         if (!outcome.ok) return failure(name, outcome);
         const data = outcome.data ?? {};
@@ -826,10 +859,15 @@ async function main(): Promise<void> {
     }
 
     if (name === "scene_view") {
-      const id = `sv_${Math.random().toString(16).slice(2, 10)}`;
+      const id = `sv_${randomBytes(8).toString("hex")}`;
       const workRoot = join(settings.workRoot, id);
-      mkdirSync(workRoot, { recursive: true });
-      let records = Array.isArray(args.record) ? args.record.filter((entry): entry is string => typeof entry === "string" && entry.includes(":")) : [];
+      // Only remove the private directory we successfully created for this call.
+      mkdirSync(workRoot);
+      let releaseAssets: (() => void) | undefined;
+      let outcome: RunOutcome | undefined;
+      const keepSession = args.keepSession === true && !args.worldspace;
+      try {
+      const records = Array.isArray(args.record) ? args.record.filter((entry): entry is string => typeof entry === "string" && entry.includes(":")) : [];
       const wantsCell = typeof args.cell === "string" && args.cell.trim() !== "";
       const wantsWorldspace = typeof args.worldspace === "string" && args.worldspace.trim() !== "";
       const worldspaceGrid = Array.isArray(args.grid) ? args.grid.map((value) => Number(value)) : undefined;
@@ -878,6 +916,7 @@ async function main(): Promise<void> {
               workRoot, cacheRoot: settings.workRoot, sessionKey: id, game: resolvedGame as ViewGame, session: sessionRecord,
               nifs: roster.nifs, timeoutMs: settings.assetsTimeoutSeconds * 1000,
             });
+            releaseAssets = materialized.release;
             resolvedRoot = materialized.root;
             derived = {
               ...derived,
@@ -915,7 +954,7 @@ async function main(): Promise<void> {
         height: settings.height, msaa: settings.msaa, readyTimeoutSeconds: settings.readyTimeoutSeconds,
         exitTimeoutSeconds: settings.exitTimeoutSeconds, jobTimeoutSeconds: settings.jobTimeoutSeconds,
       };
-      const outcome = await runWorker(config, "view", {
+      outcome = await runWorker(config, "view", {
         game: resolvedGame,
         xeditPid: resolvedPid,
         records,
@@ -934,15 +973,13 @@ async function main(): Promise<void> {
           ? (readXeditSession(xeditSessionId) ?? {}).dataPath
           : undefined,
         ...(wantsWorldspace ? overviewKnobs(args) : {}),
-        keepSession: args.keepSession === true,
+        keepSession,
         keepPackage: args.keepPackage === true,
       });
       if (!outcome.ok) {
-        pruneClosedSessions();
         const failed = failure(name, outcome);
         return derived ? jsonResult({ ok: false, tool: name, code: (outcome as { code?: string }).code, summary: (outcome as { message?: string }).message, resolved: derived }, true) : failed;
       }
-      pruneClosedSessions();
       const data: Record<string, unknown> = { ...(outcome.data ?? {}), ...(derived ? { zeroConfig: derived } : {}) };
       const png = (data.png as { path?: string } | undefined)?.path;
       if (typeof png === "string") {
@@ -953,6 +990,18 @@ async function main(): Promise<void> {
         }
       }
       return jsonResult({ ok: true, tool: name, data });
+      } finally {
+        releaseAssets?.();
+        // JS evaluates the return (including the inline PNG read) before finally.
+        // Named output directories are outside this private root. Keep explicit
+        // retention requests and a failed worker whose exit cannot be confirmed.
+        const retained = outcome?.ok && (keepSession || args.keepPackage === true);
+        if (!retained && !viewWorkMayBeActive(workRoot, id, outcome)) {
+          try { rmSync(workRoot, { recursive: true, force: true, maxRetries: 3 }); }
+          catch (error) { console.error(`scene_view ${id} cleanup failed: ${String(error)}`); }
+        }
+        maintainFrozenCache();
+      }
     }
 
     if (name === "scene_status") {

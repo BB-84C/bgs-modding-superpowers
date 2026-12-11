@@ -517,22 +517,25 @@ export async function main() {
                 else if (runtime.isDefunct())
                     failedIds.push(runtime.id);
             }
-            const retire = (id, code, summary) => {
+            const retire = (id, code, summary, failure) => {
                 sessions.delete(id);
                 return jsonResult({
                     ok: false,
                     tool: name,
                     code,
                     summary,
-                    data: { sessions: sessions.all().map((runtime) => runtime.snapshot()) },
+                    ...(typeof failure?.hint === "string" ? { hint: failure.hint } : {}),
+                    data: { ...failure, sessions: sessions.all().map((runtime) => runtime.snapshot()) },
                 }, true);
             };
             if (requested && deadIds.includes(requested)) {
                 return retire(requested, "session_dead", `Session ${requested}: the xEdit daemon exited unexpectedly; the session is retired.`);
             }
             if (requested && failedIds.includes(requested)) {
-                const failure = sessions.get(requested)?.failureError() ?? "launch failed";
-                return retire(requested, "session_failed", `Session ${requested}: ${failure} (no daemon left; the session is retired).`);
+                const failed = sessions.get(requested);
+                const failure = failed?.failureError() ?? "launch failed";
+                const details = failed?.statusFields();
+                return retire(requested, details?.code === "data_occupied" ? "data_occupied" : "session_failed", `Session ${requested}: ${failure} (no daemon left; the session is retired).`, details);
             }
             for (const deadId of deadIds)
                 sessions.delete(deadId);

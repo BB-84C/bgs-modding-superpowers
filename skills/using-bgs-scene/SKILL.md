@@ -35,7 +35,7 @@ Everything is zero-configuration once you pass the xEdit **session id** (`xs_…
 
 **Rotation units.** `cell.references` reports rotation in **degrees** (explicit in the reply since contract 0.33); a `bgs-scene-cpu-package` takes **radians**. Convert exactly once — miss it and orientation is ~57× too large, do it twice and the object barely turns. `xedit_read_record` on a REFR already returns radians.
 
-**What the render is not.** Lighting, weather, sun/sky, imagespace, post-processing and FX are not simulated; the renderer uses a flat default setup, so an evenly lit or flat-looking frame is expected rather than a broken bake. `preset: "interior"` is a local rig just inside the cell (doorway height), not a panorama camera; widen with `scene_camera {orbit: {distance: 340, pitch: -6}}` or an absolute `camera`.
+**What the render is not.** Lighting, weather, sun/sky, imagespace, post-processing and FX are not simulated; the renderer uses a flat default setup, so an evenly lit or flat-looking frame is expected rather than a broken bake. `preset: "interior"` is a local rig just inside the cell (doorway height), not a panorama camera; reframe with `scene_camera {orbit: {distance: 340, pitch: -6}}` (sets a 340-unit eye-to-target distance) or an absolute `camera`.
 
 **Changing only the span.** `span` may go alone or together with `orbit`/`move`, e.g. `{"session": "sc_…", "orbit": {"yaw": 25, "distance": 340}, "span": 520}`.
 
@@ -130,8 +130,7 @@ scene_start({ "session": "xs_…", "record": ["Skyrim.esm:0010E323"] })
 ### 2b. Look at an exterior (TES5 / FO4)
 
 One call renders an inclusive cell grid of a worldspace: the near LAND block, its ground
-pages and every drawn reference, with a grid-centre eye-level camera aimed at the placed
-objects.
+pages and the placed objects, with a grid-centre overview camera aimed toward the busiest side.
 
 ```json
 // Tamriel at Riverwood, cells x 4..6, y -12..-10
@@ -142,7 +141,7 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
 
 - **Grid order** is `[x0, y0, x1, y1]`, inclusive; both corners of the grid matter more than
   the cell count (9 cells is the tested size).
-- The receipt carries `camera` (grid centre, ground height + 180 units, level view, fov 70),
+- The receipt carries `camera` (grid centre, ground + 750 units, 5° down, fov 70 by default),
   `roster` (rows, models, instances, markers skipped), `land` (cells, layers), `pages`
   (resolved of total) and `ring` (per-band tiles/textures). Read the image before describing it.
 - To aim it yourself pass `camera: {eye, look_at, up, fov}` (or `fov` alone). The camera's
@@ -172,9 +171,9 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
 ### 3. Move the camera
 
 ```json
-scene_camera({ "session": "sc_…", "look_at": "Skyrim.esm:0010E323" })   // frame that REFR
+scene_camera({ "session": "sc_…", "look_at": "Skyrim.esm:0010E323" })   // translate the rig to aim at that REFR
 scene_camera({ "session": "sc_…", "orbit": { "yaw": 35, "pitch": 8 } })  // swing around the look-at point
-scene_camera({ "session": "sc_…", "orbit": { "distance": 300 } })        // pull back / push in
+scene_camera({ "session": "sc_…", "orbit": { "distance": 300 } })        // set the eye-to-target distance to 300 units
 scene_camera({ "session": "sc_…", "move": { "right": 40, "forward": 60, "up": 0 } })
 scene_camera({ "session": "sc_…", "preset": "interior" })                // the hall camera computed for this session
 ```
@@ -183,9 +182,10 @@ Absolute form still works when you need an exact rig: `{ "camera": { "eye": [x,y
 
 Notes that save a round trip:
 
-- `look_at` as a **string** is a record selector (`"FILE:FORMID"`). `look_at` as an **array** is a camera position. Do not mix them.
-- `look_at` keeps the current view direction and distance and only moves the aim, so it is safe to chain after `orbit` / `move`.
+- `look_at` as a **string** selects a placed record (`"FILE:FORMID"`). It translates **both** the eye and the target by the same offset, preserving their direction and separation; it does not pivot the camera in place. As an **array** in an absolute camera it is the target coordinate, independent of `eye`.
+- `orbit.distance` is the **absolute** eye-to-target distance, not an increment. Setting it to `300` moves closer if the current distance is greater than 300, and farther away if it is less. `yaw` and `pitch` are relative angles.
 - `orbit`/`move` need a previous camera; a fresh session already has one from its first frame.
+- `scene_view {record: [...]}` renders only the selected records. A cell session renders the surrounding geometry too: at the same camera a wall, floor or neighboring prop can fully hide an otherwise visible record. Use the isolated view to inspect the object and a cell capture to judge its actual visibility in context.
 - Units are world units (Skyrim units: roughly 70 per metre) and degrees. `span` is the vertical view span; keep the session's default unless the shot is too tight or too wide.
 
 ### 4. Capture
@@ -253,13 +253,15 @@ xedit_stop({ "session": "xs_…" })
 
 **A worker outlives the MCP.** If the MCP restarts (plugin reload, crash), the next process reads the on-disk session registry (`<BGS_SCENE_WORK_ROOT>\\sessions\\<sc_…>.json`), re-attaches a worker that still answers, and keeps the same `sc_…` id; a session whose worker and MCP are both gone is closed best-effort, its work directory removed, and it is listed under `reclaimedAtStartup` in `scene_status`. So after a restart, run `scene_status({})` and look for `adoptedAtStartup` / the session list before starting a new session — starting a second worker on the same GPU is avoidable.
 
+A normal one-shot `scene_view` removes its private `sv_…` work directory after returning the PNG inline. Pass `out` to keep the PNG and receipt on disk; receipt paths under the private work directory are not durable. `keepSession` / `keepPackage` explicitly retain work files. The frozen asset cache keeps at most 2 GiB at rest by evicting least recently used idle entries; entries last observed without a live xEdit session for an hour are removed even below the cap. A render actively using an entry is never evicted.
+
 `xedit_stop` closes the daemon. It **refuses while the session has unsaved or pending-shutdown state** (`xedit_dirty` shows it) — `force: true` abandons that state and is never proof of durability. Under `stock-owned-edit` there is no pending save at all: the edits are in-memory and stop discards them (no save dialog, nothing written). If the same Data directory is shared with other agents, stop promptly — a live daemon blocks the next editor on that Data.
 
 ## Common Errors
 
 | Error you see | What it means | What to do |
 |---|---|---|
-| `refused … pid N holds the same Data directory` on `xedit_start` | Another daemon already holds that Data (yours from a previous turn, another agent's, or an adopted session after an MCP restart) | `xedit_status({})` (or `xedit_status({"session":"xs_…"})`) to find the live session, `xedit_stop` the one you own, then start again. Never kill an xEdit process by name. |
+| `data_occupied` (in `xedit_status` after `xedit_start`), or `pid N holds the same Data directory` on older builds | The Stock launcher found an editor or game using that Data and did not start a second process. The failure names its PID and executable | Match the PID to a session in `xedit_status`. Reuse a compatible session you own, or resolve pending changes and stop it normally before retrying. If it belongs to someone else, coordinate with the owner or use another approved Data directory. Never kill an xEdit process by name. |
 | `Data parent "…" is not one of the host's allowed Stock roots: …` | The Data directory's parent is outside the roots this host approved (or the path is spelled differently from the approved one) | The message lists the approved roots; use the Data directory under one of them. Do not edit the host's allow-list from inside a task. |
 | `code: "invalid_frame"`, `sessionClosed: true` on `scene_capture` | The frame had no visible shaded geometry — a camera move or a record edit took everything out of view. The worker closed itself; the `sc_…` session is gone | `scene_camera({ "look_at": "<the record you moved>" })` or `preset: "interior"` first; if the session is already closed, `scene_start` again. For edits, keep the movement small enough that the object stays in frame. |
 | `mutation_not_allowed` | You tried to edit a game master | Patch plugin + `records.copy_into` override (step 5), then edit the override. |
@@ -278,6 +280,10 @@ xedit_stop({ "session": "xs_…" })
 | First frame takes 20–140 s | Materialization + package export + Godot cold start. Normal | Do not lower timeouts; wait for the receipt. Hot captures afterwards are sub-second to a couple of seconds. If it is slow on every new session, the materialization cache is not being reused (same session + same asset list should hit). |
 | Cell view fails with a script-execution or consent refusal | The daemon is older than contract 0.30, so the cell roster had to fall back to a Pascal script and the session is read-only | Start the session with `stock-owned-edit` + `iKnowWhatImDoing: true` (view-only work is still in-memory), or use a newer daemon. |
 | `unsupported_raster*` / material notes in the receipt | The renderer degraded an unsupported material instead of failing | Keep the frame; report the annotation. Do not reject the whole scene over one material. |
+
+If a frame is entirely black or filled with a single material, first suspect that the eye is inside a wall, floor or another mesh. Reset to `preset: "interior"` or set an absolute eye in clear space and capture again before diagnosing assets or lighting. `look_at: "FILE:FORMID"` does not avoid collisions.
+
+**Isolate standalone exterior probes.** A probe starting its own xEdit and scene MCP processes must set `BGS_XEDIT_SESSION_REGISTRY` to the **same private directory for both servers**, and set `XEDIT_CLIENT_SESSION_BASE_PATH` for its xEdit client to a private directory. Give the probe `BGS_SCENE_WORK_ROOT` of its own as well. Sharing a production registry can let another host's startup reclaim invalidate the probe's live `xs_…` during rendering. These are launcher environment variables for standalone probes, not arguments to tools in a configured client. This isolates bookkeeping, not the game's Data directory: a real same-Data conflict still has to be resolved separately.
 
 ## Support Matrix
 
