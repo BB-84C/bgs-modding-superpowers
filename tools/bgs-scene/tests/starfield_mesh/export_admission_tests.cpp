@@ -15,19 +15,20 @@ namespace {
 unsigned checks{};
 void check(bool ok,const char* why) {++checks;if(!ok)throw std::runtime_error(why);}
 uint32_t packed(uint32_t x,uint32_t y,uint32_t z,uint32_t w) {return x|(y<<10)|(z<<20)|(w<<30);}
-FileData wire(uint32_t count,uint32_t lod_indices,uint32_t uv2_count,uint32_t color_count) {
+FileData wire(uint32_t count,uint32_t lod_indices,uint32_t uv2_count,uint32_t color_count,bool skin=false) {
     FileData f;
     const auto u16=[&](uint16_t v){f.bytes.push_back(uint8_t(v));f.bytes.push_back(uint8_t(v>>8));};
     const auto u32=[&](uint32_t v){u16(uint16_t(v));u16(uint16_t(v>>16));};
     u32(2);u32(3);u16(0);u16(1);u16(2);
-    u32(std::bit_cast<uint32_t>(1.f));u32(0);u32(count);
+    u32(std::bit_cast<uint32_t>(1.f));u32(skin?1:0);u32(count);
     for(uint32_t k=0;k<count;++k){u16(k==1?32767:0);u16(k==2?32767:0);u16(0);}
     u32(count);for(uint32_t k=0;k<count;++k){u16(0);u16(0);}
     u32(uv2_count);for(uint32_t k=0;k<uv2_count;++k){u16(0x3400);u16(0x3a00);} // .25, .75
     u32(color_count);for(uint32_t k=0;k<color_count;++k)u32(0x7fc95311); // wire B17/G83/R201/A127
     u32(count);for(uint32_t k=0;k<count;++k)u32(packed(511,512,1023,0));
     u32(count);for(uint32_t k=0;k<count;++k)u32(packed(1023,511,512,3));
-    u32(0);u32(1);u32(lod_indices);
+    u32(skin?count:0);if(skin)for(uint32_t k=0;k<count;++k){u16(0);u16(65535);}
+    u32(1);u32(lod_indices);
     for(uint32_t k=0;k<lod_indices;++k)u16(uint16_t(k%3));
     u32(0);u32(0);
     f.source={"geometries/generated-admission.mesh",{},f.bytes.size(),sha256(f.bytes)};
@@ -174,6 +175,12 @@ void legacy_and_malformed_controls() {
 }
 }
 int main() {
-    try {allocation_controls();legacy_and_malformed_controls();std::cout<<"PASS "<<checks<<" real-wire export mesh admission controls\n";return 0;}
+    try {
+        const auto f=wire(3,3,0,0,true); Mat4 bone;bone.m[3]=5;
+        const auto raw=read_starfield_bind_pose_mesh(f,{},{}),bound=read_starfield_bind_pose_mesh(f,{},std::span(&bone,1));
+        check(raw.mesh.vertices[1].position.x==1&&bound.mesh.vertices[1].position.x==6,"bind-pose palette moves weighted vertices; unresolved rig preserves source");
+        bool strict=false;try{(void)read_starfield_surface_mesh(f);}catch(const Error& e){strict=e.code()=="unsupported_weights";}
+        check(strict,"legacy static API still rejects skinned meshes");
+        allocation_controls();legacy_and_malformed_controls();std::cout<<"PASS "<<checks<<" real-wire export mesh admission controls\n";return 0;}
     catch(const std::exception& e){(void)allocation_probe::end();std::cerr<<"FAIL export mesh admission: "<<e.what()<<'\n';return 1;}
 }

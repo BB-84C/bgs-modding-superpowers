@@ -19,6 +19,8 @@ struct StarfieldGeometryBinding {
     std::array<StarfieldMeshSlot, 4> mesh_slots;
     bool static_lighting_property{};
     Json metadata;
+    // Optional model-space palette for a serialized local BSSkin rig.
+    std::vector<Mat4> bind_skin_transforms;
 };
 // Raw bytes only; no resource IO, default-first selection, shader evaluation,
 // controller execution, inline geometry, skinning or guessed parent paths.

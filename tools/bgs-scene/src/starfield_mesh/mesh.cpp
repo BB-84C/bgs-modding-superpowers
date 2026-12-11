@@ -118,10 +118,11 @@ void validate_index_range(std::span<const uint8_t> bytes, uint32_t vertex_count,
 // APIs share one wire parse and the exact legacy projection/error ordering.
 struct ParsedMesh {
     StarfieldMesh mesh;
-    std::span<const uint8_t> normals, tangents, uv2, colors;
+    std::span<const uint8_t> normals, tangents, uv2, colors, weights;
+    uint32_t weights_per_vertex{};
 };
 
-ParsedMesh parse_mesh(const FileData& file,const StarfieldSurfaceMeshAdmission& admission={}) {
+ParsedMesh parse_mesh(const FileData& file,const StarfieldSurfaceMeshAdmission& admission={},bool bind_preview=false) {
     if (file.bytes.size() > kMaxFileBytes) {
         fail("resource_limit", "External mesh exceeds the representation budget",
              Json::Object{{"size", file.bytes.size()}, {"limit", kMaxFileBytes}});
@@ -149,7 +150,7 @@ ParsedMesh parse_mesh(const FileData& file,const StarfieldSurfaceMeshAdmission& 
              Json::Object{{"section", "scale"}, {"value_bits", std::bit_cast<uint32_t>(scale)}});
     }
     const uint32_t weights_per_vertex = parser.u32("weights_per_vertex");
-    if (weights_per_vertex != 0) {
+    if (weights_per_vertex != 0 && !bind_preview) {
         fail("unsupported_weights", "Nonzero weights per vertex are not covered",
              Json::Object{{"section", "weights_per_vertex"}, {"weights_per_vertex", weights_per_vertex},
                           {"remaining", parser.reader.remaining()}});
@@ -183,12 +184,14 @@ ParsedMesh parse_mesh(const FileData& file,const StarfieldSurfaceMeshAdmission& 
     const auto tangent_bytes = parser.take("tangents", "u32", 4, tangent_count, kMaxAttributes);
 
     const auto weights_count = parser.u32("weights_count");
-    if (weights_count != 0) {
+    if (!bind_preview&&weights_count!=0)
         fail("unsupported_weights", "Nonzero weight entries are not covered",
              Json::Object{{"section", "weights"}, {"weights_count", weights_count},
                           {"weights_per_vertex", weights_per_vertex}});
-    }
-    (void)parser.take("weights", "u16", 2, weights_count, kMaxAttributes);
+    if(bind_preview&&uint64_t(vertex_count)*weights_per_vertex!=weights_count)
+        fail("malformed_input","Skin weights do not cover the declared vertices and influences");
+    const auto weights=parser.take("weights",weights_count?"u16x2":"u16",weights_count?4:2,
+        weights_count,kMaxAttributes);
 
     const auto lod_count = parser.u32("lod_count");
     if (lod_count > kMaxLods) {
@@ -390,7 +393,7 @@ ParsedMesh parse_mesh(const FileData& file,const StarfieldSurfaceMeshAdmission& 
              {"indices", "u16 widened to u32 without reordering; degenerate triangles retained"}}},
         {"unconsumed", std::move(unconsumed)},
         {"scope", std::string(kScope)}};
-    return {std::move(out), normal_bytes, tangent_bytes, uv2_bytes, color_bytes};
+    return {std::move(out), normal_bytes, tangent_bytes, uv2_bytes, color_bytes,weights,weights_per_vertex};
 }
 } // namespace
 
@@ -450,8 +453,11 @@ StarfieldShadingMesh read_starfield_surface_mesh(const FileData& file) {
     return read_starfield_surface_mesh_admitted(file,{});
 }
 
-StarfieldShadingMesh read_starfield_surface_mesh_admitted(const FileData& file,const StarfieldSurfaceMeshAdmission& admission) {
-    auto parsed=parse_mesh(file,admission);
+static StarfieldShadingMesh surface_mesh(const FileData& file,const StarfieldSurfaceMeshAdmission& admission,
+    bool bind_preview,std::span<const Mat4> palette) {
+    auto parsed=parse_mesh(file,admission,bind_preview);
+    const auto weights=parsed.weights;
+    const auto per_vertex=parsed.weights_per_vertex;
     const auto uv2=parsed.uv2,colors=parsed.colors;
     auto out=shading_mesh(std::move(parsed),file);
     out.surface_streams.uv2.reserve(uv2.size()/4);
@@ -460,8 +466,45 @@ StarfieldShadingMesh read_starfield_surface_mesh_admitted(const FileData& file,c
     out.surface_streams.rgba8.reserve(colors.size()/4);
     for(size_t i=0;i<colors.size();i+=4)
         out.surface_streams.rgba8.push_back({colors[i+2],colors[i+1],colors[i],colors[i+3]});
+    if(bind_preview) {
+        // Resolve every nonzero influence before modifying anything. Some NIFs
+        // bind an external skeleton: in that case retain the raw mesh, not a
+        // mixture of skin-space and model-space vertices.
+        bool usable=!palette.empty()&&per_vertex!=0;
+        for(size_t i=0;usable&&i<weights.size();i+=4)
+            if(le16(weights.data()+i+2)&&le16(weights.data()+i)>=palette.size())usable=false;
+        for(size_t j=0;usable&&j<out.mesh.vertices.size();++j) {
+            uint64_t sum=0;
+            for(size_t i=0;i<per_vertex;++i)sum+=le16(weights.data()+4*(j*per_vertex+i)+2);
+            if(!sum)usable=false;
+        }
+        if(usable) {
+            auto direction=[](const Mat4& t,Vec3 p) {const auto& m=t.m;return Vec3{
+                m[0]*p.x+m[1]*p.y+m[2]*p.z,m[4]*p.x+m[5]*p.y+m[6]*p.z,m[8]*p.x+m[9]*p.y+m[10]*p.z};};
+            auto unit=[](const std::array<double,3>& a) {const auto length=std::hypot(a[0],a[1],a[2]);
+                return length>0&&std::isfinite(length)?Vec3{float(a[0]/length),float(a[1]/length),float(a[2]/length)}:Vec3{};};
+            for(size_t j=0;j<out.mesh.vertices.size();++j) {
+                auto& v=out.mesh.vertices[j]; auto& f=out.frames[j];
+                std::array<double,3> pos{},n{},t{}; double sum=0;
+                auto add=[](auto& a,Vec3 x,double w){a[0]+=w*x.x;a[1]+=w*x.y;a[2]+=w*x.z;};
+                for(size_t i=0;i<per_vertex;++i) {
+                    const auto* entry=weights.data()+4*(j*per_vertex+i);
+                    const double w=le16(entry+2); if(w==0)continue;
+                    const auto& m=palette[le16(entry)];sum+=w;
+                    add(pos,transform_point(m,v.position),w);add(n,direction(m,f.normal),w);add(t,direction(m,f.tangent),w);
+                }
+                v.position={float(pos[0]/sum),float(pos[1]/sum),float(pos[2]/sum)};f.normal=unit(n);f.tangent=unit(t);
+            }
+        }
+        out.evidence["skinned_bind_pose_approx"]=usable?"serialized_local_bones_times_skin_to_bone":"authored_positions_no_resolved_palette";
+    }
     return out;
 }
+StarfieldShadingMesh read_starfield_surface_mesh_admitted(const FileData& file,const StarfieldSurfaceMeshAdmission& admission) {
+    return surface_mesh(file,admission,false,{});
+}
+StarfieldShadingMesh read_starfield_bind_pose_mesh(const FileData& file,const StarfieldSurfaceMeshAdmission& admission,
+    std::span<const Mat4> palette) {return surface_mesh(file,admission,true,palette);}
 
 Json starfield_mesh_to_json(const StarfieldMesh& mesh) {
     Json positions = Json::array();

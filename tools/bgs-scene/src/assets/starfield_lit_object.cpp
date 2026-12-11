@@ -18,11 +18,11 @@ Json member_context(std::string_view logical,uint32_t root,std::string_view stag
     context["cause"]=Json::Object{{"code",error.code()},{"message",error.what()},{"context",error.context()}};
     throw Error(error.code(),error.what(),std::move(context));
 }
-void qualify(const StarfieldDiagnosticGeometry& g,const StarfieldGeometryBinding& b) {
+void qualify(const StarfieldDiagnosticGeometry& g,const StarfieldGeometryBinding& b,bool export_preview) {
     if(g.mesh_slot!=0)throw Error("unsupported_feature","Retained object requires external mesh slot zero");
     if(g.flags&1u)throw Error("hidden_geometry","Retained object member is hidden");
     if(g.controller!=starfield_graph_no_ref)throw Error("unsupported_controller","Retained object member has a controller");
-    if(g.skin!=starfield_graph_no_ref)throw Error("unsupported_skin","Retained object member is skinned");
+    if(g.skin!=starfield_graph_no_ref&&!export_preview)throw Error("unsupported_skin","Retained object member is skinned");
     if(g.alpha!=starfield_graph_no_ref)throw Error("unsupported_alpha","Retained object member has an alpha property");
     if(g.flags&0x200u)throw Error("unsupported_inline_geometry","Retained object member is inline");
     if(!g.mesh_slots[0].present)throw Error("missing_geometry_slot","Retained object member has no external slot zero");
@@ -161,7 +161,7 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
             export_profile::Scope phase(export_profile::Phase::nif);
             if(i&&retained.geometries[i-1].block>=g.block)
                 throw Error("binding_mismatch","Retained geometry is not in unique raw block order");
-            auto b=read_starfield_geometry_binding(*nif,g.block,0,budget!=nullptr);qualify(g,b);
+            auto b=read_starfield_geometry_binding(*nif,g.block,0,budget!=nullptr);qualify(g,b,budget!=nullptr);
             const auto& slot=g.mesh_slots[0];
             lit_assembly::charge(declared_bytes,lit_assembly::geometry_bytes(slot.vertex_count,slot.vertex_count,slot.index_count),
                 limits.max_geometry_bytes,"Lit object declared geometry payload exceeds budget");
@@ -190,7 +190,8 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         retained.geometries.clear();retained.geometries.push_back(std::move(g));
     }
     struct PreparedMesh {std::shared_ptr<const StarfieldShadingMesh> shading;std::optional<size_t> rebuilt;};
-    std::map<std::string,PreparedMesh> mesh_cache;
+    // A deformed mesh is never shared across different skin blocks/palettes.
+    std::map<std::pair<std::string,uint32_t>,PreparedMesh> mesh_cache;
     std::vector<std::shared_ptr<const StarfieldShadingMesh>> meshes;meshes.reserve(bindings.size());
     std::vector<StarfieldLitMaterialRequest> requests;requests.reserve(bindings.size());
     std::vector<size_t> ordinals;ordinals.reserve(bindings.size());
@@ -203,7 +204,9 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         try {
             export_profile::Scope phase(export_profile::Phase::geometry);
             const auto path=normalize_logical_path(g.mesh_slots[0].logical_mesh);
-            auto found=mesh_cache.find(path);
+            const bool skinned=budget&&g.skin!=starfield_graph_no_ref;
+            const auto key=std::make_pair(path,skinned?g.block:starfield_graph_no_ref);
+            auto found=mesh_cache.find(key);
             if(found==mesh_cache.end()) {
                 const auto file=resources.required(path);
                 if(budget)budget->observe(); // provider return, before raw parse
@@ -211,17 +214,20 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
                 // before that SAME parser allocates decoded arrays/metadata.
                 const auto& expected=b.mesh_slots[0];
                 StarfieldShadingMesh shading;
-                if(budget)shading=read_starfield_surface_mesh_admitted(*file,[&](const StarfieldSurfaceMeshCounts& actual) {
+                auto admit=[&](const StarfieldSurfaceMeshCounts& actual) {
                     detail::admit_export_mesh_counts(actual,expected.vertex_count,expected.index_count,limits,*budget);
-                });
+                };
+                if(skinned)shading=read_starfield_bind_pose_mesh(*file,admit,b.bind_skin_transforms);
+                else if(budget)shading=read_starfield_surface_mesh_admitted(*file,admit);
                 else shading=read_starfield_surface_mesh(*file);
                 ++mesh_decodes;
                 if(budget)validate_export_streams(shading);
                 auto rebuilt=budget?repair_export_tangents(shading):std::optional<size_t>(0);
-                found=mesh_cache.emplace(path,PreparedMesh{std::make_shared<const StarfieldShadingMesh>(std::move(shading)),rebuilt}).first;
+                found=mesh_cache.emplace(key,PreparedMesh{std::make_shared<const StarfieldShadingMesh>(std::move(shading)),rebuilt}).first;
             }
             const auto& prepared=found->second;
             const auto& shading=*prepared.shading;
+            if(skinned)unsupported_features.push_back("skinned_bind_pose_approx:block "+std::to_string(g.block));
             lit_assembly::validate_counts(shading,b,0); // including every cache hit
             validate_points(shading,g.serialized_transform);
             if(!prepared.rebuilt) {
