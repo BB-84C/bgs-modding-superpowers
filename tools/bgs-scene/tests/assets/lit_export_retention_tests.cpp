@@ -229,6 +229,27 @@ void model_preflight_controls() {
     try {(void)export_load(p,*cdb,cap);}catch(const Error& e){limited=e.code()=="resource_limit";}
     check(limited,"scene-wide draw budget must fail rather than truncate models");
 }
+void cached_draw_bounds_controls() {
+    const auto cdb=file("materials/export.cdb");auto p=mixed_fixture();
+    auto out=export_load(p,*cdb);
+    auto sheared=modified(out,[](auto& a,auto&){
+        for(auto& s:a.base.surfaces) {
+            s.vertices[0].position={0,0,0};s.vertices[1].position={1,0,0};s.vertices[2].position={0,1,0};
+        }
+    });
+    for(auto& i:sheared.scene.instances)i.transform.m[1]=2;
+    detail::compute_lit_scene_preview_bounds(sheared.scene);
+    const auto& bounds=sheared.scene.preview_bounds;
+    check(bounds.valid&&bounds.min.x==0&&bounds.max.x==6,
+          "a sheared triangle must not inherit its unoccupied box corner");
+    auto high=modified(out,[](auto& a,auto&){a.base.surfaces[0].vertices[1].position.x=2e28f;});
+    high.scene.instances[1].transform.m[0]=1e10f;
+    check(lit_scene_draw_views(high.scene).size()==4,"conservative bound is not a reason to reject a finite draw");
+    high.scene.instances[1].transform.m[0]=2e10f;
+    rejected([&]{lit_scene_draw_views(high.scene);},"placement-specific overflow was lost on a shared surface");
+    auto invalid=modified(out,[](auto& a,auto&){a.base.surfaces[0].vertices[1].uv.y=std::numeric_limits<float>::infinity();});
+    rejected([&]{lit_scene_draw_views(invalid.scene);},"local validation must not trust cached preview bounds or retention");
+}
 void shared_single_controls() {
     const auto cdb=file("materials/export.cdb");auto p=mixed_fixture();
     surface_batch_fixture=[](const FileData& db,std::span<const StarfieldLitMaterialRequest> requests) {
@@ -249,7 +270,7 @@ int main(int argc,char** argv) {
         degraded_tangent_controls();
         if(argc!=2||std::string_view(argv[1])!="--tangent-only") {
             retention_controls();budget_and_absent_controls();model_local_admission_controls();
-            model_preflight_controls();shared_single_controls();
+            model_preflight_controls();cached_draw_bounds_controls();shared_single_controls();
         }
         std::cout<<"PASS "<<checks<<" export retention controls\n";return 0;
     }
