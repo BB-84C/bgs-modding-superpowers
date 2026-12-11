@@ -31,7 +31,7 @@ Everything is zero-configuration once you pass the xEdit **session id** (`xs_…
 - Anything that must persist. `bgs-scene` never saves plugins. In-memory edits die with the xEdit session.
 - MO2 asset-priority questions — that is `mo2_assets_resolve`.
 
-**Two kinds of session.** Pass the xEdit id `xs_…` to `scene_view` or `scene_start` for a new view from xEdit. `scene_start` also accepts `xeditSession` as an alias for that `xs_…` input. Use the returned scene id `sc_…` for camera, capture, record updates and close. `scene_status({})` lists registered scenes every time; `scene_status({session: "sc_…"})` inspects one scene. Calling `scene_start` with only an existing `sc_…` returns its session snapshot without launching another worker.
+**Two kinds of session.** Pass the xEdit id `xs_…` to `scene_view` or `scene_start` for a new view from xEdit. `scene_start` also accepts `xeditSession` as an alias for that `xs_…` input. Use the returned scene id `sc_…` for camera, capture, record updates and close. `scene_status({})` lists registered scenes every time; `scene_status({session: "sc_…"})` inspects one scene. Status and start calls sweep dead workers and recycled PIDs; `data.reclaimed` names stale sessions and their cleanup result. Saved output outside the workspace is left alone. Calling `scene_start` with only an existing `sc_…` returns its session snapshot without launching another worker.
 
 **Rotation units.** `cell.references` reports rotation in **degrees** (explicit in the reply since contract 0.33); a `bgs-scene-cpu-package` takes **radians**. Convert exactly once — miss it and orientation is ~57× too large, do it twice and the object barely turns. `xedit_read_record` on a REFR already returns radians.
 

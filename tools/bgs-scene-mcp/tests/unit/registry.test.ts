@@ -9,6 +9,7 @@ import {
   planAdoption,
   readSceneSessionRecords,
   removeSessionWorkRoot,
+  sweepStaleSceneSessions,
   sceneRegistryDir,
   writeSceneSessionRecord,
   type SceneSessionRecord,
@@ -74,6 +75,23 @@ describe("scene session registry", () => {
     expect(planAdoption([closed], 9999, () => false).adopt).toEqual([]);
     expect(removeSessionWorkRoot(work, r.id).removed).toBe(true);
     expect(deleteSceneSessionRecord(work, r.id)).toBe(true);
+  });
+
+  it("sweeps dead and recycled workers, not live, unverified or finite sessions", () => {
+    const work = mkdtempSync(join(tmpdir(), "scene-registry-"));
+    const a = record({ workerPid: 10, workerStartedMs: 100, workRoot: join(work, "sc_00a1b2c3") });
+    const b = record({ id: "sc_0000000b", workerPid: 11, workerStartedMs: 100 });
+    const c = record({ id: "sc_0000000c", workerPid: 12, workerStartedMs: 100 });
+    const d = record({ id: "sc_0000000d", workerPid: 13, workerStartedMs: 100 });
+    const e = record({ id: "sc_0000000e", workerPid: null, resident: false });
+    mkdirSync(a.workRoot);
+    for (const row of [a, b, c, d, e]) writeSceneSessionRecord(work, row);
+    const result = sweepStaleSceneSessions(work, pid => pid !== 10, new Map([[11, 200], [12, 100]]));
+    expect(result.map(row => [row.id, row.status, row.reason]).sort()).toEqual([
+      [b.id, "stale", "pid_reused"], [a.id, "stale", "process_exited"],
+    ]);
+    expect(existsSync(a.workRoot)).toBe(false);
+    expect(readSceneSessionRecords(work).map(r => r.id).sort()).toEqual([c.id, d.id, e.id]);
   });
 
   it("only offers adoption to records whose host MCP is gone", () => {

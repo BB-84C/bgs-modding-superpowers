@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { buildWorkerArgv, classifyWorkerFailure, normalizeCamera, parseWorkerStdout, sessionRefusalSummary, SessionTable, withSessionSelector, } from "./worker.js";
 import { FROZEN_CACHE_MAX_BYTES, isPidAlive, materializeAssetRoot, pruneFrozenCache, readRoster, readXeditSession, resolveViewGame, xeditRegistryRoot, } from "./zero-config.js";
 import { readdirSync as readRegistryDir } from "node:fs";
-import { deleteSceneSessionRecord, observeSceneSessionClose, planAdoption, readSceneSessionRecords, removeSessionWorkRoot, writeSceneSessionRecord, } from "./registry.js";
+import { deleteSceneSessionRecord, observeSceneSessionClose, observeWorkerStarts, sweepStaleSceneSessions, planAdoption, readSceneSessionRecords, removeSessionWorkRoot, writeSceneSessionRecord, } from "./registry.js";
 import { buildRecordBatch, framePosition, isRecordSelector, moveCamera, orbitCamera, positionFromFields, } from "./interactive.js";
 const settings = (() => {
     const env = process.env;
@@ -64,6 +64,7 @@ class SceneSession {
     startedAt;
     deviceName;
     pid;
+    workerStartedMs;
     captureSize;
     /** Directory captured PNGs are copied to when the caller named one. */
     outDir;
@@ -140,6 +141,7 @@ class SceneSession {
             sessionDir: this.sessionDir,
             scenePath: this.scenePath,
             workerPid: this.pid,
+            workerStartedMs: this.workerStartedMs,
             hostPid,
             startedAt: this.startedAt,
             deviceName: this.deviceName,
@@ -461,8 +463,12 @@ async function main() {
     // Persist resident ownership and audit receipts. Legacy workers may still be
     // adopted after a restart; newly launched workers watch their owner.
     const persist = (session) => {
+        if (session.pid !== null && session.workerStartedMs === undefined && !session.adopted) {
+            session.workerStartedMs = observeWorkerStarts([session.pid]).get(session.pid);
+        }
         writeSceneSessionRecord(settings.workRoot, session.record(process.pid));
     };
+    const staleAtStartup = sweepStaleSceneSessions(settings.workRoot);
     const adoptedSessions = [];
     const reclaimedSessions = [];
     const reconcileClose = (record) => {
@@ -491,6 +497,7 @@ async function main() {
             deviceName: record.deviceName,
         });
         session.adopted = true;
+        session.workerStartedMs = record.workerStartedMs;
         session.xeditSession = record.xeditSession;
         session.game = record.game;
         session.xeditPid = record.xeditPid;
@@ -512,13 +519,8 @@ async function main() {
             adoptedSessions.push(session.id);
             continue;
         }
-        // The worker is gone. Try one orderly close (it may still reap a surviving
-        // child), then drop the record and its frames so a dead session cannot keep
-        // hundreds of megabytes on disk.
-        await runWorker(session.config(), "close");
-        const cleaned = removeSessionWorkRoot(settings.workRoot, session.id);
-        deleteSceneSessionRecord(settings.workRoot, session.id);
-        reclaimedSessions.push({ id: session.id, reason: cleaned.removed ? "worker gone; work directory removed" : `worker gone; work directory kept (${cleaned.reason})` });
+        // A failed IPC probe does not prove death. Retire only with OS evidence.
+        staleAtStartup.push(...sweepStaleSceneSessions(settings.workRoot, isPidAlive, undefined, [record]));
     }
     const tools = withSessionSelector(TOOL_DEFINITIONS);
     function sessionRefusal(code, requested) {
@@ -542,9 +544,7 @@ async function main() {
         }, true);
     }
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
-        const name = request.params.name;
-        const args = (request.params.arguments ?? {});
+    async function callTool(name, args) {
         if (name === "scene_start") {
             if (typeof args.session === "string" && args.session.trim().startsWith("sc_")) {
                 if (args.xeditSession || args.cell || args.record || args.worldspace || args.package || args.scene) {
@@ -1296,6 +1296,26 @@ async function main() {
             default:
                 return jsonResult({ ok: false, tool: name, code: "unknown_tool", summary: `Unknown tool ${name}` }, true);
         }
+    }
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+        const { name } = request.params;
+        const args = (request.params.arguments ?? {});
+        if (name !== "scene_status" && name !== "scene_start")
+            return callTool(name, args);
+        const stale = [...staleAtStartup.splice(0), ...sweepStaleSceneSessions(settings.workRoot)];
+        for (const row of stale)
+            sessions.delete(row.id);
+        const requested = stale.find(row => row.id === args.session);
+        if (name === "scene_status" && requested) {
+            return jsonResult({ ok: true, tool: name, sessionId: requested.id, data: { ...requested, reclaimed: stale } });
+        }
+        const result = await callTool(name, args);
+        const text = result.content.find(row => row.type === "text");
+        if (text && stale.length) {
+            const body = JSON.parse(text.text);
+            text.text = JSON.stringify({ ...body, data: { ...body.data, reclaimed: stale } });
+        }
+        return result;
     });
     const shutdown = async () => {
         for (const session of sessions.all()) {

@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { createAuditLogger } from "./audit.js";
 import { SessionTable, sessionRefusalSummary, withSessionSelector } from "./session-table.js";
 import { adoptOrphanedOwnedSessions } from "./adoption.js";
-import { reclaimOrphanedOwnedDaemons } from "./reclaim.js";
+import { reclaimOrphanedOwnedDaemons, sweepStaleXeditSessions } from "./reclaim.js";
 import { MCP_ERROR_CODES } from "./types.js";
 import { jsonResult, XeditSessionRuntime } from "./runtime.js";
 
@@ -561,9 +561,7 @@ export async function main(): Promise<void> {
   const toolsWithSession = withSessionSelector(TOOL_DEFINITIONS);
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolsWithSession }));
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    const name = req.params.name;
-    const args = (req.params.arguments ?? {}) as Record<string, unknown>;
+  async function callTool(name: string, args: Record<string, unknown>) {
 
     if (name === "xedit_start") {
       const runtime = createSession();
@@ -634,6 +632,28 @@ export async function main(): Promise<void> {
       if (envelope?.isError !== true) sessions.delete(runtime.id);
     }
     return annotateSessionId(result, runtime.id);
+  }
+
+  const staleAtStartup = sweepStaleXeditSessions();
+  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+    const { name } = req.params;
+    const args = (req.params.arguments ?? {}) as Record<string, unknown>;
+    if (name !== "xedit_status" && name !== "xedit_start") return callTool(name, args);
+    const stale = [...staleAtStartup.splice(0), ...sweepStaleXeditSessions()];
+    for (const row of stale) sessions.delete(row.id);
+    const requested = stale.find(row => row.id === args.session);
+    if (name === "xedit_status" && requested) {
+      return jsonResult({ ok: false, tool: name, code: "session_dead", sessionId: requested.id,
+        summary: `Session ${requested.id}: xEdit daemon is stale (${requested.reason}); the session is retired.`,
+        data: { ...requested, reclaimed: stale } }, true);
+    }
+    const result = await callTool(name, args);
+    const text = result?.content?.find((row: {type: string}) => row.type === "text");
+    if (text && stale.length) {
+      const body = JSON.parse(text.text);
+      text.text = JSON.stringify({ ...body, data: { ...body.data, reclaimed: stale } });
+    }
+    return result;
   });
 
   const shutdown = async (signal: string) => {

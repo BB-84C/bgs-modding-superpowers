@@ -37,6 +37,8 @@ import { readdirSync as readRegistryDir } from "node:fs";
 import {
   deleteSceneSessionRecord,
   observeSceneSessionClose,
+  observeWorkerStarts,
+  sweepStaleSceneSessions,
   planAdoption,
   readSceneSessionRecords,
   removeSessionWorkRoot,
@@ -117,6 +119,7 @@ class SceneSession implements SessionLike {
   readonly startedAt: string;
   readonly deviceName: string;
   pid: number | null;
+  workerStartedMs?: number;
   captureSize: [number, number] | null;
   /** Directory captured PNGs are copied to when the caller named one. */
   outDir?: string;
@@ -199,6 +202,7 @@ class SceneSession implements SessionLike {
       sessionDir: this.sessionDir,
       scenePath: this.scenePath,
       workerPid: this.pid,
+      workerStartedMs: this.workerStartedMs,
       hostPid,
       startedAt: this.startedAt,
       deviceName: this.deviceName,
@@ -522,8 +526,12 @@ async function main(): Promise<void> {
   // Persist resident ownership and audit receipts. Legacy workers may still be
   // adopted after a restart; newly launched workers watch their owner.
   const persist = (session: SceneSession) => {
+    if (session.pid !== null && session.workerStartedMs === undefined && !session.adopted) {
+      session.workerStartedMs = observeWorkerStarts([session.pid]).get(session.pid);
+    }
     writeSceneSessionRecord(settings.workRoot, session.record(process.pid));
   };
+  const staleAtStartup = sweepStaleSceneSessions(settings.workRoot);
   const adoptedSessions: string[] = [];
   const reclaimedSessions: Array<{ id: string; reason: string }> = [];
   const reconcileClose = (record: SceneSessionRecord) => {
@@ -551,6 +559,7 @@ async function main(): Promise<void> {
       deviceName: record.deviceName,
     });
     session.adopted = true;
+    session.workerStartedMs = record.workerStartedMs;
     session.xeditSession = record.xeditSession;
     session.game = record.game;
     session.xeditPid = record.xeditPid;
@@ -572,13 +581,8 @@ async function main(): Promise<void> {
       adoptedSessions.push(session.id);
       continue;
     }
-    // The worker is gone. Try one orderly close (it may still reap a surviving
-    // child), then drop the record and its frames so a dead session cannot keep
-    // hundreds of megabytes on disk.
-    await runWorker(session.config(), "close");
-    const cleaned = removeSessionWorkRoot(settings.workRoot, session.id);
-    deleteSceneSessionRecord(settings.workRoot, session.id);
-    reclaimedSessions.push({ id: session.id, reason: cleaned.removed ? "worker gone; work directory removed" : `worker gone; work directory kept (${cleaned.reason})` });
+    // A failed IPC probe does not prove death. Retire only with OS evidence.
+    staleAtStartup.push(...sweepStaleSceneSessions(settings.workRoot, isPidAlive, undefined, [record]));
   }
 
   const tools = withSessionSelector(TOOL_DEFINITIONS);
@@ -607,9 +611,7 @@ async function main(): Promise<void> {
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const name = request.params.name;
-    const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+  async function callTool(name: string, args: Record<string, unknown>) {
 
     if (name === "scene_start") {
       if (typeof args.session === "string" && args.session.trim().startsWith("sc_")) {
@@ -1300,6 +1302,25 @@ async function main(): Promise<void> {
       default:
         return jsonResult({ ok: false, tool: name, code: "unknown_tool", summary: `Unknown tool ${name}` }, true);
     }
+  }
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name } = request.params;
+    const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+    if (name !== "scene_status" && name !== "scene_start") return callTool(name, args);
+    const stale = [...staleAtStartup.splice(0), ...sweepStaleSceneSessions(settings.workRoot)];
+    for (const row of stale) sessions.delete(row.id);
+    const requested = stale.find(row => row.id === args.session);
+    if (name === "scene_status" && requested) {
+      return jsonResult({ ok: true, tool: name, sessionId: requested.id, data: { ...requested, reclaimed: stale } });
+    }
+    const result = await callTool(name, args);
+    const text = result.content.find(row => row.type === "text");
+    if (text && stale.length) {
+      const body = JSON.parse(text.text);
+      text.text = JSON.stringify({ ...body, data: { ...body.data, reclaimed: stale } });
+    }
+    return result;
   });
 
   const shutdown = async () => {
