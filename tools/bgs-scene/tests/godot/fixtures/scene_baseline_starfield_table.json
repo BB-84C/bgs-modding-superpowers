@@ -1,7 +1,7 @@
 {
  "schema": "bgs-scene-render-baseline/v1",
  "game": "starfield",
- "note": "Starfield BC baseline rebuilt after the BC texture merge. The machine-kit model of the original mixed22 scene cannot be exported any more (its NIF retains 1LayerStandardDecal materials the lit preview does not support), so the pinned scene is the lodge ship table alone: one model, one instance, five draws, twelve BC textures. The scene/package pins are unchanged from the scene-data decoder batch. Frame pins updated 2026-12-11 after verifying the same BC5 normal bytes now use a signed GPU view (the earlier frames sampled those bytes as UNORM).",
+ "note": "Starfield BC baseline rebuilt after the BC texture merge. The machine-kit model of the original mixed22 scene cannot be exported any more (its NIF retains 1LayerStandardDecal materials the lit preview does not support), so the pinned scene is the lodge ship table alone: one model, one instance, five draws, twelve BC textures. The scene/package pins are unchanged from the scene-data decoder batch. Frame pins updated after correcting signed BC5 sampling and then Starfield resident triangle winding; package bytes and authored tangent frames were not rewritten.",
  "dataset_id": "bgs-mixed22-table-bc",
  "revision": 1,
  "model": {
@@ -71,9 +71,9 @@
    "textures": 12,
    "vertices": 28136
   },
-  "raw_sha256": "963c14bd2c75fff4feb1f711c73d72a98cf8427670f4b3e12fc93f63eb610863",
-  "png_sha256": "aa9eaca0be306853da1dfd1b83c9d99df11a18efdf2c755d6797cf379c0afad0",
-  "png_bytes": 116551,
+  "raw_sha256": "157cba1aee648d4d294ad6ab469d0f172ab5d18702cc3d1f1e33a96d8726611b",
+  "png_sha256": "88a6f42d3aa5f048c4ab29e3e21a8c1d78e2eed2927ac5481c9f2a7312e72751",
+  "png_bytes": 108400,
   "size": [
    1280,
    720

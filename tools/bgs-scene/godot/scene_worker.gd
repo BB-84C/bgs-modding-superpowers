@@ -73,6 +73,7 @@ func _start_session() -> void:
 	if _owner_lost(Time.get_ticks_msec()): _terminal("parent_exited",{},0); return
 	var arguments={"width":int(_io.capture.width),"height":int(_io.capture.height),"eye":_io.capture.eye,
 		"target":_io.capture.look_at,"up":_io.capture.up,"span":_io.capture.span,
+		"starfield_resident_winding":_v.scene.game == "starfield",
 		"--expected-device-name":_io.startup.expected_device_name}
 	if not _runtime.initialize(self,_v,arguments,_io.capture.duplicate(true),_io.capture_origins.duplicate(true)):
 		_terminal("runtime_initialize",_v.error,79); return
