@@ -46,6 +46,10 @@ int main() {
         r=collect_starfield_missing_assets(provider,&cdb,std::span(models.data(),1),{},std::nullopt,
             [](std::string_view){return true;});
         check(r.complete&&r.data["missing_assets"]==Json::array(),"Complete scan does not require reading mesh or texture payloads");
+        check(r.data["model_assets"]["meshes/synthetic/batch.nif"]==Json::Array{
+            "geometries/synthetic/a.mesh","geometries/synthetic/b.mesh","meshes/synthetic/batch.nif",
+            "textures/tests/l0 color.dds","textures/tests/l0-normal.dds","textures/tests/l0-rough.dds"},
+            "Frozen inventory names the exact present union including its NIF, even when nothing is missing");
         r=collect_starfield_missing_assets(provider,nullptr,std::span(models.data(),1),{},std::nullopt,
             [](std::string_view){return true;},"materials/base.cdb");
         check(!r.complete&&r.data["missing_assets"]==Json::Array{"materials/base.cdb"},"Explicit missing CDB is a material dependency");
