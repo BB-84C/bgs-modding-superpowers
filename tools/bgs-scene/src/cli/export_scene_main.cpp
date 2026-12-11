@@ -1,4 +1,5 @@
 #include "bgs_scene/scene_package.hpp"
+#include "bgs_scene/missing_assets.hpp"
 #include <windows.h>
 #include <charconv>
 #include <cmath>
@@ -33,7 +34,7 @@ struct Request {
     std::optional<uint32_t> member_block,member_slot;
     std::optional<fs::path> refr_list;
     std::optional<fs::path> place_matrix_file;
-    std::optional<fs::path> light_list;
+    std::optional<fs::path> light_list,missing_report;
 };
 // Light sources and cell lighting are cell metadata, not geometry, so they arrive in their
 // own text file rather than in the REFR list. Rows mirror that list's shape:
@@ -302,6 +303,7 @@ Request parse(const std::vector<std::string>& args) {
         else if(flag=="--root")r.root=fs::absolute(path_from_utf8(take()));
         else if(flag=="--cdb")r.cdb=fs::absolute(path_from_utf8(take()));
         else if(flag=="--out")r.out=fs::absolute(path_from_utf8(take()));
+        else if(flag=="--collect-missing")r.missing_report=fs::absolute(path_from_utf8(take()));
         else if(flag=="--work-root")r.work=fs::absolute(path_from_utf8(take()));
         else if(flag=="--source-manifest")r.source_manifest=fs::absolute(path_from_utf8(take()));
         else if(flag=="--dataset-id")r.context.dataset_id=take();
@@ -310,8 +312,12 @@ Request parse(const std::vector<std::string>& args) {
         else if(flag=="--member-slot")r.member_slot=uint32_t(integer(take(),flag,0,true));
         else throw Error("invalid_arguments","Unknown option; only matrix placement is supported",Json::Object{{"argument",flag}});
     }
-    for(const char* flag:{"--game","--root","--out","--work-root","--source-manifest","--dataset-id","--revision"})
+    for(const char* flag:{"--game","--root","--work-root"})
         if(!seen.contains(flag))throw Error("invalid_arguments","Required option missing",Json::Object{{"argument",flag}});
+    if(!r.missing_report)for(const char* flag:{"--out","--source-manifest","--dataset-id","--revision"}) {
+        if(!seen.contains(flag))throw Error("invalid_arguments","Required option missing",Json::Object{{"argument",flag}});
+    }
+    if(r.missing_report&&r.context.game!="starfield")throw Error("unsupported_arguments","--collect-missing currently supports Starfield only");
     // The explicit material CDB is a starfield-only source; every other adapter
     // declares its material origin itself (NIF texture set / BGSM), so passing
     // --cdb there is a caller error rather than a silently ignored option.
@@ -342,8 +348,10 @@ Request parse(const std::vector<std::string>& args) {
             Json::Object{{"game",r.context.game}});
     // All numeric, identity, relationship and matrix admission precedes source IO.
     validate_scene_package_limits(r.limits);validate_lit_scene_request(r.models,r.instances,r.limits.scene);
-    const LitModelSpec d{r.context.dataset_id,"meshes/dataset.nif",0};const LitInstanceSpec p{"dataset",r.context.dataset_id,Mat4{}};
-    validate_lit_scene_request(std::span(&d,1),std::span(&p,1));
+    if(!r.missing_report) {
+        const LitModelSpec d{r.context.dataset_id,"meshes/dataset.nif",0};const LitInstanceSpec p{"dataset",r.context.dataset_id,Mat4{}};
+        validate_lit_scene_request(std::span(&d,1),std::span(&p,1));
+    }
     if(r.member_block.has_value()!=r.member_slot.has_value()||
         (r.member_block&&(r.models.size()!=1||r.instances.size()!=1||r.instances.front().transform.m!=identity_matrix().m)))
         throw Error("invalid_arguments","Use --member-block with --member-slot 0, one model and one identity preview placement");
@@ -354,6 +362,34 @@ fs::path executable() {
     if(!size||size>=buffer.size())throw Error("io_error","Cannot identify actual exporter executable");buffer.resize(size);return fs::path(buffer);
 }
 Json envelope(bool ok,Json data,Json error=nullptr) {return Json::Object{{"ok",ok},{"command","export-scene-package"},{"data",std::move(data)},{"error",std::move(error)}};}
+int scan_missing(const Request& r,const fs::path& exe) {
+    auto protected_paths=r.protected_roots;
+    protected_paths.insert(protected_paths.end(),{r.root,r.cdb,exe});
+    for(const auto* p:{&r.out,&r.source_manifest})if(!p->empty())protected_paths.push_back(*p);
+    for(const auto* p:{&r.refr_list,&r.place_matrix_file,&r.light_list})if(*p)protected_paths.push_back(**p);
+    validate_scene_package_destination(r.work,*r.missing_report,protected_paths);
+    FrozenRootProvider provider(r.root,r.limits.max_source_file_bytes);
+    FrozenRootProvider cdb_provider(r.cdb.parent_path(),r.limits.max_source_file_bytes);
+    const auto cdb_name=path_to_utf8(r.cdb.filename());
+    const auto cdb=cdb_provider.contains(cdb_name)?cdb_provider.read(cdb_name):std::shared_ptr<const FileData>{};
+    auto report=collect_starfield_missing_assets(provider,cdb.get(),r.models,r.limits.scene.object_limits,
+        r.member_block,[&](std::string_view path){return provider.contains(path);},cdb?std::string{}:"materials/"+cdb_name);
+    const auto text=report.data.dump()+"\n";
+    if(text.size()>r.limits.max_manifest_bytes||text.size()>MAXDWORD)
+        throw Error("resource_limit","Missing-assets report exceeds manifest budget");
+    // Exclusive ownership, no replacing an existing file even if one appeared
+    // between destination validation and publication.
+    HANDLE file=CreateFileW(r.missing_report->c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(file==INVALID_HANDLE_VALUE)throw Error("io_error","Could not create missing-assets report");
+    DWORD written{};
+    const bool ok=WriteFile(file,text.data(),static_cast<DWORD>(text.size()),&written,nullptr)&&written==text.size();
+    if(!ok){FILE_DISPOSITION_INFO remove{TRUE};SetFileInformationByHandle(file,FileDispositionInfo,&remove,sizeof remove);}
+    CloseHandle(file);
+    if(!ok)throw Error("io_error","Could not write complete missing-assets report");
+    std::cout<<envelope(true,std::move(report.data)).dump()<<"\n";
+    return report.complete?0:3;
+}
 }
 int wmain(int argc,wchar_t** argv) {
     _setmode(_fileno(stdout),_O_BINARY);SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
@@ -362,10 +398,12 @@ int wmain(int argc,wchar_t** argv) {
         if(args.size()==1&&(args[0]=="help"||args[0]=="--help")) {
             std::cout<<envelope(true,Json::Object{{"schema","bgs-scene-cpu-package/v1"},{"placement","matrix-only; row-major column vectors, affine positive determinant"},
                 {"usage","export-scene-package --game starfield|fallout4|skyrim-se-classic|skyrim-ng --root ROOT [--cdb FILE required for starfield, rejected otherwise] --model ID LOGICAL_NIF ROOT_BLOCK --place-matrix INSTANCE MODEL M00 ... M33 [repeat groups] | --refr-list FILE | --place-matrix-file FILE --out NEW_DIR --work-root OWNED_ROOT --dataset-id ID --revision N --source-manifest FILE [--protected-root ROOT] [--max-scene-models N] [--max-scene-instances N] [--max-scene-draws N] [--max-scene-input-bytes N] [--max-scene-geometry-bytes N] [--max-object-surfaces N] [--max-object-input-bytes N] [--max-object-geometry-bytes N] [--max-source-file-bytes N] [--max-textures N] [--max-decoded-texture-bytes N] [--max-decode-scratch-bytes N] [--max-manifest-bytes N] [--max-output-bytes N] [--max-working-set-estimate-bytes N] [--working-set-headroom-bytes N] [--json]"},
-                {"non_starfield_domain","geometry plus the surface NIF embedded slot-0 diffuse; no separate material source, an empty shading-frame stream, and ROOT_BLOCK 0 selects the whole NIF"}}).dump()<<"\n";return 0;
+                {"collect_missing","Starfield only: --collect-missing NEW_JSON beneath --work-root; no package; exit 0=complete, 3=missing, 2=error"},
+                 {"non_starfield_domain","geometry plus the surface NIF embedded slot-0 diffuse; no separate material source, an empty shading-frame stream, and ROOT_BLOCK 0 selects the whole NIF"}}).dump()<<"\n";return 0;
         }
         if(args.empty()||args[0]!="export-scene-package")throw Error("invalid_arguments","Expected export-scene-package or help");
         auto r=parse(args);const auto exe=executable();
+        if(r.missing_report)return scan_missing(r,exe);
         if(r.light_list)read_light_list(*r.light_list,r.context);
         const bool starfield=r.context.game=="starfield";
         std::vector<fs::path> protected_paths=r.protected_roots;
