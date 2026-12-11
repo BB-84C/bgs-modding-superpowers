@@ -7,6 +7,7 @@ extends SceneTree
 ##
 ## Inputs are pinned by bytes and sha256; the receipt records what was actually drawn.
 
+const SignedNormalTexture = preload("res://signed_normal_texture.gd")
 const JsonAdmission = preload("res://scene_json_admission.gd")
 const LodRingLayer = preload("res://lod_ring_layer.gd")
 
@@ -29,6 +30,9 @@ uniform bool alpha_cut = false;
 uniform float alpha_threshold = 0.5;
 uniform bool has_opacity = false;
 uniform bool has_normal = false;
+uniform vec2 normal_uv_scale = vec2(1.0);
+uniform vec2 normal_uv_offset = vec2(0.0);
+uniform bool normal_uv2 = false;
 uniform float normal_strength = 1.0;
 uniform vec3 tint = vec3(1.0);
 varying vec3 world_pos;
@@ -57,8 +61,17 @@ void fragment() {
 	}
 	NORMAL = normalize((VIEW_MATRIX * vec4(face, 0.0)).xyz);
 	if (has_normal) {
-		NORMAL_MAP = mix(vec3(0.5, 0.5, 1.0), texture(normal_tex, uv).xyz, normal_strength);
-		NORMAL_MAP_DEPTH = 1.0;
+		vec2 normal_uv = (normal_uv2 ? UV2 : UV) * normal_uv_scale + normal_uv_offset;
+		vec2 xy = texture(normal_tex, normal_uv).rg * normal_strength;
+		float z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+		vec3 base_n = normalize(NORMAL);
+		vec3 t = TANGENT - base_n * dot(TANGENT, base_n);
+		if (dot(t,t) > 0.000001) {
+			t = normalize(t);
+			vec3 b = cross(base_n,t);
+			if (dot(b, BINORMAL) < 0.0) { b = -b; }
+			NORMAL = normalize(t * xy.x + b * xy.y + base_n * z);
+		}
 	}
 	ALBEDO = sampled.rgb * tint;
 	ROUGHNESS = 1.0;
@@ -86,6 +99,9 @@ var _textures: Dictionary = {}
 var _package_dir: String = ""
 var _images: Dictionary = {}
 var _package_images: Dictionary = {}
+var _package_signed_normals: Dictionary = {}
+var _owned_normal_rids: Array[RID] = []
+var _enable_starfield_normals := false
 var _fail_code: int = 0
 var _loaded: bool = false
 var _fail_detail: Dictionary = {}
@@ -854,7 +870,7 @@ func _load_object_packages() -> Dictionary:
 	if pins.is_empty():
 		return {"instances": 0}
 	var seen_instances: Dictionary = {}
-	var total := {"instances": 0, "grounded": 0, "alpha_cut": 0, "missing": 0, "texture_count": 0}
+	var total := {"instances": 0, "grounded": 0, "alpha_cut": 0, "missing": 0, "texture_count": 0, "normal_mapped_draws": 0}
 	var parts: Array = []
 	for pin in pins:
 		# File, texture and surface IDs are only meaningful inside their own scene.json.
@@ -885,6 +901,8 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 		return {}
 	var scene: Dictionary = admitted.value
 	_package_dir = str(package_cfg.path).get_base_dir()
+	_enable_starfield_normals = str(scene.get("game", "")) == "starfield" and bool(_config.get("object_normal_maps", true))
+	_package_signed_normals.clear()
 	var files: Dictionary = {}
 	for row in scene.get("files", []):
 		files[str(row.file_id)] = {"path": str(row.path), "bytes": int(row.get("bytes", 0))}
@@ -907,6 +925,7 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 	var drawn := 0
 	var grounded := 0
 	var alpha_cut := 0
+	var normal_mapped := 0
 	var missing := 0
 	var instance_min: Dictionary = {}
 	var draw_rows: Array = []
@@ -990,14 +1009,19 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary) -> Dicti
 		var positioned := _translate(draw.effective_world_source, 0.0, 0.0, offset)
 		var node := MeshInstance3D.new()
 		node.mesh = mesh
-		node.material_override = _object_material(material_row)
+		var object_material := _object_material(material_row,
+			surface.geometry.get("frames", {}).get("file_id") != null,
+			int(surface.geometry.get("uv2", {}).get("count", 0)) > 0)
+		node.material_override = object_material
+		if bool(object_material.get_shader_parameter("has_normal")):
+			normal_mapped += 1
 		node.transform = _basis(positioned)
 		root.add_child(node)
 		drawn += 1
 		if bool(material_row.raster.get("alpha_test", false)):
 			alpha_cut += 1
 	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
-		"missing": missing, "texture_count": _package_images.size(),
+		"missing": missing, "normal_mapped_draws": normal_mapped, "texture_count": _package_images.size() + _package_signed_normals.size(),
 		"unique_placements": local_instances.size()}
 
 
@@ -1023,11 +1047,18 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 			int(frames_row.count) * int(frames_row.stride_bytes))
 	var positions := PackedVector3Array()
 	var normals := PackedVector3Array()
-	var tangents := PackedVector3Array()
+	var tangents := PackedFloat32Array()
+	var uv2s := PackedVector2Array()
+	var uv2_row: Dictionary = geometry.get("uv2", {})
+	var uv2_raw := PackedByteArray()
+	if int(uv2_row.get("count", 0)) == vertex_count:
+		uv2_raw = _read_stream(files, str(uv2_row.file_id), vertex_count * 8)
+		if not uv2_raw.is_empty():
+			uv2s.resize(vertex_count)
 	var uvs := PackedVector2Array()
 	positions.resize(vertex_count)
 	normals.resize(vertex_count)
-	tangents.resize(vertex_count)
+	tangents.resize(vertex_count*4)
 	uvs.resize(vertex_count)
 	for index in vertex_count:
 		var base := index * stride
@@ -1038,11 +1069,14 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 			var fbase := index * int(frames_row.stride_bytes)
 			normals[index] = Vector3(frames_raw.decode_float(fbase), frames_raw.decode_float(fbase + 4),
 				frames_raw.decode_float(fbase + 8))
-			tangents[index] = Vector3(frames_raw.decode_float(fbase + 12),
-				frames_raw.decode_float(fbase + 16), frames_raw.decode_float(fbase + 20))
+			for lane in 4:
+				tangents[index*4 + lane] = frames_raw.decode_float(fbase + 12 + lane*4)
 		else:
 			normals[index] = Vector3(0.0, 0.0, 1.0)
-			tangents[index] = Vector3(1.0, 0.0, 0.0)
+			tangents[index*4] = 1.0
+			tangents[index*4+3] = -1.0
+		if not uv2_raw.is_empty():
+			uv2s[index] = Vector2(uv2_raw.decode_float(index*8), uv2_raw.decode_float(index*8+4))
 	var indices := PackedInt32Array()
 	indices.resize(int(geometry.indices.count))
 	for index in int(geometry.indices.count):
@@ -1053,8 +1087,10 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = positions
 	arrays[Mesh.ARRAY_NORMAL] = normals
-	arrays[Mesh.ARRAY_TANGENT] = _tangent_stream(tangents, normals)
+	arrays[Mesh.ARRAY_TANGENT] = tangents
 	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	if not uv2s.is_empty():
+		arrays[Mesh.ARRAY_TEX_UV2] = uv2s
 	arrays[Mesh.ARRAY_INDEX] = indices
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
@@ -1063,7 +1099,7 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 
 ## One shader and one material per (texture, alpha-cut) pair, shared by every instance: a
 ## 15k-draw exterior exhausts the renderer's RID pool when each draw owns its own mesh/shader.
-func _object_material(material_row: Dictionary) -> ShaderMaterial:
+func _object_material(material_row: Dictionary, has_frames: bool = false, has_uv2: bool = false) -> ShaderMaterial:
 	var alpha_cut := bool(material_row.raster.get("alpha_test", false))
 	var texture := _diffuse_texture(material_row)
 	var texture_key := "none"
@@ -1077,6 +1113,19 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 		if str(binding.get("role", "")) == "opacity" and binding.get("texture_id") != null:
 			opacity_key = str(binding.texture_id)
 			break
+	var normal: Texture2D = null
+	var normal_key := "none"
+	var pbr_uv: Dictionary = material_row.get("uv", {})
+	var second_uv := int(pbr_uv.get("coordinates", 0)) == 1
+	var normal_scale: Array = pbr_uv.get("scale", [1.0, 1.0])
+	var normal_offset: Array = pbr_uv.get("offset", [0.0, 0.0])
+	var normal_strength := float(material_row.get("normal_strength", 1.0))
+	if _enable_starfield_normals and has_frames and (not second_uv or has_uv2):
+		for binding in material_row.get("bindings", []):
+			if str(binding.get("role", "")) == "normal" and binding.get("texture_id") != null:
+				normal_key = str(binding.texture_id)
+				normal = _package_signed_normals.get(normal_key)
+				break
 	var threshold := float(material_row.raster.get("alpha_threshold", 0.5))
 	var tint := _material_tint(material_row)
 	# Debug aid: paint every surface that binds no colour page magenta, so "no colour page here"
@@ -1087,6 +1136,8 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 	# between two tints is invisible in code and obvious only in the rendered frame.
 	var key := "%s|%s|%.2f|%s|%.3f,%.3f,%.3f" % [texture_key, str(alpha_cut), threshold,
 		opacity_key, tint.r, tint.g, tint.b]
+	if normal != null:
+		key += "|" + JSON.stringify([normal_key, second_uv, normal_scale, normal_offset, normal_strength])
 	if _material_cache.has(key):
 		return _material_cache[key]
 	if _object_shader == null:
@@ -1101,6 +1152,13 @@ func _object_material(material_row: Dictionary) -> ShaderMaterial:
 	# coverage from, so it is a shader input and not something the shader can infer.
 	material.set_shader_parameter("has_opacity", opacity != null)
 	material.set_shader_parameter("tint", tint)
+	material.set_shader_parameter("has_normal", normal != null)
+	if normal != null:
+		material.set_shader_parameter("normal_tex", normal)
+		material.set_shader_parameter("normal_uv2", second_uv)
+		material.set_shader_parameter("normal_uv_scale", Vector2(normal_scale[0], normal_scale[1]))
+		material.set_shader_parameter("normal_uv_offset", Vector2(normal_offset[0], normal_offset[1]))
+		material.set_shader_parameter("normal_strength", normal_strength)
 	material.set_shader_parameter("alpha_cut", alpha_cut)
 	material.set_shader_parameter("alpha_threshold", threshold)
 	_material_cache[key] = material
@@ -1151,17 +1209,6 @@ func _opacity_texture(material_row: Dictionary) -> Texture2D:
 		var key := str(texture_id)
 		return _package_images.get(key)
 	return null
-
-
-func _tangent_stream(tangents: PackedVector3Array, normals: PackedVector3Array) -> PackedFloat32Array:
-	var stream := PackedFloat32Array()
-	stream.resize(tangents.size() * 4)
-	for index in tangents.size():
-		stream[index * 4] = tangents[index].x
-		stream[index * 4 + 1] = tangents[index].y
-		stream[index * 4 + 2] = tangents[index].z
-		stream[index * 4 + 3] = -1.0
-	return stream
 
 
 func _diffuse_texture(material_row: Dictionary) -> Texture2D:
@@ -1215,6 +1262,14 @@ func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
 	var level_zero: int = int((row.get("mips", [{}]) as Array)[0].get("bytes", bytes.size()))
 	if level_zero <= 0 or level_zero > bytes.size():
 		level_zero = bytes.size()
+	if str(row.get("source_format", "")) == "BC5_SNORM" and format == Image.FORMAT_RGTC_RG:
+		if _enable_starfield_normals:
+			var rid := SignedNormalTexture.create(RenderingServer.get_rendering_device(),
+				int(row.width), int(row.height), 1, bytes.slice(0, level_zero))
+			if rid.is_valid():
+				_owned_normal_rids.append(rid)
+				_package_signed_normals[key] = SignedNormalTexture.wrap(rid)
+		return
 	var image := Image.create_from_data(int(row.width), int(row.height), false, format,
 		bytes.slice(0, level_zero))
 	if image == null or image.is_empty():

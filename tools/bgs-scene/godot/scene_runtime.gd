@@ -1,4 +1,6 @@
 extends RefCounted
+
+const SignedNormalTexture = preload("res://signed_normal_texture.gd")
 ## Shared main-thread renderer. Callers own scheduling, output and process exit.
 const Validation = preload("res://scene_package_validation.gd")
 const CaptureConfig = preload("res://scene_capture_config.gd")
@@ -390,18 +392,10 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	if signed_bc5:
 		# Image.FORMAT_RGTC_RG creates a BC5 UNORM view. Signed endpoints must
 		# reach the tangent-space shader through an SNORM view, not a remap.
-		var fmt := RDTextureFormat.new()
-		fmt.format = rd_format
-		fmt.width = w
-		fmt.height = h
-		fmt.mipmaps = levels
-		fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
-		rid = _rd.texture_create(fmt,RDTextureView.new(),[upload])
+		rid = SignedNormalTexture.create(_rd,w,h,levels,upload)
 		if rid.is_valid():
 			_owned_texture_rids.append(rid)
-			var wrapped := Texture2DRD.new()
-			wrapped.texture_rd_rid = rid
-			texture = wrapped
+			texture = SignedNormalTexture.wrap(rid)
 	else:
 		var image := Image.create_from_data(w,h,levels>1,image_format,upload)
 		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_width()!=w or image.get_height()!=h or image.get_data()!=upload:

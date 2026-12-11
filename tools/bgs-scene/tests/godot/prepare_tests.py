@@ -28,7 +28,7 @@ _spec.loader.exec_module(sources)
 PRODUCT_FILES = ('godot/project.godot', 'godot/scene_import.gd',
                  'godot/scene_package_validation.gd', 'godot/scene_json_admission.gd',
                  'godot/bgs_preview.gdshader', 'godot/scene_capture_config.gd',
-                 'godot/scene_runtime.gd', 'godot/scene_control.gd',
+                 'godot/scene_runtime.gd', 'godot/scene_control.gd', 'godot/signed_normal_texture.gd',
                  'godot/scene_worker.gd', 'godot/scene_session_io.gd')
 GDSCRIPT_TEST_FILES = ('tests/godot/package_fixture.gd', 'tests/godot/test_admission.gd',
                       'tests/godot/test_filesystem.gd', 'tests/godot/test_capture_config.gd',

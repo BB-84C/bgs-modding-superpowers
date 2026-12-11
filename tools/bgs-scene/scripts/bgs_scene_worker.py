@@ -66,6 +66,7 @@ CLOSURE = (
     "scene_session_io.gd",
     "scene_control.gd",
     "scene_runtime.gd",
+    "signed_normal_texture.gd",
     "scene_capture_config.gd",
     "scene_package_validation.gd",
     "scene_json_admission.gd",
@@ -78,7 +79,7 @@ CLOSURE = (
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
-                    "scene_json_admission.gd")
+                    "scene_json_admission.gd", "signed_normal_texture.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0

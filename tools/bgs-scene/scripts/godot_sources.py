@@ -45,7 +45,7 @@ WORKER_SOURCE = 'godot/scene_worker.gd'
 GODOT_FILES = ('godot/project.godot', 'godot/scene_import.gd',
                'godot/scene_package_validation.gd', 'godot/scene_json_admission.gd',
                'godot/bgs_preview.gdshader', 'godot/scene_capture_config.gd',
-               'godot/scene_runtime.gd', 'godot/scene_control.gd',
+               'godot/scene_runtime.gd', 'godot/scene_control.gd', 'godot/signed_normal_texture.gd',
                'godot/scene_worker.gd', 'godot/scene_session_io.gd')
 # Six ordinary product host/client modules plus the frozen runtime registry.
 PRODUCT_SCRIPT_MODULES = ('scripts/godot_sources.py', 'scripts/godot_win32.py',
