@@ -14,16 +14,15 @@ which loads the self-contained materialized plugin tree under
 `plugins/bgs-modding-superpowers/` and registers:
 
 - All skills under `skills/` (including the per-session bootstrap and first-run setup skills)
-- Three MCP servers wired by the plugin's `config.mcp` hook, each resolved relative
-  to the materialized tree (so the bundled `node_modules/` next to each `dist/` is used):
-  - `xedit`  (`plugins/bgs-modding-superpowers/tools/xedit-mcp/dist/index.js`)
-  - `bgs_kb` (`plugins/bgs-modding-superpowers/tools/bgs-kb-mcp/dist/index.js`)
-  - `mo2`    (`plugins/bgs-modding-superpowers/tools/mo2-mcp/dist/index.js`)
+- Four MCP servers wired by the plugin's `config.mcp` hook, each resolved relative
+  to the installed plugin tree: `xedit`, `bgs_kb`, `mo2`, and `bgs_scene`.
 
-The materialized plugin tree under `plugins/bgs-modding-superpowers/` ships with
-each MCP package's `node_modules/` and the bundled `bgs-kb-core` SQLite database
-already populated, so the MCP stdio servers start on a fresh clone with no
-`npm install` step.
+A generated portable build includes the MCPs' production Node dependencies. If
+using the Git mirror directly rather than a generated portable package, initialize
+scene's runtime dependencies once in `plugins/bgs-modding-superpowers/tools/bgs-scene-mcp`
+with `npm install --omit=dev --ignore-scripts`. No project-level `bgs_scene` row
+is needed. Rendering also requires the host's Godot and native exporter;
+`opencode mcp list` only verifies registration and startup.
 
 > Why `main` points into `plugins/bgs-modding-superpowers/`: a `git+https` install
 > exposes the **repo root** as the package, but only the materialized subtree carries

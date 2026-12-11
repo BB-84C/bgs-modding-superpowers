@@ -1,0 +1,1076 @@
+{
+  "ok": true,
+  "command": "cell.references",
+  "result": {
+    "cell": {
+      "file": "Fallout4.esm",
+      "formId": "00001E44",
+      "signature": "CELL",
+      "editorId": "DmndEarlsHouse01",
+      "exterior": false,
+      "name": "Earl Sterling's House"
+    },
+    "rotationUnit": "degrees",
+    "cellLighting": {
+      "local": {
+        "ambient": [
+          0.156863,
+          0.141176,
+          0.090196
+        ],
+        "directionalColor": [
+          0.247059,
+          0.278431,
+          0.286275
+        ],
+        "fogColorNear": [
+          0.294118,
+          0.388235,
+          0.380392
+        ],
+        "fogNear": 0.0,
+        "fogFar": 3000.0,
+        "directionalRotationXY": 0,
+        "directionalRotationZ": 0,
+        "directionalFade": 0.0,
+        "fogClipDistance": 0.0,
+        "fogPower": 0.7,
+        "fogColorFar": [
+          0.388235,
+          0.372549,
+          0.294118
+        ],
+        "fogMax": 0.7,
+        "lightFadeBegin": 0.0,
+        "lightFadeEnd": 0.0,
+        "nearHeightMid": 0.0,
+        "nearHeightRange": 10000.0,
+        "fogColorHighNear": [
+          0.294118,
+          0.388235,
+          0.380392
+        ],
+        "fogColorHighFar": [
+          0.388235,
+          0.372549,
+          0.294118
+        ],
+        "highDensityScale": 1.0,
+        "fogNearScale": 1.0,
+        "fogFarScale": 1.0,
+        "fogHighNearScale": 1.0,
+        "fogHighFarScale": 1.0,
+        "farHeightMid": 0.0,
+        "farHeightRange": 10000.0
+      },
+      "template": {
+        "file": "Fallout4.esm",
+        "formId": "000C5858",
+        "editorId": "DiamondInteriorTemplate",
+        "values": {
+          "ambient": [
+            0.113725,
+            0.109804,
+            0.094118
+          ],
+          "directionalColor": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "fogColorNear": [
+            0.388235,
+            0.368627,
+            0.294118
+          ],
+          "fogNear": 300.0,
+          "fogFar": 6000.0,
+          "directionalRotationXY": 0,
+          "directionalRotationZ": 90,
+          "directionalFade": 0.0,
+          "fogClipDistance": 12000.0,
+          "fogPower": 1.0,
+          "fogColorFar": [
+            0.388235,
+            0.368627,
+            0.294118
+          ],
+          "fogMax": 0.7,
+          "lightFadeBegin": 12000.0,
+          "lightFadeEnd": 13000.0,
+          "nearHeightMid": 0.0,
+          "nearHeightRange": 10000.0,
+          "fogColorHighNear": [
+            0.388235,
+            0.368627,
+            0.294118
+          ],
+          "fogColorHighFar": [
+            0.388235,
+            0.368627,
+            0.294118
+          ],
+          "highDensityScale": 1.0,
+          "fogNearScale": 1.0,
+          "fogFarScale": 1.0,
+          "fogHighNearScale": 1.0,
+          "fogHighFarScale": 1.0,
+          "farHeightMid": 0.0,
+          "farHeightRange": 10000.0
+        }
+      },
+      "effective": {
+        "ambient": [
+          0.156863,
+          0.141176,
+          0.090196
+        ],
+        "directionalColor": [
+          0.247059,
+          0.278431,
+          0.286275
+        ],
+        "fogColorNear": [
+          0.294118,
+          0.388235,
+          0.380392
+        ],
+        "fogNear": 0.0,
+        "fogFar": 3000.0,
+        "directionalRotationXY": 0,
+        "directionalRotationZ": 0,
+        "directionalFade": 0.0,
+        "fogClipDistance": 0.0,
+        "fogPower": 0.7,
+        "fogColorFar": [
+          0.388235,
+          0.372549,
+          0.294118
+        ],
+        "fogMax": 0.7,
+        "lightFadeBegin": 0.0,
+        "lightFadeEnd": 0.0,
+        "nearHeightMid": 0.0,
+        "nearHeightRange": 10000.0,
+        "fogColorHighNear": [
+          0.294118,
+          0.388235,
+          0.380392
+        ],
+        "fogColorHighFar": [
+          0.388235,
+          0.372549,
+          0.294118
+        ],
+        "highDensityScale": 1.0,
+        "fogNearScale": 1.0,
+        "fogFarScale": 1.0,
+        "fogHighNearScale": 1.0,
+        "fogHighFarScale": 1.0,
+        "farHeightMid": 0.0,
+        "farHeightRange": 10000.0
+      },
+      "inheritsMask": 0,
+      "templateResolved": true
+    },
+    "hasMore": false,
+    "references": [
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E61",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "0008E796",
+          "signature": "LIGH",
+          "editorId": "defaultLightCool03",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1609.536011,
+          "y": -15.388721,
+          "z": 319.106476,
+          "present": true
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": 343.336365,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.741176,
+            0.941176,
+            0.886275
+          ],
+          "flags": 12289,
+          "flagsBinary": "10000000000011",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 0.0,
+          "exponent": 0.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E64",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "00139F59",
+          "signature": "LIGH",
+          "editorId": "defaultLightWarm01NSGoboLamp",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1061.714111,
+          "y": -283.497986,
+          "z": 54.962654,
+          "present": true
+        },
+        "rotation": {
+          "x": 179.999995,
+          "y": 89.971998,
+          "z": 179.999995,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": -116.166001,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.894118,
+            0.796078,
+            0.713725
+          ],
+          "flags": 1,
+          "flagsBinary": "1",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E65",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "000FDEE8",
+          "signature": "LIGH",
+          "editorId": "defaultLightWarm01NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1100.656006,
+          "y": -208.517807,
+          "z": 54.962654,
+          "present": true
+        },
+        "rotation": {
+          "x": 179.999995,
+          "y": 89.971998,
+          "z": 179.999995,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": -1.689911,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.894118,
+            0.796078,
+            0.713725
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E66",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "000FDEE8",
+          "signature": "LIGH",
+          "editorId": "defaultLightWarm01NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1074.92395,
+          "y": -105.729447,
+          "z": 54.962654,
+          "present": true
+        },
+        "rotation": {
+          "x": 179.999995,
+          "y": 89.971998,
+          "z": 179.999995,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": -1.689911,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.894118,
+            0.796078,
+            0.713725
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E67",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "000FDEE8",
+          "signature": "LIGH",
+          "editorId": "defaultLightWarm01NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1252.775879,
+          "y": -172.324875,
+          "z": 54.962654,
+          "present": true
+        },
+        "rotation": {
+          "x": 179.999995,
+          "y": 89.971998,
+          "z": 179.999995,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": -1.689911,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.894118,
+            0.796078,
+            0.713725
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E68",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "000FDEE8",
+          "signature": "LIGH",
+          "editorId": "defaultLightWarm01NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1289.679566,
+          "y": -43.337082,
+          "z": 54.962654,
+          "present": true
+        },
+        "rotation": {
+          "x": 179.999995,
+          "y": 89.971998,
+          "z": 179.999995,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": -1.689911,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.894118,
+            0.796078,
+            0.713725
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E69",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "000FDEE8",
+          "signature": "LIGH",
+          "editorId": "defaultLightWarm01NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1125.814453,
+          "y": 32.331017,
+          "z": 54.962654,
+          "present": true
+        },
+        "rotation": {
+          "x": 179.999995,
+          "y": 89.971998,
+          "z": 179.999995,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": -1.689911,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.894118,
+            0.796078,
+            0.713725
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E6A",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "001017F7",
+          "signature": "LIGH",
+          "editorId": "defaultLightCool03NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1609.536011,
+          "y": -15.388721,
+          "z": 255.218963,
+          "present": true
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": 65.472656,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.741176,
+            0.941176,
+            0.886275
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E6B",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "001017F7",
+          "signature": "LIGH",
+          "editorId": "defaultLightCool03NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1709.9469,
+          "y": 54.241165,
+          "z": -18.529144,
+          "present": true
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": 65.472656,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.741176,
+            0.941176,
+            0.886275
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E6C",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "001017F7",
+          "signature": "LIGH",
+          "editorId": "defaultLightCool03NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1548.124756,
+          "y": -106.550293,
+          "z": 4.562828,
+          "present": true
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": 65.472656,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.741176,
+            0.941176,
+            0.886275
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E6D",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "001017F7",
+          "signature": "LIGH",
+          "editorId": "defaultLightCool03NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1525.478271,
+          "y": 115.370148,
+          "z": 4.562828,
+          "present": true
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": 65.472656,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.741176,
+            0.941176,
+            0.886275
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E6E",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "001017F7",
+          "signature": "LIGH",
+          "editorId": "defaultLightCool03NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1686.345215,
+          "y": 207.698822,
+          "z": 2.06815,
+          "present": true
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": 65.472656,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.741176,
+            0.941176,
+            0.886275
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E6F",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "001017F7",
+          "signature": "LIGH",
+          "editorId": "defaultLightCool03NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1563.270142,
+          "y": 184.111344,
+          "z": 219.803436,
+          "present": true
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": 38.495239,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.741176,
+            0.941176,
+            0.886275
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      },
+      {
+        "file": "Fallout4.esm",
+        "formId": "00138E70",
+        "signature": "REFR",
+        "base": {
+          "file": "Fallout4.esm",
+          "formId": "001017F7",
+          "signature": "LIGH",
+          "editorId": "defaultLightCool03NSNonSpec",
+          "model": "",
+          "modelLogical": ""
+        },
+        "position": {
+          "x": 1534.771118,
+          "y": 32.357697,
+          "z": 219.803436,
+          "present": true
+        },
+        "rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "present": true,
+          "unit": "degrees"
+        },
+        "scale": 1.0,
+        "lightRadius": {
+          "present": true,
+          "value": 38.495239,
+          "unit": "native BU"
+        },
+        "baseLight": {
+          "fadeTime": -1.0,
+          "radius": 256.0,
+          "color": [
+            0.741176,
+            0.941176,
+            0.886275
+          ],
+          "flags": 557057,
+          "flagsBinary": "10000000000000010001",
+          "falloffExponent": 1.0,
+          "fov": 90.0,
+          "nearClip": 7.2174,
+          "flicker": {
+            "period": 1.0,
+            "intensityAmplitude": 0.0,
+            "movementAmplitude": 0.0
+          },
+          "constant": 0.0,
+          "scalar": 1.0,
+          "exponent": 2.0,
+          "godRaysNearClip": 0.0,
+          "value": 0.0,
+          "weight": 0.0,
+          "fadeValue": 1.0
+        },
+        "initiallyDisabled": false,
+        "deleted": false,
+        "cell": {
+          "file": "Fallout4.esm",
+          "formId": "00001E44"
+        }
+      }
+    ]
+  }
+}

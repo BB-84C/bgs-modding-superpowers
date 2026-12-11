@@ -17,6 +17,12 @@
       "args": [
         "./tools/mo2-mcp/dist/index.js"
       ]
+    },
+    "bgs_scene": {
+      "command": "node",
+      "args": [
+        "./tools/bgs-scene-mcp/dist/index.js"
+      ]
     }
   }
 }

@@ -1,0 +1,16 @@
+{
+  "name": "bgs-scene-mcp",
+  "version": "0.1.0",
+  "description": "Harness MCP server for the BGS Godot scene worker (headless scene rendering and capture).",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "bgs-scene-mcp": "./dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

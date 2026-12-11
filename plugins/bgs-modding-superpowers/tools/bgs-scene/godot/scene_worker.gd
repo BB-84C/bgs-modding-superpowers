@@ -1,0 +1,360 @@
+extends SceneTree
+## Same-process development worker. Main-thread file polling only; the native
+## parent owns Job/process identity, finite run budget and abnormal termination.
+const Validation = preload("res://scene_package_validation.gd")
+const Runtime = preload("res://scene_runtime.gd")
+const SceneControl = preload("res://scene_control.gd")
+const SessionIO = preload("res://scene_session_io.gd")
+const ResidencyCapture = preload("res://scene_residency_capture.gd")
+const DEPENDENCIES = ["scene_worker.gd","scene_session_io.gd","scene_control.gd","scene_runtime.gd",
+	"scene_capture_config.gd","scene_package_validation.gd","scene_json_admission.gd","bgs_preview.gdshader","project.godot"]
+var _v=Validation.new()
+var _runtime=Runtime.new()
+var _model=SceneControl.new()
+var _io=SessionIO.new()
+var _scene: Dictionary = {}
+var _adopted: Dictionary = {}
+var _sequence=1
+var _revision=0
+var _last_sequence=0
+var _poll_elapsed=0.0
+var _running=false
+var _busy=false
+var _finished=false
+var _owner_probe_at_ms := 0
+var _last_command_ms := 0
+var _prepared: Dictionary = {}
+var _members_before: Dictionary = {}
+var _stable_members: Dictionary = {}
+var _diagnostic: Dictionary = {}
+var _diagnostic_raw_sha256=""
+var _diagnostic_quality: Dictionary = {}
+var _capture_dir=""
+var _capture_written_before=0
+var _capture_revision=0
+var _manual_draw_count=0
+var _runtime_state_consistent=true
+var _residency_capture: RefCounted
+
+
+func _initialize() -> void:
+	root.unfocusable=true
+	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_NO_FOCUS,true)
+	var user_args := OS.get_cmdline_user_args()
+	if not user_args.is_empty() and user_args[0]=="--residency-capture":
+		# Device path: the resident cell package and the captured frame share one
+		# SubViewport and one Camera3D owned by the capture consumer.
+		_residency_capture=ResidencyCapture.new()
+		_residency_capture.start(self,user_args)
+		return
+	call_deferred("_start_session")
+
+
+func _start_session() -> void:
+	if not _io.load_startup(OS.get_cmdline_user_args()): _terminal("startup",_io.error,64); return
+	var entry=_io.startup.scene
+	if not _v.load_pinned(entry.path,int(entry.bytes),entry.sha256,_io.startup.package_limits): _terminal("package",_v.error,65); return
+	_scene={"dataset_id":_v.scene.dataset_id,"revision":_v.scene.revision,"entry_sha256":_v.scene_pin.sha256}
+	var placements: Dictionary = {}
+	for id in _v.tables.instances:
+		var matrix: Array = []
+		for value in _v.tables.instances[id].placement_source: matrix.append(_v.fp(value))
+		placements[id]=matrix
+	_adopted={"camera":{"eye":_io.capture.eye.duplicate(),"look_at":_io.capture.look_at.duplicate(),"up":_io.capture.up.duplicate(),"span":_io.capture.span},"placements":placements}
+	var draw_sources: Array = []
+	for draw in _v.scene.draws:
+		draw_sources.append({"draw_id":draw.draw_id,"instance_id":draw.instance_id,"surface_id":draw.surface_id,
+			"source_world":_v.tables.surfaces[draw.surface_id].source_world.duplicate()})
+	var configured=_model.configure(_io.startup.session_id,_scene.duplicate(true),_adopted.duplicate(true),draw_sources,_io.limits.duplicate(true))
+	if not configured.get("ok",false): _terminal("control_configure",configured.get("error",{}),65); return
+	var protected_paths: Array = [entry.path.replace("\\","/").get_base_dir(),_v.scene.provider.root]
+	for source in _v.scene.sources: protected_paths.append(source.physical_path)
+	if not _io.claim(protected_paths): _terminal("output_claim",_io.error,73); return
+	if _owner_lost(Time.get_ticks_msec()): _terminal("parent_exited",{},0); return
+	var arguments={"width":int(_io.capture.width),"height":int(_io.capture.height),"eye":_io.capture.eye,
+		"target":_io.capture.look_at,"up":_io.capture.up,"span":_io.capture.span,
+		"--expected-device-name":_io.startup.expected_device_name}
+	if not _runtime.initialize(self,_v,arguments,_io.capture.duplicate(true),_io.capture_origins.duplicate(true)):
+		_terminal("runtime_initialize",_v.error,79); return
+	# No ready envelope before the actual runtime has assembled and adopted state.
+	if not _source_products_match(_runtime.members(),_adopted): _terminal("initial_state",_error("adoption","Initial actual source matrices differ from validated state"),79); return
+	_stable_members=_resource_identity(_runtime.members())
+	var pins: Dictionary = {}
+	for name in DEPENDENCIES:
+		var path=ProjectSettings.globalize_path("res://"+name)
+		if not FileAccess.file_exists(path): _terminal("dependency",_error("dependency","Missing staged consumer dependency"),65); return
+		var file=FileAccess.open(path,FileAccess.READ)
+		if file==null: _terminal("dependency",_error("dependency","Cannot read staged dependency"),65); return
+		var length=file.get_length(); file.close()
+		pins[name]={"bytes":length,"sha256":FileAccess.get_sha256(path)}
+	var setup=_runtime.setup_receipt()
+	var ready={"schema":"bgs-scene-godot-ready/v1","session_id":_io.startup.session_id,"worker_pid":OS.get_process_id(),
+		"engine":Engine.get_version_info(),"scene":_scene,"scene_pin":_v.scene_pin,"dataset_id":_scene.dataset_id,"package_revision":_scene.revision,
+		"state_revision":_revision,"next_sequence":_sequence,"initial_state":_adopted,"members":_runtime.members(),
+		"device":_runtime.device_facts(),"quality":_runtime.quality_snapshot(),"setup":setup,"sources":_v.scene.sources,"normal_source":_runtime.normal_source(),
+		"producer":_v.scene.producer,"provider":_v.scene.provider,"consumer_pins":pins,"dependency_pins":pins,
+		"startup_pin":_io.startup_pin,"capture_config_pin":_io.startup.capture_config,
+		"capture_settings":{"effective":_io.capture,"origins":_io.capture_origins},
+		"capture_preflight":_io.capture_preflight,"capture_preflight_scope":"unchanged four-image CONSERVATIVE bound; each capture publishes ONE colour PNG/raw and two draw callbacks",
+		"package_budget_report":_v.budget_report,"control_limits":_io.limits,"control_limit_origins":_io.origins,
+		"lifecycle_authority":"resident owner watchdog and idle timeout; terminal intent is not OS exit proof",
+		"lifecycle":_io.startup.get("lifecycle",{})}
+	var admission=_io.admit_operation()
+	if not admission.ok: _terminal("ready_budget",admission.error,73); return
+	if not _io.publish_json("ready.json",ready): _terminal("ready_publication",_io.error,73); return
+	_last_command_ms=Time.get_ticks_msec()
+	_running=true
+
+
+func _owner_lost(now_ms: int) -> bool:
+	if not _io.startup.has("lifecycle") or now_ms < _owner_probe_at_ms: return false
+	_owner_probe_at_ms=now_ms+500
+	# The native process HANDLE watcher marks this before closing the Job.
+	return FileAccess.file_exists(_io.startup.work_root.path_join("parent-exited"))
+
+
+func _process(delta: float) -> bool:
+	if _residency_capture!=null:
+		_residency_capture.process(delta)
+		return false
+	if not _running or _finished: return false
+	var now_ms := Time.get_ticks_msec()
+	if _owner_lost(now_ms): _terminal("parent_exited",{},0); return false
+	if _busy: return false
+	_poll_elapsed+=delta*1000.0
+	if _poll_elapsed<float(_io.limits.poll_ms): return false
+	_poll_elapsed=0.0
+	var found=_io.next_file(_sequence)
+	if found.get("terminal",false): _terminal("request_io",found.error,73); return false
+	if not found.found:
+		var idle_ms := int(_io.startup.get("lifecycle",{}).get("idle_ms",1800000))
+		if now_ms-_last_command_ms>=idle_ms: _terminal("idle_timeout",{},0)
+		return false
+	_last_command_ms=now_ms
+	_busy=true
+	_prepared=_model.prepare(found.raw,_sequence)
+	# A formally consumed oversize/read-rejected file still commits once. Never
+	# reuse the runtime validator for request validation or override its first error.
+	if not found.error.is_empty():
+		_prepared=SessionIO.request_io_rejection(_prepared,found.error)
+	if not _prepared.ok:
+		_complete("rejected",_prepared.error,{})
+		return false
+	var admission=_io.admit_operation()
+	if not admission.ok: _complete("rejected",admission.error,{}); return false
+	_members_before=_runtime.members().duplicate(true)
+	if not _stable(_members_before): _terminal("members_changed",_error("members_changed","Viewport/world/node/resource identity drifted between commands"),79); return false
+	match _prepared.action:
+		"state.get":
+			_complete_read_only(false)
+		"state.apply":
+			if _response_bound(_prepared.candidate_state)>int(_io.limits.max_response_bytes):
+				_complete("rejected",_error("max_response_bytes","Complete post-apply response cannot fit conservative bound"),{}); return false
+			var candidate=_prepared.candidate_state
+			_runtime_state_consistent=false
+			if not _runtime.apply_absolute(candidate.camera,candidate.placements): _terminal("runtime_apply",_v.error,79); return false
+			var actual=_runtime.members()
+			if not _stable(actual) or not _source_products_match(actual,candidate): _terminal("runtime_apply_readback",_error("adoption","Actual source matrices/resources differ after runtime apply; no rollback claimed"),79); return false
+			_adopted=candidate.duplicate(true)
+			_complete("applied",{},_state_result())
+		"capture":
+			if _response_bound(_prepared.candidate_state)>int(_io.limits.max_response_bytes):
+				_complete("rejected",_error("max_response_bytes","Complete capture response cannot fit conservative bound"),{}); return false
+			var capture_admission=_io.begin_capture()
+			if not capture_admission.ok: _complete("rejected",capture_admission.error,{}); return false
+			_capture_dir=_io.new_capture_dir()
+			if _capture_dir.is_empty(): _terminal("capture_output",_io.error,73); return false
+			_capture_revision=_revision
+			_capture_written_before=_io.written_bytes
+			_runtime.set_diagnostic(true)
+			_manual_draw_count+=1
+			if not _runtime.draw(_on_diagnostic): _terminal("runtime_draw",_v.error,79)
+		"session.close":
+			_complete_read_only(true)
+		_:
+			_terminal("control_api",_error("control_api","Prepared action is not a contract operation"),65)
+	return false
+
+
+func _response_bound(candidate: Dictionary) -> int:
+	# Only mutating/drawing operations need this conservative future-state bound.
+	# get/close measure their complete actual response instead; no fixed 16 KiB
+	# estimate is allowed to defeat legitimate low response budgets.
+	var current=_runtime.members()
+	var encoded=JSON.stringify({"state":candidate,"members":current},"",true,true).to_utf8_buffer().size()
+	return encoded*4+_v.scene.draws.size()*16*32*4+16384
+
+
+func _complete_read_only(close: bool) -> void:
+	var result=_state_result()
+	# A narrow projection of commit's documented metadata, not a second model.
+	# No state/capture mutation or model commit occurs until complete JSON fits.
+	var base={"ok":true,"status":"completed","error":{},"sequence":_sequence,"request_id":_prepared.request_id,
+		"request_sha256":_prepared.request_sha256,"state_revision":_revision,"next_sequence":_sequence+1}
+	var candidate=SessionIO.response_record(base,_io.startup.session_id,_scene,result,_io.written_bytes)
+	var measured=SessionIO.measure_response(candidate,int(_io.limits.max_response_bytes),int(_io.limits.max_response_bytes))
+	if not measured.ok: _complete("rejected",measured.error,{}); return
+	if close:
+		var final_record=_terminal_record("closed",{},0,_sequence,_revision,_sequence+1,_io.written_bytes+int(measured.response_bytes))
+		var final_size=SessionIO.measure_response(final_record,int(_io.limits.max_response_bytes),0)
+		if not final_size.ok: _complete("rejected",final_size.error,{}); return
+	_complete("completed",{},result,close,measured.raw)
+
+
+func _state_result() -> Dictionary:
+	return {"adopted_state":_adopted.duplicate(true),"members":_runtime.members(),"device":_runtime.device_facts(),
+		"quality":_runtime.quality_snapshot(),"captures":_io.capture_count,
+		"scope":"adopted source values plus actual runtime member readback; source values are not reverse-derived from camera pixels"}
+
+
+func _resource_identity(members: Dictionary) -> Dictionary:
+	var nodes: Dictionary = {}
+	for id in members.get("nodes",{}):
+		var node=members.nodes[id]
+		nodes[id]={"node":node.node,"instance_id":node.instance_id,"surface_id":node.surface_id,"model_id":node.model_id}
+	return {"viewport_instance_id":members.get("viewport_instance_id"),"viewport_rid":members.get("viewport_rid"),
+		"world_rid":members.get("world_rid"),"surface_resources":members.get("surface_resources"),"texture_resources":members.get("texture_resources"),
+		"nodes":nodes,"scene_pin":members.get("scene_pin"),"dataset_id":members.get("dataset_id"),"revision":members.get("revision")}
+
+
+func _same(left: Dictionary, right: Dictionary) -> bool:
+	return JSON.stringify(left,"",true,true)==JSON.stringify(right,"",true,true)
+
+
+func _stable(members: Dictionary) -> bool:
+	return _same(_resource_identity(members),_stable_members)
+
+
+func _source_products_match(members: Dictionary, candidate: Dictionary) -> bool:
+	var check=Validation.new()
+	if members.get("nodes",{}).size()!=_v.scene.draws.size(): return false
+	for draw in _v.scene.draws:
+		if not members.nodes.has(draw.draw_id): return false
+		var wanted=check.mul_f32(candidate.placements[draw.instance_id],_v.tables.surfaces[draw.surface_id].source_world)
+		if not check.matrix_equal(members.nodes[draw.draw_id].applied_source_world,wanted,"$actual/matrix"): return false
+	return true
+
+
+func _draw_ok(value: Dictionary) -> bool:
+	if not value.get("ok",false): _terminal("runtime_draw",value.get("error",_v.error),79); return false
+	if _revision!=_capture_revision or not _same(value.members,_members_before) or not _stable(value.members):
+		_terminal("capture_members",_error("members_changed","Actual revision/members changed during capture"),79); return false
+	if not value.image is Image or value.image.is_empty() or value.image.get_format()!=Image.FORMAT_RGBA8 or value.image.get_size()!=Vector2i(int(_io.capture.width),int(_io.capture.height)) or value.raw!=value.image.get_data() or value.raw.size()!=int(_io.capture.width)*int(_io.capture.height)*4:
+		_terminal("capture_raw",_error("capture_raw","Actual image/RGBA8 dimensions/bytes differ"),74); return false
+	return true
+
+
+func _on_diagnostic(value: Dictionary) -> void:
+	if _finished or not _draw_ok(value): return
+	var bad=0; var covered=0
+	var raw: PackedByteArray = value.raw
+	for i in range(0,raw.size(),4):
+		if raw[i]>96 and raw[i]>raw[i+1]*1.5: bad+=1
+		if raw[i+1]>96 and raw[i+1]>raw[i]*1.5: covered+=1
+	_diagnostic={"invalid":bad,"covered":covered,"quality_before":value.quality_before,"quality_after":value.quality_after,
+		"draw_to_capture_us":value.draw_to_capture_us,"scope":"normal red/green shader diagnostic; no diagnostic image published"}
+	_diagnostic_raw_sha256=_v.sha(raw)
+	_diagnostic_quality=value.quality_after.duplicate(true)
+	# An empty frame is a degraded frame, not a fatal session error: after an edit, every object can
+	# legitimately sit outside the camera. Publish the frame and record the coverage numbers in the
+	# receipt so the caller can see why it is empty; the resident session must stay usable.
+	if bad!=0 or covered==0:
+		_diagnostic["degraded"]=true
+		_diagnostic["degraded_reason"]="empty_or_invalid_shading"
+	_runtime.set_diagnostic(false)
+	# Callback can be invoked after the shared runtime has cleared its single
+	# in-flight flag. Defer the next draw without admitting any next request.
+	call_deferred("_draw_colour")
+
+
+func _draw_colour() -> void:
+	if _finished: return
+	_manual_draw_count+=1
+	if not _runtime.draw(_on_colour): _terminal("runtime_draw",_v.error,79)
+
+
+func _on_colour(value: Dictionary) -> void:
+	if _finished or not _draw_ok(value): return
+	if not _same(value.quality_before,_diagnostic_quality) or not _same(value.quality_after,_diagnostic_quality):
+		_terminal("capture_quality",_error("quality_changed","Quality changed between diagnostic and colour draw"),79); return
+	var raw: PackedByteArray = value.raw
+	var png: PackedByteArray = value.image.save_png_to_buffer()
+	var decoded=Image.new()
+	if png.is_empty() or decoded.load_png_from_buffer(png)!=OK or decoded.get_size()!=value.image.get_size():
+		_terminal("png_encode_decode",_error("png_decode","Encoded PNG failed actual dimensions/decode"),74); return
+	decoded.convert(Image.FORMAT_RGBA8)
+	if decoded.get_data()!=raw: _terminal("png_integrity",_error("png_decode","Decoded PNG differs byte-for-byte from actual RGBA8"),74); return
+	if raw.size()+png.size()>int(_io.capture.max_output_bytes)-int(_io.limits.max_response_bytes):
+		_terminal("capture_output_bound",_error("max_output_bytes","Actual PNG/raw exceeded reserved per-capture bound"),73); return
+	var bound=int(_io.capture_preflight.raw_bytes)+int(_io.capture_preflight.png_reserve_bytes)
+	if raw.size()+png.size()>bound: _terminal("capture_output_bound",_error("image_bound","Actual encoded images exceed conservative preflight"),73); return
+	if not _io.publish(_capture_dir+"/colour.rgba8",raw) or not _io.publish(_capture_dir+"/colour.png",png):
+		_terminal("capture_publication",_io.error,73); return
+	var result=_state_result()
+	result["capture"]={"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,"request_id":_prepared.request_id,
+		"state_revision":_revision,"scene":_scene,"members_before":_members_before,"members_after":value.members,
+		"diagnostic":_diagnostic,"diagnostic_raw_sha256":_diagnostic_raw_sha256,
+		"diagnostic_degraded":bool(_diagnostic.get("degraded",false)),"manual_draw_count":2,
+		"raw":{"path":_capture_dir+"/colour.rgba8","bytes":raw.size(),"sha256":_v.sha(raw)},
+		"png":{"path":_capture_dir+"/colour.png","bytes":png.size(),"sha256":_v.sha(png)},
+		"png_decoded_raw_sha256":_v.sha(decoded.get_data()),"png_decoded_size":[decoded.get_width(),decoded.get_height()],
+		"size":[value.image.get_width(),value.image.get_height()],"original_format_enum":value.original_format,"stored_format_enum":Image.FORMAT_RGBA8,
+		"quality_before":value.quality_before,"quality_after":value.quality_after,"draw_to_capture_us":value.draw_to_capture_us,
+		"image_domain":"actual viewport converted to RGBA8; not linear HDR",
+		"budget":{"image_actual_bytes":raw.size()+png.size(),"per_capture_limit":_io.capture.max_output_bytes,
+			"per_capture_limit_origin":_io.capture_origins.max_output_bytes,"conservative_preflight":_io.capture_preflight}}
+	_complete("completed",{},result)
+
+
+func _complete(status: String, problem: Dictionary, result: Dictionary, close: bool = false, prospective_raw: PackedByteArray = PackedByteArray()) -> void:
+	if _finished: return
+	# Only actual runtime success can commit applied. Every recoverably rejected
+	# consumed file also commits once, including malformed and IO-budget rejects.
+	var response=_model.commit(_prepared,{"status":status,"error":problem})
+	if response.get("sequence",0)!=_sequence or response.get("next_sequence",0)!=_sequence+1 or response.get("status","")!=status or response.get("ok")!=(status!="rejected"):
+		_terminal("control_commit",response.get("error",_error("control_api","Commit did not advance exactly one authoritative sequence")),65); return
+	_revision=int(response.state_revision)
+	if status=="applied": _runtime_state_consistent=true
+	_last_sequence=_sequence; _sequence=int(response.next_sequence)
+	response=SessionIO.response_record(response,_io.startup.session_id,_scene,result,_io.written_bytes)
+	# Capture bytes plus this COMPLETE response must also obey its independent
+	# single-capture budget. Compute from bytes actually about to be published.
+	var raw=JSON.stringify(response,"",true,true).to_utf8_buffer()
+	if not prospective_raw.is_empty() and raw!=prospective_raw:
+		_terminal("response_projection",_error("response_projection","Actual commit envelope differs from fully measured prospective response"),65); return
+	if raw.size()>int(_io.limits.max_response_bytes): _terminal("response_size",_error("max_response_bytes","Complete result exceeds admitted response bound; runtime state is NOT rolled back"),73); return
+	if _prepared.action=="capture" and status=="completed" and _io.written_bytes-_capture_written_before+raw.size()>int(_io.capture.max_output_bytes):
+		_terminal("capture_response_budget",_error("max_output_bytes","Actual images plus response exceed capture budget"),73); return
+	if not _io.publish("responses/%08d.json"%_last_sequence,raw): _terminal("response_publication",_io.error,73); return
+	_prepared={}
+	if close: _terminal("closed",{},0); return
+	if _last_sequence>=int(_io.limits.max_requests): _terminal("request_limit",_error("request_limit","Last permitted request consumed and responded; no next file consumed"),75); return
+	_last_command_ms=Time.get_ticks_msec()
+	_busy=false
+
+
+func _error(code: String, message: String) -> Dictionary:
+	return {"path":"$worker","code":code,"message":message}
+
+
+func _terminal_record(reason: String, problem: Dictionary, exit_code: int, sequence: int, revision: int, next_sequence: int, output_bytes: int) -> Dictionary:
+	return {"schema":"bgs-scene-godot-closed/v1","session_id":_io.startup.get("session_id",null),"scene":_scene,
+		"ok":exit_code==0,"reason":reason,"sequence":sequence,"state_revision":revision,"next_sequence":next_sequence,
+		"exit_code_intent":exit_code,"error":{"code":str(problem.get("code",reason)).left(128),"path":str(problem.get("path","$worker")).left(256),"message":str(problem.get("message","")).left(512)} if not problem.is_empty() else {},
+		"session_output_bytes_before_closed":output_bytes,"captures":_io.capture_count,"manual_draw_count":_manual_draw_count,
+		"runtime_matches_committed_revision":_runtime_state_consistent,
+		"scope":"quit intent only; parent retained process/Job proves exit; partial output/state are not rolled back"}
+
+
+func _terminal(reason: String, problem: Dictionary, exit_code: int) -> void:
+	if _finished: return
+	_finished=true; _running=false; _busy=true
+	# Exactly ONE bounded terminal publication. Never a second failed.json, never
+	# truncate JSON, never assert OS exit, rollback or successful capture on failure.
+	var terminal=_terminal_record(reason,problem,exit_code,_last_sequence,_revision,_sequence,_io.written_bytes)
+	var recorded=false
+	if _io.owned: recorded=_io.publish_json("closed.json",terminal,true)
+	var actual_exit=73 if _io.owned and not recorded else exit_code
+	print(JSON.stringify({"ok":actual_exit==0,"reason":"terminal_publication" if actual_exit!=exit_code else reason,"original_reason":reason,"exit_code_intent":actual_exit,"closed_published":recorded,
+		"publication_error":_io.error if _io.owned and not recorded else {},"error":terminal.error}))
+	quit(actual_exit)

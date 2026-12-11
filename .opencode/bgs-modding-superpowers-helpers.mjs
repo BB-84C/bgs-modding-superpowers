@@ -72,6 +72,7 @@ export async function BgsModdingSuperpowersPlugin() {
         ['xedit', 'xedit-mcp'],
         ['bgs_kb', 'bgs-kb-mcp'],
         ['mo2', 'mo2-mcp'],
+        ['bgs_scene', 'bgs-scene-mcp'],
       ]) {
         const entry = resolveMcpEntry(PLUGIN_ROOT, toolName);
         if (entry) {
