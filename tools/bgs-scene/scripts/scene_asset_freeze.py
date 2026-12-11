@@ -19,7 +19,9 @@ Usage from the command line:
 """
 import argparse
 import json
+import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import sys
 from pathlib import Path
 
@@ -87,15 +89,62 @@ class ArchiveIndex:
             raise RuntimeError("extract reported success but " + str(target) + " is missing")
         return target
 
+    def extract_prefix(self, root, prefix):
+        """Extract every archive member under prefix in one call; True when anything landed.
+
+        A cell that names a thousand sibling dependencies costs one process per file through
+        xtract, which dominates the wall clock. --filter <prefix> pulls a whole directory
+        in one call, so nsure groups by parent directory before falling back to single files.
+        """
+        wanted = prefix.replace("\\", "/").lower()
+        archives = []
+        for path, archive in self.found.items():
+            if path.startswith(wanted) and archive not in archives:
+                archives.append(archive)
+        if not archives:
+            return False
+        landed = False
+        for archive in archives:
+            completed = _run([self.bgs_archive, "extract", archive, "--filter", wanted,
+                              "--out", str(root), "--allow-game-data"])
+            if completed.returncode == 0:
+                landed = True
+        return landed
+
     def ensure(self, root, logical_paths):
         """Extract every missing logical path; returns the list that was extracted."""
         created = []
+        missing = []
         for logical in logical_paths:
             target = Path(root) / logical.replace("\\", "/")
             if target.is_file():
                 continue
-            self.extract(root, logical)
-            created.append(logical)
+            missing.append(logical.replace("\\", "/").lower())
+        if not missing:
+            return created
+        # One bgs-archive process per dependency dominates the wall clock (a whole Starfield cell
+        # names a thousand external geometries). The archive file table is already indexed here,
+        # so extract in parallel: each path is a distinct target, and the count is bounded by the
+        # caller's dependency list rather than by the archive size.
+        workers = max(1, min(16, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "12"))))
+        errors = []
+
+        def pull(logical):
+            try:
+                self.extract(root, logical)
+                return logical
+            except Exception as error:  # recorded below; one bad path must not stop the rest
+                errors.append((logical, str(error)))
+                return None
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for logical in pool.map(pull, missing):
+                if logical is not None:
+                    created.append(logical)
+        if errors:
+            logical, message = errors[0]
+            raise RuntimeError("%d dependencies could not be extracted; first: %s: %s"
+                               % (len(errors), logical, message[:200]))
         return created
 
 

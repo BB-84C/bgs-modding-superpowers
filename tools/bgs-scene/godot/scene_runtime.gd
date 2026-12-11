@@ -33,6 +33,8 @@ var _depth_usage_observation: Dictionary = {}
 var _expected_msaa_samples = 0
 var _quality_history: Array = []
 var _uploads: Array = []
+var _preview_fog: Dictionary = {}
+var _preview_synthetic_lights: Dictionary = {}
 var _normal_sources: Dictionary = {}
 var _fill_light: DirectionalLight3D = null
 var _lights_root: Node3D = null
@@ -103,9 +105,13 @@ func _main_thread() -> bool:
 
 
 func setup_receipt() -> Dictionary:
-	return {"uploads":_uploads.duplicate(true),"resource_counts":{"meshes":_meshes.size(),"materials":_materials.size(),"textures":_textures.size()},
+	var receipt := {"uploads":_uploads.duplicate(true),"resource_counts":{"meshes":_meshes.size(),"materials":_materials.size(),"textures":_textures.size()},
 		"capture_preflight":_capture_preflight.duplicate(true),"quality_observed":_quality_history.duplicate(true),
 		"fixed_quality":_fixed_quality(),"initialization_exit_code":_initialization_exit_code}
+	if not _preview_fog.is_empty(): receipt["preview_fog"] = _preview_fog.duplicate()
+	if not _preview_synthetic_lights.is_empty():
+		receipt["preview_synthetic_lights"] = _preview_synthetic_lights.duplicate()
+	return receipt
 
 
 func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
@@ -568,8 +574,7 @@ func _assemble() -> bool:
 	world_env.environment=env; _world.add_child(world_env)
 	var light = DirectionalLight3D.new(); light.rotation_degrees=Vector3(-45,-30,0)
 	light.light_energy=0.20 if native_dialect else 1.5
-	# Native surfaces carry authored roughness but no specular mask, so a smooth stone rim can
-	# mirror the key light. Keep a little specular for depth and cut the mirror highlight.
+	# Keep the established specular fallback for native packages without an authored interior light set.
 	if native_dialect: light.light_specular=0.15
 	_world.add_child(light)
 	if native_dialect:
@@ -578,8 +583,9 @@ func _assemble() -> bool:
 		_world.add_child(_fill_light)
 	# Authored cell lighting (XCLL) and the light set travel in optional package tables. A package
 	# without them keeps the lighting above byte-identical; one with them is lit by its own cell.
+	var preview := _preview_settings()
 	_light_entries = _scene.get("lights", []) if _scene.get("lights") is Array else []
-	_light_limit = int(_preview_settings().get("light_limit", 8))
+	_light_limit = int(preview.get("light_limit", 8))
 	_lights_root = Node3D.new(); _lights_root.name = "Lights"; _world.add_child(_lights_root)
 	for i in range(mini(_light_limit, _light_entries.size())):
 		var omni = OmniLight3D.new()
@@ -603,6 +609,14 @@ func _assemble() -> bool:
 		light.light_energy = 0.08 if native_dialect else light.light_energy
 		if _fill_light != null:
 			_fill_light.light_energy = 0.0
+		# These two directional lights are viewer fill, not the authored light set. Their
+		# specular lobe can draw a white streak across otherwise unrelated indoor meshes.
+		if native_dialect and not _light_entries.is_empty() and cell_light.cell.interior:
+			light.light_specular = 0.0
+			_fill_light.light_specular = 0.0
+			_preview_synthetic_lights = {"key_specular": light.light_specular,
+				"fill_specular": _fill_light.light_specular, "key_energy": light.light_energy,
+				"fill_energy": _fill_light.light_energy}
 		var directional = cell_light.get("directional")
 		if directional is Dictionary and directional.get("color") is Array and directional.color.size() == 3:
 			var sun = Color(float(directional.color[0]), float(directional.color[1]), float(directional.color[2]))
@@ -616,8 +630,14 @@ func _assemble() -> bool:
 			env.fog_light_color = Color(float(fog.color[0]), float(fog.color[1]), float(fog.color[2]))
 			env.fog_density = clampf(0.22 / far, 0.00002, 0.02)
 			env.fog_sky_affect = 0.0
+			var height: Variant = preview.get("height_fog")
+			if _scene.game == "fallout4" and height is Dictionary and height.get("mode") == "fo4-height-fog-preview/v1":
+				env.fog_height = float(height["height"])
+				env.fog_height_density = float(height["density"])
+			_preview_fog = {"enabled": env.fog_enabled, "distance_density": env.fog_density,
+				"height": env.fog_height, "height_density": env.fog_height_density,
+				"mode": "fo4-height-fog-preview/v1" if _scene.game == "fallout4" and height is Dictionary else "distance-preview"}
 	_camera=Camera3D.new(); _camera.near=0.01; _camera.far=10000; _world.add_child(_camera); _camera.current=true
-	var preview = _preview_settings()
 	# An overview camera sits above the roof and clips it away; that needs a large near plane, which
 	# is a viewer preference like the projection, never part of the admitted capture contract.
 	if preview.has("near"): _camera.near=max(float(preview["near"]),0.01)

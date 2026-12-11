@@ -80,6 +80,32 @@ class CameraTests(unittest.TestCase):
             worker.camera_from_arguments(Args())
 
 
+class Fo4HeightFogTests(unittest.TestCase):
+    def test_maps_effective_z_and_low_high_density_contrast(self):
+        cell = {"file": "Fallout4.esm", "formId": "00001E44", "interior": True}
+        scene = {"game": "fallout4", "cell_lighting": {"cell": cell}}
+        effective = {"nearHeightMid": 100, "farHeightMid": 300,
+                     "nearHeightRange": 50, "farHeightRange": 150,
+                     "highDensityScale": 0.5, "fogNearScale": 1.5,
+                     "fogFarScale": 0.5, "fogHighNearScale": 0.75,
+                     "fogHighFarScale": 1.25}
+        source = {"schema": "bgs-scene-lights/v1", "game": "fallout4", "cell": cell,
+                  "cellLighting": {"effective": effective, "local": {"nearHeightMid": -900}}}
+        mapped = worker.fo4_height_fog(source, scene)
+        self.assertEqual(mapped["height"], 200.0)
+        self.assertAlmostEqual(mapped["density"], 0.005)
+        effective["highDensityScale"] = 1.0
+        self.assertEqual(worker.fo4_height_fog(source, scene)["density"], 0.0)
+        effective["highDensityScale"] = 1.5
+        self.assertAlmostEqual(worker.fo4_height_fog(source, scene)["density"], -0.005)
+        other = dict(scene, cell_lighting={"cell": dict(cell, formId="00012345")})
+        with self.assertRaisesRegex(worker.WorkerError, "cell identity"):
+            worker.fo4_height_fog(source, other)
+        effective["farHeightRange"] = float("nan")
+        with self.assertRaisesRegex(worker.WorkerError, "farHeightRange"):
+            worker.fo4_height_fog(source, scene)
+
+
 class SceneAndStartupTests(unittest.TestCase):
     def test_load_scene_pins_actual_bytes(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -328,10 +354,13 @@ class CellRosterTests(unittest.TestCase):
                  {"references": [{"formId": "00000002", "base": {"modelLogical": "meshes/b.nif"},
                                     "position": {}, "rotation": {"z": 20.0}}], "hasMore": False}]
         pipe = _RosterPipe(pages)
-        rows, source = worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6")
+        collected = []
+        rows, source = worker.read_cell_rows(pipe, "Skyrim.esm", "000133C6", collected)
         self.assertEqual(len(rows), 2)
         self.assertEqual(source, "cell.references")
+        self.assertEqual(collected, pages)
         self.assertEqual([call[1]["offset"] for call in pipe.calls], [0, 1])
+        self.assertTrue(all(call[1]["includeLightRadius"] for call in pipe.calls))
 
 
 class WorldspaceViewTests(unittest.TestCase):

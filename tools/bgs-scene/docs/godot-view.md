@@ -190,3 +190,32 @@ TES5 实测没有对象，因此不实现（2026-12-10，lead 裁定）：
 
 所以 TES5 的灯 = 纯 LIGH 记录 + REFR 变换。等 FO4/Starfield（那边 `LIGH`+`MODL` 常见）真正需要时，
 在共享 exporter 里实现一次，并拿真实资产验收，不写没有验收对象的代码。
+
+### Preview lighting
+
+- For native interiors with a nonempty authored light set, the synthetic directional key and fill
+  do not contribute specular light. Their established diffuse energy and the authored lights are
+  unchanged. The runtime setup receipt reports the two lights' effective settings under
+  `preview_synthetic_lights`. Unlit packages, exteriors and Starfield retain their existing values.
+
+### Fallout 4 height-fog preview
+
+For the ordinary distance fog and lights, give `view --cell FORMID --light-list LIGHTS.txt` to
+an exporter with light-list support. To project authored height fog, also pass
+`--fo4-height-fog LIGHTING.json` to `view`, or to `start --scene SCENE.json` on an already lit
+package. The sidecar is `bgs-scene-lights/v1` with `game: "fallout4"` and matching interior
+`cell.file` / `cell.formId`. It augments preview settings without rewriting the package. The
+worker uses `cellLighting.effective`, not the unmerged local lighting or template by itself.
+
+- `Environment.fog_height` = mean of `nearHeightMid` and `farHeightMid`. Source Z and Godot Y
+  align with the same sign and scale, so the numeric height is unchanged by the basis conversion.
+- `Environment.fog_height_density` = `(low - high) / max(mean(nearHeightRange, farHeightRange), 1 BU)`
+  clamped to ±0.02, where `low` is the mean of `fogNearScale` and `fogFarScale` and `high` is
+  `highDensityScale` times the mean of `fogHighNearScale` and `fogHighFarScale`. Two zero ranges
+  or equal densities contribute no height dependence. Positive values thicken fog below the plane.
+- This is a single [Godot Environment fog](https://docs.godotengine.org/en/stable/classes/class_environment.html#class-environment-property-fog-height-density),
+  not FO4's independent near/far height ramps, four fog colors or volumetric scattering. The
+  distance preview keeps the package's near color and density `clamp(0.22 / fogFar, 0.00002, 0.02)`.
+  `start.cell_fog` reports Godot's adopted settings; `view.cell.height_fog` reports the mapping.
+  Earl Sterling’s House (`00001E44`) has identical low/high scales: it retains ordinary distance
+  fog, with zero additional height density.
