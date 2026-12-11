@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ExteriorStream, streamCamera } from "./exterior-stream.js";
+import { ExteriorStream, streamCamera, streamStderrTail } from "./exterior-stream.js";
 import { buildWorkerArgv, classifyWorkerFailure, normalizeCamera, parseWorkerStdout, sessionRefusalSummary, SessionTable, withSessionSelector, } from "./worker.js";
 import { FROZEN_CACHE_MAX_BYTES, isPidAlive, materializeAssetRoot, pruneFrozenCache, readRoster, readXeditSession, resolveViewCdb, resolveViewGame, stockStarfieldCellArchives, xeditSourceIdentity, xeditRegistryRoot, } from "./zero-config.js";
 import { readdirSync as readRegistryDir } from "node:fs";
@@ -711,9 +711,12 @@ async function main() {
                             }
                             catch { /* preserve in-flight diagnostics */ }
                         }
-                        if (!stream?.active)
-                            removeSessionWorkRoot(settings.workRoot, id);
-                        return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: error.message }, true);
+                        const stderrTail = streamStderrTail(workRoot);
+                        // The shared finally may clean this only once the controller and its child are down.
+                        if (stream?.active)
+                            scratch.keep = true;
+                        return jsonResult({ ok: false, tool: name, code: "exterior_stream_start", summary: error.message,
+                            ...(stderrTail ? { stderrTail } : {}) }, true);
                     }
                 }
                 const outcome = await runCapture(config, "view", {

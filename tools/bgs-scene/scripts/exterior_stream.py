@@ -363,8 +363,26 @@ class Renderer:
             if ready['pid'] != self.process.pid or ready['adapter'] != args.device_name:
                 raise RuntimeError('stream renderer readiness identity mismatch')
         except BaseException:
-            self.close()
+            try:
+                self.close()
+            finally:
+                self._report_renderer_tail()
             raise
+
+    def _report_renderer_tail(self):
+        # On timeout, the controller error alone doesn't contain the renderer's cause.
+        for key in ('stderr', 'log'):
+            try:
+                with Path(self.layout[key]).open('rb') as handle:
+                    size = handle.seek(0, os.SEEK_END)
+                    handle.seek(max(0, size - 6144))
+                    lines = handle.read().decode('utf-8', 'replace').splitlines()
+                lines = [line for line in lines if line.strip()][-36:]
+                if lines:
+                    print('Godot startup diagnostics:', *lines, sep='\n', file=sys.stderr, flush=True)
+                    return
+            except OSError:
+                continue
 
     def _await(self, path, timeout=45):
         deadline = time.monotonic()+timeout
