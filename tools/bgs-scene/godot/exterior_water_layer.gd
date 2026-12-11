@@ -22,7 +22,8 @@ void fragment() {
 	vec2 p = world_pos.xz;
 	vec2 ripple = vec2(sin(dot(p, vec2(0.028, 0.049))), cos(dot(p, vec2(0.043, -0.023))));
 	vec3 n = normalize(vec3(0.028 * ripple.x, 1.0, 0.028 * ripple.y));
-	float reflectance = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 3.0);
+	float cosine = clamp(abs(dot(n, v)), 0.0, 1.0);
+	float reflectance = pow(1.0 - cosine, 3.0);
 	float depth = texture(scene_depth, SCREEN_UV).r;
 	// Far rectangles are carriers for water; only pixels above opaque terrain are part of the shore.
 	if (lod_scope && depth <= 0.0) { discard; }

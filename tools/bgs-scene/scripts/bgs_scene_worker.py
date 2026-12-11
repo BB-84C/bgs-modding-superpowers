@@ -2584,8 +2584,70 @@ def _instances_ahead(camera, instances):
     return ahead
 
 
+
+def _water_overview(decoded, water, grid_min, grid_max, framed):
+    """Preview visible wet LAND before selecting a shoreline camera; no per-game positions."""
+    planes = {tuple(p['cell']): p['height_bu'] for p in water.get('planes', []) if p.get('scope') == 'near'}
+    if not planes:
+        return None
+    unit = WORLDSPACE_CELL_UNITS
+    def sample(x, y):
+        land = land_height_at(decoded,x,y)
+        level = planes.get((math.floor(x/unit),math.floor(y/unit)))
+        return land, level
+    x0,y0 = (v*unit for v in grid_min)
+    x1,y1 = ((v+1)*unit for v in grid_max)
+    # Sample the world independently of any object metadata or map name.
+    targets = []
+    for (gx,gy),level in sorted(planes.items()):
+        for j in range(1,8,2):
+            for i in range(1,8,2):
+                point = ((gx+i/8)*unit,(gy+j/8)*unit)
+                land,_ = sample(*point)
+                if land is not None and land < level-22:
+                    targets.append((*point,level))
+    if len(targets) < 4:
+        return None
+    options = []
+    for iy in range(1,12,2):
+        for ix in range(1,12,2):
+            x,y = x0+(x1-x0)*ix/12,y0+(y1-y0)*iy/12
+            ground, wet = sample(x,y)
+            if ground is None:
+                continue
+            for bearing in range(0,360,45):
+                dx,dy = math.cos(math.radians(bearing)),math.sin(math.radians(bearing))
+                neighbors = []
+                for px,py,level in targets:
+                    forward=(px-x)*dx+(py-y)*dy
+                    lateral=abs((px-x)*dy-(py-y)*dx)
+                    if 750 < forward < 5500 and lateral < 0.69*forward:
+                        neighbors.append((px,py,level))
+                if len(neighbors) < 3:
+                    continue
+                water_top = max(level for _,_,level in neighbors)
+                eye = max(ground,wet if wet is not None else ground,water_top)+1050
+                clear = []
+                for px,py,level in neighbors:
+                    ray = ((x+(px-x)*t,y+(py-y)*t,eye+(level-eye)*t) for t in (.16,.32,.48,.64,.8,.92))
+                    if all((h := land_height_at(decoded,rx,ry)) is not None and h < rz-15 for rx,ry,rz in ray):
+                        clear.append((px,py,level))
+                if len(clear) < 3:
+                    continue
+                look = [sum(q[i] for q in clear)/len(clear) for i in range(3)]
+                camera=dict(eye=[x,eye,-y],look_at=[look[0],look[2],-look[1]],up=[0.,1.,0.],fov=WORLDSPACE_DEFAULT_FOV)
+                # Cap the water bonus so a broad river doesn't always beat populated shoreline.
+                ahead = _instances_ahead(camera,framed)
+                score = min(len(clear),36)+min(ahead,2000)/100
+                options.append((score,len(clear),ahead,camera,ground,water_top,bearing))
+    if not options:
+        return None
+    _,visible,ahead,camera,ground,level,bearing = max(options,key=lambda row:row[:3])
+    return dict(camera,source='shoreline-overview',ground=round(ground,3),water_height=level,
+                visible_wet_samples=visible,instances_ahead=ahead,yaw=bearing)
+
 def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
-                      height=None, distance=None, yaw=None):
+                      height=None, distance=None, yaw=None, water=None):
     """The default exterior frame: grid centre, `height` up, aimed down the busiest side.
 
     A user-facing exterior shot is not an eye-level walk-through: the eye sits several hundred
@@ -2598,7 +2660,8 @@ def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
     """
     center_x = (grid_min[0] + grid_max[0] + 1) * WORLDSPACE_CELL_UNITS / 2.0
     center_y = (grid_min[1] + grid_max[1] + 1) * WORLDSPACE_CELL_UNITS / 2.0
-    ground = land_height_at(land_heights(document), center_x, center_y)
+    decoded = land_heights(document)
+    ground = land_height_at(decoded, center_x, center_y)
     if ground is None:
         ground = 0.0
     if camera is not None:
@@ -2620,6 +2683,10 @@ def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
     else:
         bearings = [0.0, 90.0, 180.0, 270.0]
     framed = _job_frame_instances(instances)
+    if water and height is None and distance is None and yaw is None:
+        selected = _water_overview(decoded,water,grid_min,grid_max,framed)
+        if selected is not None:
+            return selected
     bounds = instance_bounds(framed) if framed else None
     if bounds is not None:
         bounds = dict(bounds, size=[bounds["max"][axis] - bounds["min"][axis] for axis in range(3)])
@@ -2906,12 +2973,13 @@ def command_worldspace_view(args):
         require(bool(land.get("cells")), "worldspace_terrain",
                 "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
         page_summary = fill_unresolved_pages(build_dir / "pages.json")
+        water = read_json(build_dir / "water-planes.json") if job.get("water_planes") else None
         camera = worldspace_camera(land, grid_min, grid_max,
                                    [row for row in rows if row.get("model")], override,
                                    height=getattr(args, "camera_height", None),
                                    distance=getattr(args, "camera_distance", None),
-                                   yaw=getattr(args, "camera_yaw", None))
-        if override is None and all(getattr(args, key, None) is None
+                                   yaw=getattr(args, "camera_yaw", None), water=water)
+        if override is None and camera.get("bearing_candidates") and all(getattr(args, key, None) is None
                                     for key in ("camera_height", "camera_distance", "camera_yaw")):
             # The worker can test the actual staged geometry after renderer transforms
             # and ground contact have been applied. Explicit caller poses stay fixed.
