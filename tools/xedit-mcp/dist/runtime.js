@@ -26,6 +26,30 @@ import { makeFlushHandler, retryFailedFlushExit } from "./flush.js";
 import { stockOccupancy, openStockOwned, OwnedFailure, ownerEvidence } from "./owned.js";
 import { resolveSelection, resolveStockApproval } from "./targets.js";
 import { dirtyProbeLifecycleDecision, launchKickoffDecision, lifecycleNotReadyHint, } from "./lifecycle-decisions.js";
+function dirtyPluginIdentity(value) {
+    const v = value;
+    if (typeof v?.fileName !== "string" || !/^[^\\/:\x00-\x1f]+\.(esp|esm|esl)$/i.test(v.fileName) ||
+        typeof v.loadOrderFileId !== "string" || !v.loadOrderFileId)
+        return undefined;
+    return { name: v.fileName, id: v.loadOrderFileId };
+}
+function explicitDiscardCandidates(raw, created) {
+    const { dirty, dirtyFiles, unsavedChangeCount, pendingShutdownCount, pendingShutdownFiles } = raw;
+    if (pendingShutdownCount !== 0 || !Array.isArray(pendingShutdownFiles) || pendingShutdownFiles.length ||
+        !Array.isArray(dirtyFiles) || unsavedChangeCount !== dirtyFiles.length || dirty !== (dirtyFiles.length > 0))
+        return undefined;
+    const observed = new Map();
+    for (const entry of dirtyFiles) {
+        const file = dirtyPluginIdentity(entry);
+        if (!file)
+            return undefined;
+        const key = file.name.toLowerCase();
+        if (created.get(key) !== file.id || observed.has(key))
+            return undefined;
+        observed.set(key, file.name);
+    }
+    return [...observed.values()];
+}
 export function buildServerToolset(opts) {
     const audit = opts.audit ?? createAuditLogger({
         baseDir: opts.auditDir ?? join(tmpdir(), "xedit-mcp-audit"),
@@ -42,6 +66,7 @@ export function buildServerToolset(opts) {
     // In-memory plugins created by this session (files.create). LOAD001 must not treat them
     // as unloaded files while the owned-edit workflow builds a patch in memory.
     const createdFiles = new Set();
+    const unsavedCreatedFiles = new Map();
     const baseGetCtx = session.getContext;
     const getCtx = () => {
         const ctx = baseGetCtx();
@@ -77,14 +102,39 @@ export function buildServerToolset(opts) {
     });
     // xedit_flush is intentionally absent: it is owned by the stdio lifecycle
     // controller because managed-process exit cannot be handled by this toolset.
+    let persistenceEpoch = 0;
+    let persistenceInFlight = 0;
     const trackCreated = async (args) => {
-        const envelope = await call(args);
         const command = typeof args.command === "string" ? args.command : "";
-        const inner = (args.args ?? {});
-        if (command === "files.create" && envelope.ok === true && typeof inner.fileName === "string") {
-            createdFiles.add(inner.fileName);
+        const canPersist = /^(session\.save|scripts\.run)$/i.test(command);
+        if (canPersist) {
+            // Even an error/timeout may follow a side effect. Do not use old proof.
+            persistenceEpoch++;
+            persistenceInFlight++;
+            unsavedCreatedFiles.clear();
         }
-        return envelope;
+        const epoch = persistenceEpoch;
+        const mightRace = persistenceInFlight !== 0;
+        try {
+            const envelope = await call(args);
+            if (command === "files.create" && envelope.ok) {
+                const inner = (args.args ?? {});
+                if (typeof inner.fileName === "string")
+                    createdFiles.add(inner.fileName);
+                const data = envelope.data;
+                const file = dirtyPluginIdentity(data?.file);
+                if (file && data?.changed === true) {
+                    createdFiles.add(file.name);
+                    if (!mightRace && epoch === persistenceEpoch)
+                        unsavedCreatedFiles.set(file.name.toLowerCase(), file.id);
+                }
+            }
+            return envelope;
+        }
+        finally {
+            if (canPersist)
+                persistenceInFlight--;
+        }
     };
     const handlers = {
         xedit_session: session.tool,
@@ -102,6 +152,7 @@ export function buildServerToolset(opts) {
     };
     return {
         list: () => Object.keys(handlers),
+        unsavedCreatedFiles: () => unsavedCreatedFiles,
         contextEstablished: () => session.getContext() !== undefined,
         referencesReport: () => {
             const caps = session.getContext()?.capabilities;
@@ -163,7 +214,7 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
     },
     moProfile: {
         type: "string",
-        description: "MO2 profile name, e.g. 'Default'. Defaults to $env:BGS_MO2_PROFILE or 'Default'.",
+        description: "MO2 profile name in that instance (for example 'JueLun V3'). A configured host can cold-start MO2 under this profile via its desktop shortcut. The live broker must confirm it before xEdit launches; when the managed MO2 exits its original selection is restored.",
     },
     iKnowWhatImDoing: {
         type: "boolean",
@@ -270,6 +321,7 @@ export class XeditSessionRuntime {
     daemonRef = null;
     launchGeneration = 0;
     closing = false;
+    activeCalls = 0;
     ordinaryCloseUnconfirmed;
     stockResidual;
     pendingSaveTracker = new PendingSaveTracker();
@@ -420,6 +472,7 @@ export class XeditSessionRuntime {
                 : dirtyFiles.length;
             return {
                 ok: true,
+                nativeDirtyState: probe.result,
                 body: {
                     ok: true,
                     tool: "xedit_dirty",
@@ -553,8 +606,17 @@ export class XeditSessionRuntime {
         if (this.closing)
             return jsonResult({ ok: false, tool: name, code: "lifecycle_busy", summary: "Waiting for owned daemon exit." }, true);
         const closeRequest = name === "xedit_stop" || name === "xedit_restart";
+        const discard = name === "xedit_stop" && args.discard === true;
+        if (discard && (args.force === true || args.session !== this.id)) {
+            return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "discard:true requires the exact session ID and cannot be combined with force:true." }, true);
+        }
+        if (discard && this.activeCalls !== 0) {
+            return jsonResult({ ok: false, tool: name, code: "lifecycle_busy", summary: "Wait for this session's in-flight calls before discarding edits." }, true);
+        }
         if (closeRequest)
             this.closing = true;
+        else
+            this.activeCalls++;
         try {
             if (this.ordinaryCloseUnconfirmed) {
                 // Retain the original launcher identity until a later probe proves exit.
@@ -736,6 +798,9 @@ export class XeditSessionRuntime {
             }
             if (name === "xedit_stop") {
                 const force = args.force === true;
+                if (discard && (this.state.status !== "ready" || this.target?.launchMode !== "mo2" || !this.toolset || !this.daemonRef || this.daemonRef.readOnly)) {
+                    return jsonResult({ ok: false, tool: name, code: "discard_not_safe", summary: "Scoped discard requires a ready MO2 session with tracked in-memory edits." }, true);
+                }
                 const dirty = this.state.status === "ready" ? await this.getDirtyState() : undefined;
                 const dirtyDecision = this.state.status === "ready"
                     ? dirtyProbeLifecycleDecision("stop", dirty?.ok === true, force)
@@ -768,6 +833,14 @@ export class XeditSessionRuntime {
                 if (pendingRisk && "code" in pendingRisk) {
                     return jsonResult({ ok: false, tool: name, ...pendingRisk }, true);
                 }
+                const discardedFiles = discard && dirty?.ok && this.toolset
+                    ? explicitDiscardCandidates(dirty.nativeDirtyState, this.toolset.unsavedCreatedFiles()) : undefined;
+                if (discard && !discardedFiles) {
+                    await this.audit.append({ tool: name, argsHash: hashArgs(args), decision: "refused", ok: false,
+                        code: "discard_not_safe", daemonPid: this.daemonRef?.pid });
+                    return jsonResult({ ok: false, tool: name, code: "discard_not_safe",
+                        summary: "Cannot verify that all changes belong to unsaved plugins created by this MCP session.", data: dirty?.body.data }, true);
+                }
                 if (this.state.status === "not_started") {
                     if (pendingRisk && "abandonment" in pendingRisk) {
                         await this.audit.append({
@@ -795,14 +868,14 @@ export class XeditSessionRuntime {
                     if (dirty?.ok) {
                         const data = dirty.body.data;
                         // Owned-edit sessions are meant to be closed while dirty: the edits are in-memory only.
-                        if (data.dirty && !force && !this.discardOnClose()) {
+                        if (data.dirty && !force && !discard && !this.discardOnClose()) {
                             return jsonResult({
                                 ok: false,
                                 tool: name,
                                 code: "dirty_state",
                                 summary: "xEdit has unsaved changes. Refusing to stop without force=true.",
                                 data,
-                                hint: "Either save the dirty files first, or call xedit_stop({ force: true }) to abandon the in-memory edits.",
+                                hint: "To throw away only new, unsaved test plugins created by this session, call xedit_stop with the session ID and discard:true. Otherwise resolve the dirty files before closing.",
                             }, true);
                         }
                     }
@@ -836,8 +909,10 @@ export class XeditSessionRuntime {
                     });
                 }
                 if (current) {
+                    // A normal GUI close invokes SaveChanged on a dirty daemon. After the
+                    // narrow discard check, use the pinned no-save stop primitive instead.
                     try {
-                        await current.stop(force);
+                        await current.stop(force || Boolean(discardedFiles?.length));
                     }
                     catch (e) {
                         if (!current.readOnly)
@@ -846,10 +921,13 @@ export class XeditSessionRuntime {
                     }
                 }
                 this.clearRuntimeState();
+                if (discardedFiles?.length)
+                    await this.audit.append({ tool: name, argsHash: hashArgs(args), decision: "ok", ok: true,
+                        daemonPid: current?.pid, daemonExited: true, discardedFiles });
                 return jsonResult({
                     ok: true,
                     tool: name,
-                    data: { status: "not_started" },
+                    data: { status: "not_started", ...(discardedFiles ? { discardedFiles } : {}) },
                     message: "Daemon stopped and MCP runtime state cleared.",
                     ...(pendingRisk && "abandonment" in pendingRisk ? { risk: pendingRisk } : {}),
                     ...(dirtyStateProbeRisk ? { dirtyStateProbeRisk } : {}),
@@ -1043,6 +1121,8 @@ export class XeditSessionRuntime {
         finally {
             if (closeRequest)
                 this.closing = false;
+            else
+                this.activeCalls--;
         }
     }
 }

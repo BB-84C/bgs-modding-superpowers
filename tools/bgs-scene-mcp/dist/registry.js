@@ -72,6 +72,9 @@ function parseRecord(value) {
         xeditSession: typeof row.xeditSession === "string" ? row.xeditSession : undefined,
         game: typeof row.game === "string" ? row.game : undefined,
         xeditPid: typeof row.xeditPid === "number" ? row.xeditPid : undefined,
+        xeditSource: typeof row.xeditSource === "string" ? row.xeditSource : undefined,
+        trackedRecords: Array.isArray(row.trackedRecords)
+            ? row.trackedRecords.filter((item) => typeof item === "string") : undefined,
         outDir: typeof row.outDir === "string" ? row.outDir : undefined,
         resident: typeof row.resident === "boolean" ? row.resident : undefined,
         ...(row.closeReason === "idle_timeout" || row.closeReason === "parent_exited" ? { closeReason: row.closeReason } : {}),
@@ -174,8 +177,8 @@ export function sweepStaleSceneSessions(workRoot, alive = isPidAlive, starts, re
 }
 /** Remove one session's work directory. Only ever called for this registry's own ids. */
 export function removeSessionWorkRoot(workRoot, id, outDir) {
-    if (!/^sc_[0-9a-f]+$/.test(id))
-        return { removed: false, reason: "refused: session id is not a scene session id" };
+    if (!/^s[cv]_[0-9a-f]+$/.test(id))
+        return { removed: false, reason: "refused: id is not a scene work directory id" };
     const target = join(workRoot, id);
     if (!existsSync(target))
         return { removed: false, reason: "already absent" };

@@ -62,6 +62,8 @@ export interface CommandExtras {
   grid?: number[];
   ring?: string;
   assetSource?: string;
+  assetArchives?: string[];
+  bgsArchive?: string;
   dataDir?: string;
   cameraHeight?: number;
   cameraDistance?: number;
@@ -128,7 +130,8 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       // directory the session already runs against.
       const required = hasWorldspace
         ? { game: extras.game, xeditPid: extras.xeditPid, exporter: extras.exporter }
-        : { game: extras.game, xeditPid: extras.xeditPid, root: extras.root, exporter: extras.exporter };
+        : { game: extras.game, xeditPid: extras.xeditPid,
+            ...(extras.assetArchives?.length ? {} : { root: extras.root }), exporter: extras.exporter };
       for (const [field, value] of Object.entries(required)) {
         if (value === undefined || value === null || (Array.isArray(value) && value.length === 0) || value === "") {
           throw new Error(`view requires ${field}`);
@@ -168,7 +171,10 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid));
       for (const record of (extras.records ?? []) as string[]) argv.push("--record", record);
       if (hasCell) argv.push("--cell", String(extras.cell));
-      argv.push("--root", extras.root as string);
+      if (extras.root) argv.push("--root", extras.root);
+      for (const archive of extras.assetArchives ?? []) argv.push("--asset-archive", archive);
+      if (extras.bgsArchive) argv.push("--bgs-archive", extras.bgsArchive);
+      if (extras.game === "starfield" && extras.cell && extras.assetArchives?.length) argv.push("--bounded-starfield-cell");
       if (extras.assetSource) argv.push("--asset-source", extras.assetSource);
       if (extras.cdb) argv.push("--cdb", extras.cdb);
       argv.push("--exporter", extras.exporter as string);

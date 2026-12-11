@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildRecordBatch,
+  mergeRecordSelectors,
   decodeF32,
   framePosition,
   isRecordSelector,
@@ -72,6 +73,13 @@ describe("interactive camera and batch helpers", () => {
     expect(batch.updates[0].record.formId).toBe("10E323");
     expect(batch.updates[0].fields).toHaveLength(7);
     expect(() => buildRecordBatch([{ file: "Skyrim.esm", formId: "00000001", fields: [] }], 0)).toThrow(/seven/);
+  });
+
+  it("refreshes previously applied placements when rebinding without duplicating requests", () => {
+    expect(mergeRecordSelectors(["Skyrim.esm:14", "SKYRIM.ESM:0x15"], ["skyrim.esm:00000014", "Update.esm:15"]))
+      .toEqual(["Skyrim.esm:00000014", "SKYRIM.ESM:00000015", "Update.esm:00000015"]);
+    expect(mergeRecordSelectors([], ["Skyrim.esm:14"])).toEqual(["Skyrim.esm:00000014"]);
+    expect(() => mergeRecordSelectors(["Skyrim.esm:xyz"], [])).toThrow(/FILE:FORMID/);
   });
 
   it("recognises record selectors", () => {

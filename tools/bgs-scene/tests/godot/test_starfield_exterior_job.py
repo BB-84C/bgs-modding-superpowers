@@ -26,6 +26,27 @@ class StarfieldExteriorJobTests(unittest.TestCase):
                                      1, 1, 0, 255, 1, 1, 0, 255])
         self.assertEqual(unresolved, 1)
 
+    def test_btd_quadrant_index_and_five_independent_alphas(self):
+        ids = list(range(100, 107))
+        rows = [[6, 5, 4, 3, 2, 0, 1, 0], [4, 3, 2, 1, 0, 0, 0, 0]]
+        self.assertEqual(sf.btd_quadrant_layers(ids, rows[0]), (106, (101, 102, 103, 104, 105)))
+        self.assertEqual(sf.btd_quadrant_layers(ids, rows[1]), (106, (103, 104, 105, 106, None)))
+        slots = {value: i for i, value in enumerate(ids)}
+        # 0x043f: raw groups (7,7,0,2,0). The top authored layer is the
+        # first raw group, so full weight picks 101, not nonexistent page 7.
+        word = 0x043f
+        self.assertEqual(sf.btd_layer_weights(word, sf.btd_quadrant_layers(ids, rows[0]), slots),
+                         (bytes([0, 255, 0, 0, 0, 0, 0, 0]), 0))
+        self.assertEqual(sf.btd_layer_weights(word, sf.btd_quadrant_layers(ids, rows[1]), slots),
+                         (bytes([0, 0, 0, 255, 0, 0, 0, 0]), 0))
+        weights, missing = sf.btd_layer_weights(3 | (5 << 3) | (2 << 6),
+                                                sf.btd_quadrant_layers(ids, rows[0]), slots)
+        self.assertEqual(sum(weights), 255)
+        self.assertEqual([i for i, w in enumerate(weights) if w], [1, 2, 3, 6])
+        self.assertEqual(missing, 0)
+        weights, missing = sf.btd_layer_weights(1 << 12, sf.btd_quadrant_layers(ids, rows[1]), slots)
+        self.assertEqual((weights[6], sum(weights), missing), (255, 255, 1))
+
     def test_spatial_batches_own_every_placement_once(self):
         def instance(ref, x, y):
             return {'refr': ref, 'logical': ref, 'translation': [x, y, 12.0]}
@@ -55,8 +76,9 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         models = {'meshes/a.nif': 'a', 'meshes/b.nif': 'b'}
         batch = [{'refr': 'refr-00000001', 'logical': 'meshes/b.nif'}]
         freeze = Mock()
-        export = {'ok': True, 'data': {'counts': {'instances': 1}}}
-        with patch.object(Path, 'write_text'), patch.object(Path, 'exists', return_value=False), \
+        export = {'ok': True, 'data': {'counts': {'instances': 1}, 'unsupported_features': [
+            {'logical_nif': 'meshes/b.nif', 'feature': 'material_semantics_degraded:two_layer->layer0:block 4'}]}}
+        with patch.object(Path, 'write_text', autospec=True) as write_text, patch.object(Path, 'exists', return_value=False), \
                 patch.object(Path, 'read_bytes', return_value=b''), patch.object(Path, 'rename'), \
                 patch.object(builder, 'pin', return_value={'bytes': 1}), \
                 patch.object(worker, 'write_place_matrix_file') as write, \
@@ -69,9 +91,58 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--max-scene-instances') + 1], '4096')
         self.assertEqual(info['counts'], {'instances': 1})
         self.assertEqual(info['models'], 1)
+        self.assertEqual(info['materialDegradations'], {'two_layer->layer0': 1})
+        self.assertTrue(any(call.args[0].name == 'part-features.json' for call in write_text.call_args_list))
         self.assertEqual(package, {'bytes': 1})
         self.assertEqual(spill, [])
         freeze.assert_not_called()
+
+    def test_global_scanner_uses_one_row_per_model(self):
+        rows = [{'refr': '1', 'logical': 'meshes/a.nif'},
+                {'refr': '2', 'logical': 'meshes/b.nif'},
+                {'refr': '3', 'logical': 'meshes/a.nif'},
+                {'refr': '4', 'logical': 'meshes/c.nif'}]
+        groups = builder.starfield_scan_rows(rows, limit=2)
+        self.assertEqual([[item['refr'] for item in group] for group in groups], [['1', '2'], ['4']])
+
+    def test_parallel_batch_output_order_matches_sequential_with_spills(self):
+        from threading import Barrier
+        batches = [[{'refr': 'a'}, {'refr': 'b'}], [{'refr': 'c'}]]
+        barrier = Barrier(2, timeout=5)
+
+        def export(batch, label):
+            refs = [i['refr'] for i in batch]
+            if refs in (['a', 'b'], ['c']):
+                barrier.wait()
+            return refs[0], {'label': label}, batch[1:]
+
+        pins, parts = builder.export_starfield_chains(batches, export, workers=2)
+        self.assertEqual(pins, ['a', 'b', 'c'])
+        self.assertEqual(len({p['label'] for p in parts}), 3)
+
+    def test_grouped_extraction_only_reads_winning_archive_members(self):
+        import json
+        import tempfile
+        from subprocess import CompletedProcess
+
+        index = builder.FREEZE.ArchiveIndex('archive-cli', [])
+        index.found = {'a/file.nif': 'early', 'a/next.nif': 'early', 'b/a.nif': 'late'}
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            requests = []
+
+            def extract(argv):
+                pattern = argv[argv.index('--filter') + 1]
+                paths = pattern[1:-1].split(',') if pattern.startswith('{') else [pattern]
+                requests.append((argv[3], paths))
+                for path in paths:
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_bytes(b'data')
+                return CompletedProcess(argv, 0, json.dumps({'ok': True, 'data': {'paths': paths}}), '')
+
+            with patch.object(builder.FREEZE, '_run', side_effect=extract):
+                index.ensure_grouped(root, list(index.found) + ['a/file.nif'], workers=1)
+        self.assertEqual(requests, [('early', ['a/file.nif', 'a/next.nif']), ('late', ['b/a.nif'])])
 
     def test_input_budget_spills_whole_models_using_exporter_receipt(self):
         batch = [{'refr': 'refr-a', 'logical': 'meshes/a.nif'},
@@ -98,6 +169,44 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual([[p['refr'] for p in part] for part in parts], [['1', '3'], ['2']])
         with self.assertRaisesRegex(ValueError, 'one package'):
             builder.partition_starfield_placements(rows, 1)
+
+    def test_btd_ring_has_no_cracks_or_overlap(self):
+        import collections
+        import struct
+        n = 13
+        # Irregular and one-sample strips around the seam are included.
+        blob, near, ring = sf.adaptive_btd_mesh([float(i) for i in range(n*n)], n, n,
+                                               (3, 5, 9, 11), origin=(0, 0), step=1)
+        count, triangles = struct.unpack_from('<II', blob)
+        xyz = list(struct.iter_unpack('<3f', blob[8:8+count*12]))
+        faces = list(struct.iter_unpack('<3I', blob[8+count*20:]))
+        self.assertEqual((near, near+ring), (72, triangles))
+        edges = collections.Counter(tuple(sorted((a, b))) for tri in faces for a, b in zip(tri, tri[1:]+tri[:1]))
+        area = 0
+        for i, j, k in faces:
+            a, b, c = xyz[i], xyz[j], xyz[k]
+            twice = (b[0]-a[0])*(c[2]-a[2])-(c[0]-a[0])*(b[2]-a[2])
+            self.assertLess(twice, 0)
+            area -= twice / 2
+        self.assertEqual(area, (n-1)**2)
+        for (i,j), uses in edges.items():
+            if uses == 1:
+                a,b=xyz[i],xyz[j]
+                self.assertTrue(a[0]==b[0] and a[0] in (0,n-1) or a[2]==b[2] and a[2] in (0,1-n))
+            else:
+                self.assertEqual(uses,2)
+
+    def test_only_water_is_deferred_in_starfield_opaque_pass(self):
+        def row(ref, model, sig):
+            return dict(refr=ref, model=model, base=ref, base_signature=sig,
+                        translation=[0,0,0], angles=[0,0,0], scale=1)
+        rows=[row('1','Water/Water50m.nif','ACTI'), row('2','Docks/Other.nif','WATR'),
+              row('3','Docks/Pump.nif','ACTI')]
+        deferred=[]
+        _, instances, _, _ = worker.build_cell_scene(rows, water_deferred=deferred)
+        self.assertEqual([p['logical'] for p in instances], ['meshes/docks/pump.nif'])
+        self.assertEqual([r['refr'] for r in deferred], ['1','2'])
+        self.assertEqual(len(worker.build_cell_scene(rows)[1]), 3)
 
     def test_exterior_package_forms_are_exclusive(self):
         a = {'path': '/input/a/scene.json', 'bytes': 8, 'sha256': '0' * 64}

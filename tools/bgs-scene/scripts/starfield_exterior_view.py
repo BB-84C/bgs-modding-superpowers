@@ -135,14 +135,49 @@ def surface_texels(ltex, codes, slots):
     return result, unresolved
 
 
-def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
-                 z_sign: float = -1.0, grid=BTD_FULL_GRID) -> tuple[bytes, int, int]:
-    """One quad grid over the requested BTD cells, in y-up axes, with native-Z heights."""
+# Source order is topmost first; the five 3-bit fields are opacities,
+# not file-wide texture indices. Quadrant values run backwards from N to 1.
+BTD_PALETTE_LIMIT = 12
+
+
+def btd_quadrant_layers(ltex, row):
+    if len(row) != 8 or not ltex:
+        raise ValueError("invalid BTD quadrant palette")
+    refs = tuple(ltex[len(ltex) - k] if 0 < k <= len(ltex) else None for k in row)
+    return next((ref for ref in reversed(refs) if ref is not None), None), refs[:5]
+
+
+def btd_layer_weights(word, palette, slots):
+    """Ordered linear-alpha preview, not the game's height/material blend."""
+    base, layers = palette
+    mass = [0.0] * (((len(slots) + 3) // 4) * 4)
+    remainder = 1.0
+    invalid = int(base not in slots)
+    for j, form in enumerate(layers):
+        alpha = (word >> (3*j)) & 7
+        if not alpha:
+            continue
+        if form is None or form not in slots:
+            invalid = 1
+            continue
+        weight = remainder * alpha / 7.0
+        mass[slots[form]] += weight
+        remainder -= weight
+    mass[slots.get(base, 0)] += remainder
+    # Preserve total coverage despite UNORM8 quantization.
+    scaled = [w * 255.0 for w in mass]
+    packed = [int(w) for w in scaled]
+    for i in sorted(range(len(mass)), key=lambda j: scaled[j]-packed[j], reverse=True)[:255-sum(packed)]:
+        packed[i] += 1
+    return bytes(packed), invalid
+
+
+def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FULL_GRID):
+    """Read the admitted BTDB height plane without making a mesh."""
     x0, y0, x1, y1 = grid
-    if not (-2 <= x0 <= x1 <= 2 and -2 <= y0 <= y1 <= 2):
-        raise ValueError('BTDB v6 coverage is the centered 5x5 grid [-2,-2,2,2]')
+    if not (x0 <= x1 and y0 <= y1 and x1-x0 < 32 and y1-y0 < 32):
+        raise ValueError("invalid fixed-world BTDB sample grid")
     samples = BTD_SAMPLES
-    step = BTD_CELL_UNITS / samples
     width, height = samples * (x1 - x0 + 1), samples * (y1 - y0 + 1)
     heights = [0.0] * (width * height)
     for cx in range(x0, x1 + 1):
@@ -163,6 +198,82 @@ def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
                 gx = (cx - x0) * samples + u
                 gy = (cy - y0) * samples + v
                 heights[gy * width + gx] = z
+    return heights, width, height
+
+
+def adaptive_btd_mesh(heights, width, height, near, *, origin, step, stride=4):
+    """Keep full-resolution near faces; stitch a downsampled ring over authored samples."""
+    if len(heights) != width * height or stride < 2:
+        raise ValueError("invalid BTD height or ring stride")
+    nx0, ny0, nx1, ny1 = near
+    if not (0 <= nx0 < nx1 < width and 0 <= ny0 < ny1 < height):
+        raise ValueError("invalid BTD near footprint")
+    positions, uvs, indices = [], [], []
+    known = {}
+
+    def vertex(x, y):
+        if (x, y) not in known:
+            known[x, y] = len(known)
+            X, Y = origin[0] + x * step, origin[1] + y * step
+            positions.extend((X, heights[y * width + x], -Y))
+            uvs.extend((X / BTD_CELL_UNITS, Y / BTD_CELL_UNITS))
+        return known[x, y]
+
+    def quad(x0, y0, x1, y1):
+        a,b,c,d = vertex(x0,y0),vertex(x1,y0),vertex(x0,y1),vertex(x1,y1)
+        indices.extend((a,b,c,b,d,c))
+
+    for y in range(ny0, ny1):
+        for x in range(nx0, nx1):
+            quad(x,y,x+1,y+1)
+    near_triangles = len(indices) // 3
+    xs = sorted({*range(0,width-1,stride),width-1,nx0,nx1})
+    ys = sorted({*range(0,height-1,stride),height-1,ny0,ny1})
+    for y0,y1 in zip(ys,ys[1:]):
+        for x0,x1 in zip(xs,xs[1:]):
+            in_x = nx0 <= x0 and x1 <= nx1
+            in_y = ny0 <= y0 and y1 <= ny1
+            if in_x and in_y:
+                continue
+            south = in_x and y0 == ny1 and x1-x0 > 1
+            east = in_y and x1 == nx0 and y1-y0 > 1
+            north = in_x and y1 == ny0 and x1-x0 > 1
+            west = in_y and x0 == nx1 and y1-y0 > 1
+            if not any((south,east,north,west)):
+                quad(x0,y0,x1,y1)
+                continue
+            # Preserve all near-edge samples on the adjoining coarse quad. A fan
+            # uses a true interior height; for a one-sample transition strip,
+            # use the opposite coarse corner as the anchor instead.
+            boundary = [(x,y0) for x in (range(x0,x1) if south else [x0])]
+            boundary += [(x1,y) for y in (range(y0,y1) if east else [y0])]
+            boundary += [(x,y1) for x in (range(x1,x0,-1) if north else [x1])]
+            boundary += [(x0,y) for y in (range(y1,y0,-1) if west else [y1])]
+            if x1-x0 > 1 and y1-y0 > 1:
+                anchor = vertex((x0+x1)//2,(y0+y1)//2)
+                edges = list(zip(boundary,boundary[1:]+boundary[:1]))
+            else:
+                anchor_point = (x0 if east else x1, y1 if south else y0)
+                if west: anchor_point = (x1,y0)
+                if north: anchor_point = (x0,y0)
+                i = boundary.index(anchor_point)
+                boundary = boundary[i:]+boundary[:i]
+                anchor = vertex(*boundary[0]); edges = list(zip(boundary[1:],boundary[2:]))
+            for a,b in edges:
+                if a != b:
+                    indices.extend((anchor,vertex(*a),vertex(*b)))
+    blob = (struct.pack("<II", len(known), len(indices)//3)
+            +struct.pack("<%df"%len(positions),*positions)+struct.pack("<%df"%len(uvs),*uvs)
+            +struct.pack("<%dI"%len(indices),*indices))
+    return blob, near_triangles, len(indices)//3 - near_triangles
+
+
+def terrain_mesh(btd_exe: Path, root: Path, logical: str, heights_out: Path,
+                 z_sign: float = -1.0, grid=BTD_FULL_GRID) -> tuple[bytes, int, int]:
+    """Compatibility full-resolution BTD mesh for a caller-provided asset set."""
+    x0,y0,_,_=grid
+    step=BTD_CELL_UNITS/BTD_SAMPLES
+    heights,width,height=terrain_height_samples(btd_exe,root,logical,grid)
     vertices: list[float] = []
     uvs: list[float] = []
     indices: list[int] = []

@@ -1,6 +1,7 @@
 """Resolve a live Starfield WRLD's authored overlay and build pinned BTD terrain inputs."""
 import json
 import re
+import struct
 import subprocess
 import time
 
@@ -85,51 +86,86 @@ def texture_for_ltex(pipe, file_for_id, diagnostic, cdb, value):
 def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, freeze):
     started = time.monotonic()
     x0, y0, x1, y1 = grid
-    if not (-2 <= x0 <= x1 <= 2 and -2 <= y0 <= y1 <= 2):
-        raise ValueError('BTDB v6 coverage is the centered 5x5 grid [-2,-2,2,2]')
     logical = overlay_path(pipe, file, form, file_for_id)
     freeze([logical, CDB])
     samples = BTD.BTD_SAMPLES
-    width, height = samples * (x1 - x0 + 1), samples * (y1 - y0 + 1)
+    layout = inspect(btd_exe, 'inspect-btd-layout', '--root', root, '--input', logical)
+    tx0, ty0 = layout['file_cell_origin_xy']
+    nx, ny = layout['cell_shape']
+    tx1, ty1 = tx0 + nx - 1, ty0 + ny - 1
+    if not (tx0 <= x0 <= x1 <= tx1 and ty0 <= y0 <= y1 <= ty1):
+        raise ValueError(f'Grid {grid} is outside authored BTDB bounds {(tx0, ty0, tx1, ty1)}')
+    width, height = layout['sample_shape']
     docs = {}
     ids = set()
-    for y in range(y0, y1 + 1):
-        for x in range(x0, x1 + 1):
+    for y in range(ty0, ty1 + 1):
+        for x in range(tx0, tx1 + 1):
             data = inspect(btd_exe, 'inspect-btd-surface-cell', '--root', root, '--input',
                            logical, '--x', x, '--y', y)
-            docs[x, y] = data
-            ltex = data['ltex_form_ids']
-            ids.add(ltex[0])
-            used = {code & 7 for code in data['surface_codes'] if code >> 3}
-            ids.update(ltex[i] for i in used if i < len(ltex))
+            quadrants = [BTD.btd_quadrant_layers(data['ltex_form_ids'], q['raw_bytes'])
+                         for q in data['quadrants']]
+            docs[x, y] = (data['surface_codes'], quadrants)
+            for base, layers in quadrants:
+                ids.update(form for form in (base, *layers) if form is not None)
     order = sorted(ids)
-    if len(order) > 7:
-        raise ValueError('This BTD renderer supports 7 material pages; grid uses %d' % len(order))
+    if not order or len(order) > BTD.BTD_PALETTE_LIMIT:
+        raise ValueError(f"BTD colour preview needs 1–{BTD.BTD_PALETTE_LIMIT} pages; got {len(order)}")
     textures = [texture_for_ltex(pipe, file_for_id, diagnostic, root / CDB, value) for value in order]
     freeze(textures)
     slots = {value: i for i, value in enumerate(order)}
-    index = bytearray(width * height * 4)
+    planes = [bytearray(width * height * 4) for _ in range((len(order)+3)//4)]
+    cache = {}
     unresolved = 0
-    for (x, y), data in docs.items():
-        tile, missing = BTD.surface_texels(data['ltex_form_ids'], data['surface_codes'], slots)
-        unresolved += missing
-        for row in range(samples):
-            dst = ((y - y0) * samples + row) * width * 4 + (x - x0) * samples * 4
-            start = row * samples * 4
-            index[dst:dst + samples * 4] = tile[start:start + samples * 4]
+    half = samples // 2
+    for (x, y), (codes, palettes) in docs.items():
+        tables = [cache.setdefault(palette, {}) for palette in palettes]
+        for v in range(samples):
+            dest = ((y-ty0)*samples+v)*width*4 + (x-tx0)*samples*4
+            for qx in range(2):
+                q = (v//half)*2 + qx
+                table, palette = tables[q], palettes[q]
+                src = v*samples + qx*half
+                for word in codes[src:src+half]:
+                    # Only 15 bits are the five alpha fields.
+                    word &= 0x7fff
+                    entry = table.get(word)
+                    if entry is None:
+                        packed, bad = BTD.btd_layer_weights(word, palette, slots)
+                        entry = table[word] = (tuple(packed[i:i+4] for i in range(0,len(packed),4)), bad)
+                    chunks, bad = entry
+                    unresolved += bad
+                    for plane, chunk in zip(planes, chunks):
+                        plane[dest:dest+4] = chunk
+                    dest += 4
     mesh, heights = out / 'terrain_mesh.bin', out / 'terrain_heights.bin'
-    blob, _, triangles = BTD.terrain_mesh(btd_exe, root, logical, heights, grid=grid)
+    full_heights, _, _ = BTD.terrain_height_samples(btd_exe, root, logical, grid=(tx0,ty0,tx1,ty1))
+    heights.write_bytes(struct.pack("<%df" % len(full_heights), *full_heights))
+    near = ((x0-tx0)*samples, (y0-ty0)*samples,
+            min(width-1,(x1-tx0+1)*samples), min(height-1,(y1-ty0+1)*samples))
+    origin = (tx0 * BTD.BTD_CELL_UNITS, ty0 * BTD.BTD_CELL_UNITS)
+    step = BTD.BTD_CELL_UNITS / samples
+    blob, near_tris, ring_tris = BTD.adaptive_btd_mesh(full_heights, width, height, near,
+                                                       origin=origin, step=step)
     mesh.write_bytes(blob)
-    index_path, weight = out / 'terrain_index.bin', out / 'terrain_weight.bin'
-    index_path.write_bytes(index)
-    weight.write_bytes(index[2::4])
     pin = BTD.pin
+    weights = []
+    for i, plane in enumerate(planes):
+        path = out / ('terrain_weights_%d.bin' % i)
+        path.write_bytes(plane)
+        weights.append(pin(path))
     terrain = {'source': 'btd_surface', 'mesh': pin(mesh), 'heights': pin(heights),
-               'index': pin(index_path), 'weight': pin(weight),
+               'weight_pages': weights,
                'materials': [pin(root / texture) for texture in textures],
+               'far_field': 'procedural_backdrop',
                'grid': {'width': width, 'height': height, 'cells': len(docs),
-                        'originX': x0 * BTD.BTD_CELL_UNITS, 'originY': y0 * BTD.BTD_CELL_UNITS,
-                        'sampleStep': BTD.BTD_CELL_UNITS / samples, 'tiling': 10.0}}
-    return terrain, {'logical': logical, 'cells': len(docs), 'triangles': triangles,
-                     'pages': len(textures), 'outOfTableSamples': unresolved,
+                        'originX': origin[0], 'originY': origin[1],
+                        'sampleStep': step, 'tiling': 10.0},
+               'ring_triangles': ring_tris}
+    cx = min(width-1, (near[0]+near[2])//2)
+    cy = min(height-1, (near[1]+near[3])//2)
+    return terrain, {'logical': logical, 'cells': len(docs), 'triangles': near_tris+ring_tris,
+                     'nearTriangles': near_tris, 'ringTriangles': ring_tris,
+                     'nearCenterHeight': full_heights[cy*width+cx], 'far_field': 'procedural_backdrop',
+                     'pages': len(textures), 'surfaceProjection': 'quadrant-five-alpha-preview',
+                      'materialFormIds': ['%08X' % f for f in order], 'authoredCellShape': [nx,ny], 'outOfTableSamples': unresolved,
                      'elapsed_s': round(time.monotonic() - started, 2)}

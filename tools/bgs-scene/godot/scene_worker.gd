@@ -73,6 +73,7 @@ func _start_session() -> void:
 	if _owner_lost(Time.get_ticks_msec()): _terminal("parent_exited",{},0); return
 	var arguments={"width":int(_io.capture.width),"height":int(_io.capture.height),"eye":_io.capture.eye,
 		"target":_io.capture.look_at,"up":_io.capture.up,"span":_io.capture.span,
+		"starfield_resident_winding":_v.scene.game == "starfield",
 		"--expected-device-name":_io.startup.expected_device_name}
 	if not _runtime.initialize(self,_v,arguments,_io.capture.duplicate(true),_io.capture_origins.duplicate(true)):
 		_terminal("runtime_initialize",_v.error,79); return
@@ -158,7 +159,10 @@ func _process(delta: float) -> bool:
 			_adopted=candidate.duplicate(true)
 			_complete("applied",{},_state_result())
 		"capture":
-			if _response_bound(_prepared.candidate_state)>int(_io.limits.max_response_bytes):
+			# Capture does not modify placement state. Its two additional member
+			# snapshots must equal the current readback; bound their actual bytes
+			# instead of charging for hypothetical per-draw matrix mutations.
+			if _capture_response_bound()>int(_io.limits.max_response_bytes):
 				_complete("rejected",_error("max_response_bytes","Complete capture response cannot fit conservative bound"),{}); return false
 			var capture_admission=_io.begin_capture()
 			if not capture_admission.ok: _complete("rejected",capture_admission.error,{}); return false
@@ -183,6 +187,14 @@ func _response_bound(candidate: Dictionary) -> int:
 	var current=_runtime.members()
 	var encoded=JSON.stringify({"state":candidate,"members":current},"",true,true).to_utf8_buffer().size()
 	return encoded*4+_v.scene.draws.size()*16*32*4+16384
+
+
+func _capture_response_bound() -> int:
+	var projected := _state_result()
+	projected["capture"] = {"members_before":_members_before,"members_after":_members_before}
+	# Remaining capture fields are fixed-shape metadata and digests. Image
+	# bytes are stored separately; _complete checks the exact final JSON size.
+	return JSON.stringify(projected,"",true,true).to_utf8_buffer().size()+16384
 
 
 func _complete_read_only(close: bool) -> void:

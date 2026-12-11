@@ -1,0 +1,145 @@
+import { spawn } from "node:child_process";
+import { openSync, closeSync, fstatSync, readSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+export function streamCamera(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        throw new Error("streaming needs a perspective camera object");
+    const camera = value;
+    const components = [camera.eye, camera.look_at, camera.up ?? [0, 1, 0]];
+    for (const v of components) {
+        if (!Array.isArray(v) || v.length !== 3 || v.some((n) => typeof n !== "number" || !Number.isFinite(n))) {
+            throw new Error("streaming camera needs finite eye, look_at and up vectors");
+        }
+    }
+    const fov = camera.fov ?? 68;
+    if (typeof fov !== "number" || !(1 < fov && fov < 179))
+        throw new Error("streaming camera fov must be between 1 and 179");
+    const [eye, look_at, up] = components;
+    const [x, y, z] = eye.map((n, i) => look_at[i] - n);
+    const cross = [y * up[2] - z * up[1], z * up[0] - x * up[2], x * up[1] - y * up[0]];
+    if (Math.hypot(...cross) <= .001)
+        throw new Error("streaming camera direction cannot be parallel to up");
+    return { eye, look_at, up, fov };
+}
+function waitFor(promise, ms, message) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(message)), ms);
+        promise.then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+}
+const STDERR_LOG = "stream.stderr.log";
+/** Copy the diagnostics before cleanup; never read an unbounded worker log. */
+export function streamStderrTail(workRoot) {
+    try {
+        const fd = openSync(join(workRoot, STDERR_LOG), "r");
+        try {
+            const info = fstatSync(fd);
+            if (!info.isFile() || info.size === 0)
+                return undefined;
+            const buffer = Buffer.alloc(Math.min(info.size, 8192));
+            const offset = info.size - buffer.length;
+            const read = readSync(fd, buffer, 0, buffer.length, offset);
+            let tail = buffer.toString("utf8", 0, read);
+            if (offset > 0 && tail.includes("\n"))
+                tail = tail.slice(tail.indexOf("\n") + 1);
+            return tail.trimEnd().split(/\r?\n/).slice(-40).join("\n") || undefined;
+        }
+        finally {
+            closeSync(fd);
+        }
+    }
+    catch {
+        return undefined;
+    }
+}
+export class ExteriorStream {
+    seq = 0;
+    inflight = new Map();
+    tail = Promise.resolve();
+    child;
+    ready;
+    exited;
+    constructor(config, input) {
+        if (!config.godot)
+            throw new Error("streaming requires BGS_SCENE_GODOT");
+        const path = join(config.workRoot, "stream.json");
+        writeFileSync(path, JSON.stringify({ schema: "bgs-scene-exterior-stream/v1", grid: input.grid,
+            window_size: input.size, poses: [{ id: "initial", camera: input.camera, ground_offset_bu: 180 }] }), { flag: "wx" });
+        const err = openSync(join(config.workRoot, "stream.stderr.log"), "wx");
+        try {
+            this.child = spawn(config.python, ["-X", "utf8", "-B", config.script, "stream-exterior", "--interactive",
+                "--config", path, "--work-root", config.workRoot, "--session-id", config.sessionId, "--game", input.game,
+                ...(input.assetSource ? ["--asset-source", input.assetSource] : []),
+                "--xedit-pid", String(input.xeditPid), "--worldspace", input.worldspace, "--data-dir", input.dataDir,
+                "--exporter", input.exporter, "--terrain", input.terrain || join(dirname(input.exporter), "bgs-scene-terrain.exe"),
+                "--bgs-archive", input.archive, "--godot", config.godot, "--product-root", config.productRoot,
+                "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex),
+                "--width", String(config.width ?? 1280), "--height", String(config.height ?? 720)], { cwd: config.workRoot, windowsHide: true, stdio: ["pipe", "pipe", err] });
+        }
+        finally {
+            closeSync(err);
+        }
+        this.child.stdin.on("error", () => { });
+        this.exited = new Promise(resolve => this.child.once("close", resolve));
+        const pendingReady = new Promise((resolve, reject) => {
+            const reader = createInterface({ input: this.child.stdout });
+            reader.on("line", line => {
+                let reply;
+                try {
+                    reply = JSON.parse(line);
+                }
+                catch {
+                    return;
+                }
+                if (reply.ready === true && reply.ok === true)
+                    return resolve(reply);
+                if (typeof reply.seq !== "number")
+                    return;
+                const promise = this.inflight.get(reply.seq);
+                if (!promise)
+                    return;
+                this.inflight.delete(reply.seq);
+                if (reply.ok === true)
+                    promise.resolve(reply);
+                else
+                    promise.reject(new Error(String(reply.error ?? "stream worker refused the request")));
+            });
+            this.child.once("error", reject);
+            this.exited.then(code => {
+                const error = new Error(`exterior controller exited (${code}); see stream.stderr.log`);
+                reject(error);
+                for (const p of this.inflight.values())
+                    p.reject(error);
+                this.inflight.clear();
+                reader.close();
+            });
+        });
+        this.ready = waitFor(pendingReady, config.readyTimeoutSeconds * 1_000, "exterior controller did not become ready");
+    }
+    get active() { return this.child.exitCode === null && this.child.signalCode === null; }
+    request(op, fields = {}) {
+        const request = this.tail.then(async () => {
+            await this.ready;
+            if (!this.active)
+                throw new Error("exterior controller has closed");
+            const seq = ++this.seq;
+            const reply = new Promise((resolve, reject) => this.inflight.set(seq, { resolve, reject }));
+            this.child.stdin.write(JSON.stringify({ ...fields, seq, op }) + "\n");
+            try {
+                return await waitFor(reply, 50_000, `exterior stream ${op} timed out`);
+            }
+            finally {
+                this.inflight.delete(seq);
+            }
+        });
+        this.tail = request.catch(() => undefined);
+        return request;
+    }
+    async close(timeoutMs) {
+        await this.tail;
+        this.child.stdin.end(); // EOF stops producer and closes its owned Godot before Python exits.
+        return waitFor(this.exited, timeoutMs, "exterior controller exit not confirmed; work directory retained");
+    }
+}
+//# sourceMappingURL=exterior-stream.js.map

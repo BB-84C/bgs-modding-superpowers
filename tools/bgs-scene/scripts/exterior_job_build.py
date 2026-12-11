@@ -32,6 +32,7 @@ meshes and textures in per-game archives, both name a terrain LOD tile
 only per-game knowledge is the archive list and the worldspace's file stem.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -103,6 +104,7 @@ def roster_row(entry):
     return {
         "refr": str(entry.get("formId") or "").upper().zfill(8),
         "base": str(base.get("formId") or "").upper().zfill(8),
+        "base_signature": base.get("signature"),
         "model": base.get("modelLogical") or base.get("model") or "",
         "translation": [float(position.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")],
         # `cell.references` reports degrees; the package dialect takes radians: one conversion.
@@ -200,7 +202,7 @@ def lod_page_logical(worldspace, level, x, y):
     return "textures/terrain/%s/%s.%d.%d.%d.dds" % (worldspace, worldspace, level, x, y)
 
 
-def build_lod_level(args, out, root, index, level, margin, *, coords=None):
+def build_lod_level(args, out, root, index, level, margin, *, coords=None, materialize=None):
     """One ring band: freeze its BTRs, then let `lod-tiles` produce `lod-tiles.json`.
 
     The tiles are named explicitly (`--tile X:Y`) instead of by rectangle: the converter
@@ -211,8 +213,11 @@ def build_lod_level(args, out, root, index, level, margin, *, coords=None):
     if coords is None:
         x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
         coords = [(gx, gy) for gx in range(x0, x1 + 1, level) for gy in range(y0, y1 + 1, level)]
-    created, stuck = freeze_paths(
-        args, index, root, [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
+    paths = [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords]
+    if materialize is None:
+        _, stuck = freeze_paths(args, index, root, paths)
+    else:
+        _, stuck = materialize(paths + [lod_page_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
     if stuck:
         print("ring tiles no archive carries (level %d): %s"
               % (level, json.dumps(stuck[:5])), flush=True)
@@ -228,8 +233,9 @@ def build_lod_level(args, out, root, index, level, margin, *, coords=None):
         # `--tile=X:Y`, not `--tile X:Y`: a negative cell coordinate ("-16:-16") would
         # otherwise be parsed as another option.
         argv.append("--tile=%d:%d" % (gx, gy))
-    for archive in GAMES[args.game]["textures"]:
-        argv.extend(["--archive", str(args.data_dir / archive)])
+    if materialize is None:
+        for archive in GAMES[args.game]["textures"]:
+            argv.extend(["--archive", str(args.data_dir / archive)])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise SystemExit("lod-tiles level %d failed:\n%s\n%s"
@@ -330,7 +336,7 @@ def partition_classic_placements(instances):
     return batches
 
 
-def export_package(args, out, work, root, mirror, refr_list, manifest):
+def export_package(args, out, work, root, mirror, refr_list, manifest, timings=None):
     """Export the block, widening the frozen root until the export stops asking for new files.
 
     The first rounds usually end refused: the exporter reports `Every model in the roster was
@@ -373,7 +379,11 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
             return scene, W._skipped_ledger(payload)
     for attempt in range(24):
         shutil.rmtree(package_dir, ignore_errors=True)
+        started = time.perf_counter()
         done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if timings is not None:
+            timings['exporter_ms'] += (time.perf_counter() - started) * 1000
+            timings['exporter_calls'] += 1
         payload = {}
         for line in (done.stdout or "").splitlines():
             line = line.strip()
@@ -400,11 +410,18 @@ def export_package(args, out, work, root, mirror, refr_list, manifest):
             raise SystemExit("export failed (%d): %s\n%s\n%s"
                              % (done.returncode, (error.get("message") or "")[:400],
                                 done.stdout[-2500:], done.stderr[-1500:]))
+        started = time.perf_counter()
         created, blocked = freeze_paths(args, FREEZE_INDEX, root, sorted(wanted))
+        if timings is not None:
+            timings['dependency_freeze_ms'] += (time.perf_counter() - started) * 1000
+            timings['dependency_files'] += len(created)
         frozen |= set(created)
         stuck |= set(blocked)
         if created:
+            started = time.perf_counter()
             W.cell_asset_mirror(root, mirror)
+            if timings is not None:
+                timings['mirror_ms'] += (time.perf_counter() - started) * 1000
         print("freeze round %d: +%d files, %d unfreezable, %d still skipped"
               % (attempt + 1, len(created), len(blocked), len(skipped)), flush=True)
         if not created and payload.get("ok") is not True:
@@ -484,6 +501,75 @@ def route_starfield_spill(batch, ledger, budget):
     return owned, carry, skips
 
 
+def starfield_scan_rows(instances, limit=STARFIELD_PACKAGE_PLACEMENTS):
+    """Discovery consumes the model roster, not instance multiplicity."""
+    unique = {}
+    for row in instances:
+        unique.setdefault(row['logical'], row)
+    rows = list(unique.values())
+    return [rows[start:start + limit] for start in range(0, len(rows), limit)]
+
+
+def scan_starfield_dependencies(args, out, root, freeze, models, instances):
+    """One closure over the whole scene; the native limit may require disjoint model lists."""
+    scan_s = freeze_s = 0.0
+    invocation_count = 0
+    lists = []
+    for index, rows in enumerate(starfield_scan_rows(instances), start=1):
+        placements = out / ('discovery-%03d-placements.txt' % index)
+        W.write_place_matrix_file(placements, {r['logical']: models[r['logical']] for r in rows}, rows)
+        lists.append(placements)
+
+    def scan():
+        nonlocal scan_s, invocation_count
+        missing, skipped = set(), []
+        started = time.monotonic()
+        for i, placements in enumerate(lists, start=1):
+            invocation_count += 1
+            report = out / ('discovery-%03d-%04d.json' % (i, invocation_count))
+            payload = W._exporter_payload(args.exporter, [
+                'export-scene-package', '--game', 'starfield', '--root', str(root), '--json',
+                '--work-root', str(out), '--cdb', str(args.cdb or root / SF.CDB),
+                '--place-matrix-file', str(placements), '--collect-missing', str(report)])
+            evidence = W.read_json(report, 64 * 1024 * 1024) if report.is_file() else None
+            validated = W._checked_missing_report(payload, evidence)['data']
+            missing.update(validated['missing_assets'])
+            skipped.extend(validated['skipped'])
+        scan_s += time.monotonic() - started
+        return {'ok': True, 'data': {'missing_assets': sorted(missing), 'skipped': skipped}}
+
+    def materialize(paths):
+        nonlocal freeze_s
+        started = time.monotonic()
+        freeze(paths)
+        freeze_s += time.monotonic() - started
+
+    report, _, files = W.materialize_until_complete(scan, root, materialize)
+    return {'scannerInvocations': invocation_count, 'modelLists': len(lists),
+            'materializedDependencies': len(files), 'scan_s': round(scan_s, 2),
+            'freeze_s': round(freeze_s, 2), 'convergence': report.get('asset_convergence')}
+
+
+def export_starfield_chains(batches, export, *, workers):
+    """Distinct primary chains can export concurrently; committed draw order must not change."""
+    def chain(item):
+        primary, batch = item
+        first = 'package-%03d' % primary
+        outputs = []
+        while batch:
+            label = first if not outputs else '%s-spill-%03d' % (first, len(outputs))
+            package, info, batch = export(batch, label)
+            outputs.append((package, info))
+        return outputs
+
+    tasks = list(enumerate(batches, start=1))
+    if not tasks:
+        return [], []
+    with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+        done = [part for group in pool.map(chain, tasks) for part in group]
+    return [item[0] for item in done], [item[1] for item in done]
+
+
 def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid, *, scan=True):
     package = out / label
     placements = out / (label + "-placements.txt")
@@ -495,6 +581,7 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
                                     "worldspace": {"formId": args.worldspace, "grid": grid},
                                     "part": label, "placements": len(batch)}), encoding="utf-8")
     attempt = 0
+    native_s = 0.0
     started = time.monotonic()
     argv = ["export-scene-package", "--game", "starfield", "--root", str(root),
             "--cdb", str(args.cdb or root / SF.CDB), "--work-root", str(out),
@@ -504,11 +591,13 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
             "--max-scene-instances", str(STARFIELD_PACKAGE_PLACEMENTS), "--max-scene-draws", "65536"]
 
     def run_export():
-        nonlocal attempt
+        nonlocal attempt, native_s
         attempt += 1
         # Keep the last usable output until native publication of its replacement.
         candidate = out / (label + "-candidate")
+        tick = time.monotonic()
         payload = W._exporter_payload(args.exporter, argv + ["--out", str(candidate)])
+        native_s += time.monotonic() - tick
         if payload.get("ok") is True:
             if package.exists():
                 shutil.rmtree(package)
@@ -551,10 +640,21 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
             "counts": data.get("counts"), "skipped": len(final_skips),
             "skippedExamples": final_skips[:8], "attempts": attempt,
             "materializedDependencies": len(dependencies), "unavailable": len(unavailable) - before,
-            "elapsed_s": round(time.monotonic() - started, 2)}
+            "native_export_s": round(native_s, 2), "elapsed_s": round(time.monotonic() - started, 2)}
     if convergence:
         info["asset_convergence"] = convergence
-    # Keep the complete native ledger with its package, not in the inline MCP receipt.
+    features = data.get("unsupported_features") or []
+    if features:
+        by_reason = {}
+        for row in features:
+            feature = row.get("feature", "")
+            if feature.startswith("material_semantics_degraded:"):
+                reason = feature.split(":", 2)[1]
+                by_reason[reason] = by_reason.get(reason, 0) + 1
+        info["unsupportedFeatureCount"] = len(features)
+        info["materialDegradations"] = by_reason
+        (out / (label + "-features.json")).write_text(json.dumps(features, indent=1), encoding="utf-8")
+    # Keep complete native ledgers with the package, not in the inline MCP receipt.
     (out / (label + "-skipped.json")).write_text(json.dumps(skipped, indent=1), encoding="utf-8")
     return pin(package / "scene.json"), info, carry
 
@@ -597,8 +697,8 @@ def build_starfield(args):
                 archived.append(path)
             else:
                 unavailable.add(path)
-        index.ensure(root, sorted(set(archived)),
-                     workers=max(1, min(16, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "12")))))
+        index.ensure_grouped(root, archived,
+                             workers=max(1, min(12, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "6")))))
         if required and any(not (root / path).is_file() for path in paths):
             raise ValueError("Required Starfield terrain assets are missing: %s" %
                              [path for path in paths if not (root / path).is_file()])
@@ -615,36 +715,38 @@ def build_starfield(args):
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     # GRID queries may return the same persistent placement in more than one cell.
     rows = list({row["refr"]: row for row in rows if abs(row["translation"][2]) <= 5000}.values())
-    models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True)
+    deferred = []
+    models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True, water_deferred=deferred)
     roster = {"rows": len(rows), "models": len(models), "instances": len(instances),
-              "markers": markers, "effects": effects}
+              "markers": markers, "effects": effects, "water_surface_deferred": len(deferred)}
+    if deferred:
+        (out / "water_surface_deferred.json").write_text(json.dumps(deferred, indent=1), encoding="utf-8")
     batches = partition_starfield_placements(instances)
     t = time.monotonic()
     freeze(models)
     model_freeze_s = round(time.monotonic() - t, 2)
     t = time.monotonic()
-    package_pins, parts = [], []
-    for batch in batches:
-        scan = True
-        while batch:
-            label = "package-%03d" % (len(parts) + 1)
-            package_pin, info, batch = export_starfield_batch(args, out, root, freeze, unavailable,
-                                                               models, batch, label, grid, scan=scan)
-            package_pins.append(package_pin)
-            parts.append(info)
-            # The previous scan covered these same models against the shared frozen root.
-            scan = bool(info.get("asset_convergence"))
+    shared_scan = bool(batches and b"--collect-missing" in args.exporter.read_bytes())
+    discovery = scan_starfield_dependencies(args, out, root, freeze, models, instances) if shared_scan else {}
+    parallel = max(1, min(3, int(os.environ.get("BGS_SCENE_STARFIELD_EXPORT_WORKERS", "3")))) if shared_scan else 1
+
+    def export(batch, label):
+        return export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid,
+                                      scan=not shared_scan)
+
+    export_tick = time.monotonic()
+    package_pins, parts = export_starfield_chains(batches, export, workers=parallel)
+    export_wall_s = round(time.monotonic() - export_tick, 2)
     package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
+    package_info["dependencyClosure"] = discovery
+    package_info["exportWorkers"] = min(parallel, len(batches))
     export_s = round(time.monotonic() - t, 2)
     # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.
     x0, y0, x1, y1 = grid
     cx = (x0 + x1 + 1) * 50.0
     cy = (y0 + y1 + 1) * 50.0
-    import struct
-    raw = Path(terrain["heights"]["path"]).read_bytes()
-    width, height = terrain["grid"]["width"], terrain["grid"]["height"]
-    z = struct.unpack_from("<f", raw, 4 * ((height // 2) * width + width // 2))[0]
-    span = max(width, height) * terrain["grid"]["sampleStep"]
+    z = terrain_receipt["nearCenterHeight"]
+    span = max(x1-x0+1, y1-y0+1) * SF.BTD.BTD_CELL_UNITS
     job = {"schema": "bgs-scene-exterior-view/v1", "terrain": terrain,
            "resolution": {"width": 1280, "height": 720}, "frames_per_pose": 6,
            "ground_objects": True,
@@ -658,7 +760,10 @@ def build_starfield(args):
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary = {"job": str(out / "job.json"), "roster": roster, "btd": terrain_receipt,
                "package": package_info, "timings": {"archive_index_s": index_s, "roster_s": roster_s,
-               "btd_s": terrain_receipt["elapsed_s"], "model_freeze_s": model_freeze_s, "export_s": export_s}}
+               "btd_s": terrain_receipt["elapsed_s"], "model_freeze_s": model_freeze_s,
+                "dependency_scan_s": discovery.get("scan_s", 0), "dependency_freeze_s": discovery.get("freeze_s", 0),
+                "export_only_wall_s": export_wall_s,
+                "native_export_sum_s": round(sum(p["native_export_s"] for p in parts), 2), "export_s": export_s}}
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     return 0
 
@@ -922,4 +1027,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

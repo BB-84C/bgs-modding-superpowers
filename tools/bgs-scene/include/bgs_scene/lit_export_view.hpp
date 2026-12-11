@@ -161,7 +161,8 @@ LitAsset load_skyrim_ng_lit_object_for_export(ResourceProvider&,std::string_view
 // per-surface frame/UV degradation recorded by the loader.
 LitAsset load_fo4_lit_object_for_export(ResourceProvider&,std::string_view,const FileData*,
     uint32_t,const LitObjectLimits&,LitExportBudgetState&);
-void validate_export_placed_asset(const LitAsset&,const Mat4& placement);
+void validate_export_placed_asset(const LitAsset&,std::span<const LitInstanceSpec* const>);
+void compute_lit_scene_preview_bounds(LitScene&);
 LitScene load_starfield_lit_scene_impl(ResourceProvider&,const FileData*,
     std::span<const LitModelSpec>,std::span<const LitInstanceSpec>,const LitSceneLimits&,
     LitExportBudgetState*,LitExportObjectLoader);

@@ -57,7 +57,16 @@ registerTool({
     }
     const bound = requireBoundContext(ctx);
     const ini = await readMoIni(join(bound.config.mo2Root, "ModOrganizer.ini"));
-    const profileName = resolveActiveProfile(args, ctx, ini);
+    // A bound profile is a disk selection, not proof of the organizer's live
+    // profile after a restart. An explicit profile still selects a disk view.
+    let liveProfile: string | undefined;
+    if (!nonEmpty(args.profile) && bound.pipeClient?.isConnected()) {
+      try {
+        const live = await bound.pipeClient.call("profile.active", {}, 2000);
+        if (live.ok) liveProfile = nonEmpty((live.result as { name?: unknown } | undefined)?.name);
+      } catch { /* Broker absent or stale; fall back to the offline view. */ }
+    }
+    const profileName = liveProfile ?? resolveActiveProfile(args, ctx, ini);
     if (!profileName) {
       return {
         ok: false,

@@ -263,7 +263,10 @@ struct Parser {
         // B is the third axis of the source frame, not a reconstruction from the
         // cross product: |B| is checked to stay near one, which is what makes the
         // three independently stored fields one vector.
-        const bool shading_frames=(flags&8)&&(flags&16);
+        // The strict FO4 object-LOD adapter publishes XYZ/UV/indices, not
+        // tangent space. Its exact descriptor still validates the lane layout;
+        // don't turn unconsumed bitangent bytes into a draw-admission failure.
+        const bool shading_frames=!object_lod&&(flags&8)&&(flags&16);
         auto count_offset=b.offset+r.offset();uint32_t tris=profile.narrow_triangles?r.u16():r.u32();uint16_t vertices=r.u16();uint32_t size=r.u32();
         // A skinned SSE shape keeps its vertex buffer and triangles in the
         // NiSkinPartition its NiSkinInstance names, and leaves the inline Data Size at

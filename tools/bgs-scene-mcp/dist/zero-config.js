@@ -14,9 +14,9 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 export const VIEW_GAMES = ["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"];
 export function xeditRegistryRoot(env = process.env) {
     const configured = env.BGS_XEDIT_SESSION_REGISTRY?.trim();
@@ -61,6 +61,17 @@ export function resolveViewGame(record) {
         return "skyrim-se-classic";
     }
     return undefined;
+}
+export function xeditSourceIdentity(record) {
+    const game = resolveViewGame(record);
+    if (!game || !record.dataPath || !isAbsolute(record.dataPath))
+        return undefined;
+    const key = (path) => resolve(path).toLowerCase();
+    const stock = record.launchMode === "stock-owned-edit" || record.launchMode === "stock-read-only";
+    if (!stock && (!record.moRoot || !isAbsolute(record.moRoot)))
+        return undefined;
+    return JSON.stringify([game, key(record.dataPath), stock ? "stock" : key(record.moRoot),
+        stock ? "" : (record.moProfile ?? "Default").toLowerCase()]);
 }
 const DEFAULT_INI = {
     starfield: "Starfield.ini",
@@ -171,6 +182,79 @@ export function frozenCacheKey(game, session, nifs) {
 export const FROZEN_CACHE_MAX_BYTES = 2 * 1024 ** 3;
 const ORPHAN_GRACE_MS = 60 * 60 * 1000;
 const CACHE_ENTRY = /^(xs_[0-9a-f]+)-[0-9a-f]{20}$/;
+const CDB_ENTRY = /^cdb-[0-9a-f]{64}$/;
+const CDB_ARCHIVE = "Starfield - Materials.ba2";
+const CDB_MEMBER = "materials/materialsbeta.cdb";
+async function sha256File(path) {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(path))
+        hash.update(chunk);
+    return hash.digest("hex");
+}
+/** Stock Starfield cell inputs, in the freezer's first-provider-wins order. */
+export function stockStarfieldCellArchives(dataPath) {
+    const priority = /patch/i;
+    return readdirSync(dataPath, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && /^starfield - (?:meshes|materials|misc|generatedtextures|textures)[\w ]*\.ba2$/i.test(entry.name))
+        .map((entry) => entry.name)
+        .sort((a, b) => Number(priority.test(b)) - Number(priority.test(a)) || a.localeCompare(b))
+        .map((name) => join(dataPath, name));
+}
+export async function resolveViewCdb(options) {
+    const { explicit, game, dataPath } = options;
+    if (explicit?.trim())
+        return { source: "explicit", path: explicit };
+    // Lacking a session Data path is the existing manual CLI route, not auto mode.
+    if (game !== "starfield" || !dataPath)
+        return undefined;
+    if (!isAbsolute(dataPath))
+        throw new Error("Starfield session Data directory must be absolute");
+    const archive = join(dataPath, CDB_ARCHIVE);
+    if (!existsSync(archive) || !lstatSync(archive).isFile())
+        throw new Error(`Missing ${CDB_ARCHIVE} in session Data: ${dataPath}`);
+    const archiveSha = await sha256File(archive);
+    const cache = frozenCacheRoot(options.workRoot);
+    mkdirSync(cache, { recursive: true });
+    if (!lstatSync(cache).isDirectory())
+        throw new Error("Frozen cache root must be an ordinary directory");
+    const entry = join(cache, `cdb-${archiveSha}`);
+    const path = join(entry, CDB_MEMBER);
+    const cached = existsSync(path);
+    if (!cached) {
+        const stage = mkdtempSync(join(cache, ".cdb-stage-"));
+        try {
+            const extract = options.extract ?? (async (exe, input, out) => {
+                const r = await run(exe, ["--json", "extract", input, "--filter", CDB_MEMBER, "--out", out,
+                    "--allow-game-data"], process.env, 30000);
+                if (r.code !== 0 || JSON.parse(r.stdout)?.ok !== true) {
+                    throw new Error(`bgs-archive could not extract ${CDB_MEMBER}: ${(r.stderr || r.stdout).slice(-600)}`);
+                }
+            });
+            await extract(options.archiveTool, archive, stage);
+            const stagedPath = join(stage, CDB_MEMBER);
+            if (!existsSync(stagedPath) || !lstatSync(stagedPath).isFile() || lstatSync(stagedPath).size < 8) {
+                throw new Error(`Archive did not yield ${CDB_MEMBER}`);
+            }
+            if (await sha256File(archive) !== archiveSha)
+                throw new Error(`${CDB_ARCHIVE} changed during extraction`);
+            try {
+                renameSync(stage, entry);
+            }
+            catch (error) {
+                if (!existsSync(path))
+                    throw error;
+            }
+        }
+        finally {
+            rmSync(stage, { recursive: true, force: true });
+        }
+    }
+    if (!lstatSync(path).isFile())
+        throw new Error("Cached CDB must be an ordinary file");
+    const now = new Date();
+    utimesSync(entry, now, now);
+    return { source: "auto", path, archive, sha256: await sha256File(path), cached };
+}
 /** The same per-entry lease protects materialization/export and eviction, even
  * with separate MCP processes. Publish a nonempty claim atomically by rename. */
 export function tryLeaseCacheEntry(path) {
@@ -241,13 +325,13 @@ export function pruneFrozenCache(workRoot, liveSessionIds, { now = Date.now(), m
     };
     for (const entry of readdirSync(root, { withFileTypes: true })) {
         const match = CACHE_ENTRY.exec(entry.name);
-        if (!entry.isDirectory() || !match)
+        if (!entry.isDirectory() || (!match && !CDB_ENTRY.test(entry.name)))
             continue;
         const path = join(root, entry.name);
         try {
             const orphan = join(path, ".orphaned");
             const marked = existsSync(orphan);
-            if (liveSessionIds && (marked || !liveSessionIds.has(match[1]))) {
+            if (match && liveSessionIds && (marked || !liveSessionIds.has(match[1]))) {
                 const release = tryLeaseCacheEntry(path);
                 if (release) {
                     try {
@@ -427,6 +511,8 @@ export async function readRoster(options) {
         args.push("--record", record);
     if (options.cell)
         args.push("--cell", options.cell);
+    if (options.winning)
+        args.push("--winning");
     const result = await run(options.python, args, { ...process.env, PYTHONUTF8: "1" }, options.timeoutMs ?? 300_000);
     if (result.code !== 0) {
         throw new Error(`roster failed (${result.code}): ${(result.stderr || result.stdout).slice(-400)}`);
