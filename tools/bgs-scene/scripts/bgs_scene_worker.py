@@ -78,7 +78,7 @@ CLOSURE = (
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
-                    "scene_json_admission.gd", "exterior_camera_clearance.gd")
+                    "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -3913,7 +3913,7 @@ def command_exterior_view(args, job=None):
         require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
                 "exterior_pin", f"{label} pin does not match the file bytes")
 
-    for key in ("land", "terrain_page", "terrain_pages"):
+    for key in ("land", "terrain_page", "terrain_pages", "water_planes"):
         pin = job.get(key)
         if pin is not None:
             check_pin(key, pin)

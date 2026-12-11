@@ -9,6 +9,7 @@ extends SceneTree
 
 const JsonAdmission = preload("res://scene_json_admission.gd")
 const LodRingLayer = preload("res://lod_ring_layer.gd")
+const WaterLayer = preload("res://exterior_water_layer.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
@@ -228,6 +229,25 @@ func _build_environment() -> void:
 		setter.call(to_sun, sun_linear, ambient_linear)
 
 
+func _load_water() -> void:
+	var spec: Dictionary = _config.get("water_planes", {})
+	if spec.is_empty():
+		return
+	var raw := _pinned(spec, "water_planes")
+	if _fail_code != 0:
+		return
+	var admitted := JsonAdmission.new().admit(raw, 268435456)
+	if not admitted.ok:
+		_fail("water_planes_json", 65)
+		return
+	var report := WaterLayer.attach(_world, admitted.value)
+	if not report.ok:
+		_fail_detail = report
+		_fail("water_planes_schema", 65)
+		return
+	_terrain["water_planes"] = report
+
+
 func _load() -> void:
 	if not _stream_directory.is_empty():
 		_stream_load()
@@ -236,6 +256,9 @@ func _load() -> void:
 	_terrain_source = str(terrain_cfg.get("source", "land_layers"))
 	if _terrain_source == "btd_surface":
 		_terrain = _load_btd_terrain(terrain_cfg)
+		if _fail_code != 0:
+			return
+		_load_water()
 		if _fail_code != 0:
 			return
 		_objects = _load_object_packages()
@@ -286,6 +309,9 @@ func _load() -> void:
 	if not ring.is_empty():
 		_terrain["ring"] = ring
 	_apply_debug_colors()
+	_load_water()
+	if _fail_code != 0:
+		return
 
 	_objects = _load_object_packages()
 	if _fail_code != 0:
