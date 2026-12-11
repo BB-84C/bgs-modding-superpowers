@@ -2880,9 +2880,18 @@ def command_worldspace_view(args):
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),
     }
-    write_new_json(out / (args.session_id + "-worldspace.json"), receipt)
+    write_view_receipt(args, out, receipt, worldspace=True)
     return receipt
 
+
+def write_view_receipt(args, out, receipt, *, worldspace=False):
+    if getattr(args, "inline_receipt", False):
+        return
+    if worldspace:
+        write_new_json(out / (args.session_id + "-worldspace.json"), receipt)
+    else:
+        (out / (args.session_id + "-view.json")).write_text(
+            json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def command_view(args):
@@ -3298,8 +3307,7 @@ def command_view(args):
                        "view_hint": (view_hint or {}).get("view_hint") if view_hint else None,
                        "diagnostic": shot.get("diagnostic"), **convergence,
                        "timings": dict(timings, total=round(time.time() - clock0, 2))}
-            (out_dir / (args.session_id + "-view.json")).write_text(
-                json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            write_view_receipt(args, out_dir, receipt)
             return receipt
     started = command_start(start_args)
     timings["worker_start"] = round(time.time() - clock0, 2)
@@ -3349,8 +3357,7 @@ def command_view(args):
         **convergence,
         "timings": dict(timings, total=round(time.time() - clock0, 2)),
     }
-    (out_dir / (args.session_id + "-view.json")).write_text(
-        json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    write_view_receipt(args, out_dir, receipt)
     if not args.keep_package:
         # The cached package is shared by every later view of this room; only the session-local
         # export directory may be removed here.
@@ -4121,6 +4128,7 @@ def build_parser():
     view.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
     view.add_argument("--exit-timeout", type=float, default=DEFAULT_EXIT_TIMEOUT)
     view.add_argument("--keep-session", action="store_true", help="leave the worker running")
+    view.add_argument("--inline-receipt", action="store_true", help="return the view receipt without writing a JSON sidecar to --out")
     view.add_argument("--keep-package", action="store_true", help="keep the exported package and manifest")
 
     demo = commands.add_parser("demo", help="start, capture two cameras and close in one run")
