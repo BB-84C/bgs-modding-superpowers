@@ -360,26 +360,58 @@ def partition_starfield_placements(instances, limit=STARFIELD_PACKAGE_PLACEMENTS
         raise ValueError("Duplicate REFR in the Starfield package roster")
     if len(rows) <= limit:
         return [rows] if rows else []
-    cells = {}
-    for row in rows:
+    def spatial_key(row):
         x, y = row["translation"][:2]
-        cell = (math.floor(y / SF.BTD.BTD_CELL_UNITS), math.floor(x / SF.BTD.BTD_CELL_UNITS))
-        cells.setdefault(cell, []).append(row)
+        unit = SF.BTD.BTD_CELL_UNITS
+        return math.floor(y / unit), math.floor(x / unit), row["refr"].casefold()
+
+    groups = {}
+    for row in sorted(rows, key=spatial_key):
+        # A model belongs to the first cell in which it occurs, even when its other refs cross cells.
+        groups.setdefault(row["logical"], []).append(row)
     batches, current = [], []
-    for cell in sorted(cells):
-        group = sorted(cells[cell], key=lambda item: item["refr"].casefold())
-        for start in range(0, len(group), limit):
-            part = group[start:start + limit]
-            if len(current) + len(part) > limit:
-                batches.append(current)
-                current = []
-            current.extend(part)
+    for group in groups.values():
+        if len(group) > limit:
+            raise ValueError("Model %s has too many placements for one package (%d > %d)" %
+                             (group[0]["logical"], len(group), limit))
+        if len(current) + len(group) > limit:
+            batches.append(current)
+            current = []
+        current.extend(group)
     if current:
         batches.append(current)
     return batches
 
 
-def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid):
+STARFIELD_INPUT_SPILL = "resource_limit:Scene distinct actual input byte budget exceeded"
+
+
+def route_starfield_spill(batch, ledger, budget):
+    """Requeue only models that exhausted the native package's deduplicated source budget."""
+    if budget is not None:
+        W.require(type(budget.get("limit")) is int and type(budget.get("observed")) is int
+                  and 0 <= budget["observed"] <= budget["limit"] and budget["limit"] > 0,
+                  "exterior_budget", "Invalid exporter unique_input_bytes receipt")
+    overflow, skips = set(), []
+    for line in ledger:
+        logical, _, reason = line.partition(":")
+        if reason == STARFIELD_INPUT_SPILL:
+            overflow.add(logical.casefold())
+        else:
+            skips.append(line)
+    if not overflow:
+        return batch, [], skips
+    W.require(budget is not None, "exterior_budget", "Exporter reported a byte spill without its budget receipt")
+    W.require(overflow <= {row["logical"].casefold() for row in batch}, "exterior_budget",
+              "Exporter byte spill named a model outside this package")
+    owned, carry = [], []
+    for row in batch:
+        (carry if row["logical"].casefold() in overflow else owned).append(row)
+    W.require(bool(owned), "exterior_budget", "No progress while splitting the input-byte budget")
+    return owned, carry, skips
+
+
+def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid, *, scan=True):
     package = out / label
     placements = out / (label + "-placements.txt")
     models = {item["logical"]: models[item["logical"]] for item in batch}
@@ -425,8 +457,10 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
     before = len(unavailable)
     convergence = None
     if b"--collect-missing" in args.exporter.read_bytes():
-        scan, _, dependencies = W.materialize_until_complete(scan_dependencies, root, freeze_dependencies)
-        convergence = scan.get("asset_convergence")
+        dependencies = set()
+        if scan:
+            report, _, dependencies = W.materialize_until_complete(scan_dependencies, root, freeze_dependencies)
+            convergence = report.get("asset_convergence")
         payload = run_export()
         if payload.get("ok") is not True:
             raise W.WorkerError("export", "final Starfield package failed: " +
@@ -435,16 +469,21 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
     else:
         payload, skipped, dependencies = W.materialize_until_complete(run_export, root, freeze_dependencies)
         convergence = payload.get("asset_convergence")
-    info = {"part": label, "placements": len(batch), "models": len(models),
-            "counts": payload.get("data", {}).get("counts"), "skipped": len(skipped),
-            "skippedExamples": skipped[:8], "attempts": attempt,
+    data = payload.get("data") or {}
+    budget = next((item for item in data.get("budgets", []) if item.get("name") == "unique_input_bytes"), None)
+    owned, carry, final_skips = route_starfield_spill(batch, skipped, budget)
+    info = {"part": label, "placements": len(batch), "ownedPlacements": len(owned),
+            "models": len(models), "deferredModels": len({row["logical"] for row in carry}),
+            "deferredPlacements": len(carry), "uniqueInputBytes": budget,
+            "counts": data.get("counts"), "skipped": len(final_skips),
+            "skippedExamples": final_skips[:8], "attempts": attempt,
             "materializedDependencies": len(dependencies), "unavailable": len(unavailable) - before,
             "elapsed_s": round(time.monotonic() - started, 2)}
     if convergence:
         info["asset_convergence"] = convergence
     # Keep the complete native ledger with its package, not in the inline MCP receipt.
     (out / (label + "-skipped.json")).write_text(json.dumps(skipped, indent=1), encoding="utf-8")
-    return pin(package / "scene.json"), info
+    return pin(package / "scene.json"), info, carry
 
 
 def build_starfield(args):
@@ -512,12 +551,16 @@ def build_starfield(args):
     model_freeze_s = round(time.monotonic() - t, 2)
     t = time.monotonic()
     package_pins, parts = [], []
-    for ordinal, batch in enumerate(batches, start=1):
-        label = "package" if len(batches) == 1 else "package-%03d" % ordinal
-        package_pin, info = export_starfield_batch(args, out, root, freeze, unavailable,
-                                                   models, batch, label, grid)
-        package_pins.append(package_pin)
-        parts.append(info)
+    for batch in batches:
+        scan = True
+        while batch:
+            label = "package-%03d" % (len(parts) + 1)
+            package_pin, info, batch = export_starfield_batch(args, out, root, freeze, unavailable,
+                                                               models, batch, label, grid, scan=scan)
+            package_pins.append(package_pin)
+            parts.append(info)
+            # The previous scan covered these same models against the shared frozen root.
+            scan = bool(info.get("asset_convergence"))
     package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
     export_s = round(time.monotonic() - t, 2)
     # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.

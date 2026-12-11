@@ -433,6 +433,104 @@ OpaqueTwoLayerProjection project_two_layer(Database& db,const StarfieldLitMateri
     out.evidence["detail_enabled"]=out.detail_enabled;out.evidence["normal_domain"]="finite constants/UV/parameters; texture-sampled degeneracy must reject in renderer before publish, never flat fallback";
     out.raster.metadata=out.evidence;return out;
 }
+
+// Export-only projection. Replay the authored object order but consume only
+// the links and values needed by the flat material; never decode unknown USER
+// payloads or claim their rendering semantics.
+StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMaterialRequest& request,
+    std::string_view reason,bool two_layer) {
+    StarfieldLitMaterial out;
+    out.base.source=db.input.source;
+    out.base.root_template="reference-studio-ggx-v1";
+    out.base.two_sided=true;
+    out.bindings[0].kind=LitBindingKind::authored_constant;
+    out.bindings[0].constant={0.24f,0.24f,0.25f,1};
+    out.bindings[1].constant={0,0,1,1};out.bindings[4].constant={1,0,0,1};
+    std::string color_source="neutral_default";
+    const auto logical=normalize_logical_path(request.logical_material);
+    const auto slash=logical.rfind('/');const auto stem=logical.substr(slash+1);
+    for(const auto& [name,rgba]:std::initializer_list<std::pair<std::string_view,std::array<float,4>>>{
+        {"black",{.03f,.03f,.03f,1}},{"white",{.74f,.74f,.73f,1}},{"grey",{.30f,.30f,.31f,1}},
+        {"gray",{.30f,.30f,.31f,1}},{"red",{.34f,.03f,.03f,1}},{"blue",{.03f,.07f,.28f,1}},
+        {"green",{.05f,.17f,.05f,1}},{"rust",{.28f,.10f,.04f,1}},{"metal",{.30f,.30f,.32f,1}}}) {
+        if(stem.find(name)!=std::string::npos){out.bindings[0].constant=rgba;color_source="material_name_constant";break;}
+    }
+    std::string fallback_error;
+    try {
+        Projection p(db,request);
+        auto get=[&](uint32_t id,std::initializer_list<std::string_view> names) {
+            std::set<uint32_t> selected;db.add_bases(id,selected);
+            auto typed=replay(db,selected,db.events(selected),[&](const Event& e){return named(e.name,names);},
+                ReplayProfile::export_color_fallback);
+            return typed.states.at(id);
+        };
+        const auto root=get(p.root,{"BSMaterial::LayerID"});
+        std::map<unsigned,uint32_t> layer_ids;
+        for(const auto& c:root.components)if(c.name=="BSMaterial::LayerID")
+            layer_ids[c.slot]=p.link(child(c.value,0),0,"Layer",p.root,"fallback.layer");
+        for(const auto& [slot,layer_id]:layer_ids) {
+            if(!layer_id||(two_layer&&slot!=0))continue;
+            uint32_t material=0,set_id=0;
+            for(const auto& c:get(layer_id,{"BSMaterial::MaterialID"}).components)
+                if(c.name=="BSMaterial::MaterialID")material=p.link(child(c.value,0),material,"Material",layer_id,"fallback.material");
+            if(!material)continue;
+            for(const auto& c:get(material,{"BSMaterial::TextureSetID","BSMaterial::Color"}).components) {
+                if(c.name=="BSMaterial::TextureSetID")set_id=p.link(child(c.value,0),set_id,"TextureSet",material,"fallback.texture_set");
+                else if(c.name=="BSMaterial::Color"&&child(c.value,0)) {
+                    std::array<float,4> raw{1,1,1,1};color_vector(p,c.value,raw,"fallback.tint");
+                    out.bindings[0].constant={linear_color(raw[0]),linear_color(raw[1]),linear_color(raw[2]),1};
+                    color_source="material_tint";
+                }
+            }
+            if(!set_id)continue;
+            std::map<unsigned,TextureState> textures;
+            for(const auto& c:get(set_id,{"BSMaterial::TextureFile","BSMaterial::MRTextureFile","BSMaterial::TextureReplacement"}).components) {
+                auto& state=textures[c.slot];
+                if(named(c.name,{"BSMaterial::TextureFile","BSMaterial::MRTextureFile"}))
+                    path_write(p,state,child(c.value,0),c.name=="BSMaterial::MRTextureFile");
+                else if(c.name=="BSMaterial::TextureReplacement")replacement(p,state,c.value);
+            }
+            if(textures[0].enabled) {
+                const auto packed=textures[0].packed;
+                for(unsigned i=0;i<3;++i)out.bindings[0].constant[i]=linear_color(float((packed>>(8*i))&255)*packed_byte_reciprocal);
+                color_source="texture_replacement";
+            }
+            auto color=textures[0].path;
+            if(!two_layer&&!color.ends_with("_color.dds")) {
+                color.clear();
+                for(const auto& [_,state]:textures)if(state.path.ends_with("_color.dds")){color=state.path;break;}
+            }
+            if(!color.empty()) {
+                out.base.diffuse_logical=color;out.bindings[0].logical_path=color;
+                out.bindings[0].kind=LitBindingKind::texture;color_source="resolved_color_page";
+            }
+            if(two_layer) {
+                for(const auto& [role,channel]:std::array<std::pair<unsigned,unsigned>,2>{{{1,1},{2,3}}}) {
+                    const auto& texture=textures[channel];
+                    if(!texture.path.empty())out.bindings[role]={LitBindingKind::texture,texture.path,{0,0,0,1},{}};
+                    else if(texture.enabled) {
+                        auto& b=out.bindings[role];b.kind=LitBindingKind::authored_constant;
+                        if(role==1){const float x=float(texture.packed&255)*packed_byte_reciprocal*2-1;
+                            const float y=float((texture.packed>>8)&255)*packed_byte_reciprocal*2-1;
+                            b.constant={x,y,std::sqrt(std::max(1-x*x-y*y,0.0f)),1};}
+                        else b.constant[0]=float(texture.packed&255)*packed_byte_reciprocal;
+                    }
+                }
+                break;
+            }
+            if(!color.empty())break;
+        }
+    } catch(const Error& error) {
+        if(error.code()=="resource_limit"||error.code()=="cdb_budget")throw;
+        fallback_error=error.code(); // no assertion that undecoded bytes carried useful bindings
+    }
+    out.degradation_reason=reason;
+    out.evidence=Json::Object{{"authority","export-preview-not-game"},{"logical_material",logical},
+        {"material_semantics_degraded",std::string(reason)},{"projection",two_layer?"two_layer->layer0":"first_color_or_tint"},
+        {"fallback_error",fallback_error},{"color_source",color_source}};
+    return out;
+}
+
 } // namespace bgs::scene::sfmat::lit_surface
 
 namespace bgs::scene {
@@ -440,17 +538,21 @@ namespace {
 void admit_batch(std::span<const StarfieldLitMaterialRequest> requests) {
     if(requests.empty()||requests.size()>4096)throw Error("invalid_arguments","Object surface batch requires 1..4096 requests");
 }
-std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& db,std::span<const StarfieldLitMaterialRequest> requests) {
+std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& db,std::span<const StarfieldLitMaterialRequest> requests,bool export_degrade=false) {
     std::vector<StarfieldSurfaceProjection> results;results.reserve(requests.size());
     for(size_t i=0;i<requests.size();++i) {
         const auto& request=requests[i];
         try {
             const auto selection=sfmat::lit_surface::select(db,request);
             if(selection.route==sfmat::lit_surface::Route::legacy_single)results.emplace_back(sfmat::lit_surface::project_legacy_object_request(db,request));
+            else if(export_degrade)results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,"two_layer->layer0",true));
             else if(selection.route==sfmat::lit_surface::Route::opaque_two_layer)results.emplace_back(sfmat::lit_surface::project_two_layer(db,request,selection));
             else throw Error("unsupported_starfield_two_layer_material","unknown typed surface route");
         } catch(const Error& error) {
-            throw Error(error.code(),error.what(),Json::Object{{"request_ordinal",i},{"logical_material",request.logical_material},{"cause_code",error.code()},{"cause",error.context()}});
+            if(export_degrade&&error.code()!="resource_limit"&&error.code()!="cdb_budget"&&error.code()!="invalid_arguments") {
+                results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,error.code(),
+                    error.code()=="unsupported_starfield_two_layer_material"));
+            } else throw Error(error.code(),error.what(),Json::Object{{"request_ordinal",i},{"logical_material",request.logical_material},{"cause_code",error.code()},{"cause",error.context()}});
         }
     }
     return results; // no partial projections escape any later request failure
@@ -466,6 +568,6 @@ std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface
     admit_batch(requests);
     if(!db)db=std::make_shared<sfmat::Database>(file);
     sfmat::check(&db->input==&file,"invalid_arguments","CDB cache is bound to a different source");
-    return project_surface_batch(*db,requests);
+    return project_surface_batch(*db,requests,true);
 }
 } // namespace bgs::scene

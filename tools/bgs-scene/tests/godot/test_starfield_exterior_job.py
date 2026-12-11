@@ -28,7 +28,7 @@ class StarfieldExteriorJobTests(unittest.TestCase):
 
     def test_spatial_batches_own_every_placement_once(self):
         def instance(ref, x, y):
-            return {'refr': ref, 'translation': [x, y, 12.0]}
+            return {'refr': ref, 'logical': ref, 'translation': [x, y, 12.0]}
 
         rows = [instance('refr-00000005', 1.0, 0.0),
                 instance('refr-00000002', -0.01, 0.0),
@@ -61,7 +61,7 @@ class StarfieldExteriorJobTests(unittest.TestCase):
                 patch.object(builder, 'pin', return_value={'bytes': 1}), \
                 patch.object(worker, 'write_place_matrix_file') as write, \
                 patch.object(worker, '_exporter_payload', return_value=export) as native:
-            package, info = builder.export_starfield_batch(args, Path('output'), Path('root'),
+            package, info, spill = builder.export_starfield_batch(args, Path('output'), Path('root'),
                                                            freeze, set(), models, batch, 'part',
                                                            (0, 0, 0, 0))
         self.assertEqual(write.call_args.args[1:], ({'meshes/b.nif': 'b'}, batch))
@@ -70,7 +70,34 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual(info['counts'], {'instances': 1})
         self.assertEqual(info['models'], 1)
         self.assertEqual(package, {'bytes': 1})
+        self.assertEqual(spill, [])
         freeze.assert_not_called()
+
+    def test_input_budget_spills_whole_models_using_exporter_receipt(self):
+        batch = [{'refr': 'refr-a', 'logical': 'meshes/a.nif'},
+                 {'refr': 'refr-b', 'logical': 'meshes/b.nif'},
+                 {'refr': 'refr-c', 'logical': 'meshes/a.nif'},
+                 {'refr': 'refr-d', 'logical': 'meshes/c.nif'}]
+        ledger = ['meshes/a.nif:resource_limit:Scene distinct actual input byte budget exceeded',
+                  'meshes/c.nif:resource_limit:Texture decode budget exceeded']
+        budget = {'name': 'unique_input_bytes', 'limit': 731, 'observed': 719}
+        owned, carry, skips = builder.route_starfield_spill(batch, ledger, budget)
+        self.assertEqual([r['refr'] for r in owned], ['refr-b', 'refr-d'])
+        self.assertEqual([r['refr'] for r in carry], ['refr-a', 'refr-c'])
+        self.assertEqual(skips, ledger[1:])
+        with self.assertRaises(worker.WorkerError):
+            builder.route_starfield_spill(batch, ledger, None)
+        with self.assertRaises(worker.WorkerError):
+            builder.route_starfield_spill(batch, ledger, {**budget, 'observed': 732})
+
+    def test_placement_partition_does_not_split_model_at_cell_boundary(self):
+        rows = [{'refr': '1', 'logical': 'a', 'translation': [-50, 0, 0]},
+                {'refr': '2', 'logical': 'b', 'translation': [0, 0, 0]},
+                {'refr': '3', 'logical': 'a', 'translation': [150, 0, 0]}]
+        parts = builder.partition_starfield_placements(rows, 2)
+        self.assertEqual([[p['refr'] for p in part] for part in parts], [['1', '3'], ['2']])
+        with self.assertRaisesRegex(ValueError, 'one package'):
+            builder.partition_starfield_placements(rows, 1)
 
     def test_exterior_package_forms_are_exclusive(self):
         a = {'path': '/input/a/scene.json', 'bytes': 8, 'sha256': '0' * 64}

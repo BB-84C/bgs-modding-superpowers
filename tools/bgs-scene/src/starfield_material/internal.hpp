@@ -86,7 +86,7 @@ struct Component {
 };
 struct State { uint32_t allocation_base{}, native_base{}; std::vector<Component> components; };
 enum class PayloadDisposition { source_ignored, consumer_skipped, typed, directory_opaque };
-enum class ReplayProfile { strict, empty_controller_static_v1, empty_controller_static_v2 };
+enum class ReplayProfile { strict, empty_controller_static_v1, empty_controller_static_v2, export_color_fallback };
 struct DirectoryEvent { Event event; Node value; };
 struct Replay {
     std::map<uint32_t,State> states; std::vector<Decoded> events; std::vector<Copy> copies; std::vector<Event> skipped_payload_events;

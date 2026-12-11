@@ -38,6 +38,19 @@ void complete_family_and_lifetime() {
     require(p.layers[1].evidence.dump().find("\"material_db_id\":108")!=std::string::npos,"Material-owned zero MaterialID disconnected the Layer link");
     require(p.evidence.dump().find("reference-not-game")!=std::string::npos&&p.evidence.dump().find("binding_verified\":false")!=std::string::npos,"DTO lifetime/qualification boundary not owned or honest");
 }
+void export_two_layer_uses_only_layer_zero_channels() {
+    TwoLayerTiny f;
+    const auto file=f.build();
+    const StarfieldLitMaterialRequest request{std::string(query),two_context()};
+    std::shared_ptr<sfmat::Database> cache;
+    auto result=detail::project_starfield_object_surface_materials_cached(file,std::span(&request,1),cache);
+    const auto& projected=std::get<StarfieldLitMaterial>(result.at(0));
+    require(projected.degradation_reason=="two_layer->layer0","export must label the two-layer reduction");
+    require(projected.bindings[0].logical_path=="textures/tests/l0-color.dds"&&
+            projected.bindings[1].logical_path=="textures/tests/l0-normal.dds"&&
+            projected.bindings[2].logical_path=="textures/tests/l0-rough.dds",
+            "only Layer0 color, normal and roughness may survive the reduction");
+}
 void constructors_and_ordered_handlers() {
     TwoLayerTiny a;a.blender_float(2,0.25f);a.blender_float(3,0.2f);a.blender_float(4,0.75f);
     a.add(105,a.color_channel,string("Blue"));a.blender_bool(0,false);a.blender_bool(1,false);a.blender_bool(2,false);a.blender_bool(3,false);a.blender_bool(4,false);a.blender_bool(5,false);a.blender_bool(6,false);a.blender_bool(7,false);
@@ -300,7 +313,7 @@ void capture_cpu_colours(const std::filesystem::path& output_path,const std::fil
 int main(int argc,char** argv) {try {
     const bool capture=argc==4&&std::string_view(argv[1])=="--capture-cpu-colours";
     if(!(argc==1||capture))throw Error("invalid_arguments","Usage: bgs_scene_two_layer_material_tests [--capture-cpu-colours NEW_OUTPUT_DIR FROZEN_SOURCE_ROOT]");
-    complete_family_and_lifetime();constructors_and_ordered_handlers();replacement_and_tint_domains();disabled_nonzero_scalar_defaults();uv_flags_and_atomicity();legacy_is_not_widened();cpu_colour_normalization_regressions();
+    complete_family_and_lifetime();export_two_layer_uses_only_layer_zero_channels();constructors_and_ordered_handlers();replacement_and_tint_domains();disabled_nonzero_scalar_defaults();uv_flags_and_atomicity();legacy_is_not_widened();cpu_colour_normalization_regressions();
     const auto existing_checks=checks;
     if(capture)capture_cpu_colours(path_from_utf8(argv[2]),path_from_utf8(argv[3]));
     std::cout<<"PASS "<<existing_checks<<" two-layer material checks\n";return 0;
