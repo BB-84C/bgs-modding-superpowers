@@ -79,6 +79,14 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
             material.alpha_blend=true;material.alpha_test=false;material.z_test=true;
             material.z_write=false;material.preview_alpha_blend=true;
             feature(result.unconsumed_features,"transmissive_source_over:block "+std::to_string(shape.block));
+            // No transmissive lighting model in this preview. Unmasked high
+            // Own_Emit on colored glass otherwise saturates whole liquid volumes.
+            // Preserve the authored tint and strength through the authored glass RGB.
+            if(auto& e=material.emissive;e&&e->logical_texture.empty()&&e->multiplier>0&&
+                (e->color.x>0||e->color.y>0||e->color.z>0)) {
+                e->logical_texture=material.diffuse_logical;
+                feature(result.unconsumed_features,"transmissive_emission_mask_approx:block "+std::to_string(shape.block));
+            }
         } else if(!pure_glass&&project_authored_alpha(material,shape.alpha_blend,shape.alpha_test)) {
             feature(result.unconsumed_features,"authored_alpha_blend:block "+std::to_string(shape.block));
         } else if(!pure_glass&&shape.alpha_blend&&!shape.alpha_test) {
