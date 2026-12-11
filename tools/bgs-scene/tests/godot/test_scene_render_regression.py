@@ -152,6 +152,13 @@ class StarfieldRenderRegression(unittest.TestCase):
             "--msaa", str(capture["msaa"])))
         self.assertTrue(started.get("ok"), f"start failed: {json.dumps(started)[:800]}")
         try:
+            ready = json.loads(Path(started["ready_pin"]["path"]).read_text(encoding="utf-8"))
+            uploads = ready["setup"]["uploads"]
+            signed_normals = [row for row in uploads if row.get("source_format") == "BC5_SNORM"]
+            self.assertTrue(signed_normals, "fixture no longer exercises signed normal textures")
+            for row in signed_normals:
+                # Godot 4.7 RenderingDevice.DATA_FORMAT_BC5_SNORM_BLOCK (not UNORM=140).
+                self.assertEqual(row["rd_format_enum"], 141, row["texture_id"])
             camera = self.baseline["camera"]
             applied = self.json_of(self.cli(
                 "camera", "--work-root", str(self.work), "--session-id", self.session,
