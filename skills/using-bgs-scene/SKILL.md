@@ -12,7 +12,8 @@ Two entry points, pick by task shape:
 | Task | Tool | Shape |
 |---|---|---|
 | One look at a cell or a few records | `scene_view` | one call in, one PNG out, worker closes afterwards |
-| Explore, move the camera, iterate on edits | `scene_start` | resident `sc_…` session, then `scene_camera` / `scene_capture` / `scene_apply_records` / `scene_close` |
+| Explore a room or preview edits | `scene_start` with `cell` or `record` | resident `sc_…`, then `scene_camera` / `scene_capture` / `scene_apply_records` / `scene_close` |
+| Move across an exterior grid | `scene_start` with `worldspace`, `grid`, `stream: true` | supported games only; move an absolute perspective camera, then capture |
 
 Everything is zero-configuration once you pass the xEdit **session id** (`xs_…`): the daemon pid, game, Data directory, plugins list, frozen assets and the materialization cache all come from that session.
 
@@ -79,7 +80,7 @@ Replace the example `dataPath` with the host-approved **game Data directory**, n
 
 Where the launch facts come from — pick whichever the host already has:
 
-- **MO2 route** (`"launchMode": "mo2"`, the default): plugins, Data and the xEdit executable come from the MO2 install (`moRoot` / `moProfile`, defaulting to `BGS_MO2_ROOT` / `BGS_MO2_PROFILE`). Use this when the scene depends on that profile's plugin load order. The preview may not reproduce every game asset override (see exterior limits in step 2b).
+- **MO2 route** (`"launchMode": "mo2"`, the default): start with `xedit_start({launchMode: "mo2", moRoot: "<MO2 root>", moProfile: "<profile name>", gameMode: "Fallout4", dataPath: "<game Data>"})`. On a host configured for managed desktop launch, `moProfile` works from a cold start: the launcher opens that profile and restores the previous selection after its MO2 process exits. Do not pre-open another MO2 instance or edit its INI. Use the host's xEdit executable default; pass `launcherPath` only if no default is configured or the target needs a different executable. Add `iKnowWhatImDoing: true` only for authorized editing. See `xedit-automation` for profile/readback checks.
 - **Stock routes** (`stock-read-only` / `stock-owned-edit`): a host-approved Stock target with isolated xEdit state. Use `stock-read-only` for steps 1–4, then skip to teardown if no edit is requested.
 
 What you must pass on a stock route is only:
@@ -110,6 +111,8 @@ One shot (simplest — use this first):
 scene_view({ "session": "xs_…", "cell": "000133C6" })
 // FO4: a lit interior (use the Fallout 4 session instead)
 scene_view({ "session": "xs_…", "cell": "00001E44" })
+// Starfield: a ship interior (use the Starfield session)
+scene_view({ "session": "xs_…", "cell": "00000025" })
 // or explicit records
 scene_view({ "session": "xs_…", "record": ["Skyrim.esm:0010E323"] })
 ```
@@ -121,11 +124,11 @@ The PNG comes back inline (1280×720 by default). Check `data.cell.lights` for t
 ```json
 xedit_find_record({ "session": "xs_…", "editorId": "WhiterunBanneredMare" })          // gets the CELL
 xedit_find_record({ "session": "xs_…", "editorId": "CommonTableRound01", "signature": "STAT" })  // or a base object
-xedit_find_records_by_pattern({ "session": "xs_…", "parentFormId": "000133C6",
+xedit_find_records_by_pattern({ "session": "xs_…", "file": "Skyrim.esm", "parentFormId": "000133C6",
   "signatures": ["REFR"], "baseEditorIdRegex": "[Tt]able", "limit": 50 }) // table placements in this CELL
 ```
 
-A REFR placed in a cell is not the same form id as its base object: `scene_view` wants the **REFR** (`FILE:FORMID` of the placed reference). `xedit_read_record` on a REFR returns the record plus a `placement` block (`position` in game units, `rotation` in radians, `scale`) — use it instead of hand-reading the seven DATA leaves; pass a `cell` when you do not care which individual reference you want.
+Pass `file` on a parent-scoped pattern search; if the daemon says the files list is empty, specify the relevant plugin rather than removing the CELL filter. A placement is a **REFR**, not its base object. Pass `FILE:FORMID` as returned by the same xEdit session. In 0.13.2, individual reads and resident refreshes accept full FormIDs for light (`FE…`, including ESL-flagged ESPs) and medium (`FD…`, where supported by the game) plugins; do not truncate, rebase, or skip them. Read `xedit_read_record` for the placement (`position` in game units, `rotation` in degrees, `scale`). If a localized name is garbled or unavailable, confirm the FormID and EditorID instead.
 
 Resident session (when you will iterate):
 
@@ -168,14 +171,9 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
   `terrain.ring.triangles_inside` must stay 0 — anything else means the clip, not the picture,
   is wrong. `ring` may carry your own pinned `bgs-scene-lod-tiles/v1` document(s) instead
   (innermost first); unpinned or stale documents are refused, not repaired.
-- The chain itself is `tools/bgs-scene/scripts/exterior_job_build.py` — the same builder the
-  release smoke drives. It freezes assets straight out of the game's archives, so what the call
-  needs from the session is the **Data directory the daemon loaded**; an MO2 profile's loose
-  files are therefore not part of an exterior frame yet (use a cell view for modded interiors).
-- `scene_start` accepts the same arguments. It records a **non-resident** `sc_…` session
-  (`resident: false`) because the exterior job poses, captures and exits: `scene_camera` /
-  `scene_capture` on it answer `exterior_finite` — call `scene_view` again with another
-  camera instead. `scene_close` still removes the session's work directory.
+- A finite exterior uses the session's Data and game archives; do not assume this includes MO2 loose overrides. An MO2 resident stream on a supported game also takes its asset source from the selected profile. For a modded interior, check `data.cell.asset_source` and run `mo2_assets_resolve` on a model or texture actually used in that scene; a profile name or plugin count alone does not prove a particular override was drawn.
+- With `worldspace` and no `stream: true`, `scene_start` poses, captures and exits. Its `sc_…` is non-resident (`resident: false`); `scene_camera` / `scene_capture` answer `exterior_finite`. Use a new `scene_view` for another pose, or close this finite session with `scene_close`.
+- FO4 and Skyrim SE finite exteriors can draw authored water. `data.terrain.water_planes` reports how many planes were prepared (including `near`, `lod`, and `heights_bu` where present), not whether any are visible. A default view may look away from the river or be blocked by its bank. Open the PNG; if the water is out of view, try a higher `cameraHeight` or a `cameraYaw` looking across the channel, then verify the new image. Record default and adjusted shots separately. Do not add water or alter the game to compensate for framing.
 - Allow a few minutes for an exterior: the tool reads the roster, resolves terrain and object
   assets, exports the scene, and renders it. The inline frame is the success signal; do not retry
   a call that is still running.
@@ -185,7 +183,26 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
   message carries the builder's own output, not a one-line summary), `exterior_failed` (the
   Godot job failed, with `failed.json` detail and the log tail).
 
-### 3. Move the camera
+### 2c. Stream an exterior and cross one cell
+
+In 0.13.2, `stream: true` supports **Fallout 4 and Skyrim SE Classic/NG**, with `stock-read-only` or a named MO2 instance and profile. It does not support `stock-owned-edit` or Starfield; use the finite BTD view for Starfield. The near window defaults to 5×5; `windowSize` is an odd integer from 1 to 9. The grid selects the starting region; you can leave that grid while the camera remains inside the session's fixed LOD coverage. Streaming sessions do not accept live record edits.
+
+```json
+scene_start({ "session": "xs_…", "worldspace": "0000003C", "grid": [4, -12, 6, -10], "stream": true })
+scene_status({ "session": "sc_…" })
+scene_capture({ "session": "sc_…" })
+```
+
+The start receipt has an `sc_…` with `data.session.resident` and `data.session.streaming`; it does **not** return the first PNG. Use a capture to read the current `data.camera`, `data.frame`, and `data.resident_keys`; status reports `data.center`, `data.ready_cells`, and `data.pending_cells`. Exteriors use a Y-up rig: `[X, height, -gameY]`, unlike the interior examples below. Send a nested absolute perspective `camera` with `eye`, `look_at`, `up`, and optionally `fov`; `move`, `orbit`, `span`, and record selectors are not streaming controls. To step one cell east in FO4 or Skyrim, add 4096 world units to X on both the eye and target, keeping the captured orientation and FOV. For a Riverwood center at `[5,-11]`, an example target pose is:
+
+```json
+scene_camera({ "session": "sc_…", "camera": { "eye": [26624, 0, 43008], "look_at": [27424, -28, 43008], "up": [0, 1, 0], "fov": 68 } })
+scene_capture({ "session": "sc_…" })
+```
+
+The worker may adjust camera height above the sampled ground. Verify the move using `data.movement.center` and its `enter` / `leave` lists; for the example the new center is `[6,-11]`. On the same scene and worker, inspect the capture's `data.camera_cell`, `data.camera_cell_near_ready`, `data.resident_keys`, and `data.camera_cell_placements`. A changed center alone does not prove near terrain or objects loaded. If cells are pending, check their status and wait for the new center to be ready; empty residency, repeated asset errors, or a frame with nothing but far LOD is not a pass. Close the stream explicitly with `scene_close`.
+
+### 3. Move the camera in a resident interior or record view
 
 ```json
 scene_camera({ "session": "sc_…", "look_at": "Skyrim.esm:0010E323" })   // translate the rig to aim at that REFR
@@ -272,7 +289,7 @@ xedit_stop({ "session": "xs_…" })
 
 A normal one-shot `scene_view` removes its private `sv_…` work directory after returning the PNG inline. Pass `out` to keep the PNG and receipt on disk; receipt paths under the private work directory are not durable. `keepSession` / `keepPackage` explicitly retain work files. The frozen asset cache keeps at most 2 GiB at rest by evicting least recently used idle entries; entries last observed without a live xEdit session for an hour are removed even below the cap. A render actively using an entry is never evicted.
 
-After closing your scene, call `xedit_stop({ session: "xs_…", discard: true })` to end a MO2 preview and discard only new, unsaved test plugins created in that session. Check `data.discardedFiles`. It refuses pending saves, dirty existing plugins, or changes of uncertain origin. `force: true` is not a workaround; it can abandon other state. Under `stock-owned-edit`, plain `xedit_stop` already discards the in-memory edits. A live daemon blocks another editor on the same Data directory, so close your session when you finish.
+After closing your scene, check `xedit_dirty` on the same `xs_…`. For a MO2 preview, use `xedit_stop({ session: "xs_…", discard: true })` only if the dirty files are new, unsaved test plugins created through `files.create` in that session and `pendingShutdownSave.count` is zero. Check the names in `data.discardedFiles` and `status: "not_started"`. It does not save, flush, shut down MO2, or discard dirty existing plugins. Save attempts or scripts can make provenance uncertain; a refusal leaves the session open. Do not fall back to `force: true`. Under `stock-owned-edit`, plain `xedit_stop` already discards in-memory edits. If you own an MO2 process started by the managed launcher, close it normally after xEdit has exited so the supervisor can restore the previous profile.
 
 ## Common Errors
 
@@ -291,7 +308,10 @@ After closing your scene, call `xedit_stop({ session: "xs_…", discard: true })
 | `code: "worldspace_grid"` | The grid was missing, not four integers, or inverted | Pass `grid: [x0, y0, x1, y1]` with `x0 <= x1` and `y0 <= y1`. |
 | `code: "unsupported_game"` (worldspace) | The session's game does not match a supported renderer profile | Check the xEdit session's game and whether the installed release supports its terrain route. |
 | `code: "worldspace_ring"` | The pinned LOD4 ring document is stale or not pinned | Regenerate it with the LOD owner (fo4-world / scene-data); this tool verifies pins, it never repairs them. |
-| `code: "exterior_finite"` on `scene_camera`/`scene_capture` | The `sc_…` session came from an exterior job, which has no resident worker | Call `scene_view` (or `scene_start`) with `worldspace` + `grid` and the camera you want. |
+| `code: "exterior_finite"` on `scene_camera`/`scene_capture` | The exterior job already exited | For a new single frame, call `scene_view`. For a moving camera, start a supported `scene_start` with `stream: true`. |
+| Stream status changes cell but `camera_cell_near_ready` is false; `failed` contains `asset_scan` / `unsafe_path` | The stream can move but no near package was mounted | Check that scene MCP and skills use the same updated release (0.13.2 fixes inherited temp on the resident worker). Report the per-cell errors if persistent. Do not disable path protection or count a far-only frame as a pass. |
+| `xedit_base: no loaded file owns form prefix FE` / `FD` | An older renderer resolved only the first byte of the FormID | Confirm the updated renderer, then retry the full `FILE:FORMID` for the live record. Do not strip the index or edit a different record. |
+| `missing-asset scan failed` or `no --asset-archive/--asset-source was given` for a zero-config MO2 interior | The view could not complete a required dependency from the session's asset source | Confirm mode, profile and versions; inspect the exact logical path with `mo2_assets_resolve`. Report the error and `cleanup.removed` if present. Do not pass stock archives or a manual root in place of MO2. |
 | `code: "assets"` on an exterior | The xEdit session records neither an MO2 instance nor a Data directory | Start the session with an explicit `dataPath` (stock) or a bound MO2 instance. |
 | `unknown_session` / `session_dead` on a scene call | The xEdit session was stopped, or its daemon died | `xedit_status({})`; start a new session; the scene session must be restarted too. |
 | First frame takes 20–140 s | Materialization + package export + Godot cold start. Normal | Do not lower timeouts; wait for the receipt. Hot captures afterwards are sub-second to a couple of seconds. If it is slow on every new session, the materialization cache is not being reused (same session + same asset list should hit). |
@@ -310,13 +330,13 @@ If a frame is entirely black or filled with a single material, first suspect tha
 | TES5 classic (SE 1.5.97) | ✅ | ✅ record and cell verified (cell `000133C6`: **484 placed references**, of which **145 distinct models** enter the package as **390 instances** — markers and model-less refs are not drawn) | ✅ verified (camera moves + edit pushed live) | Reference target; use it to check a suspected tool bug first. |
 | TES5 NG (SE 1.7.x) | ✅ | ✅ cell verified (same cell: 484 references → 145 models / 390 instances) and interactive session + capture verified, 2026-12-10 | ⚠️ `apply_records` not yet exercised on NG | Same engine generation and record set; expects the classic behavior. |
 | FO4 | ✅ | Zero-config `scene_view` for interiors (including lights and height fog) and exterior grids | Camera/capture available for resident scenes; `apply_records` unverified | Use `00001E44` for a lit interior or Commonwealth `[6,6,8,8]` for an exterior. |
-| Starfield | ✅ | Interior `scene_view {session,cell}` is not supported in this release. For exteriors use `scene_view {session,worldspace,grid}` with a supported BTD grid. | ⚠️ package mode: camera/capture work | Fixed BTDB v6 exterior overlay only; no classic LOD ring. Supplying a CDB does not make the interior path supported. |
+| Starfield | ✅ | Two-field Stock interior `scene_view {session,cell}` verified at `00000025`; automatic CDB resolution, with material/geometry limits. | Package-mode camera/capture; don't assume full live-edit coverage. | Finite BTD exterior only in 0.13.2; no classic LOD ring. |
 
 **Read-only sessions can render.** `stock-read-only` is enough for both records and cells in supported games. `data.cell.rosterSource: "cell.references"` confirms the cell was read by the native daemon. Older builds can fall back to `script` or refuse the native read. Use a current daemon and Stock launcher for read-only rendering; do not switch to edit mode as a workaround.
 
 "Package mode" means someone already exported a `bgs-scene-cpu-package/v1` `scene.json`; pass it as `package` (or `scene`) to `scene_start`. It is not required for the TES5 and FO4 examples above.
 
-Exterior coverage: **TES5 and FO4 render near LAND, placed objects and distant LOD rings** for an inclusive cell grid in one call. Supported Starfield fixed BTD overlays use the same call with a Starfield WRLD selector (see step 2b). A preview does not simulate game water, weather, animation or particle effects.
+Exterior coverage: **TES5 and FO4 render near LAND, placed objects and distant LOD rings**; supported finite views include authored water planes, not a simulation of game water, weather or effects. Starfield finite views use a BTD grid and a Starfield WRLD selector. A working Starfield interior does not imply Starfield streaming support.
 
 ## Verification Checklist
 
@@ -325,12 +345,12 @@ Before you claim a scene render worked:
 1. The tool returned `ok: true` **and** a PNG — read the image, describe only what you see.
 2. For "did my edit show up": the after-frame hash differs from the before-frame hash and the difference is in the expected place.
 3. `scene_capture` wall time was within budget (< 5 s hot).
-4. `scene_close` returned `exit_code_intent: 0`, and `xedit_stop` returned `not_started`.
+4. Resident `scene_close` confirmed exit (streaming reports `data.exitCode: 0`; an interior worker may report `exit_code`), and `xedit_stop` returned `not_started`. A one-shot view need not expose a worker PID; do not invent a `scene_close` target for it.
 5. No leftover xEdit/Godot processes of yours: check by pid / your own session directory only.
 
 ## Outputs
 
-- Inline PNG (1280×720 by default) for `scene_view`, `scene_start`, `scene_capture`.
+- Inline PNG (1280×720 by default) for `scene_view`, `scene_capture`, and live-cell `scene_start`. Exterior stream start returns readiness metadata; request a capture for its first PNG.
 - Receipts: `bgs-scene-view/v1` from `scene_view`/`scene_start`, the worker's capture receipt from `scene_capture`, the applied-placement list from `scene_apply_records`.
 - On disk (when you pass `out`, or under the session work root): the PNG plus the package/manifest the worker used. These are evidence, not deliverables — keep the picture, drop the intermediates when you close out the task.
 
