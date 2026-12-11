@@ -334,5 +334,213 @@ class CellRosterTests(unittest.TestCase):
         self.assertEqual([call[1]["offset"] for call in pipe.calls], [0, 1])
 
 
+class WorldspaceViewTests(unittest.TestCase):
+    """One command for an exterior grid: the roster, the height decode and the camera."""
+
+    def _land_document(self, grid=(5, -11)):
+        # Two-by-two height grids keep the arithmetic readable: base = offset * 8, a row
+        # starts from the running cross-row total, then every sample adds its own delta.
+        return {"cells": [{"grid": list(grid),
+                           "height": {"offset": 2.0, "rows": [[1, 2], [0, 0]]}}]}
+
+    def test_land_height_decode_follows_the_documented_vhgt_convention(self):
+        heights = worker.land_heights(self._land_document())
+        self.assertEqual(heights[(5, -11)], [[24.0, 40.0], [24.0, 24.0]])
+
+    def test_height_sample_maps_world_position_into_the_grid(self):
+        heights = worker.land_heights(self._land_document())
+        origin_x = 5 * worker.WORLDSPACE_CELL_UNITS
+        origin_y = -11 * worker.WORLDSPACE_CELL_UNITS
+        # The first sample sits on the cell corner, the last one a cell away.
+        self.assertEqual(worker.land_height_at(heights, origin_x, origin_y), 24.0)
+        self.assertEqual(worker.land_height_at(heights, origin_x + 0.9 * worker.WORLDSPACE_CELL_UNITS,
+                                               origin_y + 0.9 * worker.WORLDSPACE_CELL_UNITS), 24.0)
+        self.assertIsNone(worker.land_height_at(heights, origin_x + 3 * worker.WORLDSPACE_CELL_UNITS,
+                                                origin_y))
+
+    def test_default_camera_is_an_overview_at_the_grid_centre(self):
+        units = worker.WORLDSPACE_CELL_UNITS
+        camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [])
+        self.assertEqual(camera["eye"][0], 5.5 * units)
+        self.assertEqual(camera["eye"][2], 10.5 * units)
+        # A user-facing frame looks down from several hundred units, not level from eye height.
+        self.assertEqual(camera["eye"][1], 24.0 + worker.WORLDSPACE_OVERVIEW_HEIGHT)
+        self.assertLess(camera["look_at"][1], camera["eye"][1])
+        self.assertAlmostEqual(camera["look_at"][1] - camera["eye"][1],
+                               math.sin(math.radians(worker.WORLDSPACE_OVERVIEW_PITCH))
+                               * worker.WORLDSPACE_OVERVIEW_DISTANCE, places=6)
+        self.assertEqual(camera["source"], "grid-centre-overview")
+        self.assertEqual(len(camera["bearing_candidates"]), 4)
+
+    def test_default_camera_aims_down_the_busiest_side(self):
+        units = worker.WORLDSPACE_CELL_UNITS
+        # Every placement sits east of the grid centre, so bearing 0 (+x) is the busiest side.
+        instances = [{"translation": [5.5 * units + 900.0 + index * 120.0, -10.5 * units, 100.0]}
+                     for index in range(12)]
+        camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], instances)
+        self.assertEqual(camera["yaw"], 0.0)
+        self.assertGreater(camera["look_at"][0], camera["eye"][0])
+        self.assertEqual(camera["instances_ahead"], 12)
+
+    def test_overview_knobs_override_height_distance_and_bearing(self):
+        camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [],
+                                          height=900.0, distance=3000.0, yaw=270.0)
+        self.assertEqual(camera["height"], 900.0)
+        self.assertEqual(camera["distance"], 3000.0)
+        self.assertEqual(camera["yaw"], 270.0)
+        self.assertEqual(camera["eye"][1], 24.0 + 900.0)
+        # Bearing 270 degrees in game space is -y, which is +z in the job frame.
+        self.assertGreater(camera["look_at"][2], camera["eye"][2])
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [], height=-5.0)
+        self.assertEqual(raised.exception.code, "camera_height")
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [], distance=10.0)
+        self.assertEqual(raised.exception.code, "camera_distance")
+
+    def test_exterior_camera_argument_takes_fov_and_rejects_span_only_shapes(self):
+        parsed = worker.exterior_camera_argument(
+            '{"eye": [1, 2, 3], "look_at": [1, 2, 300], "up": [0, 1, 0], "fov": 60}')
+        self.assertEqual(parsed["fov"], 60.0)
+        self.assertEqual(parsed["up"], [0.0, 1.0, 0.0])
+        with self.assertRaises(worker.WorkerError):
+            worker.exterior_camera_argument('{"span": 220}')
+
+    def test_worldspace_roster_uses_the_wrld_grid_form_and_converts_degrees_once(self):
+        pages = [{"references": [
+            {"formId": "00000001", "base": {"formId": "00000002",
+             "modelLogical": "meshes/landscape/tree.nif"},
+             "position": {"x": 1.0, "y": 2.0, "z": 3.0},
+             "rotation": {"x": 0.0, "y": 0.0, "z": 90.0}, "scale": 1.0},
+        ], "hasMore": False}]
+        pipe = _RosterPipe(pages)
+        rows = worker.read_cell_references(pipe, "Skyrim.esm", "0000003C", grid=[5, -11])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["angles"], [0.0, 0.0, math.radians(90.0)])
+        command, payload = pipe.calls[0]
+        self.assertEqual(command, "cell.references")
+        self.assertEqual(payload["grid"], [5, -11])
+        self.assertEqual(payload["formId"], "0000003C")
+        self.assertGreaterEqual(payload["maxRefs"], 20000)
+
+    def test_worldspace_view_refuses_a_missing_or_inverted_grid(self):
+        base = {"game": "skyrim-se-classic", "cdb": None, "ring": None, "root": None,
+                "asset_source": None, "work_root": None, "session_id": "ws"}
+        inverted = type("Args", (), {**base, "grid": [6, -12, 4, -10], "worldspace": "0000003C"})
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.command_worldspace_view(inverted)
+        self.assertEqual(raised.exception.code, "worldspace_grid")
+        missing = type("Args", (), {**base, "grid": None, "worldspace": "0000003C"})
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.command_worldspace_view(missing)
+        self.assertEqual(raised.exception.code, "worldspace_grid")
+
+    def test_ring_documents_become_one_band_per_level(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tiles = []
+            for name in ("tamriel.4.0.-16", "tamriel.4.4.-16"):
+                tile = Path(folder) / (name + ".json")
+                tile.write_text("{}", encoding="utf-8")
+                raw = tile.read_bytes()
+                tiles.append({"tile": name, "logical_path": "meshes/terrain/tamriel/" + name + ".btr",
+                              "path": str(tile), "bytes": len(raw),
+                              "sha256": hashlib.sha256(raw).hexdigest()})
+            inner = {"schema": "bgs-scene-lod-tiles/v1", "level": 4,
+                     "cell_rect": [0, 8, -16, -8], "world_rect": [0, 32768, -65536, -32768],
+                     "tiles": tiles, "textures": []}
+            outer = {"schema": "bgs-scene-lod-tiles/v1", "level": 16,
+                     "cell_rect": [0, 16, -16, 0], "world_rect": [0, 65536, -65536, 0],
+                     "tiles": tiles, "textures": []}
+            paths = []
+            for index, document in enumerate((inner, outer)):
+                path = Path(folder) / ("level%d.json" % index)
+                path.write_text(json.dumps(document), encoding="utf-8")
+                paths.append(path)
+            ring = worker.ring_bands_from_documents(paths, [4, -12], [6, -10])
+            # The innermost band borders the near block, so it is cut outside the block's bbox;
+            # the outer band is cut outside the inner level's tile rectangle.
+            self.assertEqual(ring["levels"][0]["footprint"],
+                             [4 * 4096.0, 7 * 4096.0, -12 * 4096.0, -9 * 4096.0])
+            self.assertEqual(ring["levels"][0]["level"], 4)
+            self.assertEqual(ring["levels"][1]["footprint"], [0, 32768, -65536, -32768])
+            self.assertEqual(ring["levels"][1]["level"], 16)
+            self.assertEqual(len(worker.exterior_ring_pins(ring)), 4)
+            inner["tiles"][0]["sha256"] = "0" * 64
+            paths[0].write_text(json.dumps(inner), encoding="utf-8")
+            with self.assertRaises(worker.WorkerError) as raised:
+                worker.ring_bands_from_documents(paths, [4, -12], [6, -10])
+            self.assertEqual(raised.exception.code, "worldspace_ring")
+
+    def test_ring_document_must_cover_the_band_it_is_cut_outside_of(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tile = Path(folder) / "tamriel.4.0.-16.json"
+            tile.write_text("{}", encoding="utf-8")
+            raw = tile.read_bytes()
+            document = {"schema": "bgs-scene-lod-tiles/v1", "level": 4,
+                        "cell_rect": [0, 4, -16, -12], "world_rect": [0, 16384, -65536, -49152],
+                        "tiles": [{"tile": "tamriel.4.0.-16", "path": str(tile), "bytes": len(raw),
+                                   "sha256": hashlib.sha256(raw).hexdigest()}],
+                        "textures": []}
+            path = Path(folder) / "level4.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            # Cells 4..6 x -12..-10 reach past a single 4x4 tile block: a hole, not a ring.
+            with self.assertRaises(worker.WorkerError) as raised:
+                worker.ring_bands_from_documents([path], [4, -12], [6, -10])
+            self.assertEqual(raised.exception.code, "worldspace_ring")
+
+    def test_worldspace_data_dir_comes_from_the_flag_or_a_data_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            explicit = type("Args", (), {"data_dir": Path(folder), "asset_source": None})
+            self.assertEqual(worker.worldspace_data_dir(explicit), Path(folder))
+            via_source = type("Args", (), {"data_dir": None, "asset_source": "data:" + folder})
+            self.assertEqual(worker.worldspace_data_dir(via_source), Path(folder))
+            neither = type("Args", (), {"data_dir": None, "asset_source": "mo2:D:\\MO2:Default"})
+            with self.assertRaises(worker.WorkerError) as raised:
+                worker.worldspace_data_dir(neither)
+            self.assertEqual(raised.exception.code, "worldspace_data")
+
+    def test_worldspace_build_calls_the_shared_chain_with_the_grid_and_game(self):
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = [str(item) for item in argv]
+            for index, item in enumerate(seen["argv"]):
+                if item == "--out":
+                    Path(seen["argv"][index + 1]).mkdir(parents=True, exist_ok=True)
+                    (Path(seen["argv"][index + 1]) / "build.json").write_text(
+                        json.dumps({"roster": {"instances": 3}}), encoding="utf-8")
+            return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        original = worker.subprocess.run
+        worker.subprocess.run = fake_run
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                args = type("Args", (), {
+                    "xedit_pid": 4242, "bgs_archive": Path("bgs-archive.exe"),
+                    "exporter": Path("bgs-scene-export.exe"), "grid": [4, -12, 6, -10],
+                    "fov": None, "ring": None, "ring_levels": "4,16", "job_timeout": 900})
+                summary = worker.run_worldspace_build(
+                    args, data_dir=Path(folder), terrain=Path("bgs-scene-terrain.exe"),
+                    game="skyrim-se-classic", file_name="Skyrim.esm",
+                    worldspace_id="0000003C", build_dir=Path(folder) / "build")
+                self.assertEqual(summary["roster"]["instances"], 3)
+                argv = seen["argv"]
+                self.assertTrue(any(item.endswith("exterior_job_build.py") for item in argv))
+                self.assertEqual(argv[argv.index("--game") + 1], "skyrim-se-classic")
+                self.assertEqual(argv[argv.index("--file") + 1], "Skyrim.esm")
+                self.assertEqual(argv[argv.index("--data-dir") + 1], folder)
+                self.assertEqual(argv[argv.index("--grid-min") + 1:argv.index("--grid-min") + 3],
+                                 ["4", "-12"])
+                self.assertEqual(argv[argv.index("--ring-levels") + 1], "4,16")
+                args.ring = [Path("ring.json")]
+                worker.run_worldspace_build(
+                    args, data_dir=Path(folder), terrain=Path("bgs-scene-terrain.exe"),
+                    game="fallout4", file_name="Fallout4.esm",
+                    worldspace_id="0000003C", build_dir=Path(folder) / "build2")
+                self.assertIn("--no-ring", seen["argv"])
+        finally:
+            worker.subprocess.run = original
+
+
 if __name__ == "__main__":
     unittest.main()

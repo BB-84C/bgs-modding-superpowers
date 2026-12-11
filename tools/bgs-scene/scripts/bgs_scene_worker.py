@@ -1171,54 +1171,41 @@ def read_view_record(pipe, files, file_name, form_id, game):
     }
 
 
-def preflight_cell_models(exporter, root, game, models, work_root, manifest, threads=6,
-                          freezer=None, freeze_attempts=12, dependency_oracle=None):
-    """Probe every distinct NIF on its own and return the ones the exporter cannot load.
+#: The exporter names a dependency it could not open as `... Required resource is missing: <path>`.
+MISSING_RESOURCE = re.compile(r"Required resource is missing:\s*([^\s\"']+)")
 
-    Re-exporting the whole cell once per rejected model is far too slow for a real interior; a
-    single-model export is a cheap load of that NIF plus its textures. Probe dirs are removed.
+
+def materialize_until_complete(run, root, ensure_missing, attempts=24, after_round=None):
+    """Run an exporter, materialize every dependency it names, retry until it names nothing new.
+
+    `run()` returns one exporter payload (`--json`). `ensure_missing(paths)` lifts those logical
+    paths into `root` (archive freezer, MO2 resolver, ...). Returns
+    `(payload, skipped_ledger, materialized_paths)`. Shared by `view --cell` and by the exterior
+    block job (`exterior_job_build.py`), so there is exactly one convergence rule.
     """
-    import concurrent.futures
-
-    probe_root = Path(work_root) / "cell-preflight"
-    probe_root.mkdir(parents=True, exist_ok=True)
-    rejected = {}
-
-    def probe(item, binary=None):
-        logical, model_id = item
-        out = probe_root / model_id
-        shutil.rmtree(out, ignore_errors=True)
-        argv = ["export-scene-package", "--game", game, "--root", str(root), "--json",
-                "--model", "probe", logical, "0",
-                "--place-matrix", "probe", "probe", "1", "0", "0", "0",
-                "0", "1", "0", "0", "0", "0", "1", "0", "0", "0", "0", "1",
-                "--out", str(out), "--work-root", str(work_root), "--dataset-id", "cell-preflight",
-                "--revision", "1", "--source-manifest", str(manifest)]
-        for _attempt in range(freeze_attempts):
-            payload = _exporter_payload(binary or exporter, argv)
-            shutil.rmtree(out, ignore_errors=True)
-            if payload.get("ok") is True:
-                return logical, None
-            error = payload.get("error") or {}
-            missing = missing_logical_paths(error) if freezer is not None else []
-            missing = [item for item in missing if not (Path(root) / item).is_file()]
-            if not missing:
-                return logical, {"code": _find_key(error, "code") or "unsupported_feature",
-                                 "detail": _find_key(error, "message") or ""}
-            freezer.ensure(root, missing)
-        return logical, {"code": "freeze_exhausted", "detail": "dependencies kept appearing"}
-
-    # A newer exporter can skip an unreadable model without naming its missing dependency, so an
-    # older binary that still reports the dependency runs first and fills the frozen root.
-    if dependency_oracle is not None:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
-            list(pool.map(lambda item: probe(item, dependency_oracle), list(models.items())))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
-        for logical, failure in pool.map(probe, list(models.items())):
-            if failure is not None:
-                rejected[logical] = failure
-    shutil.rmtree(probe_root, ignore_errors=True)
-    return rejected
+    materialized = set()
+    for _attempt in range(attempts):
+        payload = run()
+        ledger = _skipped_ledger(payload)
+        paths = []
+        for line in ledger:
+            match = MISSING_RESOURCE.search(str(line))
+            if not match:
+                continue
+            candidate = match.group(1).strip()
+            if candidate and candidate not in materialized and not (Path(root) / candidate).is_file():
+                paths.append(candidate)
+        if payload.get("ok") is True and not paths:
+            return payload, ledger, materialized
+        if not paths:
+            detail = payload.get("error") or payload.get("_stderr") or ""
+            raise WorkerError("export", "exporter failed (%s): %s"
+                              % (payload.get("_returncode"), json.dumps(detail)[:800]))
+        ensure_missing(sorted(set(paths)))
+        materialized.update(paths)
+        if after_round is not None:
+            after_round()
+    raise WorkerError("export", "the cell kept asking for new assets")
 
 
 def _exporter_payload(exporter, argv):
@@ -1264,8 +1251,6 @@ def _find_key(node, key):
     return None
 
 
-VIEW_CELL_SCRIPT = Path(__file__).resolve().parent / "xedit" / "bgs_cell_roster.pas"
-VIEW_CELL_SCRIPT_ID = "Agent/bgs-cell-roster"
 #: Markers and planes have no visible surface in game; drawing them only adds stray geometry.
 VIEW_MARKER_NIFS = ("markerx.nif", "markerxheading.nif", "markerxh.nif", "blackplane01.nif")
 
@@ -1274,6 +1259,16 @@ def _is_marker_nif(logical_nif):
     basename = logical_nif.rsplit("/", 1)[-1]
     return (basename in VIEW_MARKER_NIFS or "marker" in basename
             or logical_nif.startswith("meshes/markers/"))
+
+
+def _is_effect_nif(logical_nif):
+    """Ambient-FX meshes: mist/motes/smoke/spiderweb quads and anything named `fx*`.
+
+    The exporter already refuses to project an effect-shader surface, and the frame has no
+    blending to draw one with, so these rows are non-content for every roster path.
+    """
+    basename = logical_nif.rsplit("/", 1)[-1]
+    return logical_nif.startswith("meshes/effects/") or basename.startswith("fx")
 
 
 GAME_BY_MASTER = {"Starfield.esm": "starfield", "Fallout4.esm": "fallout4"}
@@ -1335,11 +1330,7 @@ def infer_game(pipe, files):
 CELL_REFERENCES_LIMIT = 2000
 
 
-#: `cell.references` caps `limit` at 2000 per reply; page until the cell is exhausted.
-CELL_REFERENCES_LIMIT = 2000
-
-
-def read_cell_references(pipe, file_name, cell_form):
+def read_cell_references(pipe, file_name, cell_form, grid=None, collect=None):
     """Read one CELL's REFR/ACHR rows through the native `cell.references` command.
 
     Contract 0.3x exposes the same facts the Pascal roster script computes, as a read-only
@@ -1353,9 +1344,12 @@ def read_cell_references(pipe, file_name, cell_form):
     rows = []
     offset = 0
     for _page in range(200):
-        reply = pipe.call("cell.references",
-                          {"file": file_name, "formId": cell_form, "offset": offset,
-                           "limit": CELL_REFERENCES_LIMIT, "maxRefs": 100000})
+        query = {"file": file_name, "formId": cell_form, "offset": offset,
+                 "limit": CELL_REFERENCES_LIMIT, "maxRefs": 100000}
+        if grid is not None:
+            # A worldspace cell is addressed by WRLD + grid instead of a CELL record.
+            query["grid"] = [int(grid[0]), int(grid[1])]
+        reply = pipe.call("cell.references", query)
         if reply.get("ok") is not True:
             code = str((reply.get("error") or {}).get("code") or "")
             if code in {"unknown_command", "invalid_request"}:
@@ -1363,6 +1357,8 @@ def read_cell_references(pipe, file_name, cell_form):
             raise WorkerError("xedit_read", "cell.references failed: %s"
                               % json.dumps(reply.get("error"))[:200])
         result = reply.get("result") or {}
+        if collect is not None:
+            collect.append(result)
         references = result.get("references")
         require(isinstance(references, list), "cell_roster",
                 "cell.references returned no references array")
@@ -1398,66 +1394,39 @@ def read_cell_references(pipe, file_name, cell_form):
     return rows
 
 
-def read_cell_rows(pipe, file_name, cell_form):
-    """Prefer the native read-only command; keep the Pascal roster as the fallback.
+def read_cell_rows(pipe, file_name, cell_form, collect=None):
+    """Read one CELL's roster through the native `cell.references` command.
 
-    Returns `(rows, source)` so a receipt states which path answered: `cell.references` needs
-    no script execution, the Pascal script does.
+    Contract 0.30 replaced the Pascal roster script: the command pages through the whole
+    cell and reports the same facts, so this build requires it.
     """
     native = read_cell_references(pipe, file_name, cell_form)
-    if native is not None:
-        return native, "cell.references"
-    return read_cell_roster_script(pipe, file_name, cell_form), "script"
-
-
-def read_cell_roster_script(pipe, file_name, cell_form):
-    """Fallback for contract 0.29 daemons: run the Pascal roster script on one CELL."""
-    source = VIEW_CELL_SCRIPT.read_text(encoding="utf-8")
-    _xedit_call(pipe, "scripts.write",
-                {"id": VIEW_CELL_SCRIPT_ID, "source": source, "overwrite": True},
-                "write the cell roster script")
-    result = _xedit_call(pipe, "scripts.run",
-                         {"id": VIEW_CELL_SCRIPT_ID,
-                          "targets": [{"file": file_name, "formId": cell_form, "path": ""}],
-                          "timeoutMs": 180000, "maxStatements": 5000000},
-                         "run the cell roster script")
-    rows = []
-    for line in result.get("messages") or []:
-        if not isinstance(line, str) or not line.startswith("ROSTER|"):
-            continue
-        parts = line.split("|")
-        if len(parts) != 7:
-            continue
-        _tag, refr, base, model, position, rotation, scale = parts
-        try:
-            translation = [float(value) for value in position.split()]
-            # The roster script reads the AUTHORED display values, and xEdit shows REFR
-            # DATA rotation in degrees for every native dialect, while the package
-            # contract (package_placement_matrix, the exporter REFR list) takes radians.
-            # Converting here keeps one unit boundary: degrees on the xEdit wire,
-            # radians everywhere downstream.
-            angles = [math.radians(float(value)) for value in rotation.split()]
-            xscale = 1.0 if scale in ("", "-") else float(scale)
-        except ValueError:
-            raise WorkerError("cell_roster", "unreadable roster row: " + line[:160]) from None
-        if len(translation) != 3 or len(angles) != 3 or xscale <= 0:
-            raise WorkerError("cell_roster", "unreadable roster row: " + line[:160])
-        rows.append({"refr": refr, "base": base, "model": model,
-                     "translation": translation, "angles": angles, "scale": xscale})
-    return rows
+    require(native is not None, "cell_roster",
+            "the daemon does not implement cell.references; this build needs contract 0.30 or newer")
+    return native, "cell.references"
 
 
 def build_cell_scene(rows):
-    """Collapse roster rows into the exporter's model/instance groups, skipping markers."""
+    """Collapse roster rows into the exporter's model/instance groups, skipping non-content.
+
+    One filter for every roster source: a marker NIF, an ambient-FX mesh and a reference with no
+    model are all things the frame must not draw. Interiors always worked this way through the
+    marker rule; the exterior grid is the same roster, so the effect rule lives here too instead
+    of being reimplemented per caller (a Riverwood grid otherwise floats FX quads in the sky).
+    """
     models = {}
     instances = []
     markers = 0
+    effects = 0
     for row in rows:
         if not row["model"]:
             continue
         logical = _logical_nif(row["model"])
         if _is_marker_nif(logical):
             markers += 1
+            continue
+        if _is_effect_nif(logical):
+            effects += 1
             continue
         if logical not in models:
             models[logical] = "m%03d_%s" % (len(models), _model_id(logical))
@@ -1468,7 +1437,7 @@ def build_cell_scene(rows):
                           "scale": row["scale"],
                           "matrix": package_placement_matrix(row["translation"], radians,
                                                              row["scale"])})
-    return models, instances, markers
+    return models, instances, markers, effects
 
 
 def _raster_degradations(scene):
@@ -1525,7 +1494,7 @@ def _tree_digest(root, limit=20000):
     return digest.hexdigest()
 
 
-CAMERA_LOGIC_VERSION = "6"
+CAMERA_LOGIC_VERSION = "7"
 
 
 def cached_camera(cache_root, key, frame):
@@ -1609,6 +1578,39 @@ def materialize_mo2_assets(source, refr_list, destination):
                               cwd=str(engine) if engine.is_dir() else None)
     require(resolved.returncode == 0, "asset_source",
             "MO2 asset resolution failed: " + (resolved.stdout[-1200:] + resolved.stderr[-1200:]))
+    return destination
+
+
+def materialize_mo2_paths(source, paths, destination):
+    """Materialize explicit virtual paths through MO2 priority into an existing virtual Data root.
+
+    Same resolver as `materialize_mo2_assets`, but driven by an explicit path list: this is how a
+    missing dependency the exporter named (Starfield's external `geometries/<h>/<h>.mesh`, a texture
+    a NIF names) is lifted into the root without re-listing the whole roster.
+    """
+    raw = source[len("mo2:"):]
+    root, _, profile = raw.rpartition(":") if raw.count(":") > 1 else (raw, "", "Default")
+    if not root:
+        root, profile = raw, "Default"
+    engine = Path(os.environ.get("BGS_MO2_ASSETS_ENGINE", str(MO2_ASSETS_ENGINE)))
+    installed = shutil.which("mo2-assets")
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    paths_file = destination.parent / (destination.name + ".extra-paths.txt")
+    paths_file.write_text("\n".join(sorted(paths)) + "\n", encoding="utf-8")
+    launcher = [installed] if installed else [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"]
+    argv = launcher + ["resolve-assets",
+                       "--root", root, "--profile", profile or "Default",
+                       "--paths-file", str(paths_file),
+                       "--materialize", str(destination)]
+    cache_dir = os.environ.get("BGS_MO2_ASSETS_CACHE")
+    if cache_dir:
+        argv.extend(["--cache-dir", str(cache_dir)])
+    resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
+                              cwd=str(engine) if engine.is_dir() else None)
+    require(resolved.returncode == 0, "asset_source",
+            "MO2 extra-path materialization failed: "
+            + (resolved.stdout[-1000:] + resolved.stderr[-1000:]))
     return destination
 
 
@@ -1877,6 +1879,64 @@ def instance_bounds(instances):
     return {"min": [value - pad for value in lo], "max": [value + pad for value in hi]}
 
 
+def exporter_accepts_light_list(exporter):
+    try:
+        return b"--light-list" in Path(exporter).read_bytes()
+    except OSError:
+        return False
+
+
+def cell_children(pipe, file_name, form_id, path=""):
+    reply = _xedit_call(pipe, "elements.children",
+                        {"file": file_name, "formId": form_id, "path": path},
+                        "elements.children for the cell light list")
+    return reply.get("children") or []
+
+
+def resolve_light_list(args, pipe, cell_file, cell_id, pages, game, exporter):
+    """Return the exporter --light-list path for a cell, or None when it cannot be built.
+
+    Order: explicit --light-list, then BGS_SCENE_LIGHT_LIST, then the product light module
+    (cell_lights, fed by the roster reply already in memory). A package exported without one keeps
+    the fixed preview lighting, so an older exporter still renders.
+    """
+    if not exporter_accepts_light_list(exporter):
+        return None
+    explicit = getattr(args, "light_list", None)
+    if explicit:
+        return Path(explicit)
+    environment = os.environ.get("BGS_SCENE_LIGHT_LIST")
+    if environment:
+        return Path(environment)
+    if not pages:
+        return None
+    try:
+        import cell_lights
+    except ImportError:
+        return None
+    cell_result = {"cell": (pages[0] or {}).get("cell"),
+                   "references": [entry for page in pages
+                                  for entry in (page or {}).get("references") or []]}
+    output = Path(args.work_root) / (args.session_id + ".light-list.txt")
+    try:
+        document = cell_lights.collect(cell_result,
+                                       lambda file_name, form_id, path="": cell_children(
+                                           pipe, file_name, form_id, path),
+                                       cell_file, game=game, cache={})
+        body = cell_lights.render_text(document)
+        # The runtime keeps lights constant (flicker is not animated yet) and the 5ff0643 exporter
+        # arm accepts 17 columns, so drop the optional flicker triples before handing the file over.
+        trimmed = []
+        for line in body.splitlines():
+            if line.startswith("light "):
+                line = " ".join(line.split()[:17])
+            trimmed.append(line)
+        output.write_text("\n".join(trimmed) + "\n", encoding="ascii", newline="\n")
+    except Exception:
+        return None
+    return output if output.is_file() else None
+
+
 def exporter_accepts_place_matrix_file(exporter):
     """Whether this exporter build consumes `--place-matrix-file` (fo4-world 15a10d7+).
 
@@ -1946,8 +2006,8 @@ def overview_camera(bounds, floors, instances, fov_degrees=90.0):
     center_x = sum(xs) / len(xs)
     center_y = sum(ys) / len(ys)
     height = max(hi[2] - main_floor, 128.0)
-    eye_z = main_floor + min(max(height * 0.32, 160.0), 220.0)
-    eye = [center_x - extent_x * 0.20, center_y - extent_y * 0.20, eye_z]
+    eye_z = main_floor + min(max(height * 0.32, 160.0), 190.0)
+    eye = [center_x - extent_x * 0.10, center_y - extent_y * 0.10, eye_z]
     look_at = [center_x, center_y, main_floor + 48.0]
     diagonal = math.sqrt(extent_x * extent_x + extent_y * extent_y)
     distance = math.sqrt((eye[0] - look_at[0]) ** 2 + (eye[1] - look_at[1]) ** 2
@@ -2072,13 +2132,15 @@ def command_roster(args):
                 raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
             cell_id = cell_id.upper().zfill(8)
             cell_file = _file_for_form_id(files, cell_id)
-            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id)
+            roster_pages = []
+            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers = build_cell_scene(rows)
+            models, instances, markers, effects = build_cell_scene(rows)
             payload["kind"] = "cell"
             payload["cell"] = {"file": cell_file, "formId": cell_id, "rows": len(rows),
-                               "markers": markers, "instances": len(instances),
+                               "markers": markers, "effects": effects,
+                               "instances": len(instances),
                                "rosterSource": roster_source}
             payload["nifs"] = sorted(models)
         else:
@@ -2107,14 +2169,483 @@ def command_roster(args):
     return payload
 
 
+# --- zero-config worldspace (exterior) view -------------------------------------------
+#
+# `view --worldspace <WRLD> --grid x0 y0 x1 y1` is one command for an exterior frame. The chain
+# itself -- roster, land layers, layered ground pages, asset freeze, package export, LOD ring --
+# is `exterior_job_build.py`, the builder the release smoke drives; a worker view owns only what
+# belongs to a frame: the grid, the default camera, the `--ring` override and `out`.
+
+WORLDSPACE_CELL_UNITS = 4096.0
+WORLDSPACE_DEFAULT_FOV = 70.0
+WORLDSPACE_EYE_HEIGHT = 180.0
+# The user-facing exterior frame: a few hundred units up, looking slightly down, aimed at the
+# side of the block that actually holds the objects (measured against Riverwood and Corvega).
+WORLDSPACE_OVERVIEW_HEIGHT = 750.0
+WORLDSPACE_OVERVIEW_DISTANCE = 2600.0
+WORLDSPACE_OVERVIEW_PITCH = -5.0
+WORLDSPACE_NEAR_SHARE_LIMIT = 0.25
+
+
+def land_heights(document):
+    """Absolute terrain heights per cell, decoded from the pinned VHGT grid.
+
+    `base = offset * 8`; a row starts from the running cross-row total and every sample then
+    adds its own delta, in 8-unit steps (docs/fo4-lod-rings.md; measured within 14 BU of the
+    LOD4 tiles). Rows are Y (south to north), columns are X (west to east).
+    """
+    decoded = {}
+    for cell in document.get("cells") or []:
+        grid = cell.get("grid") or []
+        height = cell.get("height") or {}
+        rows = height.get("rows") or []
+        if len(grid) != 2 or not rows:
+            continue
+        base = float(height.get("offset", 0.0) or 0.0) * 8.0
+        row_start = 0.0
+        table = []
+        for row in rows:
+            if not row:
+                continue
+            row_start += float(row[0] or 0.0)
+            acc = row_start
+            line = []
+            for column, value in enumerate(row):
+                if column:
+                    acc += float(value or 0.0)
+                line.append(base + acc * 8.0)
+            table.append(line)
+        decoded[(int(grid[0]), int(grid[1]))] = table
+    return decoded
+
+
+def land_height_at(decoded, x, y):
+    """Nearest VHGT sample at one game-space point (grid origin at grid * 4096)."""
+    grid = [int(math.floor(x / WORLDSPACE_CELL_UNITS)), int(math.floor(y / WORLDSPACE_CELL_UNITS))]
+    table = decoded.get((grid[0], grid[1]))
+    if not table or not table[0]:
+        return None
+    span_x = WORLDSPACE_CELL_UNITS / max(len(table[0]) - 1, 1)
+    span_y = WORLDSPACE_CELL_UNITS / max(len(table) - 1, 1)
+    column = min(max(int(round((x - grid[0] * WORLDSPACE_CELL_UNITS) / span_x)), 0), len(table[0]) - 1)
+    row = min(max(int(round((y - grid[1] * WORLDSPACE_CELL_UNITS) / span_y)), 0), len(table) - 1)
+    return table[row][column]
+
+
+def exterior_camera_argument(value):
+    """`--camera` for an exterior frame: eye/look_at/up/fov (span belongs to the room camera)."""
+    if value is None:
+        return None
+    try:
+        payload = json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        raise WorkerError("camera_json", "--camera must be one JSON object") from None
+    require(isinstance(payload, dict), "camera_shape", "camera must be an object")
+    require(set(payload).issubset({"eye", "look_at", "up", "fov", "span"}), "camera_keys",
+            "exterior camera takes eye/look_at/up/fov")
+    eye = parse_vector("eye", payload.get("eye"))
+    look_at = parse_vector("look_at", payload.get("look_at"))
+    up = parse_vector("up", payload.get("up") or [0.0, 1.0, 0.0])
+    fov = payload.get("fov", WORLDSPACE_DEFAULT_FOV)
+    require(isinstance(fov, (int, float)) and not isinstance(fov, bool) and math.isfinite(float(fov))
+            and 10.0 <= float(fov) <= 140.0, "camera_fov", "fov must be between 10 and 140 degrees")
+    require(eye != look_at, "camera_degenerate", "eye and look_at must differ")
+    return {"eye": eye, "look_at": look_at, "up": up, "fov": float(fov)}
+
+
+def _job_frame_instances(instances):
+    """Placements in the job's own frame (x, height, -game_y), which is the camera's frame.
+
+    Roster rows carry game coordinates (z up); the exterior camera and `camera_view_hint` both
+    work in the y-up job frame, so the scoring pass converts once instead of mixing the two.
+    """
+    return [{"translation": [item["translation"][0], item["translation"][2],
+                             -item["translation"][1]]} for item in instances]
+
+
+def _overview_candidate(center_x, center_y, ground, height, distance, pitch_deg, yaw_deg):
+    """One overview camera: grid centre, `height` above the ground, `pitch` down, bearing `yaw`."""
+    pitch = math.radians(pitch_deg)
+    yaw = math.radians(yaw_deg)
+    horizontal = distance * math.cos(pitch)
+    return {"eye": [center_x, ground + height, -center_y],
+            "look_at": [center_x + horizontal * math.cos(yaw),
+                        ground + height + distance * math.sin(pitch),
+                        -center_y - horizontal * math.sin(yaw)],
+            "up": [0.0, 1.0, 0.0], "fov": WORLDSPACE_DEFAULT_FOV}
+
+
+def _instances_ahead(camera, instances):
+    """Placements inside a 90-degree forward cone, the way a frame's content is counted."""
+    eye, look = camera["eye"], camera["look_at"]
+    forward = [look[i] - eye[i] for i in range(3)]
+    length = math.sqrt(sum(value * value for value in forward)) or 1.0
+    forward = [value / length for value in forward]
+    ahead = 0
+    for item in instances:
+        delta = [item["translation"][i] - eye[i] for i in range(3)]
+        distance = math.sqrt(sum(value * value for value in delta)) or 0.0
+        if distance <= 0.0:
+            continue
+        if sum(delta[i] * forward[i] for i in range(3)) / distance >= math.cos(math.radians(45.0)):
+            ahead += 1
+    return ahead
+
+
+def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
+                      height=None, distance=None, yaw=None):
+    """The default exterior frame: grid centre, `height` up, aimed down the busiest side.
+
+    A user-facing exterior shot is not an eye-level walk-through: the eye sits several hundred
+    units above the ground and looks a few degrees down, and the bearing is chosen rather than
+    inherited from the placements' centroid. Four bearings are scored with the room camera's own
+    `camera_view_hint` (how much geometry stands right in front of the eye) and the placement
+    count inside the forward cone; the least-occluded busiest one wins. `height`, `distance` and
+    `yaw` (degrees) are the caller's knobs; an explicit `camera` still wins over all of it, with
+    only its height raised above the sampled ground.
+    """
+    center_x = (grid_min[0] + grid_max[0] + 1) * WORLDSPACE_CELL_UNITS / 2.0
+    center_y = (grid_min[1] + grid_max[1] + 1) * WORLDSPACE_CELL_UNITS / 2.0
+    ground = land_height_at(land_heights(document), center_x, center_y)
+    if ground is None:
+        ground = 0.0
+    if camera is not None:
+        resolved = dict(camera)
+        resolved["eye"] = [camera["eye"][0], max(float(camera["eye"][1]),
+                                                 ground + WORLDSPACE_EYE_HEIGHT), camera["eye"][2]]
+        resolved.setdefault("source", "explicit")
+        resolved["ground"] = round(ground, 3)
+        return resolved
+    resolved_height = WORLDSPACE_OVERVIEW_HEIGHT if height is None else float(height)
+    resolved_distance = WORLDSPACE_OVERVIEW_DISTANCE if distance is None else float(distance)
+    require(math.isfinite(resolved_height) and 0.0 <= resolved_height <= 40000.0, "camera_height",
+            "--camera-height must be between 0 and 40000 game units")
+    require(math.isfinite(resolved_distance) and 100.0 <= resolved_distance <= 40000.0,
+            "camera_distance", "--camera-distance must be between 100 and 40000 game units")
+    if yaw is not None:
+        require(math.isfinite(float(yaw)), "camera_yaw", "--camera-yaw must be a finite angle")
+        bearings = [float(yaw) % 360.0]
+    else:
+        bearings = [0.0, 90.0, 180.0, 270.0]
+    framed = _job_frame_instances(instances)
+    bounds = instance_bounds(framed) if framed else None
+    if bounds is not None:
+        bounds = dict(bounds, size=[bounds["max"][axis] - bounds["min"][axis] for axis in range(3)])
+    candidates = []
+    for bearing in bearings:
+        trial = _overview_candidate(center_x, center_y, ground, resolved_height,
+                                   resolved_distance, WORLDSPACE_OVERVIEW_PITCH, bearing)
+        hint = camera_view_hint(trial, framed, bounds) or {}
+        candidates.append({"yaw": bearing, "camera": trial,
+                           "ahead": _instances_ahead(trial, framed),
+                           "near_ratio": float(hint.get("near_ratio", 0.0)),
+                           "view_hint": hint.get("view_hint")})
+    ordered = sorted(candidates, key=lambda row: (row["near_ratio"] > WORLDSPACE_NEAR_SHARE_LIMIT,
+                                                  -row["ahead"], row["near_ratio"]))
+    chosen = ordered[0]
+    camera_value = dict(chosen["camera"])
+    camera_value.update({"source": "grid-centre-overview", "ground": round(ground, 3),
+                         "height": resolved_height, "distance": resolved_distance,
+                         "pitch": WORLDSPACE_OVERVIEW_PITCH, "yaw": chosen["yaw"],
+                         "near_ratio": round(chosen["near_ratio"], 3),
+                         "instances_ahead": chosen["ahead"],
+                         "bearing_candidates": [{key: row[key] for key in
+                                                 ("yaw", "ahead", "near_ratio", "view_hint")}
+                                                for row in candidates]})
+    return camera_value
+
+
+def worldspace_data_dir(args):
+    """The game Data directory the chain freezes its assets from."""
+    explicit = getattr(args, "data_dir", None)
+    if explicit is not None:
+        path = Path(godot_session.ordinary_path(str(explicit)))
+        require(path.is_dir(), "worldspace_data", "--data-dir must be the game's Data directory")
+        return path
+    source = str(getattr(args, "asset_source", None) or "")
+    if source.startswith("data:"):
+        data = source[len("data:"):].partition("|")[0]
+        path = Path(godot_session.ordinary_path(data))
+        require(path.is_dir(), "worldspace_data", "--asset-source data: must name the Data directory")
+        return path
+    raise WorkerError("worldspace_data",
+                      "a worldspace view needs the game's Data directory: pass --data-dir (the MCP "
+                      "session supplies it), or --asset-source data:<Data>")
+
+
+def worldspace_terrain(exporter, explicit=None):
+    """`bgs-scene-terrain` beside the exporter; the release ships both in one bin directory."""
+    candidates = [explicit, Path(exporter).with_name("bgs-scene-terrain.exe"),
+                  os.environ.get("BGS_SCENE_TERRAIN")]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(godot_session.ordinary_path(str(candidate)))
+        if path.is_file():
+            return path
+    return _terrain_cli(None)
+
+
+def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace_id, build_dir):
+    """Run `exterior_job_build.py` for this grid and return its build summary.
+
+    The builder is the chain's owner: this call passes the daemon, the game, the archive set and
+    the grid, and gets back a frozen root, a package, pages and the ring. Its full output is kept
+    in the error surface on purpose -- a one-line `str(e)` from this stage is unactionable.
+    """
+    builder = Path(__file__).resolve().parent / "exterior_job_build.py"
+    require(builder.is_file(), "worldspace_builder",
+            "exterior_job_build.py is missing beside the worker")
+    argv = [sys.executable, "-X", "utf8", "-B", str(builder),
+            "--xedit-pid", str(args.xedit_pid), "--data-dir", str(data_dir),
+            "--bgs-archive", str(args.bgs_archive), "--exporter", str(args.exporter),
+            "--terrain", str(terrain), "--out", str(build_dir),
+            "--game", game, "--file", file_name, "--worldspace", worldspace_id,
+            "--grid-min", str(args.grid[0]), str(args.grid[1]),
+            "--grid-max", str(args.grid[2]), str(args.grid[3]),
+            "--fov", str(getattr(args, "fov", None) or WORLDSPACE_DEFAULT_FOV)]
+    ring = getattr(args, "ring", None) or []
+    if ring:
+        argv.append("--no-ring")
+    else:
+        argv.extend(["--ring-levels", str(getattr(args, "ring_levels", None) or "4,16")])
+    completed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=args.job_timeout + 600)
+    if completed.returncode != 0:
+        raise WorkerError("worldspace_build",
+                          "the exterior chain failed (exit %d)\n%s\n%s"
+                          % (completed.returncode, (completed.stdout or "")[-4000:],
+                             (completed.stderr or "")[-4000:]))
+    summary = read_json(build_dir / "build.json")
+    return summary
+
+
+def ring_bands_from_documents(paths, grid_min, grid_max):
+    """`--ring` documents as `lod_ring.levels`: one band per `bgs-scene-lod-tiles/v1` manifest.
+
+    Documents are given innermost first. The innermost band is cut outside the near block's own
+    bbox; every outer band is cut outside the previous level's tile rectangle, so the bands never
+    draw the same ground twice. Tile `logical_path` values are passed through untouched -- the
+    loader's origin parser reads the `<level>.<x>.<y>` in that name.
+    """
+    footprint = [grid_min[0] * WORLDSPACE_CELL_UNITS, (grid_max[0] + 1) * WORLDSPACE_CELL_UNITS,
+                 grid_min[1] * WORLDSPACE_CELL_UNITS, (grid_max[1] + 1) * WORLDSPACE_CELL_UNITS]
+    bands = []
+    for path in paths:
+        document = read_json(Path(godot_session.ordinary_path(str(path))))
+        require(isinstance(document.get("tiles"), list) and document["tiles"], "worldspace_ring",
+                "--ring document %s has no tiles array" % (path,))
+        for entry in list(document["tiles"]) + list(document.get("textures") or []):
+            require(isinstance(entry, dict) and entry.get("path"), "worldspace_ring",
+                    "--ring entry in %s has no path" % (path,))
+            target = Path(str(entry["path"]))
+            require(target.is_absolute() and target.is_file(), "worldspace_ring",
+                    "ring entry %r is not an absolute existing file" % (entry.get("path"),))
+            raw = read_bounded(target, 268435456)
+            require(len(raw) == int(entry.get("bytes", -1))
+                    and hashlib.sha256(raw).hexdigest() == str(entry.get("sha256")),
+                    "worldspace_ring",
+                    "ring entry %r does not match its pin" % (entry.get("path"),))
+        rectangle = document.get("world_rect") or []
+        require(len(rectangle) == 4 and float(rectangle[0]) <= footprint[0] + 1.0
+                and float(rectangle[1]) >= footprint[1] - 1.0
+                and float(rectangle[2]) <= footprint[2] + 1.0
+                and float(rectangle[3]) >= footprint[3] - 1.0,
+                "worldspace_ring",
+                "%s covers %r, which does not contain the band footprint %r"
+                % (path, rectangle, footprint))
+        bands.append({"level": int(document.get("level") or 0),
+                      "footprint": [float(value) for value in footprint],
+                      "tiles": document["tiles"],
+                      "textures": document.get("textures") or []})
+        footprint = [float(value) for value in rectangle]
+    return {"levels": bands}
+
+
+def exterior_ring_pins(ring):
+    """Every pinned entry of a `lod_ring`, flat or multi-level."""
+    if not isinstance(ring, dict):
+        return []
+    bands = ring.get("levels")
+    if not isinstance(bands, list):
+        bands = [ring]
+    pins = []
+    for band in bands:
+        if not isinstance(band, dict):
+            continue
+        pins.extend(entry for entry in (band.get("tiles") or []) if isinstance(entry, dict))
+        pins.extend(entry for entry in (band.get("textures") or []) if isinstance(entry, dict))
+    return pins
+
+def fill_unresolved_pages(page_table_path):
+    """Give every unresolved land layer a real page instead of letting the frame paint it white.
+
+    A `terrain.land_layers` cell names a texture set per quadrant; when that set's diffuse cannot
+    be resolved (an FO4 material BGSM that is not on disk, a missing stock page) the renderer's
+    own fallback name is not in the frozen root either, so the quadrant renders blank. The
+    nearest honest thing a frame can do is reuse the page the rest of the block actually uses --
+    that is what a degraded bake looks like, and the receipt says how many keys were filled.
+    """
+    path = Path(page_table_path)
+    if not path.is_file():
+        return None
+    table = read_json(path)
+    rows = table.get("pages")
+    if not isinstance(rows, dict) or not rows:
+        return None
+    counts = {}
+    for row in rows.values():
+        page = (row or {}).get("page")
+        if (row or {}).get("status") == "resolved" and page:
+            counts[str(page)] = counts.get(str(page), 0) + 1
+    if not counts:
+        return {"resolved": 0, "filled": 0}
+    first = {}
+    for row in rows.values():
+        page = (row or {}).get("page")
+        if (row or {}).get("status") == "resolved" and page and page not in first:
+            first[page] = row
+    fallback_page = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+    template = first[fallback_page]
+    filled = 0
+    for row in rows.values():
+        if (row or {}).get("status") == "resolved" and row.get("page"):
+            continue
+        # Same page name, same pinned file: the frame samples one real texture instead of a
+        # missing one, and the receipt says how many keys were filled.
+        for key in ("page", "path", "bytes", "format"):
+            if key in template:
+                row[key] = template[key]
+        row["status"] = "resolved"
+        row["source"] = "block-fallback"
+        filled += 1
+    if filled:
+        write_atomic_json(path, table)
+    return {"resolved": len(counts), "filled": filled, "fallback": fallback_page}
+
+
+def command_worldspace_view(args):
+    """One command for a zero-config exterior frame: the chain in, a pinned job and one PNG out."""
+    if args.game is not None and args.game not in VIEW_GAMES:
+        raise WorkerError("view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
+    if args.cdb is not None:
+        raise WorkerError("view_cdb", "--cdb is starfield-only; the worldspace view is TES5/FO4")
+    if not isinstance(args.grid, list) or len(args.grid) != 4:
+        raise WorkerError("worldspace_grid",
+                          "--worldspace needs --grid x0 y0 x1 y1 (inclusive cell grid)")
+    grid_min = [int(args.grid[0]), int(args.grid[1])]
+    grid_max = [int(args.grid[2]), int(args.grid[3])]
+    if grid_min[0] > grid_max[0] or grid_min[1] > grid_max[1]:
+        raise WorkerError("worldspace_grid", "--grid needs x0 <= x1 and y0 <= y1")
+    worldspace_id = args.worldspace[2:] if args.worldspace[:2].lower() == "0x" else args.worldspace
+    require(bool(worldspace_id) and all(c in "0123456789abcdefABCDEF" for c in worldspace_id)
+            and len(worldspace_id) <= 8, "worldspace_form_id",
+            "--worldspace must be a hex form id: " + str(args.worldspace))
+    worldspace_id = worldspace_id.upper().zfill(8)
+    data_dir = worldspace_data_dir(args)
+    exporter = Path(godot_session.ordinary_path(str(args.exporter)))
+    require(exporter.is_file(), "view_exporter", "--exporter must be an existing executable")
+    terrain = worldspace_terrain(exporter, getattr(args, "terrain", None))
+    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
+        _xedit_call(pipe, "system.ping", {}, "xEdit session")
+        files = _xedit_call(pipe, "files.list", {}, "file list").get("files") or []
+        require(isinstance(files, list) and files, "xedit_files", "daemon reports no loaded files")
+        game = args.game or infer_game(pipe, files)
+        if game == "starfield":
+            raise WorkerError("worldspace_game",
+                              "starfield exteriors use the BTD terrain source; this command is TES5/FO4")
+        worldspace_file = _file_for_form_id(files, worldspace_id)
+        identity = _xedit_call(pipe, "records.get",
+                               {"file": worldspace_file, "formId": worldspace_id},
+                               "worldspace identity")
+    layout = new_session_layout(args.work_root, args.session_id)
+    session_dir = layout["session_dir"]
+    session_dir.mkdir(parents=True, exist_ok=True)
+    build_dir = session_dir / "build"
+    require(not build_dir.exists(), "worldspace_build",
+            "this session already holds a build; use a new session id")
+    clock0 = time.time()
+    built = run_worldspace_build(args, data_dir=data_dir, terrain=terrain, game=game,
+                                 file_name=worldspace_file, worldspace_id=worldspace_id,
+                                 build_dir=build_dir)
+    built_seconds = round(time.time() - clock0, 2)
+    land = read_json(build_dir / "land.json")
+    rows = read_json(build_dir / "roster.json")
+    require(bool(land.get("cells")), "worldspace_terrain",
+            "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
+    page_summary = fill_unresolved_pages(build_dir / "pages.json")
+    camera = worldspace_camera(land, grid_min, grid_max,
+                               [row for row in rows if row.get("model")],
+                               exterior_camera_argument(getattr(args, "camera", None)),
+                               height=getattr(args, "camera_height", None),
+                               distance=getattr(args, "camera_distance", None),
+                               yaw=getattr(args, "camera_yaw", None))
+    # The chain owns land/pages/package/ring pins; a view owns the frame: resolution, device,
+    # the cameras it renders and -- when asked -- its own ring documents.
+    job = read_json(build_dir / "job.json")
+    job["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
+    job["device"] = {"kind": args.device}
+    job["device_name"] = args.device_name
+    job["poses"] = [{"id": args.session_id, "camera": camera}]
+    if page_summary and page_summary.get("filled"):
+        # The table was rewritten after the chain pinned it: re-pin, or the job's own pin check
+        # (and the renderer) would read a stale byte count.
+        job["terrain_pages"] = pin(build_dir / "pages.json")
+    ring = getattr(args, "ring", None) or []
+    if ring:
+        job["lod_ring"] = ring_bands_from_documents(ring, grid_min, grid_max)
+    job_path = session_dir / "worldspace-job.json"
+    write_new_json(job_path, job)
+    godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
+    require(str(godot) not in ("", ".") and godot.is_file(), "godot",
+            "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
+    product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
+    runner = argparse.Namespace(**{**vars(args), "config": job_path, "dry_run": False})
+    result = run_exterior_job(runner, job, layout, godot, product_root)
+    out = Path(godot_session.ordinary_path(str(args.out)))
+    out.mkdir(parents=True, exist_ok=True)
+    png = out / (args.session_id + "-worldspace.png")
+    shutil.copy2(Path(result["frames"][0]["path"]), png)
+    receipt = {
+        "ok": True, "status": "captured", "session_id": args.session_id, "game": game,
+        "worldspace": {"file": worldspace_file, "formId": worldspace_id,
+                       "grid": {"min": grid_min, "max": grid_max},
+                       "identity": identity.get("object")},
+        "camera": camera,
+        "roster": built.get("roster") or {},
+        "land": built.get("land") or {},
+        "pages": dict(built.get("pages") or {}, **({"fallback": page_summary}
+                                                    if page_summary else {})),
+        "package": built.get("package") or {},
+        "ring": built.get("lod_ring") or job.get("lod_ring") or {},
+        "png": {"path": str(png), "bytes": png.stat().st_size},
+        "frames": [{"id": frame["id"], "path": frame["path"], "bytes": frame["bytes"]}
+                   for frame in result["frames"]],
+        "timings": {"build_s": built_seconds},
+        "terrain": result.get("terrain"), "objects": result.get("objects"),
+        "data_dir": str(data_dir), "root": str(build_dir / "root"),
+    }
+    write_new_json(out / (args.session_id + "-worldspace.json"), receipt)
+    return receipt
+
+
+
 def command_view(args):
     """Read records from a live xEdit daemon, export their package, render one camera, return the PNG."""
+    if getattr(args, "worldspace", None):
+        # A whole WRLD grid is its own pipeline (roster -> terrain -> pages -> job); the
+        # record/cell arms below stay exactly as they were.
+        return command_worldspace_view(args)
     if args.game is not None and args.game not in VIEW_GAMES:
         raise WorkerError("view_game", "--game must be one of %s" % (list(VIEW_GAMES),))
     root = None
     if args.root is not None:
         root = Path(godot_session.ordinary_path(str(args.root)))
         require(root.is_dir(), "view_root", "--root must be the frozen asset root directory")
+    elif args.asset_archive:
+        # Archive-only callers name the game archives directly; the freeze step below turns them
+        # into the root the exporter reads, so no loose root has to exist up front.
+        root = Path(godot_session.ordinary_path(str(args.asset_archive[0]))).parent
     elif not args.asset_source:
         raise WorkerError("view_root", "give --root, --asset-archive or --asset-source")
     exporter = Path(godot_session.ordinary_path(str(args.exporter)))
@@ -2163,11 +2694,12 @@ def command_view(args):
                 raise WorkerError("cell_form_id", "--cell must be a hex form id: " + args.cell)
             cell_id = cell_id.upper().zfill(8)
             cell_file = _file_for_form_id(files, cell_id)
-            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id)
+            roster_pages = []
+            rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers = build_cell_scene(rows)
-            require(bool(models), "cell_roster", "every REFR under the cell is a marker")
+            models, instances, markers, effects = build_cell_scene(rows)
+            require(bool(models), "cell_roster", "every REFR under the cell is a marker or an effect")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
             cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
@@ -2230,6 +2762,10 @@ def command_view(args):
                                          instances, aliases)
         export_root = asset_mirror
         argv[argv.index("--root") + 1] = str(export_root)
+        light_list = resolve_light_list(args, pipe, cell_file, cell_id, roster_pages,
+                                        args.game or infer_game(pipe), exporter)
+        if light_list is not None:
+            argv.extend(["--light-list", str(light_list)])
         if exporter_accepts_place_matrix_file(exporter):
             # One input path for every game: a whole cell does not fit in a Windows command line,
             # and the matrix form keeps the radians conversion in this worker only.
@@ -2312,27 +2848,29 @@ def command_view(args):
             cached_package.parent.mkdir(parents=True, exist_ok=True)
             argv[argv.index("--out") + 1] = str(cached_package)
             frozen = set()
-            for _attempt in range(24):
+
+            def ensure_missing(paths):
+                if freezer is not None:
+                    freezer.ensure(export_root, paths)
+                elif args.asset_source:
+                    materialize_mo2_paths(args.asset_source, paths, export_root)
+                else:
+                    raise WorkerError("export",
+                                      "the cell needs %s but no --asset-archive/--asset-source was "
+                                      "given" % paths[0])
+
+            def run_export():
                 shutil.rmtree(cached_package, ignore_errors=True)
-                payload = _exporter_payload(exporter, argv)
-                ledger = _skipped_ledger(payload)
-                paths = [path for path in (_skip_dependency(line) for line in ledger)
-                         if path and not (Path(export_root) / path).is_file()]
-                if payload.get("ok") is True and not paths:
-                    skipped = ledger
-                    break
-                if not paths:
-                    detail = payload.get("error") or payload.get("_stderr") or ""
-                    raise WorkerError("export", "exporter failed (%d): %s"
-                                      % (payload["_returncode"], json.dumps(detail)[:800]))
-                if freezer is None:
-                    raise WorkerError("export", "the cell needs %s but no --asset-archive was given"
-                                      % paths[0])
-                freezer.ensure(export_root, paths)
-                frozen.update(paths)
-                write_cell_refr_list(refr_list, instances, aliases)
-            else:
-                raise WorkerError("export", "the cell kept asking for new assets")
+                return _exporter_payload(exporter, argv)
+
+            def after_round():
+                frozen.update(frozen_paths)
+                if freezer is not None:
+                    write_cell_refr_list(refr_list, instances, aliases)
+
+            frozen_paths = set()
+            payload, skipped, frozen_paths = materialize_until_complete(
+                run_export, export_root, ensure_missing, after_round=after_round)
             for line in skipped:
                 logical, code, detail = _split_skip(line)
                 degraded.append({"logical_nif": logical, "reason": code, "detail": detail[:200],
@@ -2374,13 +2912,19 @@ def command_view(args):
             camera = interior_camera(bounds, instances, room_floor_z(instances))
         if camera is not None:
             remember_camera(cache_root, package_dir.name, frame, camera)
-    overview_near_value = None
+    overview_near_value = 72.0 if frame == "cell" else None
     timings["camera"] = round(time.time() - clock0, 2)
     interior_frame = cell_view is not None and args.frame == "interior"
     projection = args.projection or ("perspective" if interior_frame else "orthogonal")
     default_fov = 90.0 if frame == "cell" else 75.0
     fov = args.fov if args.fov is not None else (default_fov if projection == "perspective" else None)
     if cell_view is not None:
+        scene_document = read_json(scene)
+        scene_counts = scene_document.get("counts") or {}
+        if scene_document.get("cell_lighting"):
+            cell_view["cell_lighting"] = "package"
+        if "lights" in scene_counts:
+            cell_view["lights"] = int(scene_counts["lights"])
         cell_view["projection"] = projection
         cell_view["fov"] = fov
         if cell_bounds is not None:
@@ -2598,6 +3142,7 @@ def command_lod_tiles(args):
     tiles = []
     textures = {}
     skipped = []
+    page_index = None
     for gx, gy in coords:
         name = "%s.%d.%d.%d" % (args.worldspace, level, gx, gy)
         logical = "meshes/terrain/%s/%s.btr" % (args.worldspace, name)
@@ -2636,31 +3181,37 @@ def command_lod_tiles(args):
                 page_format = "png"
         if not source.is_file() and args.bgs_archive and args.archive:
             # The frozen root often carries the BTRs but not their atlases. Pull the page out
-            # of the stock archives here so the ring is self-contained either way.
-            for archive in args.archive:
-                proc = subprocess.run([str(args.bgs_archive), "extract", str(archive),
-                                       "--out", str(out / "extracted"), "--filter", page,
-                                       "--allow-game-data", "--json"],
-                                      capture_output=True, timeout=1800)
-                try:
-                    payload = json.loads(proc.stdout.decode("utf-8", "replace"))
-                except ValueError:
-                    payload = {}
-                if (payload.get("data") or {}).get("extracted_count"):
-                    source = out / "extracted" / page
-                    page_format = "dds"
-                    break
+            # of the stock archives here so the ring is self-contained either way. The archive's
+            # own spelling decides the match (`bgs-archive --filter` is case-sensitive, and FO4
+            # ships `Textures/Terrain/Commonwealth/Commonwealth.<L>.<x>.<y>.DDS`), so the shared
+            # freezer index resolves the lower-cased logical path for us.
+            if page_index is None:
+                import scene_asset_freeze
+                page_index = scene_asset_freeze.ArchiveIndex(args.bgs_archive, list(args.archive))
+                page_index.prefill()
+            try:
+                extracted = page_index.extract(out / "extracted", page)
+            except RuntimeError:
+                extracted = None
+            if extracted is not None and Path(extracted).is_file():
+                source = Path(extracted)
+                page_format = "dds"
         if not source.is_file():
             skipped.append({"tile": name, "reason": "page_missing", "page": page})
             continue
         if page_format == "dds" and args.page_format == "png":
             converted = _png_from_uncompressed_dds(source.read_bytes())
             if converted is None:
-                skipped.append({"tile": name, "reason": "page_convert_failed", "page": page})
-                continue
-            target_page = pages_dir / (Path(page).stem + ".png")
-            target_page.write_bytes(converted)
-            page_format = "png"
+                # Not an uncompressed surface: a shipped BC1/BC3 page is something Godot's own
+                # `load_dds_from_buffer` reads, so ship the DDS rather than dropping the band's
+                # texture (FO4 LOD atlases are compressed; TES5's are not).
+                target_page = pages_dir / (Path(page).stem + Path(source).suffix)
+                shutil.copyfile(source, target_page)
+                page_format = "dds"
+            else:
+                target_page = pages_dir / (Path(page).stem + ".png")
+                target_page.write_bytes(converted)
+                page_format = "png"
         else:
             target_page = pages_dir / (Path(page).stem + Path(source).suffix)
             shutil.copyfile(source, target_page)
@@ -2708,14 +3259,28 @@ def command_terrain_pages(args):
         import scene_asset_freeze
         freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, [str(path) for path in args.asset_archive])
         freezer.prefill()
+    loose_root = Path(godot_session.ordinary_path(str(args.data_dir))) if args.data_dir else None
 
     def extract(logical):
-        if freezer is None:
-            return None
-        try:
-            return str(freezer.extract(assets, logical))
-        except RuntimeError:
-            return None
+        """A material/texture the layer needs: the archives first, then the game's loose files.
+
+        FO4 ships its landscape `.bgsm` materials loose under `Data\\Materials`, and a TXST's
+        diffuse is only reachable through that material (`MNAM`), so archive-only extraction
+        leaves most Commonwealth layers unresolved.
+        """
+        if freezer is not None:
+            try:
+                return str(freezer.extract(assets, logical))
+            except RuntimeError:
+                pass
+        if loose_root is not None:
+            source = loose_root / logical.replace("\\", "/")
+            if source.is_file():
+                target = assets / logical.replace("\\", "/")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                return str(target)
+        return None
 
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         _xedit_call(pipe, "system.ping", {}, "xEdit session")
@@ -2857,51 +3422,11 @@ def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config
     ]
 
 
-def command_exterior_view(args):
-    """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
-    layout = new_session_layout(args.work_root, args.session_id)
-    require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
-            "--adapter-index must be a non-negative integer")
-    godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
-    require(str(godot) not in ("", ".") and godot.is_file(), "godot",
-            "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
-    product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
-    job = read_json(Path(godot_session.ordinary_path(args.config)))
-    require(str(job.get("schema")) == "bgs-scene-exterior-view/v1", "exterior_schema",
-            "config schema must be bgs-scene-exterior-view/v1")
-    require(str(job.get("device_name")) == args.device_name, "exterior_device",
-            f"config device_name != --device-name {args.device_name!r}")
-    def check_pin(label, pin):
-        path = Path(str(pin["path"]))
-        require(path.is_absolute() and path.is_file(), "exterior_pin", f"{label} pin is not an absolute file")
-        data = read_bounded(path, 268435456)
-        require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
-                "exterior_pin", f"{label} pin does not match the file bytes")
-
-    for key in ("land", "package", "terrain_page"):
-        pin = job.get(key)
-        if pin is not None:
-            check_pin(key, pin)
-    # TES5 LOD4 far ring: every tile envelope and every page is pinned like the near block.
-    ring = job.get("lod_ring")
-    if isinstance(ring, dict):
-        for entry in ring.get("tiles", []):
-            check_pin(f"lod_ring tile {entry.get('tile', '?')}", entry)
-        for entry in ring.get("textures", []):
-            check_pin(f"lod_ring texture {entry.get('page', '?')}", entry)
-    # The Starfield BTD grid is a second terrain source: {source, mesh, index, heights,
-    # materials[], grid}. Its pins are checked here exactly like the land document so a
-    # stale terrain cannot reach the viewer.
-    terrain = job.get("terrain")
-    if isinstance(terrain, dict):
-        for key in ("mesh", "index", "heights"):
-            pin = terrain.get(key)
-            if isinstance(pin, dict):
-                check_pin("terrain." + key, pin)
-        for index, pin in enumerate(terrain.get("materials") or []):
-            if isinstance(pin, dict):
-                check_pin(f"terrain.materials[{index}]", pin)
-    layout["session_dir"].mkdir(parents=True)
+def run_exterior_job(args, job, layout, godot, product_root):
+    """Stage, launch and verify one exterior job; shared by `exterior-view` and `view --worldspace`."""
+    # A worldspace view creates its session directory (and its chain output) before the job
+    # reaches this point, so this must not insist on creating it fresh.
+    layout["session_dir"].mkdir(parents=True, exist_ok=True)
     output = layout["job"] / "output"
     output.mkdir(parents=True, exist_ok=True)
     staged = dict(job)
@@ -2952,6 +3477,49 @@ def command_exterior_view(args):
             "receipt": str(receipt_path),
             "frames": [{"id": f["id"], "path": f["path"], "bytes": f["bytes"]} for f in receipt.get("frames", [])],
             "terrain": receipt.get("terrain"), "objects": receipt.get("objects")}
+
+def command_exterior_view(args):
+    """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
+    layout = new_session_layout(args.work_root, args.session_id)
+    require(isinstance(args.adapter_index, int) and args.adapter_index >= 0, "adapter",
+            "--adapter-index must be a non-negative integer")
+    godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
+    require(str(godot) not in ("", ".") and godot.is_file(), "godot",
+            "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
+    product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
+    job = read_json(Path(godot_session.ordinary_path(args.config)))
+    require(str(job.get("schema")) == "bgs-scene-exterior-view/v1", "exterior_schema",
+            "config schema must be bgs-scene-exterior-view/v1")
+    require(str(job.get("device_name")) == args.device_name, "exterior_device",
+            f"config device_name != --device-name {args.device_name!r}")
+    def check_pin(label, pin):
+        path = Path(str(pin["path"]))
+        require(path.is_absolute() and path.is_file(), "exterior_pin", f"{label} pin is not an absolute file")
+        data = read_bounded(path, 268435456)
+        require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
+                "exterior_pin", f"{label} pin does not match the file bytes")
+
+    for key in ("land", "package", "terrain_page", "terrain_pages"):
+        pin = job.get(key)
+        if pin is not None:
+            check_pin(key, pin)
+    # Far LOD ring -- one band per level, or the flat single-band shape older jobs use. Every
+    # tile envelope and every page is pinned like the near block.
+    for entry in exterior_ring_pins(job.get("lod_ring")):
+        check_pin("lod_ring %s" % (entry.get("tile") or entry.get("page") or "?",), entry)
+    # The Starfield BTD grid is a second terrain source: {source, mesh, index, heights,
+    # materials[], grid}. Its pins are checked here exactly like the land document so a
+    # stale terrain cannot reach the viewer.
+    terrain = job.get("terrain")
+    if isinstance(terrain, dict):
+        for key in ("mesh", "index", "heights"):
+            pin = terrain.get(key)
+            if isinstance(pin, dict):
+                check_pin("terrain." + key, pin)
+        for index, pin in enumerate(terrain.get("materials") or []):
+            if isinstance(pin, dict):
+                check_pin(f"terrain.materials[{index}]", pin)
+    return run_exterior_job(args, job, layout, godot, product_root)
 
 
 def build_parser():
@@ -3016,6 +3584,8 @@ def build_parser():
                        help="directory the resolved DDS pages are materialised into")
     pages.add_argument("--file", help="plugin holding the LTEX records (default: the document's own)")
     pages.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
+    pages.add_argument("--data-dir", type=Path,
+                       help="game Data directory: loose materials (FO4 .bgsm) the archives do not hold")
     pages.add_argument("--asset-archive", action="append", type=Path,
                        help="archive searched for the resolved DDS pages (repeatable)")
 
@@ -3081,6 +3651,28 @@ def build_parser():
     view.add_argument("--record", action="append", metavar="FILE:FORMID",
                       help="REFR to include; repeat for several instances")
     view.add_argument("--cell", help="CELL form id; the command reads that cell's own REFR roster")
+    view.add_argument("--worldspace", help="WRLD form id: render an inclusive cell grid of that exterior")
+    view.add_argument("--grid", nargs=4, type=int, metavar=("X0", "Y0", "X1", "Y1"),
+                      help="inclusive cell grid for --worldspace, e.g. 4 -12 6 -10")
+    view.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT,
+                        help="whole exterior-job budget (s) for --worldspace")
+    view.add_argument("--ring", type=Path, action="append",
+                      help="pinned bgs-scene-lod-tiles/v1 document for one far-LOD band, innermost "
+                           "first; repeat for several levels (default: the chain builds levels 4,16)")
+    view.add_argument("--ring-levels", default="4,16",
+                      help="far-LOD levels the chain builds when --ring is not given (default 4,16)")
+    view.add_argument("--camera-height", type=float,
+                      help="exterior overview eye height above the sampled ground (default 750)")
+    view.add_argument("--camera-distance", type=float,
+                      help="exterior overview aim distance (default 2600 game units)")
+    view.add_argument("--camera-yaw", type=float,
+                      help="exterior overview bearing in degrees; default picks the least occluded "
+                           "of 0/90/180/270 by camera_view_hint")
+    view.add_argument("--data-dir", type=Path,
+                      help="game Data directory the exterior chain freezes assets from "
+                           "(the MCP session supplies it; --asset-source data:<Data> also works)")
+    view.add_argument("--terrain", type=Path,
+                      help="bgs-scene-terrain executable (else next to --exporter)")
     view.add_argument("--max-models", type=int, default=512,
                       help="model ceiling handed to the exporter (default 512)")
     view.add_argument("--max-instances", type=int, default=None,
@@ -3099,6 +3691,9 @@ def build_parser():
                            "(default, used by --cell)")
     view.add_argument("--root", type=Path, help="frozen asset root the exporter reads")
     view.add_argument("--cdb", type=Path, help="explicit CDB (starfield only)")
+    view.add_argument("--light-list", type=Path,
+                      help="authored light/XCLL text for the exporter (else BGS_SCENE_LIGHT_LIST, "
+                           "else generated from the session when that module exists)")
     view.add_argument("--exporter", required=True, type=Path, help="bgs-scene-export executable")
     view.add_argument("--root-block", type=int,
                       help="explicit NIF footer root; omitted = auto (starfield discovers it with --diagnostic)")
@@ -3174,4 +3769,5 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

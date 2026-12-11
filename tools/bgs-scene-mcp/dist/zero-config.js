@@ -12,9 +12,9 @@
  *    (MO2 priority for an MO2 session, the game's own BSA/BA2 set for a stock
  *    session), into a scratch directory owned by the scene work root.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 export const VIEW_GAMES = ["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"];
@@ -168,28 +168,125 @@ export function frozenCacheKey(game, session, nifs) {
     });
     return createHash("sha256").update(material).digest("hex").slice(0, 20);
 }
-/**
- * Remove materialized roots whose xEdit session is no longer registered (the session
- * closed or its MCP went away), so a long-lived scene MCP does not keep a closed
- * session's assets on disk. Returns the entries it deleted.
- */
-export function pruneFrozenCache(workRoot, liveSessionIds) {
-    const cacheRoot = frozenCacheRoot(workRoot);
-    if (!existsSync(cacheRoot))
+export const FROZEN_CACHE_MAX_BYTES = 2 * 1024 ** 3;
+const ORPHAN_GRACE_MS = 60 * 60 * 1000;
+const CACHE_ENTRY = /^(xs_[0-9a-f]+)-[0-9a-f]{20}$/;
+/** The same per-entry lease protects materialization/export and eviction, even
+ * with separate MCP processes. Publish a nonempty claim atomically by rename. */
+export function tryLeaseCacheEntry(path) {
+    const lock = `${path}.lock`;
+    try {
+        if (lstatSync(lock).isDirectory()) {
+            for (const file of readdirSync(lock)) {
+                const holder = /^owner-([1-9]\d*)-[0-9a-f-]+$/.exec(file);
+                if (!holder || isPidAlive(Number(holder[1])))
+                    continue;
+                const marker = join(lock, file);
+                // An orphan child may still finish reading after its MCP host dies.
+                if (Date.now() - lstatSync(marker).mtimeMs < ORPHAN_GRACE_MS)
+                    continue;
+                unlinkSync(marker);
+            }
+            try {
+                rmdirSync(lock);
+            }
+            catch { /* still claimed */ }
+        }
+    }
+    catch { /* absent or another process already retired it */ }
+    const token = `owner-${process.pid}-${randomUUID()}`;
+    const staging = `${lock}.${token}`;
+    try {
+        mkdirSync(staging);
+        writeFileSync(join(staging, token), "", { flag: "wx" });
+        renameSync(staging, lock);
+    }
+    catch {
+        rmSync(staging, { recursive: true, force: true });
+        return undefined;
+    }
+    return () => {
+        try {
+            unlinkSync(join(lock, token));
+        }
+        catch { /* already gone */ }
+        try {
+            rmdirSync(lock);
+        }
+        catch { /* absent or claimed by the next owner */ }
+    };
+}
+function directoryBytes(path) {
+    return readdirSync(path, { withFileTypes: true }).reduce((sum, entry) => {
+        const child = join(path, entry.name);
+        if (entry.isDirectory())
+            return sum + directoryBytes(child);
+        return sum + (entry.isFile() ? lstatSync(child).size : 0);
+    }, 0);
+}
+/** Sweep confirmed orphans after an hour, then trim idle entries by last use. */
+export function pruneFrozenCache(workRoot, liveSessionIds, { now = Date.now(), maxBytes = FROZEN_CACHE_MAX_BYTES } = {}) {
+    const root = frozenCacheRoot(workRoot);
+    if (!existsSync(root) || !lstatSync(root).isDirectory())
         return [];
     const removed = [];
-    for (const entry of readdirSync(cacheRoot, { withFileTypes: true })) {
-        if (!entry.isDirectory())
+    const entries = [];
+    const access = (path) => {
+        const marker = join(path, ".complete.json");
+        return existsSync(marker) ? lstatSync(marker).mtimeMs : lstatSync(path).mtimeMs;
+    };
+    const drop = (name, path) => {
+        rmSync(path, { recursive: true, force: true });
+        removed.push(name);
+    };
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+        const match = CACHE_ENTRY.exec(entry.name);
+        if (!entry.isDirectory() || !match)
             continue;
-        const sessionId = entry.name.split("-")[0];
-        if (liveSessionIds.has(sessionId))
+        const path = join(root, entry.name);
+        try {
+            const orphan = join(path, ".orphaned");
+            const marked = existsSync(orphan);
+            if (liveSessionIds && (marked || !liveSessionIds.has(match[1]))) {
+                const release = tryLeaseCacheEntry(path);
+                if (release) {
+                    try {
+                        if (liveSessionIds.has(match[1]))
+                            rmSync(orphan, { force: true });
+                        else if (!existsSync(orphan))
+                            writeFileSync(orphan, String(now), { flag: "wx" });
+                        else if (now - Number(readFileSync(orphan, "utf8")) >= ORPHAN_GRACE_MS) {
+                            drop(entry.name, path);
+                            continue;
+                        }
+                    }
+                    finally {
+                        release();
+                    }
+                }
+            }
+            entries.push({ name: entry.name, path, at: access(path), size: directoryBytes(path) });
+        }
+        catch { /* raced another sweep, a writer, or a filesystem error */ }
+    }
+    let total = entries.reduce((sum, row) => sum + row.size, 0);
+    for (const entry of entries.sort((a, b) => a.at - b.at || a.name.localeCompare(b.name))) {
+        if (total <= maxBytes)
+            break;
+        const release = tryLeaseCacheEntry(entry.path);
+        if (!release)
             continue;
         try {
-            rmSync(join(cacheRoot, entry.name), { recursive: true, force: true });
-            removed.push(entry.name);
+            // Someone may have reused/refreshed it between inventory and eviction.
+            if (lstatSync(entry.path).isDirectory() && access(entry.path) === entry.at)
+                drop(entry.name, entry.path);
+            else
+                continue;
+            total -= entry.size;
         }
-        catch {
-            // A directory held open by a reader is retried on the next prune.
+        catch { /* retry next sweep */ }
+        finally {
+            release();
         }
     }
     return removed;
@@ -217,17 +314,36 @@ function run(command, args, env, timeoutMs) {
  * consumes as its frozen root.
  */
 export async function materializeAssetRoot(options) {
-    const { python, assetsEngineSrc, workRoot, sessionKey, game, session, nifs } = options;
-    // Reuse an earlier view's materialized root for the same session + asset set; the
-    // worker owns `<sessionKey>-root` (cell mirror) and `<sessionKey>-assets` (freeze),
-    // so the cache lives in its own tree keyed by the xEdit session id.
+    const { workRoot, game, session, nifs } = options;
     const key = frozenCacheKey(game, session, nifs);
-    const cacheEntry = join(frozenCacheRoot(options.cacheRoot ?? workRoot), `${session.sessionId}-${key}`);
+    const name = `${session.sessionId}-${key}`;
+    if (!CACHE_ENTRY.test(name))
+        throw new Error("Invalid xEdit cache session id");
+    const shared = frozenCacheRoot(options.cacheRoot ?? workRoot);
+    mkdirSync(shared, { recursive: true });
+    if (!lstatSync(shared).isDirectory())
+        throw new Error("Frozen cache root must be an ordinary directory");
+    const path = join(shared, name);
+    const release = tryLeaseCacheEntry(path);
+    // A parallel view can still render without waiting on or writing into the
+    // first one's leased cache entry. Its own work root is already disposable.
+    const cacheEntry = release ? path : join(workRoot, `private-${name}`);
+    try {
+        return { ...(await materializeInto(options, key, cacheEntry)), release: release ?? (() => { }) };
+    }
+    catch (error) {
+        release?.();
+        throw error;
+    }
+}
+async function materializeInto(options, key, cacheEntry) {
+    const { python, assetsEngineSrc, workRoot, sessionKey, game, session, nifs } = options;
     const marker = join(cacheEntry, ".complete.json");
     if (existsSync(marker) && nifs.every((nif) => existsSync(join(cacheEntry, nif)))) {
+        const now = new Date();
+        utimesSync(marker, now, now);
         return { root: cacheEntry, cached: true, cacheEntry, report: "", stats: undefined, missing: [] };
     }
-    rmSync(cacheEntry, { recursive: true, force: true });
     const instanceDir = join(workRoot, `${sessionKey}-instance`);
     const root = cacheEntry;
     const pathsFile = join(workRoot, `${sessionKey}-frozen-paths.txt`);

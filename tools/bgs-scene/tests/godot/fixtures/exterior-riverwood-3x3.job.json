@@ -1,0 +1,82 @@
+{
+  "schema": "bgs-scene-exterior-view/v1",
+  "land": {
+    "path": "<regenerated>",
+    "bytes": 233900,
+    "sha256": "b2b7ae8effb3c95072e46d3c916212bf218aee05916cedf4fe39a1e8e3d6bd17"
+  },
+  "package": {
+    "path": "<regenerated>",
+    "bytes": 1703313,
+    "sha256": "ebd82f7c57350526103036f79ab589b9570a5c2d149432c09890246d37e45db2"
+  },
+  "terrain_pages": {
+    "path": "<regenerated>",
+    "bytes": 6025,
+    "sha256": "635da7b2caf46b1cee11263e37ab210c5bc4fe7c5e41ead8b96e577313a499a1"
+  },
+  "resolution": {
+    "width": 1280,
+    "height": 720
+  },
+  "device": {
+    "kind": "hardware"
+  },
+  "device_name": "NVIDIA GeForce RTX 4090",
+  "frames_per_pose": 6,
+  "ground_objects": true,
+  "terrain_page_size": 128,
+  "poses": [
+    {
+      "id": "riverwood",
+      "camera": {
+        "eye": [
+          23632.0,
+          4200.0,
+          52304.0
+        ],
+        "look_at": [
+          18432.0,
+          300.0,
+          47104.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "fov": 60.0
+      }
+    }
+  ],
+  "lod_ring": {
+    "footprint": [
+      16384.0,
+      16384.0
+    ],
+    "tiles": [
+      {
+        "path": "<regenerated>",
+        "bytes": 62202,
+        "sha256": "7b1f77fddfdef5aa3d5d2b822547226ed1d570a5cb6773e8690ee27b952b89d3"
+      },
+      {
+        "path": "<regenerated>",
+        "bytes": 62664,
+        "sha256": "7f95769cd1b6ff996de225d36a6c7412289efe53b6915c9277644ec81a7c32a9"
+      },
+      {
+        "path": "<regenerated>",
+        "bytes": 63509,
+        "sha256": "23f12013df2ece4ee84559c063edd29a17dad1b6fe2dec526a3452596d185c9c"
+      },
+      {
+        "path": "<regenerated>",
+        "bytes": 62642,
+        "sha256": "c1e9df1072e4f0deecd2bf7ae7b37b897a8cadea0d39b62e276ab8848b131333"
+      }
+    ],
+    "textures": []
+  }
+}
+

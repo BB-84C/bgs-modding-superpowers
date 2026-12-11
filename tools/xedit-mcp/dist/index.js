@@ -416,11 +416,52 @@ export const TOOL_DEFINITIONS = [
         },
     },
     {
+        name: "xedit_diff_against_master",
+        description: "Requires the daemon to be ready (contract 0.36+). Element-level difference between an in-memory override and the record it overrides: answers 'what did I actually change' without walking every element twice. Every diff entry carries {path, kind: changed|added|removed, old, new}; path and the values use the same string form xedit_call('elements.set_value') accepts, so an entry can be fed straight back to undo or correct the edit. The record header (flags/formVersion/bookkeeping) is excluded. A record that is not an override answers isOverride:false with diffCount 0. Use limit to cap the walk (default 400, ceiling 4000); truncated reports when it stopped early.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                file: {
+                    type: "string",
+                    minLength: 1,
+                    description: "Plugin filename that holds the override, e.g. 'XeDiffTest.esp'.",
+                },
+                formId: {
+                    type: "string",
+                    pattern: FORM_ID_PATTERN,
+                    description: "FormID of the (overriding) record as hex, with or without 0x prefix.",
+                },
+                limit: {
+                    type: "number",
+                    minimum: 1,
+                    maximum: 4000,
+                    description: "Maximum number of differing elements to return (default 400, ceiling 4000).",
+                },
+            },
+            required: ["file", "formId"],
+            additionalProperties: false,
+        },
+    },
+    {
+        name: "xedit_build_references",
+        description: "Build the daemon's reverse-reference table on demand (contract 0.35+), so a session that started without it (the default since 0.34) can use records.referenced_by without restarting and without losing in-memory edits. BLOCKING: the daemon runs this synchronously and answers no other command until it returns — measured 87 s for TES5 with five masters and 621 s for Starfield with ten stock plugins; this tool owns a 900 s transport budget for that reason. Idempotent: calling it when the table already exists returns alreadyBuilt:true immediately. Prefer xedit_start({buildRefs:true}) when you know up front that references are needed; use this only for a session that is already running.",
+        inputSchema: {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+        },
+    },
+    {
         name: "xedit_call",
         description: "Requires the daemon to be ready. Atomic passthrough for native daemon commands except lifecycle-owned session.flush, still in-harness (audit + rules + precheck still apply). " +
             "Use xedit_list_capabilities to enumerate the live command set. For multi-record read/edit work, prefer the scripts.write + scripts.run recipe: " +
             "xedit_call({ command: 'scripts.write', args: { id: 'Agent/my-procedure', source: '<Pascal>', overwrite: true } }) followed by " +
             "xedit_call({ command: 'scripts.run', args: { id: 'Agent/my-procedure', targets: [{file, formId}, ...], timeoutMs: 30000, maxStatements: 1000000 } }). " +
+            "cell.references takes an optional includeLightRadius:true that returns light data per reference in one call instead of one elements.children walk per light. " +
+            "TES5/FO4: lightRadius {value, unit:'native BU'} from the reference's own XRDS (stored negated — use abs). " +
+            "Starfield: lightRadius is {value, unit:'native', unitNote} because its XRDS is NOT a world-unit radius, plus lightData (REFR XLIG: fovOffAxis/luminousScale/endDistanceCap/nearClip/innerFov/shadowOffset), " +
+            "areaLight (REFR XALD: width/height/radius/isDiffuse) and baseLight (LIGH DAT2: radius/falloff/fov/nearClip/luminousPower/radiusFalloffExponent). Do not treat Starfield's XRDS as metres. " +
+            "Without the flag the reply is byte-identical. " +
             "Fast-fails with code='not_ready' if the daemon is not ready.",
         inputSchema: {
             type: "object",
@@ -476,22 +517,25 @@ export async function main() {
                 else if (runtime.isDefunct())
                     failedIds.push(runtime.id);
             }
-            const retire = (id, code, summary) => {
+            const retire = (id, code, summary, failure) => {
                 sessions.delete(id);
                 return jsonResult({
                     ok: false,
                     tool: name,
                     code,
                     summary,
-                    data: { sessions: sessions.all().map((runtime) => runtime.snapshot()) },
+                    ...(typeof failure?.hint === "string" ? { hint: failure.hint } : {}),
+                    data: { ...failure, sessions: sessions.all().map((runtime) => runtime.snapshot()) },
                 }, true);
             };
             if (requested && deadIds.includes(requested)) {
                 return retire(requested, "session_dead", `Session ${requested}: the xEdit daemon exited unexpectedly; the session is retired.`);
             }
             if (requested && failedIds.includes(requested)) {
-                const failure = sessions.get(requested)?.failureError() ?? "launch failed";
-                return retire(requested, "session_failed", `Session ${requested}: ${failure} (no daemon left; the session is retired).`);
+                const failed = sessions.get(requested);
+                const failure = failed?.failureError() ?? "launch failed";
+                const details = failed?.statusFields();
+                return retire(requested, details?.code === "data_occupied" ? "data_occupied" : "session_failed", `Session ${requested}: ${failure} (no daemon left; the session is retired).`, details);
             }
             for (const deadId of deadIds)
                 sessions.delete(deadId);

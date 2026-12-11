@@ -9,6 +9,8 @@ import { xeditSessionTool } from "./tools/session.js";
 import { xeditListCapabilitiesTool } from "./tools/list-capabilities.js";
 import { makeFindRecordHandler } from "./tools/find-record.js";
 import { makeReadRecordHandler } from "./tools/read-record.js";
+import { makeDiffAgainstMasterHandler } from "./tools/diff-against-master.js";
+import { makeBuildReferencesHandler } from "./tools/build-references.js";
 import { makeInspectConflictsHandler } from "./tools/inspect-conflicts.js";
 import { makeInspectConflictsDeepHandler } from "./tools/inspect-conflicts-deep.js";
 import { makeFindRecordsByPatternHandler } from "./tools/find-records-by-pattern.js";
@@ -48,6 +50,18 @@ export function buildServerToolset(opts) {
     const listCaps = xeditListCapabilitiesTool({ adapter: opts.adapter, getContext: getCtx, audit });
     const find = makeFindRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
     const read = makeReadRecordHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
+    const diffAgainstMaster = makeDiffAgainstMasterHandler({
+        adapter: opts.adapter,
+        registry,
+        audit,
+        getContext: getCtx,
+    });
+    const buildReferences = makeBuildReferencesHandler({
+        adapter: opts.adapter,
+        registry,
+        audit,
+        getContext: getCtx,
+    });
     const inspect = makeInspectConflictsHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
     const inspectDeep = makeInspectConflictsDeepHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
     const findByPattern = makeFindRecordsByPatternHandler({ adapter: opts.adapter, registry, audit, getContext: getCtx });
@@ -82,6 +96,8 @@ export function buildServerToolset(opts) {
         xedit_find_records_by_pattern: findByPattern,
         xedit_create_child_record: createChild,
         xedit_navigate_ancestry: navigateAncestry,
+        xedit_diff_against_master: diffAgainstMaster,
+        xedit_build_references: buildReferences,
         xedit_call: trackCreated,
     };
     return {
@@ -162,6 +178,17 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
         description: "Default false. Passes xEdit's -buildrefs so the daemon builds its reference table at startup; without it records.referenced_by refuses with code references_not_built. The build costs startup time on a large load order, so opt in per launch, and call xedit_restart to change it on a live session.",
     },
 };
+/** Only the native Stock conflict check attests that this PID holds the target.
+ * A later readiness error can also mention a PID: that is the failed launch's
+ * own child and must not be presented as the blocker. */
+export function stockDataOccupancy(reason) {
+    const marker = "Another editor/game already holds this target; no Stock process was started:";
+    const offset = reason.indexOf(marker);
+    if (offset < 0)
+        return undefined;
+    const match = /\bpid ([1-9][0-9]*) ([^\s;]+\.exe) holds the same Data directory\b/i.exec(reason.slice(offset + marker.length));
+    return match ? { pid: Number(match[1]), executable: match[2] } : undefined;
+}
 // Helper to build the MCP CallTool response. Return type is loose so the
 // SDK's expected ServerResult shape is satisfied without import-coupling.
 export function jsonResult(body, isError = false) {
@@ -191,6 +218,14 @@ export function statusFields(state, daemon, lastFlush) {
     }
     else if (state.status === "failed") {
         out.error = state.error;
+        if (state.blocker) {
+            out.code = "data_occupied";
+            out.holder = state.blocker;
+            out.hint = `PID ${state.blocker.pid} (${state.blocker.executable}) already holds this Data. `
+                + "Use xedit_status to match the PID to a session. Reuse that session if it is yours and compatible, "
+                + "or stop it with xedit_stop after resolving pending changes. If it is not your session, "
+                + "coordinate with its owner or choose a different approved Data directory, then retry xedit_start. Do not kill by process name.";
+        }
         out.failedAt = state.at;
         if (daemon)
             out.daemonPid = daemon.pid;
@@ -502,7 +537,7 @@ export class XeditSessionRuntime {
                 if (launchGen !== this.launchGeneration) {
                     return;
                 }
-                this.state = { status: "failed", error: msg, at: Date.now() };
+                this.state = { status: "failed", error: msg, at: Date.now(), blocker: err instanceof OwnedFailure ? stockDataOccupancy(msg) : undefined };
                 forgetXeditSession(this.id);
                 if (err instanceof RetainedLaunchError)
                     this.ordinaryCloseUnconfirmed = err;

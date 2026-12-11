@@ -233,7 +233,12 @@ func _load() -> void:
 		return
 	var report := []
 	if not bool(_config.get("hide_near_geometry", false)):
-		report = LodRingLayer.add_near(_world, cells, _images, 1024.0, true)
+		var block_native := _near_block_rect(cells)
+		var block_rect: Array = []
+		if block_native.size() == 4:
+			block_rect = [float(block_native[0]), float(block_native[1]),
+				-float(block_native[3]), -float(block_native[2])]
+		report = LodRingLayer.add_near(_world, cells, _images, 1024.0, true, {}, block_rect)
 	_terrain_cells = cells
 	_terrain = {"cells": cells.size(), "surfaces": report.size(),
 		"pages": _images.size(), "page_source": _page_source,
@@ -546,24 +551,23 @@ func _load_ring_tiles(level_cfg: Dictionary, skipped: Array) -> Dictionary:
 			normal = ""
 		tiles[tile_name] = {"positions": world, "uvs": uvs, "indices": indices,
 			"diffuse": diffuse, "normal": normal}
-	if unified_page.is_empty() and not tiles.is_empty():
-		# One page per level: pick the one most of this level's tiles reference, so the level reads
-		# as one continuous surface instead of a grid of tone patches.
-		var counts: Dictionary = {}
-		for name in tiles.keys():
-			var page := str(tiles[name].get("diffuse", ""))
-			counts[page] = int(counts.get(page, 0)) + 1
-		var best := ""
-		var best_count := 0
-		for page in counts.keys():
-			if int(counts[page]) > best_count:
-				best = str(page)
-				best_count = int(counts[page])
-		if not best.is_empty():
-			unified_page = best
-			for name in tiles.keys():
-				tiles[name]["diffuse"] = best
+	# Each tile keeps its own page: TES5/FO4 LOD pages differ a lot per tile (snow / tundra /
+	# water), and a per-level "most common page" wipes those materials out. A job may still pin
+	# unified_page explicitly; the tile borders are cross-faded in add_ring instead.
 	level_cfg["unified_page"] = unified_page
+	# A level that produced no tile must say so: an empty page table used to load every tile
+	# with no material, draw nothing and still report success (silent failure).
+	if tiles.is_empty():
+		_fail_detail = {"level": int(level_cfg.get("level", 0)), "skipped": skipped,
+			"footprint": level_cfg.get("footprint", [])}
+		_fail("lod_ring_no_tiles", 65)
+		return {}
+	var pages_declared: Array = level_cfg.get("textures", [])
+	if not pages_declared.is_empty() and unified_page.is_empty():
+		_fail_detail = {"level": int(level_cfg.get("level", 0)), "pages": pages_declared.size(),
+			"skipped": skipped}
+		_fail("lod_ring_no_pages", 65)
+		return {}
 	return tiles
 
 
@@ -571,6 +575,9 @@ func _load_lod_ring(near_cells: Dictionary) -> Dictionary:
 	var ring_cfg: Dictionary = _config.get("lod_ring", {})
 	if ring_cfg.is_empty():
 		return {}
+	# Discriminator: force the ring's normals to (0,1,0) so a boundary line that disappears is a
+	# normal discontinuity and one that stays is geometry.
+	LodRingLayer.flat_ring_normals = bool(ring_cfg.get("debug_flat_ring_normals", false))
 	if ring_cfg.has("levels"):
 		return _load_lod_ring_levels(near_cells)
 	return _load_ring_band(ring_cfg, near_cells, _near_block_rect(near_cells), true)

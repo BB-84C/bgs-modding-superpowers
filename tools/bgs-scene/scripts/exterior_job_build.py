@@ -1,28 +1,43 @@
 """Build every input an exterior-view job needs for one TES5 exterior grid block.
 
-The product still has no single command that turns "render this grid block" into a job
-config: the pieces exist (`cell.references` for the roster, `terrain.land_layers` for the
-ground, `terrain-pages` for the layered ground pages, `export-scene-package` for the
-objects, `bgs-scene-terrain inspect-land` for the LOD4 ring) but nothing wires them
-together. This module is that wiring for TES5, used by the release smoke and by anyone
-who wants an exterior frame without re-deriving the chain by hand.
+The product has the pieces -- `cell.references` for the roster, `terrain.land_layers` for the
+ground, `terrain-pages` for the layered ground pages, `export-scene-package` for the objects,
+`bgs-scene-terrain inspect-land` for the LOD4 ring -- but nothing wires them together into a
+`bgs-scene-exterior-view/v1` job. This module is that wiring for TES5.
 
-It writes, under `--out`:
+Two ways to get the daemon data:
+
+* `--xedit-pid PID` -- talk to a running automation daemon over its pipe;
+* `--land-json FILE --roster-json FILE` -- take documents already fetched through the xEdit MCP
+  (`terrain.land_layers` result and the `cell.references` rows), which is how the release smoke
+  drives it: the MCP owns the session, this builder owns the files.
+
+Output under `--out`:
+
   land.json          the `terrain.land_layers` document for the block
-  refr-list/         the roster rows (radians) plus the place-matrix input
-  root/              the frozen asset root (NIFs, textures, LOD4 BTRs)
-  pages/             resolved ground DDS pages + pages.json (`bgs-scene-terrain-pages/v1`)
+  roster.json        the REFR/ACHR rows the package was built from
+  root/              frozen asset root (NIFs, their textures, the LOD4 BTRs)
+  root-mirror/       hardlink mirror with underscore aliases for paths that carry spaces
+  refr-list.txt      the exporter's `--refr-list` rows (radians)
+  pages/ pages.json  resolved ground DDS pages and their pin table
   lod/               LOD4 tile envelopes
-  package/           the exported scene package (`scene.json`)
-  job.json           the `bgs-scene-exterior-view/v1` config, ready for `exterior-view`
+  package/           the exported scene package
+  ring/levelN/       the `lod-tiles` converter's output for one LOD level
+  job.json           ready for `bgs_scene_worker.py exterior-view`
+  build.json         what was built, what was skipped and why
+
+Two games share the wiring. TES5 (`skyrim-se-classic`) and FO4 (`fallout4`) both keep their
+meshes and textures in per-game archives, both name a terrain LOD tile
+`<dir>/<worldspace>.<level>.<x>.<y>.btr`, and both sit on the same 4096-unit cell grid, so the
+only per-game knowledge is the archive list and the worldspace's file stem.
 """
 import argparse
 import hashlib
 import json
 import math
 import os
-import shutil
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,9 +49,21 @@ import bgs_scene_worker as W          # noqa: E402  (the worker owns every wire 
 import scene_asset_freeze as FREEZE   # noqa: E402
 import xedit_pipe                     # noqa: E402
 
-TES5_MESH_ARCHIVES = ("Skyrim - Meshes0.bsa", "Skyrim - Meshes1.bsa")
-TES5_TEXTURE_ARCHIVES = tuple("Skyrim - Textures%d.bsa" % n for n in range(9))
-MESHES_WITH_ACTORS = {"Skyrim - Misc.bsa", "Skyrim - Patch.bsa"}
+GAMES = {
+    "skyrim-se-classic": {
+        "meshes": ["Skyrim - Meshes0.bsa", "Skyrim - Meshes1.bsa",
+                   "Skyrim - Misc.bsa", "Skyrim - Patch.bsa"],
+        "textures": tuple("Skyrim - Textures%d.bsa" % n for n in range(9)),
+        "worldspace": "tamriel",
+    },
+    "fallout4": {
+        "meshes": ["Fallout4 - Meshes.ba2", "Fallout4 - MeshesExtra.ba2",
+                   "Fallout4 - Misc.ba2", "Fallout4 - Materials.ba2"],
+        "textures": tuple("Fallout4 - Textures%d.ba2" % n for n in range(1, 10)),
+        "worldspace": "commonwealth",
+    },
+}
+MISSING_ASSET = re.compile(r"Required resource is missing:\s*([^\s\"']+)")
 
 
 def sha256_of(path):
@@ -53,197 +80,192 @@ def pin(path):
 
 
 def block_grids(grid_min, grid_max):
-    """Every exterior grid coordinate of the block, in row order."""
     return [(x, y)
             for y in range(min(grid_min[1], grid_max[1]), max(grid_min[1], grid_max[1]) + 1)
             for x in range(min(grid_min[0], grid_max[0]), max(grid_min[0], grid_max[0]) + 1)]
 
 
-def roster_rows(pipe, file_name, worldspace, grid_min, grid_max, max_refs=100000):
-    """Every REFR/ACHR of the block, in the package dialect (radians, logical NIFs)."""
+def roster_row(entry):
+    """One `cell.references` row in the package dialect: logical NIF, radians, raw scale."""
+    base = entry.get("base") or {}
+    position = entry.get("position") or {}
+    rotation = entry.get("rotation") or {}
+    scale = entry.get("scale")
+    xscale = 1.0 if scale in (None, "", "-") else float(scale)
+    return {
+        "refr": str(entry.get("formId") or "").upper().zfill(8),
+        "base": str(base.get("formId") or "").upper().zfill(8),
+        "model": base.get("modelLogical") or base.get("model") or "",
+        "translation": [float(position.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")],
+        # `cell.references` reports degrees; the package dialect takes radians: one conversion.
+        "angles": [math.radians(float(rotation.get(axis, 0.0) or 0.0)) for axis in ("x", "y", "z")],
+        "scale": xscale if xscale > 0 else 1.0,
+    }
+
+
+def roster_from_pipe(pipe, file_name, worldspace, grid_min, grid_max, max_refs=100000):
     rows = []
     for grid in block_grids(grid_min, grid_max):
-        rows.extend(_grid_rows(pipe, file_name, worldspace, grid, max_refs))
+        offset = 0
+        while True:
+            reply = pipe.call("cell.references", {
+                "file": file_name, "formId": worldspace, "grid": [grid[0], grid[1]],
+                "offset": offset, "limit": 2000, "maxRefs": max_refs})
+            if reply.get("ok") is not True:
+                raise SystemExit("cell.references failed: %s" % json.dumps(reply.get("error"))[:300])
+            result = reply.get("result") or {}
+            references = result.get("references") or []
+            rows.extend(roster_row(entry) for entry in references
+                        if not (entry.get("deleted") or entry.get("initiallyDisabled")))
+            offset += len(references)
+            if not references or not result.get("hasMore"):
+                break
     return rows
 
 
-def _grid_rows(pipe, file_name, worldspace, grid, max_refs):
-    rows = []
-    offset = 0
-    while True:
-        reply = pipe.call("cell.references", {
-            "file": file_name, "formId": worldspace,
-            "grid": [grid[0], grid[1]],
-            "offset": offset, "limit": 2000, "maxRefs": max_refs})
-        if reply.get("ok") is not True:
-            raise SystemExit("cell.references failed: %s" % json.dumps(reply.get("error"))[:300])
-        result = reply.get("result") or {}
-        references = result.get("references") or []
-        for entry in references:
-            if entry.get("deleted") or entry.get("initiallyDisabled"):
-                continue
-            base = entry.get("base") or {}
-            model = base.get("modelLogical") or base.get("model") or ""
-            position = entry.get("position") or {}
-            rotation = entry.get("rotation") or {}
-            rows.append({
-                "refr": str(entry.get("formId") or "").upper().zfill(8),
-                "base": str(base.get("formId") or "").upper().zfill(8),
-                "model": model,
-                "translation": [float(position.get(axis, 0.0) or 0.0) for axis in ("x", "y", "z")],
-                "angles": [math.radians(float(rotation.get(axis, 0.0) or 0.0)) for axis in ("x", "y", "z")],
-                "scale": float(entry.get("scale") if entry.get("scale") not in (None, "", "-") else 1.0),
-            })
-        offset += len(references)
-        if not references or not result.get("hasMore"):
-            break
-    return rows
+def ring_rect(grid_min, grid_max, level, margin):
+    """The tile-aligned cell rectangle of one LOD level, `margin` tiles around the block."""
+    x0 = (min(grid_min[0], grid_max[0]) // level - margin) * level
+    x1 = (max(grid_min[0], grid_max[0]) // level + margin) * level
+    y0 = (min(grid_min[1], grid_max[1]) // level - margin) * level
+    y1 = (max(grid_min[1], grid_max[1]) // level + margin) * level
+    return x0, x1, y0, y1
 
 
-def write_place_matrix(path, models, instances):
-    """`--place-matrix-file`: one `model <id> <nif> <block>` row, then `place <id> <model> 16 floats`."""
-    lines = []
-    for model, block in models.items():
-        lines.append("model %s %s %d" % (W._model_id(model), model, block))
-    for instance in instances:
-        numbers = " ".join("%.17g" % value for value in instance["placement"])
-        lines.append("place %s %s %s" % (instance["id"], W._model_id(instance["model"]), numbers))
-    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+def lod_logical(worldspace, level, x, y):
+    return "meshes/terrain/%s/%s.%d.%d.%d.btr" % (worldspace, worldspace, level, x, y)
 
 
-def freeze_archives(data_dir, bgs_archive, extra=()):
-    names = list(TES5_MESH_ARCHIVES) + list(TES5_TEXTURE_ARCHIVES) + list(extra)
-    archives = [Path(data_dir) / name for name in names]
-    missing = [str(path) for path in archives if not path.is_file()]
-    if missing:
-        raise SystemExit("missing archives: %s" % ", ".join(missing))
-    return FREEZE.ArchiveIndex(Path(bgs_archive), archives)
+def lod_page_logical(worldspace, level, x, y):
+    return "textures/terrain/%s/%s.%d.%d.%d.dds" % (worldspace, worldspace, level, x, y)
 
 
-def lod4_tiles(grid_min, grid_max):
-    """Level-4 LOD tiles tile 4x4 cells: every multiple of 4 that touches the block."""
-    x0 = (min(grid_min[0], grid_max[0]) // 4) * 4
-    x1 = (max(grid_min[0], grid_max[0]) // 4) * 4
-    y0 = (min(grid_min[1], grid_max[1]) // 4) * 4
-    y1 = (max(grid_min[1], grid_max[1]) // 4) * 4
-    return [(x, y) for x in range(x0, x1 + 1, 4) for y in range(y0, y1 + 1, 4)]
+def build_lod_level(args, out, root, index, level, margin):
+    """One ring band: freeze its BTRs, then let `lod-tiles` produce `lod-tiles.json`.
+
+    The tiles are named explicitly (`--tile X:Y`) instead of by rectangle: the converter
+    only produces what the band needs. Pages come from the game archives: `lod-tiles`
+    extracts and converts them itself (TES5's LOD page DDS is uncompressed and Godot
+    cannot read it straight from DDS, so it ships as PNG).
+    """
+    x0, x1, y0, y1 = ring_rect(args.grid_min, args.grid_max, level, margin)
+    coords = [(gx, gy) for gx in range(x0, x1 + 1, level) for gy in range(y0, y1 + 1, level)]
+    created, stuck = freeze_paths(
+        args, index, root, [lod_logical(args.worldspace_name, level, gx, gy) for gx, gy in coords])
+    if stuck:
+        print("ring tiles no archive carries (level %d): %s"
+              % (level, json.dumps(stuck[:5])), flush=True)
+    target = out / "ring" / ("level%d" % level)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        shutil.rmtree(target)
+    argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"), "lod-tiles",
+            "--game", args.game, "--worldspace", args.worldspace_name, "--level", str(level),
+            "--root", str(root), "--out", str(target), "--terrain", str(args.terrain),
+            "--bgs-archive", str(args.bgs_archive), "--json"]
+    for gx, gy in coords:
+        # `--tile=X:Y`, not `--tile X:Y`: a negative cell coordinate ("-16:-16") would
+        # otherwise be parsed as another option.
+        argv.append("--tile=%d:%d" % (gx, gy))
+    for archive in GAMES[args.game]["textures"]:
+        argv.extend(["--archive", str(args.data_dir / archive)])
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.returncode != 0:
+        raise SystemExit("lod-tiles level %d failed:\n%s\n%s"
+                         % (level, done.stdout[-2000:], done.stderr[-2000:]))
+    return json.loads((target / "lod-tiles.json").read_text(encoding="utf-8"))
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--xedit-pid", type=int, required=True)
-    parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--bgs-archive", type=Path, required=True)
-    parser.add_argument("--exporter", type=Path, required=True)
-    parser.add_argument("--terrain", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--file", default="Skyrim.esm")
-    parser.add_argument("--worldspace", default="0000003C")
-    parser.add_argument("--grid-min", type=int, nargs=2, default=[3, -13])
-    parser.add_argument("--grid-max", type=int, nargs=2, default=[5, -11])
-    parser.add_argument("--lod-level", type=int, default=4)
-    parser.add_argument("--fov", type=float, default=68.0)
-    parser.add_argument("--eye", type=float, nargs=3, default=None)
-    parser.add_argument("--look-at", type=float, nargs=3, default=None)
-    args = parser.parse_args(argv)
+def rect_contains(outer, inner):
+    return (len(outer) == 4 and len(inner) == 4
+            and float(outer[0]) <= float(inner[0]) + 1.0 and float(outer[1]) >= float(inner[1]) - 1.0
+            and float(outer[2]) <= float(inner[2]) + 1.0 and float(outer[3]) >= float(inner[3]) - 1.0)
 
-    out = args.out
-    out.mkdir(parents=True, exist_ok=True)
-    work = out / "work"
-    work.mkdir(exist_ok=True)
-    summary = {}
 
-    with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
-        # 1. Ground document for the whole block, with the 33x33 VHGT rows.
-        reply = pipe.call("terrain.land_layers", {
-            "file": args.file, "formId": args.worldspace,
-            "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
-            "includeHeight": True})
-        if reply.get("ok") is not True:
-            raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
-        land = reply["result"]
-        (out / "land.json").write_text(json.dumps(land), encoding="utf-8")
-        summary["land"] = {"cells": land.get("cellCount"), "missing": land.get("missingCount"),
-                           "layers": sum(cell.get("layerCount") or 0 for cell in land.get("cells") or [])}
-        print("land: %s" % summary["land"], flush=True)
+def parse_levels(value):
+    levels = [int(item) for item in str(value).replace(",", " ").split()]
+    if not levels:
+        raise SystemExit("--ring-levels needs at least one level")
+    if sorted(set(levels)) != levels:
+        raise SystemExit("--ring-levels must list distinct levels in ascending order")
+    for level in levels:
+        if level not in (4, 8, 16, 32):
+            raise SystemExit("--ring-levels takes only 4, 8, 16 and 32")
+    return levels
 
-        # 2. Roster of the block.
-        rows = roster_rows(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
-        models, instances, markers = W.build_cell_scene(rows)
-        print("roster: rows=%d models=%d instances=%d markers=%d"
-              % (len(rows), len(models), len(instances), markers), flush=True)
-        summary["roster"] = {"rows": len(rows), "models": len(models),
-                             "instances": len(instances), "markers": markers}
-        (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
 
-        # 3. Ground pages: LTEX -> TXST -> TX00 -> DDS, pinned per layer.
-        pages_dir = out / "pages"
-        pages_dir.mkdir(exist_ok=True)
-        page_table = out / "pages.json"
-        if page_table.exists():
-            page_table.unlink()
-        page_argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"),
-                     "terrain-pages", "--xedit-pid", str(args.xedit_pid),
-                     "--land", str(out / "land.json"), "--out", str(page_table),
-                     "--assets-out", str(pages_dir), "--file", args.file,
-                     "--bgs-archive", str(args.bgs_archive)]
-        for archive in TES5_TEXTURE_ARCHIVES:
-            page_argv.extend(["--asset-archive", str(args.data_dir / archive)])
-        done = subprocess.run(page_argv, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace")
-        if done.returncode != 0:
-            raise SystemExit("terrain-pages failed:\n%s\n%s" % (done.stdout[-2000:], done.stderr[-2000:]))
-        pages = json.loads(page_table.read_text(encoding="utf-8"))
-        resolved = sum(1 for row in (pages.get("pages") or {}).values() if row.get("status") == "resolved")
-        print("pages: resolved=%d of %d" % (resolved, len(pages.get("pages") or {})), flush=True)
-        summary["pages"] = {"resolved": resolved, "total": len(pages.get("pages") or {})}
+def terrain_pages(args, out, pages_dir, page_table):
+    argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"),
+            "terrain-pages", "--land", str(out / "land.json"), "--out", str(page_table),
+            "--assets-out", str(pages_dir), "--file", args.file,
+            "--bgs-archive", str(args.bgs_archive), "--data-dir", str(args.data_dir)]
+    if args.xedit_pid:
+        argv.extend(["--xedit-pid", str(args.xedit_pid)])
+    # Materials carry an FO4 layer's diffuse (TXST has no direct path), and they arrive as BA2
+    # for some sets and as loose Data files for the rest; the worker resolves both.
+    for archive in list(GAMES[args.game]["textures"]) + ["Fallout4 - Materials.ba2"
+                                                         if args.game == "fallout4" else None]:
+        if archive is None:
+            continue
+        path = args.data_dir / archive
+        if path.is_file():
+            argv.extend(["--asset-archive", str(path)])
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.returncode != 0:
+        raise SystemExit("terrain-pages failed:\n%s\n%s" % (done.stdout[-2000:], done.stderr[-2000:]))
 
-    # 4. Frozen asset root: the block's NIFs, their textures, and the LOD4 tiles.
-    root = out / "root"
-    root.mkdir(exist_ok=True)
-    freezer = freeze_archives(args.data_dir, args.bgs_archive, MESHES_WITH_ACTORS)
-    freezer.prefill()
-    freezer.ensure(root, sorted(models))
-    manifest = out / "source-manifest.json"
-    cell_view = {"file": args.file, "formId": args.worldspace,
-                 "worldspace": args.worldspace,
-                 "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
-                 "rows": len(rows), "rosterSource": "cell.references"}
-    manifest_value = {"schema": W.SCHEMA_VIEW_MANIFEST, "game": "skyrim-se-classic",
-                      "view": {"session_id": "riverwood-exterior",
-                               "camera": {"frame": "exterior"},
-                               "root": str(root), "asset_source": ""},
-                      "xedit": {"pid": int(args.xedit_pid), "files": [args.file],
-                                "identity": {"formId": args.worldspace}},
-                      "records": [], "cell": cell_view}
-    manifest.write_text(json.dumps(manifest_value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    # 5. Object package: `--refr-list` (radians) over a hardlink mirror, with the frozen root
-    # extended until the exporter stops naming new textures. The exporter reports each skipped
-    # model as `<nif>:<code>:<message>`, so the missing logical path is read straight out of it.
-    mirror = out / "root-mirror"
-    aliases = W.cell_asset_mirror(root, mirror)
-    refr_list = out / "refr-list.txt"
-    W.write_cell_refr_list(refr_list, instances, aliases, "radians")
-    # The exporter only writes strictly inside its owned work root.
-    # The exporter writes only inside its owned work root and refuses an existing --out.
-    # The exporter writes only inside its owned work root and refuses an existing --out. It
-    # reports every model it could not lift as `<nif>:<code>:<message>`; a missing texture is
-    # read out of that message, frozen, and the export is retried until the skipped set stops
-    # naming anything new. A model that is rejected for its own geometry is a recorded
-    # degradation, not a reason to loop.
+
+def freeze_paths(args, index, root, paths):
+    """Freeze logical paths into the root: the archives first, then the game's own loose files.
+
+    FO4 ships its `.bgsm` materials as loose Data files, so an archive-only freeze leaves every
+    object that samples a material missing. A path nothing carries is returned as `stuck` and its
+    models stay skipped (a NIF that names an absolute texture path from a replacer mod can never
+    be lifted out of the stock archives either); that reason is recorded, not retried forever.
+    """
+    created, stuck = [], []
+    for logical in paths:
+        target = root / logical.replace("\\", "/")
+        if target.is_file():
+            continue
+        try:
+            index.extract(root, logical)
+            created.append(logical)
+            continue
+        except Exception:
+            pass
+        loose = args.data_dir / logical.replace("\\", "/")
+        if loose.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(loose, target)
+            created.append(logical)
+        else:
+            stuck.append(logical)
+    return created, stuck
+
+
+def export_package(args, out, work, root, mirror, refr_list, manifest):
+    """Export the block, widening the frozen root until the export stops asking for new files.
+
+    The first rounds usually end refused: the exporter reports `Every model in the roster was
+    skipped` and lists what each model is missing, so a refusal is a freeze request, not the end.
+    """
     package_dir = work / "package"
-    missing_seen = set()
-    skipped_final = []
-    for attempt in range(14):
+    frozen = set()
+    stuck = set()
+    skipped = []
+    payload = {}
+    for attempt in range(24):
         shutil.rmtree(package_dir, ignore_errors=True)
-        export_argv = [str(args.exporter), "export-scene-package", "--game", "skyrim-se-classic",
-                       "--root", str(mirror), "--out", str(package_dir), "--work-root", str(work),
-                       "--dataset-id", "riverwood-exterior", "--revision", "1",
-                       "--source-manifest", str(manifest), "--json",
-                       "--refr-list", str(refr_list),
-                       "--max-scene-models", "512", "--max-scene-instances", "4096",
-                       "--max-scene-draws", "8192"]
-        done = subprocess.run(export_argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        argv = [str(args.exporter), "export-scene-package", "--game", args.game,
+                "--root", str(mirror), "--out", str(package_dir), "--work-root", str(work),
+                "--dataset-id", "%s-%s-exterior" % (args.game, args.worldspace_name),
+                "--revision", "1",
+                "--source-manifest", str(manifest), "--json",
+                "--refr-list", str(refr_list),
+                "--max-scene-models", "512", "--max-scene-instances", "4096",
+                "--max-scene-draws", "8192"]
+        done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
         payload = {}
         for line in (done.stdout or "").splitlines():
             line = line.strip()
@@ -252,117 +274,227 @@ def main(argv=None):
                     payload = json.loads(line)
                 except ValueError:
                     payload = {}
-        scene_json = package_dir / "scene.json"
-        if payload.get("ok") is not True or not scene_json.is_file():
-            raise SystemExit("export failed (%d):\n%s\n%s"
-                             % (done.returncode, done.stdout[-2500:], done.stderr[-1500:]))
-        data = payload.get("data") or {}
-        skipped_final = list(data.get("skipped") or [])
+        error = payload.get("error") or {}
+        # A refused export carries the same per-model ledger under `error.context.skipped`.
+        skipped = list((payload.get("data") or {}).get("skipped")
+                       or (error.get("context") or {}).get("skipped") or [])
         missing = set()
-        for entry in skipped_final:
-            match = re.search(r"Required resource is missing:\s*([^\s\"']+)", str(entry))
+        for entry in skipped:
+            match = MISSING_ASSET.search(str(entry))
             if match:
-                missing.add(match.group(1))
-        missing = {path for path in missing if not (mirror / path).is_file()}
-        if not missing or missing <= missing_seen:
-            break
-        missing_seen |= missing
-        try:
-            freezer.ensure(root, sorted(missing))
-        except Exception as error:
-            # A NIF that names an absolute texture path from a replacer mod cannot be lifted
-            # out of the stock archives; the exporter skips that model and keeps the reason.
-            print("freeze skipped (not in stock archives): %s" % str(error)[:180], flush=True)
-            continue
-        aliases = W.cell_asset_mirror(root, mirror)
-        print("freeze round %d: +%d textures" % (attempt + 1, len(missing)), flush=True)
-    exported_skipped = skipped_final
-    if exported_skipped:
-        print("export skipped %d model(s), first: %s"
-              % (len(exported_skipped), exported_skipped[0][:160]), flush=True)
-    summary["skipped_models"] = len(exported_skipped)
-    final_package = out / "package"
-    if final_package.exists():
-        shutil.rmtree(final_package)
-    shutil.copytree(package_dir, final_package)
-    scene_json_out = final_package / "scene.json"
-    exported = json.loads(scene_json_out.read_text(encoding="utf-8"))
-    counts = exported.get("counts") or {}
-    print("package: models=%s instances=%s skipped≈%d"
-          % (counts.get("models"), counts.get("instances"), len(exported_skipped)), flush=True)
-    summary["counts"] = counts
-    tiles = []
-    # 6. LOD4 far ring: tile envelopes from the frozen BTRs plus the pages they sample.
-    lod_dir = out / "lod"
-    if lod_dir.exists():
-        shutil.rmtree(lod_dir)
-    lod_dir.mkdir(parents=True)
-    ring_textures = {}
-    for gx, gy in lod4_tiles(args.grid_min, args.grid_max):
-        logical = "meshes/terrain/tamriel/tamriel.%d.%d.%d.btr" % (args.lod_level, gx, gy)
-        try:
-            freezer.ensure(root, [logical])
-        except Exception as error:                      # a hole in the ring is not fatal
-            print("lod tile %s unavailable: %s" % (logical, str(error)[:120]), flush=True)
-            continue
-        target = lod_dir / ("tile.%d.%d.json" % (gx, gy))
-        done = subprocess.run([str(args.terrain), "inspect-land", "--game", "skyrim-se-classic",
-                               "--root", str(root), "--input", logical],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if done.returncode != 0:
-            print("inspect-land %s failed: %s" % (logical, (done.stdout or done.stderr)[-300:]), flush=True)
-            continue
-        target.write_text(done.stdout, encoding="utf-8")
-        tiles.append(pin(target))
-        try:
-            document = json.loads(done.stdout)
-        except ValueError:
-            document = {}
-        for texture in document.get("textures") or []:
-            name = texture.get("path") if isinstance(texture, dict) else texture
-            if not name:
-                continue
-            frozen = root / str(name).replace("\\", "/")
-            if frozen.is_file():
-                ring_textures[str(name)] = frozen
-    ring_pages_dir = out / "lod-pages"
-    ring_pages_dir.mkdir(exist_ok=True)
-    ring_textures_pins = []
-    for name, source in sorted(ring_textures.items()):
-        shutil.copy2(source, ring_pages_dir / Path(name).name)
-        ring_textures_pins.append(pin(ring_pages_dir / Path(name).name))
-    print("lod ring: tiles=%d textures=%d" % (len(tiles), len(ring_textures_pins)), flush=True)
-    summary["lod_ring"] = {"tiles": len(tiles), "textures": len(ring_textures_pins)}
+                missing.add(match.group(1).replace("\\", "/"))
+        wanted = {path for path in missing if not (root / path).is_file()} - stuck - frozen
+        scene_json = package_dir / "scene.json"
+        if payload.get("ok") is True and scene_json.is_file():
+            if not wanted:
+                break
+        elif not wanted:
+            raise SystemExit("export failed (%d): %s\n%s\n%s"
+                             % (done.returncode, (error.get("message") or "")[:400],
+                                done.stdout[-2500:], done.stderr[-1500:]))
+        created, blocked = freeze_paths(args, FREEZE_INDEX, root, sorted(wanted))
+        frozen |= set(created)
+        stuck |= set(blocked)
+        if created:
+            W.cell_asset_mirror(root, mirror)
+        print("freeze round %d: +%d files, %d unfreezable, %d still skipped"
+              % (attempt + 1, len(created), len(blocked), len(skipped)), flush=True)
+        if not created and payload.get("ok") is not True:
+            raise SystemExit("export stuck (%d): %s\n%s"
+                             % (done.returncode, (error.get("message") or "")[:400],
+                                json.dumps(sorted(stuck)[:10], indent=1)))
+    else:
+        raise SystemExit("export did not converge")
+    final = out / "package"
+    if final.exists():
+        shutil.rmtree(final)
+    shutil.copytree(package_dir, final)
+    return final / "scene.json", skipped
 
-    # 7. The job config.
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--xedit-pid", type=int, default=0)
+    parser.add_argument("--land-json", type=Path, default=None)
+    parser.add_argument("--roster-json", type=Path, default=None)
+    parser.add_argument("--game", default="skyrim-se-classic", choices=sorted(GAMES))
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--bgs-archive", type=Path, required=True)
+    parser.add_argument("--exporter", type=Path, required=True)
+    parser.add_argument("--terrain", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--file", default=None, help="plugin holding the WRLD (default: the game master)")
+    parser.add_argument("--worldspace", default="0000003C")
+    parser.add_argument("--worldspace-name", default=None,
+                        help="the WRLD's file stem for terrain tiles (default: tamriel / commonwealth)")
+    parser.add_argument("--grid-min", type=int, nargs=2, default=[3, -13])
+    parser.add_argument("--grid-max", type=int, nargs=2, default=[5, -11])
+    parser.add_argument("--ring-levels", default="4,16",
+                        help="LOD levels of the far ring, innermost first (default 4,16)")
+    parser.add_argument("--no-ring", action="store_true", help="build without the far LOD ring")
+    parser.add_argument("--fov", type=float, default=68.0)
+    parser.add_argument("--eye", type=float, nargs=3, default=None)
+    parser.add_argument("--look-at", type=float, nargs=3, default=None)
+    args = parser.parse_args(argv)
+    if args.file is None:
+        args.file = "Fallout4.esm" if args.game == "fallout4" else "Skyrim.esm"
+    if args.worldspace_name is None:
+        args.worldspace_name = GAMES[args.game]["worldspace"]
+    args.ring_levels = [] if args.no_ring else parse_levels(args.ring_levels)
+
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
+    work = out / "work"
+    work.mkdir(exist_ok=True)
+    summary = {}
+
+    # 1. Ground document and roster.
+    if args.land_json and args.roster_json:
+        land = json.loads(args.land_json.read_text(encoding="utf-8"))
+        rows = json.loads(args.roster_json.read_text(encoding="utf-8"))
+    elif args.xedit_pid:
+        # The launch client reports ready before the automation pipe serves requests, so wait for
+        # the pipe instead of failing on the first connect.
+        pipe = xedit_pipe.XeditPipe(args.xedit_pid)
+        import time as _time
+        deadline = _time.monotonic() + 240.0
+        while True:
+            try:
+                pipe.call("system.ping", {}, timeout_ms=240000)
+                break
+            except Exception as error:
+                if _time.monotonic() > deadline:
+                    raise SystemExit("daemon %s never answered: %s" % (args.xedit_pid, error))
+                _time.sleep(2.0)
+        with pipe:
+            reply = pipe.call("terrain.land_layers", {
+                "file": args.file, "formId": args.worldspace,
+                "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
+                "includeHeight": True})
+            if reply.get("ok") is not True:
+                raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
+            land = reply["result"]
+            rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
+    else:
+        raise SystemExit("give --xedit-pid, or --land-json together with --roster-json")
+    (out / "land.json").write_text(json.dumps(land), encoding="utf-8")
+    (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
+    summary["land"] = {"cells": land.get("cellCount"), "missing": land.get("missingCount"),
+                       "layers": sum(cell.get("layerCount") or 0 for cell in land.get("cells") or [])}
+    models, instances, markers, effects = W.build_cell_scene(rows)
+    summary["roster"] = {"rows": len(rows), "models": len(models),
+                         "instances": len(instances), "markers": markers,
+                         "effects": effects}
+    print("land: %s" % summary["land"], flush=True)
+    print("roster: rows=%d models=%d instances=%d markers=%d effects=%d"
+          % (len(rows), len(models), len(instances), markers, effects), flush=True)
+
+    # 2. Layered ground pages.
+    pages_dir = out / "pages"
+    pages_dir.mkdir(exist_ok=True)
+    page_table = out / "pages.json"
+    if page_table.exists():
+        page_table.unlink()
+    terrain_pages(args, out, pages_dir, page_table)
+    pages = json.loads(page_table.read_text(encoding="utf-8"))
+    resolved = sum(1 for row in (pages.get("pages") or {}).values() if row.get("status") == "resolved")
+    summary["pages"] = {"resolved": resolved, "total": len(pages.get("pages") or {})}
+    print("pages: resolved=%d of %d" % (resolved, len(pages.get("pages") or {})), flush=True)
+
+    # 3. Frozen asset root and the object package.
+    root = out / "root"
+    root.mkdir(exist_ok=True)
+    archives = [args.data_dir / name
+                for name in list(GAMES[args.game]["meshes"]) + list(GAMES[args.game]["textures"])]
+    missing_archives = [str(path) for path in archives if not path.is_file()]
+    if missing_archives:
+        raise SystemExit("missing archives: %s" % ", ".join(missing_archives))
+    global FREEZE_INDEX
+    FREEZE_INDEX = FREEZE.ArchiveIndex(args.bgs_archive, archives)
+    FREEZE_INDEX.prefill()
+    created, stuck_models = freeze_paths(args, FREEZE_INDEX, root, sorted(models))
+    if stuck_models:
+        print("models no source carries (%d): %s"
+              % (len(stuck_models), json.dumps(stuck_models[:5])), flush=True)
+    mirror = out / "root-mirror"
+    aliases = W.cell_asset_mirror(root, mirror)
+    refr_list = out / "refr-list.txt"
+    W.write_cell_refr_list(refr_list, instances, aliases, "radians")
+    manifest = out / "source-manifest.json"
+    manifest_value = {"schema": W.SCHEMA_VIEW_MANIFEST, "game": args.game,
+                      "view": {"session_id": "%s-exterior" % args.worldspace_name,
+                               "camera": {"frame": "exterior"}, "root": str(root),
+                               "asset_source": ""},
+                      "xedit": {"pid": int(args.xedit_pid or 0), "files": [args.file],
+                                "identity": {"formId": args.worldspace}},
+                      "records": [],
+                      "cell": {"file": args.file, "formId": args.worldspace,
+                               "worldspace": args.worldspace,
+                               "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
+                               "rows": len(rows), "rosterSource": "cell.references"}}
+    manifest.write_text(json.dumps(manifest_value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    scene_json, skipped = export_package(args, out, work, root, mirror, refr_list, manifest)
+    exported = json.loads(scene_json.read_text(encoding="utf-8"))
+    counts = exported.get("counts") or {}
+    summary["package"] = {"models": counts.get("models"), "instances": counts.get("instances"),
+                          "bytes": scene_json.stat().st_size, "skipped": len(skipped)}
+    print("package: models=%s instances=%s skipped=%d"
+          % (counts.get("models"), counts.get("instances"), len(skipped)), flush=True)
+    if skipped:
+        print("first skip: %s" % skipped[0][:200], flush=True)
+
+    # 4. Far LOD ring: one band per level through the ring-tile converter. The innermost band
+    # borders the near block, so its footprint must be exactly the block's own bbox; every outer
+    # band is cut outside the previous level's tile rectangle (`world_rect`), which is why the
+    # bands are built in ascending level order.
+    near_footprint = [args.grid_min[0] * 4096.0, (args.grid_max[0] + 1) * 4096.0,
+                      args.grid_min[1] * 4096.0, (args.grid_max[1] + 1) * 4096.0]
+    bands, outer_rect, ring_summary = [], near_footprint, []
+    for band_index, level in enumerate(args.ring_levels):
+        # Every band keeps a one-tile margin: its tiles must extend past the footprint they are
+        # cut outside of, or a band whose tiles exactly fill their own footprint clips away
+        # entirely and draws nothing.
+        manifest = build_lod_level(args, out, root, FREEZE_INDEX, level, 1)
+        rectangle = manifest.get("world_rect") or []
+        if not rect_contains(rectangle, outer_rect):
+            raise SystemExit("level %d covers %r, which does not contain the band footprint %r"
+                             % (level, rectangle, outer_rect))
+        bands.append({"level": level, "footprint": [float(value) for value in outer_rect],
+                      "tiles": manifest.get("tiles") or [],
+                      "textures": manifest.get("textures") or []})
+        ring_summary.append({"level": level, "tiles": len(manifest.get("tiles") or []),
+                             "textures": len(manifest.get("textures") or []),
+                             "skipped": len(manifest.get("skipped") or []),
+                             "cell_rect": manifest.get("cell_rect")})
+        outer_rect = [float(value) for value in rectangle]
+    summary["lod_ring"] = ring_summary
+    print("lod ring: %s" % json.dumps(ring_summary), flush=True)
+
+    # 5. The job config.
     centre_x = ((args.grid_min[0] + args.grid_max[0] + 1) / 2.0) * 4096.0
     centre_y = ((args.grid_min[1] + args.grid_max[1] + 1) / 2.0) * 4096.0
-    eye = args.eye or [centre_x - 2200.0, 900.0, -(centre_y + 2200.0)]
+    eye = args.eye or [centre_x - 2400.0, 1100.0, -(centre_y + 2400.0)]
     look_at = args.look_at or [centre_x, 0.0, -centre_y]
     job = {
         "schema": "bgs-scene-exterior-view/v1",
         "land": pin(out / "land.json"),
-        "package": pin(scene_json_out),
-        "terrain_pages": pin(out / "pages.json"),
+        "package": pin(scene_json),
+        "terrain_pages": pin(page_table),
         "resolution": {"width": 1280, "height": 720},
         "device": {"kind": "hardware"},
         "device_name": os.environ.get("BGS_SCENE_DEVICE_NAME", "NVIDIA GeForce RTX 4090"),
         "frames_per_pose": 6,
         "ground_objects": True,
         "terrain_page_size": 128,
-        "poses": [{"id": "riverwood", "camera": {
+        "poses": [{"id": args.worldspace_name, "camera": {
             "eye": [round(value, 3) for value in eye],
             "look_at": [round(value, 3) for value in look_at],
             "up": [0.0, 1.0, 0.0], "fov": args.fov}}],
     }
-    if tiles:
-        job["lod_ring"] = {"footprint": [4 * 4096.0, 4 * 4096.0],
-                           "tiles": tiles, "textures": ring_textures_pins}
+    if bands:
+        job["lod_ring"] = {"levels": bands}
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
-    summary["package"] = {"models": exported.get("counts", {}).get("models"),
-                          "instances": exported.get("counts", {}).get("instances"),
-                          "bytes": scene_json_out.stat().st_size}
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     print(json.dumps(summary, indent=1))
     return 0
@@ -370,4 +502,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-    
+

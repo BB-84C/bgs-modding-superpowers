@@ -26,13 +26,23 @@ export interface XeditSessionRecord {
   moProfile?: string;
   readySince: number;
   recordedAt: number;
-  /** MCP process that published the record (diagnostics only). */
+  /** MCP process that published the record (diagnostics + ownership). */
   hostPid: number;
+  /**
+   * Start time of that MCP process in epoch ms, so a later reader can tell a live
+   * owner from a reused pid before it reclaims anything (see reclaim.ts).
+   */
+  hostStartedAt?: number;
 }
 
 export function registryRoot(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.BGS_XEDIT_SESSION_REGISTRY?.trim();
   return configured && configured.length > 0 ? configured : join(tmpdir(), "xedit-mcp-sessions");
+}
+
+/** This process's own start time, in epoch ms (`process.uptime()` is whole seconds). */
+export function processStartedAtMs(): number {
+  return Date.now() - Math.round(process.uptime() * 1000);
 }
 
 function recordPath(sessionId: string, env?: NodeJS.ProcessEnv): string {
@@ -47,6 +57,7 @@ export function recordXeditSession(record: Omit<XeditSessionRecord, "schema" | "
     ...record,
     recordedAt: Date.now(),
     hostPid: process.pid,
+    hostStartedAt: processStartedAtMs(),
   };
   const target = recordPath(record.sessionId);
   const pending = `${target}.pending`;
