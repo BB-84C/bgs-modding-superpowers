@@ -44,7 +44,8 @@ export class ExteriorStream {
         const err = openSync(join(config.workRoot, "stream.stderr.log"), "wx");
         try {
             this.child = spawn(config.python, ["-X", "utf8", "-B", config.script, "stream-exterior", "--interactive",
-                "--config", path, "--work-root", config.workRoot, "--session-id", config.sessionId,
+                "--config", path, "--work-root", config.workRoot, "--session-id", config.sessionId, "--game", input.game,
+                ...(input.assetSource ? ["--asset-source", input.assetSource] : []),
                 "--xedit-pid", String(input.xeditPid), "--worldspace", input.worldspace, "--data-dir", input.dataDir,
                 "--exporter", input.exporter, "--terrain", input.terrain || join(dirname(input.exporter), "bgs-scene-terrain.exe"),
                 "--bgs-archive", input.archive, "--godot", config.godot, "--product-root", config.productRoot,
