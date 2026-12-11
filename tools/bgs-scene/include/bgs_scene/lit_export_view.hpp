@@ -18,6 +18,8 @@ struct LitExportRetention {
     uint64_t input_bytes{}, geometry_bytes{};
     // Nonempty only for explicit single-member export. Actual root roster order.
     std::vector<uint32_t> original_member_blocks;
+    // Export-only degradations, not fatal Legacy LitAsset validation flags.
+    std::vector<std::string> unsupported_features;
 };
 struct LitExportLoadPolicy {
     uint64_t max_working_set_estimate_bytes;
