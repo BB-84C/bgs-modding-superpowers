@@ -45,6 +45,20 @@ class ResidentLifecycleTests(unittest.TestCase):
             worker.resident_lifecycle(56, 56, env={})
 
 
+class ReleaseRouteTests(unittest.TestCase):
+    def test_ng_has_classic_land_inputs_without_requiring_classic_patch_bsa(self):
+        import exterior_job_build as builder
+        classic, ng = builder.GAMES["skyrim-se-classic"], builder.GAMES["skyrim-ng"]
+        self.assertEqual(ng["worldspace"], "tamriel")
+        self.assertEqual(ng["textures"], classic["textures"])
+        self.assertIn("Skyrim - Meshes0.bsa", ng["meshes"])
+        self.assertNotIn("Skyrim - Patch.bsa", ng["meshes"])
+
+    def test_stock_data_source_uses_roster_and_no_mo2_root(self):
+        self.assertEqual(worker.asset_resolver_source_args("data:X:/Game/Data|X:/Probe/plugins.txt"),
+                         ["--data-dir", "X:/Game/Data", "--plugins", "X:/Probe/plugins.txt"])
+
+
 class CaptureConfigTests(unittest.TestCase):
     def test_software_720p_exact_shape(self):
         value = worker.build_capture_config(

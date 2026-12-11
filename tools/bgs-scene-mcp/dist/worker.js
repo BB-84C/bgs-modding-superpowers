@@ -132,6 +132,8 @@ export function buildWorkerArgv(config, command, extras = {}) {
             if (hasCell)
                 argv.push("--cell", String(extras.cell));
             argv.push("--root", extras.root);
+            if (extras.assetSource)
+                argv.push("--asset-source", extras.assetSource);
             if (extras.cdb)
                 argv.push("--cdb", extras.cdb);
             argv.push("--exporter", extras.exporter);
@@ -300,9 +302,9 @@ export function withSessionSelector(tools) {
                 ...schema,
                 properties: {
                     ...(schema.properties ?? {}),
-                    session: {
+                    session: schema.properties?.session ?? {
                         type: "string",
-                        description: "Session id returned by scene_start. May be omitted only while exactly one session exists.",
+                        description: "Resident scene id (sc_...) returned by scene_start. Omit on scene_status to list sessions; on other controls omit only when exactly one scene exists.",
                     },
                 },
             },

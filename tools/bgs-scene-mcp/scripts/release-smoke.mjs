@@ -14,11 +14,13 @@ import { inflateSync } from "node:zlib";
 const cases = [
   { id: "tes5-interior", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", cell: "000133C6" },
   { id: "tes5-riverwood", cli: "tes5-data", mode: "SkyrimSE", file: "Skyrim.esm", grid: [4, -12, 6, -10] },
+  { id: "tes5-ng-riverwood", cli: "tes5-ng-data", mode: "SkyrimSE", renderGame: "skyrim-ng", file: "Skyrim.esm", grid: [4, -12, 6, -10] },
   { id: "fo4-interior", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", cell: "00001E44" },
   { id: "fo4-commonwealth", cli: "fo4-data", mode: "Fallout4", file: "Fallout4.esm", grid: [6, 6, 8, 8] },
 ];
 const usage = `Usage: node release-smoke.mjs --release <tree> --out <evidence dir>
-  --tes5-data <Skyrim Data> --fo4-data <Fallout 4 Data> --xedit <trusted exe>
+  --tes5-data <Skyrim Classic Data> --fo4-data <Fallout 4 Data> --xedit <trusted exe>
+  [--tes5-ng-data <Skyrim NG Data> (adds the NG exterior case)]
   --godot <Godot exe> --device-name <exact GPU name> [--adapter-index 0]
   [--python python] [--ready-seconds 900] [--case <name> ...]
   [--keep-images] [--profile-guard <profile-guard.py>]
@@ -28,7 +30,7 @@ exclusive access to the selected Data directories and the render slot. By
 default only a small JSON report is kept; --keep-images saves the inline PNGs.`;
 
 function args(argv) {
-  const strings = ["release", "out", "tes5-data", "fo4-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
+  const strings = ["release", "out", "tes5-data", "tes5-ng-data", "fo4-data", "xedit", "godot", "device-name", "adapter-index", "python", "ready-seconds", "profile-guard"];
   const options = Object.fromEntries(strings.map(name => [name, { type: "string" }]));
   return parseArgs({ args: argv, options: { ...options, case: { type: "string", multiple: true }, "keep-images": { type: "boolean" }, help: { type: "boolean" } } }).values;
 }
@@ -74,7 +76,8 @@ export function checkPng(image) {
 }
 
 export function checkReceipt(spec, data) {
-  assert.ok(spec.mode === "Fallout4" ? data?.game === "fallout4" : /^skyrim-(se-classic|ng)$/.test(data?.game ?? ""), "unexpected render game");
+  const expectedGame = spec.renderGame ?? (spec.mode === "Fallout4" ? "fallout4" : "skyrim-se-classic");
+  assert.equal(data?.game, expectedGame, "unexpected render game");
   assert.ok(data.camera?.eye?.length === 3 && data.camera.eye.every(Number.isFinite), "missing camera receipt");
   if (spec.cell) {
     const { cell } = data;
@@ -109,7 +112,7 @@ function alive(pid) {
 export async function run(argv) {
   const opt = args(argv);
   if (opt.help) { console.log(usage); return 0; }
-  const selected = cases.filter(c => !opt.case || opt.case.includes(c.id));
+  const selected = cases.filter(c => opt.case ? opt.case.includes(c.id) : c.cli !== "tes5-ng-data" || opt[c.cli]);
   for (const name of opt.case ?? []) assert.ok(selected.some(c => c.id === name), `unknown --case ${name}`);
   const tree = requirePath(opt.release, "release", "isDirectory");
   const out = requirePath(opt.out, "out");
@@ -172,9 +175,10 @@ export async function run(argv) {
       await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry], cwd: work, env, stderr: "inherit" }), { timeout: 60_000 });
     }
     const [xedit, scene] = clients;
-    for (const mode of new Set(selected.map(c => c.mode))) {
+    for (const target of new Set(selected.map(c => c.cli))) {
       if (cancelled) break;
-      const group = selected.filter(c => c.mode === mode);
+      const group = selected.filter(c => c.cli === target);
+      const mode = group[0].mode;
       let session;
       try {
         const start = textOf(await call(xedit, "xedit_start", { launchMode: "stock-read-only", gameMode: mode, dataPath: paths[group[0].cli] })
