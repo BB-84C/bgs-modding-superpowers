@@ -678,12 +678,14 @@ def run_starfield(W, args, job, poses, size, layout):
     args.file = args.file or 'Starfield.esm'
     args.cdb = None
     args.frozen_members = getattr(args,'frozen_members',None)
-    freeze, unavailable, reuse = B.starfield_frozen_assets(args, work/'assets', atomic_members=True)
+    composite_names = [] if getattr(args, 'object_lod', False) else None
+    freeze, unavailable, reuse = B.starfield_frozen_assets(args, work/'assets', atomic_members=True,
+                                                          composite_names=composite_names)
     diagnostic = args.exporter.with_name('bgs-scene.exe')
     cell = camera_cell(poses[0]['camera']['eye'], B.SF.BTD.BTD_CELL_UNITS)
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         files = B.SF.call(pipe,'files.list',{}).get('files',[])
-        terrain, _ = B.SF.build(pipe,args.file,args.worldspace,lambda f: W._file_for_form_id(files,f),
+        terrain, terrain_stats = B.SF.build(pipe,args.file,args.worldspace,lambda f: W._file_for_form_id(files,f),
                                 args.terrain,diagnostic,work/'assets',staging,(*cell,*cell),
                                 lambda paths: freeze(paths,required=True))
     grid = terrain['grid']
@@ -697,7 +699,16 @@ def run_starfield(W, args, job, poses, size, layout):
         world_water,_=starfield_water_sources(pipe,args.file,args.worldspace,
                 (bounds[0],bounds[2],bounds[1]-1,bounds[3]-1),[],args.water_file_for_id)
     water_pin=W.write_new_json(work/'water-planes.json',world_water) if world_water['planes'] else None
-    renderer = Renderer(args,layout,{},args.product_root,terrain=terrain,water_planes=water_pin)
+    composite_pin = None
+    if composite_names is not None:
+        import starfield_object_lod
+        radius = size // 2
+        near = (cell[0]-radius, cell[1]-radius, cell[0]+radius, cell[1]+radius)
+        composite_pin = starfield_object_lod.build(work/'assets', staging, terrain_stats['logical'], near,
+                                                    composite_names, freeze, diagnostic, stream=True)
+    renderer = Renderer(args,layout,{},args.product_root,terrain=terrain,water_planes=water_pin,object_lod=composite_pin)
+    renderer.object_lod = dict(requested=getattr(args, 'object_lod', None), enabled=bool(composite_pin),
+                               **renderer.ready.get('object_lod',{}))
     result = dict(schema='bgs-scene-exterior-stream-result/v1',window_size=size,pid=renderer.process.pid,
                   session_id=args.session_id,frames=[],transitions=[],exports=[])
     try:
@@ -801,7 +812,7 @@ def serve(W, live, initial, result, bounds, *, starfield=False):
         live.camera(initial)
         live.sync(force=True)
     publish(ok=True, ready=True, pid=result['pid'], size=live.size, coverage=bounds,
-            **({'movement':result['transitions'][0]} if starfield else {'object_lod':live.renderer.object_lod}))
+            object_lod=live.renderer.object_lod, **({'movement':result['transitions'][0]} if starfield else {}))
     x0,x1,y0,y1 = bounds
     requests = queue.Queue()
 

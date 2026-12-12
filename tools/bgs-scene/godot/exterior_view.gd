@@ -13,6 +13,7 @@ const LodRingLayer = preload("res://lod_ring_layer.gd")
 const WaterLayer = preload("res://exterior_water_layer.gd")
 const OverviewColor = preload("res://exterior_overview_color.gd")
 const ObjectLOD = preload("res://exterior_object_lod.gd")
+const CompositeLOD = preload("res://starfield_object_lod.gd")
 const TextureUpload = preload("res://scene_texture_upload.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
@@ -253,6 +254,20 @@ func _build_environment() -> void:
 		setter.call(to_sun, sun_linear, ambient_linear)
 
 
+func _load_composite_lod() -> void:
+	if not _config.has("object_lod"):
+		return
+	var data := _pinned(_config.object_lod,"object_lod")
+	if _fail_code != 0:
+		return
+	var report := CompositeLOD.attach(_world,data,_stream_object_lod)
+	if not report.ok:
+		_fail_detail = report
+		_fail("starfield_object_lod",65)
+		return
+	_terrain["object_lod"] = report
+
+
 func _load_water() -> void:
 	var report := _attach_water(_world, _config.get("water_planes", {}))
 	if not report.is_empty() and _fail_code == 0:
@@ -285,6 +300,9 @@ func _load() -> void:
 	_terrain_source = str(terrain_cfg.get("source", "land_layers"))
 	if _terrain_source == "btd_surface":
 		_terrain = _load_btd_terrain(terrain_cfg)
+		if _fail_code != 0:
+			return
+		_load_composite_lod()
 		if _fail_code != 0:
 			return
 		_load_water()
@@ -1548,12 +1566,15 @@ func _stream_load() -> void:
 		_terrain = _load_btd_terrain(btd)
 		if _fail_code != 0:
 			return
+		_load_composite_lod()
+		if _fail_code != 0:
+			return
 		_load_water()
 		if _fail_code != 0:
 			return
 		_loaded = true
 		_stream_publish("ready.json", {"pid": OS.get_process_id(), "adapter": RenderingServer.get_video_adapter_name(),
-			"viewport": _viewport.get_instance_id(), "terrain": _terrain})
+			"viewport": _viewport.get_instance_id(), "terrain": _terrain,"object_lod":_terrain.get("object_lod",{})})
 		return
 	_terrain = {"ring": _load_lod_ring_levels({})}
 	if _fail_code != 0:
@@ -1663,6 +1684,8 @@ func _stream_apply(message: Dictionary) -> void:
 				return
 		if message.has("visible_cells"):
 			var visible: Array = message["visible_cells"]
+			if not _stream_object_lod.is_empty():
+				_terrain["object_lod"]["visible"] = CompositeLOD.update_resident(_stream_object_lod, visible)
 			for key in _stream_cell_roots:
 				_stream_cell_roots[key].visible = key in visible
 		return

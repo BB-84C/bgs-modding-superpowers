@@ -1,0 +1,116 @@
+extends RefCounted
+## The city composites are already in the same world as BTD. No origin rebasing.
+const Admit = preload("res://scene_json_admission.gd")
+const Objects = preload("res://exterior_object_lod.gd")
+const SCHEMA := "bgs-scene-starfield-composites/v1"
+const LOD_SHADER := """shader_type spatial;
+render_mode cull_disabled;
+uniform sampler2D atlas : source_color, filter_linear_mipmap, repeat_disable;
+uniform bool has_page;
+void fragment() {
+	vec3 n = normalize(cross(dFdx(VERTEX),dFdy(VERTEX)));
+	NORMAL = dot(n, VIEW) < 0.0 ? -n : n;
+	ALBEDO = has_page ? texture(atlas,UV).rgb : vec3(0.42,0.44,0.46);
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
+}
+"""
+
+static func attach(root: Node3D, bytes: PackedByteArray, state: Dictionary) -> Dictionary:
+	var parsed := Admit.new().admit(bytes,2097152)
+	if not parsed.ok or not parsed.value is Dictionary or parsed.value.get("schema") != SCHEMA:
+		return {"ok":false,"code":"starfield_composite_manifest"}
+	var layer: Dictionary = parsed.value
+	if not layer.get("rows") is Array or layer.rows.size() > 160 or not layer.get("pages") is Dictionary or layer.pages.size() > 160:
+		return {"ok":false,"code":"starfield_composite_budget"}
+	var blob := PackedByteArray()
+	if not layer.rows.is_empty():
+		blob = Objects._pin(layer.geometry,12582912)
+		if blob.is_empty(): return {"ok":false,"code":"starfield_composite_geometry_pin"}
+	var shader := Shader.new()
+	shader.code = LOD_SHADER
+	var textures := {}
+	var page_budget := 0
+	for name in layer.pages:
+		var data := Objects._pin(layer.pages[name],8388608)
+		if data.size() < 148 or data.slice(0,4).get_string_from_ascii() != "DDS ":
+			return {"ok":false,"code":"starfield_composite_page_pin"}
+		var width := data.decode_u32(16)
+		var height := data.decode_u32(12)
+		if width < 1 or height < 1 or width > 2048 or height > 2048:
+			return {"ok":false,"code":"starfield_composite_page_size"}
+		page_budget += width*height*6
+		if page_budget > 67108864: return {"ok":false,"code":"starfield_composite_page_budget"}
+		var image := Image.new()
+		if image.load_dds_from_buffer(data) == OK:
+			textures[name] = ImageTexture.create_from_image(image)
+	var pending := Node3D.new()
+	pending.name = "StarfieldCompositeLOD"
+	var nodes := []
+	var triangles := 0
+	var colors := 0
+	var levels := {}
+	for row in layer.rows:
+		var offset := int(row.offset)
+		var count := int(row.vertices)
+		var faces := int(row.triangles)
+		if count < 3 or count > 65536 or faces < 1 or faces+triangles > 180000 or offset < 0 or offset+20*count+12*faces > blob.size():
+			pending.free()
+			return {"ok":false,"code":"starfield_composite_stream_budget"}
+		var positions := PackedVector3Array(); positions.resize(count)
+		var uv := PackedVector2Array(); uv.resize(count)
+		for i in count:
+			positions[i] = Vector3(blob.decode_float(offset),blob.decode_float(offset+4),blob.decode_float(offset+8))
+			uv[i] = Vector2(blob.decode_float(offset+12),blob.decode_float(offset+16))
+			offset += 20
+			if not positions[i].is_finite() or not uv[i].is_finite():
+				pending.free()
+				return {"ok":false,"code":"starfield_composite_nonfinite"}
+		var indices := PackedInt32Array(); indices.resize(faces*3)
+		for i in faces*3:
+			indices[i] = blob.decode_u32(offset+i*4)
+			if indices[i] < 0 or indices[i] >= count:
+				pending.free()
+				return {"ok":false,"code":"starfield_composite_index"}
+		var arrays := []; arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = positions
+		arrays[Mesh.ARRAY_TEX_UV] = uv
+		arrays[Mesh.ARRAY_INDEX] = indices
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+		var material := ShaderMaterial.new()
+		material.shader = shader
+		material.set_shader_parameter("has_page",textures.has(row.color))
+		if textures.has(row.color):
+			material.set_shader_parameter("atlas",textures[row.color]); colors += 1
+		var node := MeshInstance3D.new()
+		node.mesh = mesh
+		node.material_override = material
+		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		pending.add_child(node)
+		nodes.append(node)
+		triangles += faces
+		var level := str(int(row.level))
+		levels[level] = int(levels.get(level,0))+1
+	root.add_child(pending)
+	state["nodes"] = nodes
+	var report: Dictionary = layer.stats.duplicate(true)
+	report.merge({"ok":true,"surfaces":nodes.size(),"triangles":triangles,"textured":colors,
+		"levelCounts":levels,"fallbackColors":nodes.size()-colors,"visible":nodes.size()})
+	return report
+
+
+static func update_resident(state: Dictionary, visible_cells: Array) -> int:
+	var visible := 0
+	for node in state.get("nodes",[]):
+		var bounds: AABB = node.get_aabb()
+		node.visible = true
+		for key in visible_cells:
+			var pair := str(key).split(",")
+			var x := int(pair[0])*100
+			var y := int(pair[1])*100
+			if bounds.position.x < x+100 and bounds.end.x > x and -bounds.end.z < y+100 and -bounds.position.z > y:
+				node.visible = false
+				break
+		if node.visible: visible += 1
+	return visible

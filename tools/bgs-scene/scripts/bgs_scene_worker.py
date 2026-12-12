@@ -81,7 +81,7 @@ CLOSURE = (
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
                     "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd", "signed_normal_texture.gd", "exterior_overview_color.gd",
-                    "exterior_object_lod.gd", "fo4_object_lod_import.gd", "skyrim_object_lod_import.gd",
+                    "exterior_object_lod.gd", "starfield_object_lod.gd", "fo4_object_lod_import.gd", "skyrim_object_lod_import.gd",
                     "skyrim_terrain_import.gd", "scene_texture_upload.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
@@ -2788,8 +2788,8 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
         argv.append("--no-ring")
     else:
         argv.extend(["--ring-levels", str(getattr(args, "ring_levels", None) or "4,16")])
-    if game != "starfield" and not ring:
-        if getattr(args,"overview",False):
+    if not ring:
+        if game != "starfield" and getattr(args,"overview",False):
             argv.append("--world-overview")
         object_lod = getattr(args,"object_lod",None)
         if object_lod is True or (object_lod is None and getattr(args,"overview",False)):
@@ -2999,8 +2999,8 @@ def command_worldspace_view(args):
     ring = getattr(args, "ring", None) or []
     overview = getattr(args,"overview",False)
     object_lod_requested = getattr(args,"object_lod",None)
-    require(not (starfield or ring) or (not overview and object_lod_requested is None),
-            "worldspace_lod", "Object LOD and overview require the native Fallout 4/Skyrim terrain rings")
+    require(not (starfield and overview) and not (ring and (overview or object_lod_requested is not None)),
+            "worldspace_lod", "Overview requires classic terrain; custom rings cannot select object LOD")
     if overview:
         require(all(grid_max[i]-grid_min[i]<5 for i in (0,1)),"worldspace_grid","Overview near grid must fit 5x5 cells")
         require(not any(getattr(args,k,None) is not None for k in ("camera_height","camera_distance","camera_yaw")),

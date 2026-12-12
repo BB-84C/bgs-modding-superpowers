@@ -153,8 +153,8 @@ def _large_ref_children(pipe, location, path, *, optional=False):
             raise ValueError('Empty continuation in Starfield large-reference index')
 
 
-def starfield_large_refs(pipe, file_name, worldspace, grid, existing):
-    """RNAM buckets describe occupied cells; each entry points to the REFR's source cell."""
+def _legacy_large_refs(pipe, file_name, worldspace, grid, existing):
+    """Compatibility path for pre-0.42 daemons without world.large_references."""
     base = {'file': file_name, 'formId': worldspace}
     winning = SF.call(pipe, 'records.winning_override', base)['locator']
     winner = {'file': winning['file'], 'formId': winning['formId']}
@@ -183,6 +183,41 @@ def starfield_large_refs(pipe, file_name, worldspace, grid, existing):
                 fields = {child['object']['name']: child['object'].get('value') for child in
                           _large_ref_children(pipe, location, item['locator']['path'])}
                 targets[identifier] = int(fields['X']), int(fields['Y'])
+    return targets, index_cells
+
+
+def starfield_large_refs(pipe, file_name, worldspace, grid, existing):
+    """Prefer xEdit's merged RNAM carriers and filter the live winning placements."""
+    already = {row['refr'] for row in existing}
+    targets, coverage = {}, set()
+    offset = 0
+    provider = 'world.large_references'
+    while True:
+        reply = pipe.call('world.large_references', dict(file=file_name, formId=worldspace,
+                          grid=list(grid), offset=offset, limit=512))
+        if not reply.get('ok'):
+            error = reply.get('error') or {}
+            if offset == 0 and error.get('code') == 'unknown_command':
+                provider = 'legacy-elements'
+                targets, index_cells = _legacy_large_refs(pipe, file_name, worldspace, grid, existing)
+                break
+            raise ValueError('Cannot read Starfield large-reference index: %s' % error)
+        data = reply['result']
+        if data.get('returned') != len(data['rows']) or (data['hasMore'] and not data['returned']):
+            raise ValueError('Invalid Starfield large-reference pagination')
+        for row in data['rows']:
+            ref, winner = row.get('ref') or {}, row.get('winner') or {}
+            if not ref.get('file') or not ref.get('formId') or not winner.get('file'):
+                continue
+            coverage.add(tuple(row['coverage']))
+            form = ref['formId'].upper()
+            if form in already or winner.get('deleted') or winner.get('initiallyDisabled'):
+                continue
+            targets[form] = tuple(row['source'])
+        if not data['hasMore']:
+            index_cells = len(coverage)
+            break
+        offset += data['returned']
     cells = {}
     for identifier, coord in targets.items():
         cells.setdefault(coord, set()).add(identifier)
@@ -191,7 +226,7 @@ def starfield_large_refs(pipe, file_name, worldspace, grid, existing):
         for row in roster_from_pipe(pipe, file_name, worldspace, coord, coord):
             if row['refr'] in identifiers and row.get('model'):
                 added[row['refr']] = row
-    return list(added.values()), {'indexCells': index_cells, 'sourceCells': len(cells),
+    return list(added.values()), {'provider': provider, 'indexCells': index_cells, 'sourceCells': len(cells),
         'candidates': len(targets), 'added': len(added), 'addedRefs': sorted(added),
         'unresolvedRefs': sorted(targets.keys() - added.keys())}
 
@@ -775,7 +810,7 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
     return pin(package / "scene.json"), info, carry
 
 
-def starfield_frozen_assets(args, root, *, atomic_members=False):
+def starfield_frozen_assets(args, root, *, atomic_members=False, composite_names=None):
     """One archive index and frozen root for every request of one Starfield world."""
     # Stock BA2s are the same archive/loose source used by the shared worldspace path.
     archives = sorted((p for p in args.data_dir.glob("*.ba2")
@@ -783,6 +818,8 @@ def starfield_frozen_assets(args, root, *, atomic_members=False):
                       key=lambda p: ("patch" not in p.name.lower(), p.name.lower()))
     index = FREEZE.ArchiveIndex(args.bgs_archive, archives)
     index.prefill()
+    if composite_names is not None:
+        composite_names.extend(n for n in index.found if n.startswith('meshes/lod/generated/composite/'))
     unavailable = set()
     member_cache = args.frozen_members
     reuse = dict(hits=0, published=0, bypassed=0, extraction_s=0.0)
@@ -874,7 +911,8 @@ def build_starfield(args):
     if not args.xedit_pid:
         raise ValueError("Starfield worldspace build needs the live WRLD and LTEX records")
     grid = (*args.grid_min, *args.grid_max)
-    freeze, unavailable, reuse = starfield_frozen_assets(args, root)
+    composite_names = [] if getattr(args, "object_lod", False) else None
+    freeze, unavailable, reuse = starfield_frozen_assets(args, root, composite_names=composite_names)
     index_s = round(time.monotonic() - started, 2)
 
     t = time.monotonic()
@@ -955,6 +993,10 @@ def build_starfield(args):
                "look_at": args.look_at or [cx, z, -cy], "up": [0, 1, 0], "fov": args.fov}}]}
     if water_pin:
         job['water_planes'] = water_pin
+    if composite_names is not None:
+        import starfield_object_lod
+        job['object_lod'] = starfield_object_lod.build(root, out, terrain_receipt['logical'], grid,
+                                                      composite_names, freeze, diagnostic)
     consume = None
     if args.package_stream:
         from exterior_stream_control import PackageDelivery
@@ -1020,7 +1062,7 @@ def main(argv=None):
                         help="LOD levels of the far ring, innermost first (default 4,16)")
     parser.add_argument("--no-ring", action="store_true", help="build without the far LOD ring")
     parser.add_argument("--world-overview", action="store_true", help="expand terrain to winning WRLD map bounds (up to 5x5 near LAND)")
-    parser.add_argument("--object-lod", action="store_true", help="attach archived object BTOs")
+    parser.add_argument("--object-lod", action="store_true", help="attach archived object BTOs or Starfield composites")
     parser.add_argument("--fov", type=float, default=68.0)
     parser.add_argument("--eye", type=float, nargs=3, default=None)
     parser.add_argument("--look-at", type=float, nargs=3, default=None)

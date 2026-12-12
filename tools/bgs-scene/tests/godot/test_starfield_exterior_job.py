@@ -28,6 +28,8 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         }
         pipe = Mock()
         def request(command, args):
+            if command == 'world.large_references':
+                return {'ok': False, 'error': {'code': 'unknown_command'}}
             if command == 'records.winning_override':
                 return {'ok': True, 'result': {'locator': {'file': 'Master.esm', 'formId': '00000001'}}}
             return {'ok': True, 'result': {'children': refs[args['path']], 'truncated': False}}
@@ -39,6 +41,31 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual(added, [add])
         self.assertEqual(stats['added'], 1)
         roster.assert_called_once_with(pipe, 'Master.esm', '00000001', (2,2), (2,2))
+
+    def test_large_refs_daemon_pages_and_filters_winners(self):
+        def entry(ref, disabled=False):
+            return dict(coverage=[1,2], source=[1,3], carrierFile='Master.esm',
+                        ref=dict(formId=ref,file='Master.esm'),
+                        winner=dict(file='Patch.esm',formId=ref,deleted=False,initiallyDisabled=disabled))
+        pages = [[entry('FE001ABC'),entry('FD000123',True)], [entry('FE001ABC'),dict(ref={'formId': None})]]
+        def request(command,args):
+            self.assertEqual(command, 'world.large_references')
+            self.assertEqual(args['grid'], [1,2,1,2])
+            page = pages[args['offset']//2]
+            return {'ok':True,'result':{'rows':page,'returned':2,'hasMore':args['offset']==0}}
+        pipe=Mock(); pipe.call.side_effect=request
+        row={'refr':'FE001ABC','model':'valid.nif'}
+        with patch.object(builder,'roster_from_pipe',return_value=[row,{'refr':'FD000123','model':'other'}]) as roster:
+            added, receipt = builder.starfield_large_refs(pipe,'Master.esm','00000001',(1,2,1,2),[])
+        self.assertEqual(added,[row]); self.assertEqual(receipt['provider'],'world.large_references')
+        self.assertEqual(pipe.call.call_count,2)
+        roster.assert_called_once_with(pipe,'Master.esm','00000001',(1,3),(1,3))
+
+    def test_large_refs_does_not_mask_daemon_errors(self):
+        pipe=Mock(); pipe.call.return_value={'ok':False,'error':{'code':'invalid_target'}}
+        with self.assertRaisesRegex(ValueError,'invalid_target'):
+            builder.starfield_large_refs(pipe,'Master.esm','00000001',(1,2,1,2),[])
+        pipe.call.assert_called_once()
 
     def test_surface_indices_retain_discrete_ids_and_alpha(self):
         # Two palette slots; the other two codes are base-only and out of table.

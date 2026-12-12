@@ -1,0 +1,169 @@
+"""Opt-in fixed-world object LOD from shipped Starfield composite NIFs.
+
+The generated file name groups slices, not placements. Transform only the native
+mesh decoder's vertices, then use their world-space bounds for near exclusion.
+"""
+import json
+import math
+import re
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+SCHEMA = 'bgs-scene-starfield-composites/v1'
+MAX_MODELS = 160
+MAX_TRIANGLES = 180000
+MAX_GEOMETRY = 12 * 1024 * 1024
+MAX_PAGES = 64 * 1024 * 1024
+MAX_PROBES = 256
+MAX_DIAGNOSTIC_BYTES = 16 * 1024 * 1024
+# A far family is decoded once at level 3; closer families prefer the next
+# finer prebuilt group. Do not combine overlapping levels of the same family.
+REFINE_RADIUS = 220.0
+FAR_RADIUS = 1150.0
+
+
+def catalog(names, terrain):
+    world = Path(terrain).stem.lower()
+    prefix = 'meshes/lod/generated/composite/' + world + '/'
+    groups = {}
+    for name in sorted(n for n in names if n.startswith(prefix)):
+        match = re.fullmatch(r'([a-z0-9_-]+)_-?\d+_-?\d+_lod_([23])_cell\d+\.nif',name[len(prefix):])
+        if match:
+            groups.setdefault(match[1],{}).setdefault(int(match[2]),[]).append(name)
+    return groups
+
+
+def overlaps(bounds, grid):
+    x0,y0,x1,y1 = grid
+    return (bounds[0] < (x1+1)*100 and bounds[2] > x0*100 and
+            bounds[1] < (y1+1)*100 and bounds[3] > y0*100)
+
+
+def distance(bounds, grid):
+    x0,y0,x1,y1 = grid
+    return math.hypot(max(0,x0*100-bounds[2],bounds[0]-(x1+1)*100),
+                      max(0,y0*100-bounds[3],bounds[1]-(y1+1)*100))
+
+
+def surface(shape):
+    positions, indices, uvs = shape['positions'],shape['indices'],shape['uvs']
+    matrix = shape['world_matrix']
+    if (not 3 <= len(positions) <= 65536 or len(uvs) != len(positions) or not indices or
+            len(indices)%3 or len(indices)>MAX_TRIANGLES*3 or len(matrix)!=16 or
+            any(type(i) is not int or not 0 <= i < len(positions) for i in indices)):
+        raise ValueError('invalid composite triangle streams')
+    out = bytearray()
+    x0=y0=z0=math.inf
+    x1=y1=z1=-math.inf
+    for point,uv in zip(positions,uvs):
+        x,y,z = (sum(matrix[4*i+j]*point[j] for j in range(3)) + matrix[4*i+3] for i in range(3))
+        if not all(math.isfinite(v) and abs(v)<=1e6 for v in (x,y,z,*uv)):
+            raise ValueError('invalid composite coordinate')
+        x0,y0,z0=min(x0,x),min(y0,y),min(z0,z)
+        x1,y1,z1=max(x1,x),max(y1,y),max(z1,z)
+        out.extend(struct.pack('<5f',x,z,-y,*uv))
+    out.extend(struct.pack('<%dI'%len(indices),*indices))
+    return dict(bounds=[x0,y0,x1,y1],z=[z0,z1],vertices=len(positions),triangles=len(indices)//3,blob=out)
+
+
+def _decode(exe,root,logical):
+    p = subprocess.run([str(exe),'inspect-diagnostic-scene','--game','starfield','--root',str(root),
+                        '--model','m',logical,'0','--place','p','m','0','0','0','0','0','0','1','--json'],
+                       capture_output=True,timeout=25,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if not p.stdout or len(p.stdout)>MAX_DIAGNOSTIC_BYTES:
+        raise ValueError('invalid diagnostic size')
+    doc=json.loads(p.stdout)
+    if not doc.get('ok'):
+        raise ValueError((doc.get('error') or {}).get('code','diagnostic failed'))
+    return [surface(row) for row in doc['data']['scene']['surfaces']]
+
+
+def _color(name):
+    return 'textures/'+name[len('meshes/'):-4]+'_color.dds'
+
+
+def build(root, out, terrain, grid, names, freeze, diagnostic, *, stream=False):
+    import bgs_scene_worker as W
+    started=time.monotonic()
+    groups=catalog(names,terrain)
+    errors=[]
+    probes=0
+    def decode(paths):
+        nonlocal probes
+        paths=paths[:max(0,MAX_PROBES-probes)]
+        probes+=len(paths)
+        if not paths:
+            return {}
+        freeze(paths)
+        # Dependency hints only. The native diagnostic owns all mesh decoding,
+        # root membership, transforms and bounds; never treat a hash as geometry.
+        hints=set()
+        for name in paths:
+            p=root/name
+            if p.is_file() and p.stat().st_size<=1<<20:
+                for token in re.findall(rb'[0-9a-fA-F]{20}[\\/][0-9a-fA-F]{20}',p.read_bytes()):
+                    hints.add('geometries/'+token.decode().replace('\\','/').lower()+'.mesh')
+        freeze(sorted(hints))
+        rows={}
+        for name in paths:
+            try:
+                rows[name]=_decode(diagnostic,root,name)
+            except (ValueError,KeyError,IndexError,OSError,subprocess.TimeoutExpired) as exc:
+                errors.append(dict(path=name,reason=str(exc)[:100]))
+        return rows
+
+    coarse = decode([name for group in groups.values() for name in group.get(3,[])])
+    refine=[]
+    for family,levels in groups.items():
+        closest=min((distance(s['bounds'],grid) for path in levels.get(3,[]) for s in coarse.get(path,[])),
+                    default=0.0)
+        if 2 in levels and closest<=REFINE_RADIUS:
+            refine.extend(levels[2])
+    fine=decode(refine)
+    candidates=[]
+    excluded=0
+    for family,levels in groups.items():
+        level=2 if 2 in levels and all(fine.get(n) for n in levels[2]) else 3
+        for name in levels.get(level,[]):
+            for s in (fine if level==2 else coarse).get(name,[]):
+                if not stream and overlaps(s['bounds'],grid):
+                    excluded+=1
+                    continue
+                d=distance(s['bounds'],grid)
+                if d<=FAR_RADIUS:
+                    candidates.append((d,name,level,s))
+    # Tall silhouettes win a tie; budgets are enforced before writing GPU streams.
+    candidates.sort(key=lambda row:(row[0],-row[3]['z'][1],row[1]))
+    freeze(sorted({_color(n) for _,n,_,_ in candidates[:MAX_MODELS]}))
+    payload=bytearray()
+    rows=[]
+    pages={}
+    triangle_count=page_bytes=limited=0
+    for _,name,level,s in candidates:
+        if len(rows)>=MAX_MODELS or len(payload)+len(s['blob'])>MAX_GEOMETRY or triangle_count+s['triangles']>MAX_TRIANGLES:
+            limited+=1
+            continue
+        color=_color(name)
+        path=root/color
+        if color not in pages and path.is_file() and 148 <= path.stat().st_size <= 8*1024*1024:
+            with path.open('rb') as f:
+                header=f.read(148)
+            height,width=struct.unpack_from('<II',header,12)
+            # Conservative uncompressed RGBA + mip upper bound, even for BC pages.
+            charge=width*height*6
+            if header[:4]==b'DDS ' and 1<=max(width,height)<=2048 and min(width,height)>0 and page_bytes+charge<=MAX_PAGES:
+                pages[color]=W.pin(path)
+                page_bytes+=charge
+        rows.append(dict(name=name,level=level,bounds=s['bounds'],z=s['z'],offset=len(payload),
+                         vertices=s['vertices'],triangles=s['triangles'],color=color if color in pages else None))
+        triangle_count+=s['triangles']
+        payload.extend(s['blob'])
+    binary=out/'starfield-composites.bin'
+    binary.write_bytes(payload)
+    stats=dict(source='starfield-composite',families=len(groups),probes=probes,nearExcluded=excluded,
+               budgetExcluded=limited,decodeFailures=len(errors),examples=errors[:3],geometryBytes=len(payload),
+               colorBudgetBytes=page_bytes,build_s=round(time.monotonic()-started,3))
+    return W.write_new_json(out/'starfield-composites.json',dict(schema=SCHEMA,rows=rows,pages=pages,
+                         geometry=W.pin(binary) if rows else None,stats=stats))
