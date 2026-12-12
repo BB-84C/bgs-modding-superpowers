@@ -3054,7 +3054,9 @@ def command_worldspace_view(args):
         "frames": [{"id": frame["id"], "path": frame["path"], "bytes": frame["bytes"]}
                    for frame in result["frames"]],
         "timings": {**built.get("timings", {}), "build_s": built_seconds,
-                    "render_s": result.get("elapsed_s")},
+                    "render_s": result.get("elapsed_s"),
+                     "godot_ready_ms":result.get("ready_ms"),
+                     "first_frame_ms":result["frames"][0].get("draw_to_capture_us",0)/1000.0},
         "btd": built.get("btd"),
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),

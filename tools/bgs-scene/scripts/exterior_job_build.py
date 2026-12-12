@@ -826,7 +826,10 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     work = out / "work"
     work.mkdir(exist_ok=True)
-    summary = {}
+    timings = dict(exporter_ms=0.,exporter_calls=0,dependency_freeze_ms=0.,dependency_files=0,mirror_ms=0.)
+    summary = {"timings":timings}
+    stamp = time.perf_counter
+    t = stamp()
 
     # 1. Ground document, water and roster.
     water_pin = None
@@ -856,7 +859,9 @@ def main(argv=None):
                 "maxCells": len(block_grids(args.grid_min, args.grid_max)), "includeHeight": True}
             if (capabilities.get("supports") or {}).get("cellWaterMetadata"):
                 query["includeWater"] = True
+            land_started = stamp()
             reply = pipe.call("terrain.land_layers", query)
+            timings["xedit_land_ms"] = 1000*(stamp()-land_started)
             if reply.get("ok") is not True:
                 raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
             land = reply["result"]
@@ -868,9 +873,12 @@ def main(argv=None):
             summary["water"] = {"planes": len(water["planes"]), "lod_planes": sum(p["scope"] == "lod" for p in water["planes"])}
             land["cells"] = [cell for cell in land["cells"] if cell.get("landPresent", True)]
             land["cellCount"] = len(land["cells"])
+            roster_started = stamp()
             rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
+            timings["xedit_roster_ms"] = 1000*(stamp()-roster_started)
     else:
         raise SystemExit("give --xedit-pid, or --land-json together with --roster-json")
+    timings["xedit_total_ms"] = 1000*(stamp()-t)
     (out / "land.json").write_text(json.dumps(land), encoding="utf-8")
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     summary["land"] = {"cells": land.get("cellCount"), "missing": land.get("missingCount"),
@@ -889,7 +897,9 @@ def main(argv=None):
     page_table = out / "pages.json"
     if page_table.exists():
         page_table.unlink()
+    t = stamp()
     terrain_pages(args, out, pages_dir, page_table)
+    timings["near_pages_ms"] = 1000*(stamp()-t)
     pages = json.loads(page_table.read_text(encoding="utf-8"))
     resolved = sum(1 for row in (pages.get("pages") or {}).values() if row.get("status") == "resolved")
     summary["pages"] = {"resolved": resolved, "total": len(pages.get("pages") or {})}
@@ -905,13 +915,20 @@ def main(argv=None):
         raise SystemExit("missing archives: %s" % ", ".join(missing_archives))
     global FREEZE_INDEX
     FREEZE_INDEX = FREEZE.ArchiveIndex(args.bgs_archive, archives)
+    t = stamp()
     FREEZE_INDEX.prefill()
+    timings["archive_index_ms"] = 1000*(stamp()-t)
+    t = stamp()
     created, stuck_models = freeze_paths(args, FREEZE_INDEX, root, sorted(models))
     if stuck_models:
         print("models no source carries (%d): %s"
               % (len(stuck_models), json.dumps(stuck_models[:5])), flush=True)
+    timings["seed_freeze_ms"] = 1000*(stamp()-t)
+    timings["seed_files"] = len(created)
+    t = stamp()
     mirror = out / "root-mirror"
     aliases = W.cell_asset_mirror(root, mirror)
+    timings["mirror_ms"] += 1000*(stamp()-t)
     refr_list = out / "refr-list.txt"
     W.write_cell_refr_list(refr_list, instances, aliases, "radians")
     manifest = out / "source-manifest.json"
@@ -937,7 +954,7 @@ def main(argv=None):
         batch_roster = refr_list if len(batches) == 1 else batch_out / "refr-list.txt"
         if len(batches) > 1:
             W.write_cell_refr_list(batch_roster, batch, aliases, "radians")
-        scene_json, batch_skipped = export_package(args, batch_out, batch_work, root, mirror, batch_roster, manifest)
+        scene_json, batch_skipped = export_package(args, batch_out, batch_work, root, mirror, batch_roster, manifest, timings)
         native_counts = json.loads(scene_json.read_text(encoding="utf-8"))["counts"]
         scene_pins.append(pin(scene_json))
         for key in ("models", "instances"):
@@ -954,6 +971,7 @@ def main(argv=None):
     # borders the near block, so its footprint must be exactly the block's own bbox; every outer
     # band is cut outside the previous level's tile rectangle (`world_rect`), which is why the
     # bands are built in ascending level order.
+    t = stamp()
     near_footprint = [args.grid_min[0] * 4096.0, (args.grid_max[0] + 1) * 4096.0,
                       args.grid_min[1] * 4096.0, (args.grid_max[1] + 1) * 4096.0]
     bands, outer_rect, ring_summary = [], near_footprint, []
@@ -992,6 +1010,7 @@ def main(argv=None):
         if map_bounds:
             cover_levels.append(dict(level=level, coords=[list(map(int,x['tile'].split('.')[-2:])) for x in bands[-1]['tiles']]))
         outer_rect = [float(value) for value in rectangle]
+    timings["lod_ring_ms"] = 1000*(stamp()-t)
     summary["lod_ring"] = ring_summary
     print("lod ring: %s" % json.dumps(ring_summary), flush=True)
 
