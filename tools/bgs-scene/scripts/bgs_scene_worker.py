@@ -771,8 +771,9 @@ def make_client(control):
     )
 
 
-def exchange(control, layout, op, payload, timeout):
+def exchange(control, layout, op, payload, timeout, phases=None):
     """Publish one immutable request and wait for its response; persist sequence/revision."""
+    began = time.perf_counter_ns()
     client = make_client(control)
     sequence = int(control["next_sequence"])
     request = {
@@ -785,7 +786,9 @@ def exchange(control, layout, op, payload, timeout):
         "payload": payload,
     }
     raw = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    encoded = time.perf_counter_ns()
     client.submit(raw, sequence)
+    submitted = time.perf_counter_ns()
     deadline = time.monotonic() + timeout
     response_path = layout["worker"] / "responses" / f"{sequence:08d}.json"
     while True:
@@ -793,9 +796,11 @@ def exchange(control, layout, op, payload, timeout):
         # full Client.result() only reparses ready.json and rehashes the same
         # immutable request; perform the guarded, digest-bound read once it exists.
         if os.path.lexists(response_path):
+            published = time.perf_counter_ns()
             result = client.result(sequence)
             if result["status"] == "responded":
                 response = result["response"]
+                parsed = time.perf_counter_ns()
                 break
         if not pid_alive(control["pid"]):
             raise WorkerError("process_exited", f"worker pid {control['pid']} is gone before response {sequence}", exit_code=EXIT_PROCESS)
@@ -806,6 +811,11 @@ def exchange(control, layout, op, payload, timeout):
     control["state_revision"] = int(response["state_revision"])
     control["last"] = {"sequence": sequence, "op": op, "ok": response["ok"], "status": response["status"]}
     save_control(layout, control)
+    if phases is not None:
+        phases.update(ipc_request_json=(encoded-began)//1000, ipc_submit=(submitted-encoded)//1000,
+                      ipc_wait=(published-submitted)//1000, ipc_reply_read_parse=(parsed-published)//1000,
+                      ipc_save_control=(time.perf_counter_ns()-parsed)//1000,
+                      ipc_request_bytes=len(raw), ipc_reply_bytes=response_path.stat().st_size)
     if not response["ok"]:
         raise WorkerError(
             "rejected",
@@ -1187,9 +1197,11 @@ def command_capture(args):
     if getattr(args, "fast", False) and control.get("fast_capture_raw"):
         payload["fast"] = True
     started = time.perf_counter_ns()
-    response = exchange(control, layout, "capture", payload, args.timeout)
+    ipc_phases = {}
+    response = exchange(control, layout, "capture", payload, args.timeout, ipc_phases)
     exchanged = time.perf_counter_ns()
     shot = verify_capture(response, layout, control.get("capture_size"))
+    shot["ipc"] = ipc_phases
     shot["phase_us"]["python_request_reply"] = (exchanged - started) // 1000
     control["last_capture"] = shot
     save_control(layout, control)

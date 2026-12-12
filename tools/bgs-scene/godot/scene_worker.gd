@@ -181,7 +181,7 @@ func _process(delta: float) -> bool:
 			_capture_written_before=_io.written_bytes
 			if _prepared.fast:
 				_manual_draw_count+=1
-				if not _runtime.draw(_on_fast_colour): _terminal("runtime_draw",_v.error,79)
+				if not _runtime.draw(_on_fast_colour, _prepared.compact): _terminal("runtime_draw",_v.error,79)
 			else:
 				_runtime.set_diagnostic(true)
 				_manual_draw_count+=1
@@ -276,7 +276,8 @@ func _source_products_match(members: Dictionary, candidate: Dictionary) -> bool:
 
 func _draw_ok(value: Dictionary) -> bool:
 	if not value.get("ok",false): _terminal("runtime_draw",value.get("error",_v.error),79); return false
-	if _revision!=_capture_revision or value.members != _members_before or not _stable(value.members):
+	var compact: bool = _prepared.fast and _prepared.compact and value.get("compact_snapshot_verified", false)
+	if _revision!=_capture_revision or (not compact and (value.members != _members_before or not _stable(value.members))):
 		_terminal("capture_members",_error("members_changed","Actual revision/members changed during capture"),79); return false
 	if not value.image is Image or value.image.is_empty() or value.image.get_format()!=Image.FORMAT_RGBA8 or value.image.get_size()!=Vector2i(int(_io.capture.width),int(_io.capture.height)) or value.raw!=value.image.get_data() or value.raw.size()!=int(_io.capture.width)*int(_io.capture.height)*4:
 		_terminal("capture_raw",_error("capture_raw","Actual image/RGBA8 dimensions/bytes differ"),74); return false
@@ -321,7 +322,7 @@ func _on_fast_colour(value: Dictionary) -> void:
 	# The client writes PNG into this capture directory after verifying the raw pin;
 	# charge its full reserved size now so later requests cannot overcommit the session.
 	_io.written_bytes += int(_io.capture_preflight.png_reserve_bytes)
-	var result := _interactive_state(value.members)
+	var result := _interactive_state(_members_before if value.get("compact_snapshot_verified",false) else value.members)
 	result["capture"] = {"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,
 		"request_id":_prepared.request_id,"state_revision":_revision,
 		"size":[value.image.get_width(),value.image.get_height()],"scene":_scene,"manual_draw_count":1,

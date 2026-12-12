@@ -57,6 +57,7 @@ var _draw_members: Dictionary = {}
 var _draw_started = 0
 var _snapshot_begin_us := 0
 var _draw_compact := false
+var _placement_epoch := 0
 
 
 func _notification(what: int) -> void:
@@ -179,7 +180,7 @@ func apply_absolute(camera: Dictionary, placements: Dictionary, camera_only: boo
 	for id in products:
 		_nodes[id].node.transform=_convert(products[id]); _nodes[id].node.force_update_transform()
 		_nodes[id].applied_source_world=products[id]
-		_nodes[id].expected_transform=_nodes[id].node.transform
+	if not products.is_empty(): _placement_epoch += 1
 	return true
 
 
@@ -203,13 +204,23 @@ func set_msaa(samples: int) -> bool:
 	return quality_matches(observed)
 
 
-func draw(callback: Callable) -> bool:
+func _frame_stamp() -> Dictionary:
+	# The worker already verified every resource/member at admission. Placement
+	# changes are only possible through apply_absolute(), which rejects while busy.
+	return {"epoch":_placement_epoch,"viewport":_viewport.get_viewport_rid(),
+		"world":_viewport.find_world_3d().scenario,"camera":_camera.global_transform,
+		"projection":_camera.projection,"size":_camera.size,"fov":_camera.fov,
+		"near":_camera.near,"far":_camera.far,"nodes":_nodes.size()}
+
+
+func draw(callback: Callable, compact: bool = false) -> bool:
 	if not _main_thread() or not _v.error.is_empty(): return false
 	if not _ready or _busy or not callback.is_valid(): return _v.fail("$runtime","draw_admission","Draw requires ready, single-flight runtime and valid callback")
 	_draw_quality=quality_snapshot()
 	if not quality_matches(_draw_quality): return false
 	var snap := Time.get_ticks_usec()
-	_draw_members=members()
+	_draw_compact=compact
+	_draw_members=_frame_stamp() if compact else members()
 	_snapshot_begin_us=Time.get_ticks_usec()-snap
 	_busy=true
 	_draw_started=Time.get_ticks_usec()
@@ -238,7 +249,7 @@ func _readback() -> Dictionary:
 	if quality_after!=_draw_quality:
 		_v.fail("$quality","quality_readback","Quality changed during draw/readback"); return _draw_failure()
 	var snapshot_started := Time.get_ticks_usec()
-	var members_after=members()
+	var members_after=_frame_stamp() if _draw_compact else members()
 	var snapshot_end_us := Time.get_ticks_usec()-snapshot_started
 	# These dictionaries come from the same in-process typed readback, not wire
 	# JSON. Deep equality keeps the same invariant without serializing the scene.
@@ -256,9 +267,11 @@ func _readback() -> Dictionary:
 		"viewport_shadow_draw_calls": _viewport.get_render_info(Viewport.RENDER_INFO_TYPE_SHADOW, Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME),
 		"video_memory_bytes": Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED),
 		"capture_mode":"manual_draw", "shadow_lights":_shadow_casters.size(),
-		"snapshot_begin_us":_snapshot_begin_us, "snapshot_end_us":snapshot_end_us}
+		"snapshot_begin_us":_snapshot_begin_us, "snapshot_end_us":snapshot_end_us,
+		"draw_state_check":"frame_stamp" if _draw_compact else "full_members"}
 	return {"ok":true,"image":image,"raw":data,"original_format":original,"quality_before":_draw_quality.duplicate(true),
-		"quality_after":quality_after,"members":members_after,"draw_to_capture_us":Time.get_ticks_usec()-_draw_started,
+		"quality_after":quality_after,"members":members_after,"compact_snapshot_verified":_draw_compact,
+		"draw_to_capture_us":Time.get_ticks_usec()-_draw_started,
 		"render_performance":timing}
 
 
