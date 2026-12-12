@@ -1,3 +1,4 @@
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -28,6 +29,14 @@ class GrassTests(unittest.TestCase):
         self.assertIn('00000003',a)
         self.assertGreater(len(a['00000003']),100)
         self.assertTrue(all(p[0] < 1160 and p[1] < 2048 and p[2]==80.0 for p in a['00000003']))
+
+    def test_native_vtxt_hex_matches_expanded_entries(self):
+        doc=example()
+        expected=scatter(doc,{})
+        alpha=doc['cells'][0]['alpha'][0]
+        entries=alpha.pop('entries')
+        alpha.update(entryBytes=8,hex=b''.join(struct.pack('<H2xf',r['position'],r['opacity']) for r in entries).hex())
+        self.assertEqual(scatter(doc,{}),expected)
 
     def test_slope_water_mask_and_cap(self):
         d=example(); self.assertEqual(scatter(d,{(0,0):500}),{})
