@@ -507,7 +507,10 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
         std::string shader;
         try {shader=p.text(child(root_component("BSMaterial::ShaderModelComponent"),0),{},"fallback.shader_model");}
         catch(const Error& e){if(e.code()=="resource_limit"||e.code()=="cdb_budget")throw;}
-        const bool glass_shader=named(shader,{"1LayerEffectGlass","1LayerEffectGlassNoFrost","TranslucentThin1Layer","TranslucentTwoSided1Layer"});
+        // Translucent thin/two-sided materials also describe leaf cards. Their
+        // presence alone must not replace authored albedo with grey glass.
+        const bool glass_shader=named(shader,{"1LayerEffectGlass","1LayerEffectGlassNoFrost"});
+        const bool generic_translucent=named(shader,{"TranslucentThin1Layer","TranslucentTwoSided1Layer"});
         // A supported emission projection is limited to the first authored
         // layer, with no secondary masks or adaptive exposure evaluation.
         try {
@@ -533,7 +536,7 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
             }
         } catch(const Error& e) {if(e.code()=="resource_limit"||e.code()=="cdb_budget")throw;}
         Node effect;
-        if(glass_shader||glass_directory||(!shader.empty()&&shader.find("Effect")!=std::string::npos)) {
+        if(glass_shader||generic_translucent||glass_directory||(!shader.empty()&&shader.find("Effect")!=std::string::npos)) {
             try {effect=root_component("BSMaterial::EffectSettingsComponent");}
             catch(const Error& e){if(e.code()=="resource_limit"||e.code()=="cdb_budget")throw;}
         }

@@ -115,6 +115,7 @@ var _stream_seq := 0
 var _terrain: Dictionary = {}
 var _terrain_source: String = "land_layers"
 var _object_shader: Shader
+var _object_blend_shaders: Dictionary = {}
 var _two_layer_shader: Shader
 var _layered_for_poses: Array[ShaderMaterial] = []
 var _debug_normals_for_poses: Array[ShaderMaterial] = []
@@ -1375,13 +1376,30 @@ func _object_material(material_row: Dictionary, has_frames: bool = false, has_uv
 		opacity_key, tint.r, tint.g, tint.b]
 	if normal != null:
 		key += "|" + JSON.stringify([normal_key, second_uv, normal_scale, normal_offset, normal_strength])
+	var blended: bool = material_row.raster.get("blend_mode") == "alpha_blend"
+	var two_sided := bool(material_row.raster.get("two_sided", false))
+	var authored_opacity := float(material_row.raster.get("opacity", 1.0))
+	if blended:
+		key += "|blend|" + JSON.stringify([two_sided, authored_opacity])
 	if _material_cache.has(key):
 		return _material_cache[key]
 	if _object_shader == null:
 		_object_shader = Shader.new()
 		_object_shader.code = OBJECT_SHADER
 	var material := ShaderMaterial.new()
-	material.shader = _object_shader
+	if blended:
+		# ALPHA in any branch would put every near object into the transparent pass.
+		# Use a separate source-over variant, retaining depth test but not depth writes.
+		if not _object_blend_shaders.has(two_sided):
+			var shader := Shader.new()
+			var raster := "render_mode blend_mix, depth_draw_never, " + ("cull_disabled;" if two_sided else "cull_back;")
+			shader.code = OBJECT_SHADER.replace("render_mode cull_disabled;", raster + "\nuniform float authored_opacity = 1.0;") \
+				.replace("ALBEDO = sampled.rgb * tint;", "ALBEDO = sampled.rgb * tint;\n\tALPHA = authored_opacity * (has_opacity ? texture(opacity_tex, uv).r : sampled.a);")
+			_object_blend_shaders[two_sided] = shader
+		material.shader = _object_blend_shaders[two_sided]
+		material.set_shader_parameter("authored_opacity", authored_opacity)
+	else:
+		material.shader = _object_shader
 	material.set_shader_parameter("diffuse_tex", texture if texture != null else _neutral_page())
 	if opacity != null:
 		material.set_shader_parameter("opacity_tex", opacity)
