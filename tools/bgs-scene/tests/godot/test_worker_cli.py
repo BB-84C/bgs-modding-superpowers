@@ -217,6 +217,21 @@ class AssetConvergenceTests(unittest.TestCase):
             self.assertEqual(result, good)
 
 
+class MultipartInteriorTests(unittest.TestCase):
+    def test_entry_pose_respects_degrees_and_active_marker(self):
+        marker = {"base": {"editorId": "COCMarkerHeading"},
+                  "position": {"present": True, "x": -14598, "y": 3048, "z": 0},
+                  "rotation": {"present": True, "unit": "degrees", "z": 180}}
+        page = {"references": [dict(marker, initiallyDisabled=True), marker]}
+        pose = worker.interior_entry_camera([page])
+        self.assertEqual(pose["eye"], [-14598, 2896, 100])
+        self.assertAlmostEqual(pose["look_at"][0], -14598)
+        self.assertAlmostEqual(pose["look_at"][1], 2384)
+        self.assertIsNone(worker.interior_entry_camera([{"references": [dict(marker, deleted=True)]}]))
+        marker["rotation"]["unit"] = "radians"
+        self.assertIsNone(worker.interior_entry_camera([page]))
+
+
 class StarfieldCellBudgetTests(unittest.TestCase):
     def test_starfield_cell_camera_uses_walkable_storey_and_faces_objects(self):
         room = [{"logical": "meshes/items/chair.nif", "translation": [0, y, 2.1]} for y in (1, 2, 3)]

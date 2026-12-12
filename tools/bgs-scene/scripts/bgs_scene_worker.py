@@ -909,6 +909,15 @@ def command_start(args):
     nodes = (ready.get("members") or {}).get("nodes") or {}
     instances = sorted({node.get("instance_id") for node in nodes.values()
                         if isinstance(node, dict) and isinstance(node.get("instance_id"), str) and node.get("instance_id")})
+    if Path(args.scene).name == "scene-set.json":
+        members = ready.get("members") or {}
+        ids = members.get("instance_ids")
+        placements = (ready.get("initial_state") or {}).get("placements") or {}
+        require(members.get("scope") == "cell-set-member-digest-v1" and isinstance(ids, list)
+                and len(ids) == len(placements) and set(ids) == set(placements)
+                and members.get("nodes_count", 0) >= len(ids), "ready_members",
+                "Multipart worker did not adopt the complete cell instance roster")
+        instances = sorted(ids)
     require(bool(instances), "ready_members", "ready record lists no instance members")
     control = {
         "schema": SCHEMA_CONTROL,
@@ -2170,6 +2179,30 @@ def frame_camera(bounds, target_fill=1.0):
     return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": span}
 
 
+def interior_entry_camera(pages):
+    """FO4/TES5 authored arrival marker, not the AABB centre of several disconnected rooms."""
+    for page in pages:
+        for ref in page.get("references", []):
+            if (ref.get("deleted") or ref.get("initiallyDisabled") or
+                    (ref.get("base") or {}).get("editorId") != "COCMarkerHeading"):
+                continue
+            position, rotation = ref.get("position") or {}, ref.get("rotation") or {}
+            if not position.get("present") or not rotation.get("present"):
+                continue
+            if rotation.get("unit", page.get("rotationUnit")) != "degrees":
+                continue
+            x, y, z = (float(position[k]) for k in ("x", "y", "z"))
+            yaw = math.radians(float(rotation["z"]))
+            if not all(math.isfinite(v) for v in (x, y, z, yaw)):
+                continue
+            # Entry markers can be inside the loading-door plug. Step through
+            # the threshold along the authored heading, towards the playable room.
+            dx, dy = math.sin(yaw), math.cos(yaw)
+            return {"eye": [x+152*dx, y+152*dy, z+100], "look_at": [x+664*dx, y+664*dy, z+76],
+                    "up": [0.0, 0.0, 1.0], "span": 640.0}
+    return None
+
+
 def instance_bounds(instances):
     """Cheap room extent from REFR placements, for cameras that do not need model extents."""
     if not instances:
@@ -3240,20 +3273,25 @@ def command_view(args):
         instance_id = _resident_instance_id(row["record"]["formId"])
         argv.extend(["--place-matrix", instance_id, model_ids[row["nif"]]])
         argv.extend("%.17g" % value for value in row["placement"])
+    max_part = min(4096, getattr(args, "max_instances", None) or 4096)
+    split_cell = (cell_view is not None and args.game != "starfield" and roster_pages
+                  and roster_pages[0].get("cell", {}).get("exterior") is False
+                  and len(instances) > max_part)
+    # The old single-room defaults (512 models, 8192 draws) are smaller than
+    # one spatial part of a large CELL. The native package limits still apply;
+    # always honour an explicitly supplied, more restrictive caller limit.
+    max_models = args.max_models if args.max_models is not None else (4096 if split_cell else 512)
+    max_draws = args.max_draws if args.max_draws is not None else (65536 if split_cell else 8192)
     argv.extend(["--out", str(package_dir), "--work-root", str(layout["work_root"]),
                  "--dataset-id", args.session_id[:48], "--revision", "1",
                  "--source-manifest", str(manifest), "--json",
-                 "--max-scene-models", str(args.max_models),
+                 "--max-scene-models", str(max_models),
                  "--max-scene-instances", str(getattr(args, "max_instances", None) or 4096),
-                 "--max-scene-draws", str(args.max_draws)])
+                 "--max-scene-draws", str(max_draws)])
     degraded = []
-    split_cell = (cell_view is not None and args.game != "starfield" and roster_pages
-                  and roster_pages[0].get("cell", {}).get("exterior") is False
-                  and len(instances) > min(4096, args.max_instances or 4096))
     combined_document = None
     if split_cell:
         from exterior_job_build import partition_starfield_placements
-        max_part = min(4096, args.max_instances or 4096)
         batches = partition_starfield_placements(instances, limit=max_part)
         require(2 <= len(batches) <= 4, "cell_parts_limit", "An interior view accepts up to four bounded parts")
         require("--place-matrix-file" in argv and b"--collect-missing" in exporter.read_bytes(), "cell_parts_exporter",
@@ -3432,6 +3470,8 @@ def command_view(args):
     if camera is None and cell_view is not None:
         if args.game == "starfield" and frame == "interior":
             camera = starfield_cell_camera(instances, rows)
+        elif split_cell and frame == "interior":
+            camera = interior_entry_camera(roster_pages)
         else:
             camera = cached_camera(cache_root, package_dir.name, frame)
     if camera is None:
@@ -4316,12 +4356,12 @@ def build_parser():
                            "(the MCP session supplies it; --asset-source data:<Data> also works)")
     view.add_argument("--terrain", type=Path,
                       help="bgs-scene-terrain executable (else next to --exporter)")
-    view.add_argument("--max-models", type=int, default=512,
-                      help="model ceiling handed to the exporter (default 512)")
+    view.add_argument("--max-models", type=int,
+                      help="model ceiling per package (default 512; large-room parts: 4096)")
     view.add_argument("--max-instances", type=int, default=4096,
                       help="instance ceiling handed to the exporter (default: 4096)")
-    view.add_argument("--max-draws", type=int, default=8192,
-                      help="draw ceiling handed to the exporter (default 8192)")
+    view.add_argument("--max-draws", type=int,
+                      help="draw ceiling per package (default 8192; large-room parts: 65536)")
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
     view.add_argument("--bounded-starfield-cell", action="store_true",
