@@ -25,6 +25,7 @@ var _owner_probe_at_ms := 0
 var _last_command_ms := 0
 var _prepared: Dictionary = {}
 var _members_before: Dictionary = {}
+var _pre_draw_state_us := 0
 var _stable_members: Dictionary = {}
 var _diagnostic: Dictionary = {}
 var _diagnostic_raw_sha256=""
@@ -147,8 +148,10 @@ func _process(delta: float) -> bool:
 	if not admission.ok: _complete("rejected",admission.error,{}); return false
 	if _prepared.compact and int(_io.limits.max_response_bytes) < 16384:
 		_complete("rejected",_error("max_response_bytes","Compact interactive response needs a 16 KiB reserve"),{}); return false
+	var state_started := Time.get_ticks_usec()
 	_members_before=_runtime.members()
 	if not _stable(_members_before): _terminal("members_changed",_error("members_changed","Viewport/world/node/resource identity drifted between commands"),79); return false
+	_pre_draw_state_us = Time.get_ticks_usec() - state_started
 	match _prepared.action:
 		"state.get":
 			_complete_read_only(false)
@@ -324,7 +327,8 @@ func _on_fast_colour(value: Dictionary) -> void:
 		"size":[value.image.get_width(),value.image.get_height()],"scene":_scene,"manual_draw_count":1,
 		"raw":{"path":_capture_dir+"/colour.rgba8","bytes":raw.size(),"sha256":_v.sha(raw)},
 		"render_performance":value.render_performance,"draw_to_capture_us":value.draw_to_capture_us,
-		"phase_us":{"diagnostic":0,"png_encode":0,"png_decode":0,"rgba_publish":Time.get_ticks_usec()-started},
+		"phase_us":{"diagnostic":0,"png_encode":0,"png_decode":0,"rgba_publish":Time.get_ticks_usec()-started,
+			"request_state_readback":_pre_draw_state_us},
 		"diagnostic_mode":"off","output_mode":"raw_for_fast_png",
 		"png_budget_bytes":int(_io.capture_preflight.png_reserve_bytes)}
 	_complete("completed",{},result)
