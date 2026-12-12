@@ -647,11 +647,34 @@ class StarfieldWindow:
     def frame(self, pose):
         self.sync()
         with self.lock:
-            reply = self.renderer.request(op='frame',pose=pose,center=list(self.previous),size=self.size,drop=[],mount={})
-        from world_capture_contract import sha256_file
-        pin=reply['frame']
-        if sha256_file(Path(pin['path'])) != pin['sha256']:
-            raise RuntimeError('captured PNG changed after renderer reply')
+            reply = self.renderer.request(op='frame', pose=pose, center=list(self.previous), size=self.size,
+                                          drop=[], mount={}, fast_png=True)
+        from hashlib import sha256
+        from godot_session import guarded
+        from scene_png import encode_fast_png
+        pin = reply['frame']
+        source = self.renderer.output / (pose['id'] + '.rgba8')
+        width, height = int(pin['width']), int(pin['height'])
+        size = width * height * 4
+        if (Path(pin['path']) != source or pin.get('format') != 'rgba8' or not (0 < width <= 8192 and 0 < height <= 8192)
+                or pin.get('bytes') != size or guarded(source, 'file').stat().st_size != size):
+            raise RuntimeError('invalid viewport RGBA8 artifact')
+        with source.open('rb') as stream:
+            raw = stream.read(size + 1)
+        raw_sha = sha256(raw).hexdigest()
+        if len(raw) != size or raw_sha != pin['sha256']:
+            raise RuntimeError('captured RGBA bytes differ from the renderer pin')
+        started = time.perf_counter_ns()
+        png = encode_fast_png(raw, width, height)
+        encode_us = (time.perf_counter_ns() - started) // 1000
+        dest = source.with_suffix('.png')
+        pending = dest.with_suffix('.pending')
+        with pending.open('xb') as stream:
+            stream.write(png)
+        pending.rename(dest)
+        source.unlink()
+        pin.update(format='png', path=str(dest), bytes=len(png), sha256=sha256(png).hexdigest(),
+                   raw_sha256=raw_sha, encode_us=encode_us, png_codec='zlib-1')
         reply.update(camera_cell=self.previous,camera_cell_near_ready=self.previous in self.mounted,
                      camera_cell_placements=self.mounted.get(self.previous,{}).get('placements',0),
                      near_pending=self.pending,failed={},pid=self.renderer.process.pid)

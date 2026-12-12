@@ -1771,16 +1771,20 @@ func _shoot() -> void:
 	# The viewport readback is already sRGB-encoded; converting again would wash the
 	# frame out (measured on this box 2026-12-10).
 	image.convert(Image.FORMAT_RGBA8)
-	var png := image.save_png_to_buffer()
-	var path := str(_config.output).path_join(str(pose.id) + ".png")
+	var fast: bool = _stream_pending.get("fast_png",false) == true
+	var started := Time.get_ticks_usec()
+	var payload := image.get_data() if fast else image.save_png_to_buffer()
+	var encode_us := 0 if fast else Time.get_ticks_usec()-started
+	var path := str(_config.output).path_join(str(pose.id) + (".rgba8" if fast else ".png"))
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
 		_fail("write", 73)
 		return
-	file.store_buffer(png)
+	file.store_buffer(payload)
 	file.close()
-	var digest := _sha(png)
-	_frames.append({"id": str(pose.id), "path": path, "bytes": png.size(),
+	var digest := _sha(payload)
+	_frames.append({"id": str(pose.id), "path": path, "bytes": payload.size(),
+		"format": "rgba8" if fast else "png", "encode_us": encode_us,
 		"sha256": digest, "width": image.get_width(), "height": image.get_height(),
 		"camera": _applied_camera, "ground": _pose_ground,
 		"elapsed_ms": (Time.get_ticks_usec() - _pose_started_us) / 1000.0})
