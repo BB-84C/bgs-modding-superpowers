@@ -33,11 +33,14 @@ uniform bool alpha_cut = false;
 uniform float alpha_threshold = 0.5;
 uniform bool has_opacity = false;
 uniform bool has_normal = false;
+uniform bool use_clump_tint = false;
+varying vec3 clump_tint;
 uniform float normal_strength = 1.0;
 uniform vec3 tint = vec3(1.0);
 varying vec3 world_pos;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	clump_tint = COLOR.rgb;
 }
 void fragment() {
 	vec2 uv = vec2(UV) * uv_scale + uv_offset;
@@ -64,7 +67,7 @@ void fragment() {
 		NORMAL_MAP = mix(vec3(0.5, 0.5, 1.0), texture(normal_tex, uv).xyz, normal_strength);
 		NORMAL_MAP_DEPTH = 1.0;
 	}
-	ALBEDO = sampled.rgb * tint;
+	ALBEDO = (use_clump_tint ? clump_tint : vec3(1.0)) * sampled.rgb * tint;
 	ROUGHNESS = 1.0;
 	SPECULAR = 0.0;
 }
@@ -340,6 +343,10 @@ func _load() -> void:
 	_objects = _load_object_packages()
 	if _fail_code != 0:
 		return
+	if _config.has("grass") and not bool(_config.get("hide_near_geometry",false)):
+		_terrain["grass"] = _load_grass(_config.grass)
+		if _fail_code != 0:
+			return
 
 	_loaded = true
 	_pose_index = 0
@@ -969,7 +976,7 @@ func _load_object_packages() -> Dictionary:
 	return total
 
 
-func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: Node3D = null) -> Dictionary:
+func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: Node3D = null, grass_rows: Dictionary = {}) -> Dictionary:
 	var raw := _read(str(package_cfg.path), int(package_cfg.bytes), 268435456)
 	if raw.is_empty() or _sha(raw) != str(package_cfg.sha256):
 		_fail("package_pin", 65)
@@ -1016,6 +1023,8 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 	for row in scene.get("surfaces", []):
 		surfaces[str(row.surface_id)] = row
 
+	if not grass_rows.is_empty():
+		return _grass_meshes(scene, surfaces, files, grass_rows)
 	var drawn := 0
 	var grounded := 0
 	var alpha_cut := 0
@@ -1113,6 +1122,96 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
 		"missing": missing, "texture_count": _package_images.size(),
 		"unique_placements": local_instances.size()}
+
+
+func _load_grass(config: Dictionary) -> Dictionary:
+	var tick := Time.get_ticks_usec()
+	var raw := _pinned(config,"grass")
+	if _fail_code != 0:
+		return {}
+	var decoded := JsonAdmission.new().admit(raw,8388608)
+	if not decoded.ok or not decoded.value is Dictionary or decoded.value.get("schema") != "bgs-scene-near-grass/v1":
+		_fail("grass_manifest",65)
+		return {}
+	var doc: Dictionary = decoded.value
+	var report := {"availability":doc.availability,"planned":doc.planned,"instances":0,"meshes":0,
+		"skipped":doc.skipped,"build_ms":doc.build_ms,"attach_ms":0.0}
+	if doc.package == null or doc.rows.is_empty():
+		return report
+	var rows := {}
+	var count := 0
+	for row in doc.rows:
+		count += row.points.size()
+		rows[str(row.gras).to_upper()] = row.points
+	if count>12000 or rows.size()>48:
+		_fail("grass_budget",65)
+		return {}
+	_surface_cache.clear()
+	_material_cache.clear()
+	_package_images.clear()
+	report.merge(_load_objects(doc.package,{},null,rows),true)
+	report.attach_ms = (Time.get_ticks_usec()-tick)/1000.0
+	return report
+
+
+func _grass_meshes(scene: Dictionary, surfaces: Dictionary, files: Dictionary, rows: Dictionary) -> Dictionary:
+	var frame := Node3D.new()
+	frame.name = "near_grass"
+	frame.rotation.x = -PI / 2.0
+	var used := {}
+	var meshes := 0
+	var triangles := 0
+	for draw in scene.get("draws",[]):
+		var key := "%08X" % str(draw.instance_id).trim_prefix("refr-").hex_to_int()
+		if not rows.has(key) or not surfaces.has(str(draw.surface_id)):
+			continue
+		var points: Array = rows[key]
+		if points.is_empty():
+			continue
+		var surface: Dictionary = surfaces[str(draw.surface_id)]
+		var count := int(surface.geometry.indices.count) / 3
+		if triangles + count*points.size() > 500000:
+			continue
+		var mesh := _surface_mesh(surface,files,surface.material)
+		if mesh == null:
+			continue
+		var grass_material: ShaderMaterial = _object_material(surface.material).duplicate()
+		grass_material.set_shader_parameter("use_clump_tint",true)
+		var local := _basis(draw.effective_world_source)
+		var batch := MultiMesh.new()
+		batch.transform_format = MultiMesh.TRANSFORM_3D
+		batch.use_colors = true
+		batch.mesh = mesh
+		batch.instance_count = points.size()
+		for index in points.size():
+			var p: Array = points[index]
+			if p.size()!=10:
+				_fail("grass_point",65)
+				return {}
+			var n := Vector3(float(p[7]),float(p[8]),float(p[9])).normalized()
+			var align := Basis(Quaternion(Vector3(0,0,1),n))
+			var turn := Basis(Vector3(0,0,1),float(p[3]))
+			var scale := Vector3(float(p[4]),float(p[4]),float(p[5]))
+			var matrix := Transform3D((align*turn).scaled_local(scale),Vector3(float(p[0]),float(p[1]),float(p[2])))
+			batch.set_instance_transform(index,matrix*local)
+			batch.set_instance_color(index, Color(float(p[6]),float(p[6]),float(p[6]),1.0))
+		var node := MultiMeshInstance3D.new()
+		node.multimesh = batch
+		node.material_override = grass_material
+		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		frame.add_child(node)
+		triangles += count*points.size()
+		meshes += 1
+		used[key] = points.size()
+	if meshes>0:
+		_world.add_child(frame)
+	else:
+		frame.free()
+	var missing := []
+	for key in rows:
+		if not used.has(key): missing.append(key)
+	return {"meshes":meshes,"instances":used.values().reduce(func(total, n): return total+n,0),
+		"triangles":triangles,"missing_models":missing}
 
 
 ## Snap only plausible terrain contacts; hanging meshes and raised structures

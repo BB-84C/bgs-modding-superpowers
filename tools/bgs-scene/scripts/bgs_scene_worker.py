@@ -2771,6 +2771,8 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
     if game != "starfield" and not ring:
         if getattr(args,"overview",False):
             argv.append("--world-overview")
+        if getattr(args,"grass",False):
+            argv.append("--grass")
         object_lod = getattr(args,"object_lod",None)
         if object_lod is True or (object_lod is None and getattr(args,"overview",False)):
             argv.append("--object-lod")
@@ -2955,6 +2957,8 @@ def command_worldspace_view(args):
     object_lod_requested = getattr(args,"object_lod",None)
     require(not (starfield or ring) or (not overview and object_lod_requested is None),
             "worldspace_lod", "Object LOD and overview require the native Fallout 4/Skyrim terrain rings")
+    require(not getattr(args,"grass",False) or (not starfield and not ring and not overview),"worldspace_grass",
+            "Grass preview uses the native finite Fallout 4/Skyrim LAND pipeline")
     if overview:
         require(all(grid_max[i]-grid_min[i]<5 for i in (0,1)),"worldspace_grid","Overview near grid must fit 5x5 cells")
         require(not any(getattr(args,k,None) is not None for k in ("camera_height","camera_distance","camera_yaw")),
@@ -4205,7 +4209,7 @@ def command_exterior_view(args, job=None):
         require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
                 "exterior_pin", f"{label} pin does not match the file bytes")
 
-    for key in ("land", "terrain_page", "terrain_pages", "water_planes", "object_lod"):
+    for key in ("land", "terrain_page", "terrain_pages", "water_planes", "object_lod", "grass"):
         pin = job.get(key)
         if pin is not None:
             check_pin(key, pin)
@@ -4398,6 +4402,7 @@ def build_parser():
                       help="far-LOD levels the chain builds when --ring is not given (default 4,16)")
     view.add_argument("--overview", action="store_true", help="Expand the native terrain to the WRLD map bounds")
     view.add_argument("--object-lod", action=argparse.BooleanOptionalAction, default=None)
+    view.add_argument("--grass", action="store_true")
     view.add_argument("--camera-height", type=float,
                       help="exterior overview eye height above the sampled ground (default 750)")
     view.add_argument("--camera-distance", type=float,

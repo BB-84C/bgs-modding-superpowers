@@ -114,6 +114,8 @@ export function buildWorkerArgv(config, command, extras = {}) {
                     argv.push("--camera-yaw", String(extras.cameraYaw));
                 if (extras.overview)
                     argv.push("--overview");
+                if (extras.grass)
+                    argv.push("--grass");
                 if (extras.objectLod !== undefined)
                     argv.push(extras.objectLod ? "--object-lod" : "--no-object-lod");
                 argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
