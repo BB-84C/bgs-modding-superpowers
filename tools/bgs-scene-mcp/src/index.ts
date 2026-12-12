@@ -3,7 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,7 +14,10 @@ import {
   buildWorkerArgv,
   classifyWorkerFailure,
   normalizeCamera,
+  normalizeCapturePoses,
+  MAX_CAPTURE_POSES,
   parseWorkerStdout,
+  type CapturePose,
   sessionRefusalSummary,
   SessionTable,
   withSessionSelector,
@@ -431,13 +434,22 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "scene_capture",
-    description: "Capture the current frame. The default is a single colour draw. Request diagnostic to audit normals, or delivery:file to return PNG pins and a local path without inline image bytes.",
+    description: "Capture the current frame. For a look around a resident package, pass up to eight absolute poses in one request and get ordered PNG files and pins. Without poses the default remains one inline colour frame. Diagnostic audits normals only for a single frame.",
     inputSchema: {
       type: "object",
       properties: {
         out: { type: "string", description: "Absolute directory that receives a copy of the PNG. Default: the capture stays in the session work root, which scene_close deletes." },
         diagnostic: { type: "boolean", description: "Run the additional normals diagnostic draw for a resident package (default false)." },
-        delivery: { type: "string", enum: ["inline", "file"], description: "Inline PNG by default; file returns only the verified host-local PNG path and pins." },
+        delivery: { type: "string", enum: ["inline", "file"], description: "Inline by default for a single frame; poses always use file delivery." },
+        poses: {
+          type: "array", minItems: 1, maxItems: MAX_CAPTURE_POSES,
+          description: "Absolute poses on a resident package, in order. Keeps the current up/span, then restores the original camera. Not for exterior streaming, inline delivery or diagnostics.",
+          items: { type: "object", additionalProperties: false, required: ["eye", "look_at"], properties: {
+            eye: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" } },
+            look_at: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" } },
+            fov: { type: "number", minimum: 1, maximum: 179, description: "Optional vertical FOV (degrees) for this frame on a perspective camera." },
+          } },
+        },
       },
       required: [],
     },
@@ -1245,6 +1257,7 @@ async function main(): Promise<void> {
           return jsonResult({ ok: true, tool: name, sessionId: session.id, data: { ...details, session: session.snapshot() } });
         }
         if (name === "scene_capture") {
+          if (args.poses !== undefined) return jsonResult({ ok: false, tool: name, code: "capture_poses_unsupported", summary: "Batch poses need a resident package, not an exterior stream." }, true);
           if (args.diagnostic === true) return jsonResult({ ok: false, tool: name, code: "diagnostic_unsupported", summary: "The exterior stream does not have the resident package normals audit." }, true);
           const out = resolveOutDir(args.out) ?? session.outDir;
           const start = performance.now();
@@ -1358,14 +1371,25 @@ async function main(): Promise<void> {
         if (!camera) {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "pass camera, eye/look_at/up/span, preset, look_at: <record> or orbit/move" }, true);
         }
+        const cameraStarted = performance.now();
         const outcome = await runWorker(config, "camera", { camera });
+        const worker_ms = performance.now() - cameraStarted;
         if (!outcome.ok) return failure(name, outcome);
         try { session.lastCamera = normalizeCamera((outcome.data as { camera?: unknown }).camera) ?? camera; } catch { session.lastCamera = camera; }
-        return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data });
+        return jsonResult({ ok: true, tool: name, sessionId: session.id, data: outcome.data, timing: { worker_ms } });
       }
       case "scene_capture": {
+        let poses: CapturePose[] | undefined;
+        if (args.poses !== undefined) {
+          try {
+            if (args.diagnostic === true || args.delivery === "inline") throw new Error("poses require file delivery without diagnostics");
+            poses = normalizeCapturePoses(args.poses);
+          } catch (error) {
+            return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: (error as Error).message }, true);
+          }
+        }
         const started = performance.now();
-        const outcome = await runWorker(config, "capture", { fastCapture: args.diagnostic !== true });
+        const outcome = await runWorker(config, "capture", { fastCapture: args.diagnostic !== true, poses });
         const workerDone = performance.now();
         if (!outcome.ok) {
           // The worker quits when a frame shows no valid shaded geometry (its own
@@ -1384,6 +1408,32 @@ async function main(): Promise<void> {
           return failure(name, outcome);
         }
         const data = outcome.data ?? {};
+        if (poses) {
+          const frames = data.frames as Record<string, unknown>[] | undefined;
+          if (!Array.isArray(frames) || frames.length !== poses.length || frames.some((frame, i) =>
+            frame?.pose_index !== i || typeof frame.png !== "string" || !Number.isSafeInteger(frame.capture_sequence))) {
+            return jsonResult({ ok: false, tool: name, code: "worker_contract", summary: "Batch capture response did not carry the complete ordered file roster." }, true);
+          }
+          let dir: string | undefined;
+          let outError: string | undefined;
+          try { dir = resolveOutDir(args.out) ?? session.outDir; } catch (error) { outError = (error as Error).message; }
+          const delivered = frames.map((frame) => {
+            const path = frame.png as string;
+            if (!dir) return { ...frame, path };
+            const target = join(dir, `${session.id}-shot-${String(frame.capture_sequence).padStart(8, "0")}.png`);
+            try {
+              copyFileSync(path, target, constants.COPYFILE_EXCL);
+              return { ...frame, path: target, outFile: target };
+            } catch (error) {
+              return { ...frame, path, outError: (error as Error).message };
+            }
+          });
+          if (Array.isArray(frames[0]?.size)) session.captureSize = [Number(frames[0].size[0]), Number(frames[0].size[1])];
+          persist(session);
+          return jsonResult({ ok: true, tool: name, sessionId: session.id, data: { ...data, frames: delivered },
+            delivery: { mode: "file", inline_bytes: 0 }, ...(outError ? { outError } : {}),
+            timing: { worker_ms: workerDone - started, file_copy_and_persist_ms: performance.now() - workerDone } });
+        }
         const png = data.png;
         if (typeof png !== "string") return jsonResult({ ok: false, tool: name, code: "worker_contract", summary: "capture result has no png path" }, true);
         if (Array.isArray(data.size)) session.captureSize = [Number(data.size[0]), Number(data.size[1])];

@@ -10,7 +10,8 @@ const LIMIT_BOUNDS = {"poll_ms": [1, 1000], "max_requests": [1, 100000],
 	"max_request_bytes": [1, 1048576], "max_response_bytes": [4096, 16777216],
 	"max_captures": [1, 100000], "max_session_output_bytes": [1048576, Validation.MAX_U]}
 const PREPARE_KEYS = ["ok", "error", "action", "sequence", "request_id",
-	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast"]
+	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast", "poses"]
+const MAX_CAPTURE_POSES := 8
 const ACTIONS = ["state.get", "state.apply", "capture", "session.close"]
 # Per diagnostic string, including JSON quotes/escaping; leave room at 4096 bytes.
 const MAX_REJECTION_DIAGNOSTIC_BYTES = 256
@@ -95,7 +96,7 @@ func configure(session_id: Variant, scene_identity: Variant, initial_state: Vari
 func prepare(raw: PackedByteArray, expected_sequence: int) -> Dictionary:
 	var p = {"ok": false, "error": {}, "action": null, "sequence": expected_sequence,
 		"request_id": null, "request_sha256": Validation.new().sha(raw),
-		"before_state_revision": _state_revision, "candidate_state": _state.duplicate(true), "compact": false, "fast": false}
+		"before_state_revision": _state_revision, "candidate_state": _state.duplicate(true), "compact": false, "fast": false, "poses": []}
 	if not _configured: return _deny(p, _error("$session", "not_configured", "Configure the model first"))
 	if _closed: return _deny(p, _error("$session", "closed", "Session already closed"))
 	if _next_sequence > _limits.max_requests: return _deny(p, _error("$sequence", "request_limit", "Request quota consumed; worker must terminate"))
@@ -135,6 +136,10 @@ func prepare(raw: PackedByteArray, expected_sequence: int) -> Dictionary:
 		if typeof(payload.fast) != TYPE_BOOL:
 			return _deny(p, _error("$/payload/fast", "record_keys", "Expected boolean capture preference"))
 		p.fast = payload.fast
+	if p.action == "capture" and payload.has("poses"):
+		keys.append("poses")
+		if not p.fast or not p.compact:
+			return _deny(p,_error("$/payload/poses","capture_poses","Poses require fast capture with compact receipts"))
 	if p.action == "state.apply":
 		if payload.has("camera"): keys.append("camera")
 		if payload.has("placements"): keys.append("placements")
@@ -160,8 +165,34 @@ func prepare(raw: PackedByteArray, expected_sequence: int) -> Dictionary:
 		var normalized = _validate_candidate(candidate)
 		if not normalized.ok: return _deny(p, normalized.error)
 		p.candidate_state = normalized.state
+	if payload.has("poses"):
+		p.poses = _capture_poses(v,payload.poses)
+		if not v.error.is_empty(): return _deny(p,v.error)
 	p.ok = true
 	return p
+
+
+func _capture_poses(v: RefCounted, value: Variant) -> Array:
+	var path := "$/payload/poses"
+	if not value is Array or value.is_empty() or value.size() > MAX_CAPTURE_POSES:
+		v.fail(path,"capture_poses","Expected 1 to %d ordered poses"%MAX_CAPTURE_POSES); return []
+	var poses: Array = []
+	for i in range(value.size()):
+		var row = value[i]
+		var q := path+"/%d"%i
+		var keys := ["eye","look_at"]
+		if row is Dictionary and row.has("fov"): keys.append("fov")
+		if not v.keys(row,keys,q): return []
+		var cam := _camera(v,{"eye":row.eye,"look_at":row.look_at,"up":_state.camera.up,"span":_state.camera.span})
+		if not v.error.is_empty():
+			v.error.path=q+str(v.error.path).trim_prefix("$state/camera"); return []
+		var fov: Variant = null
+		if row.has("fov"):
+			if not v.f(row.fov) or row.fov < 1 or row.fov > 179:
+				v.fail(q+"/fov","capture_poses","Perspective FOV must be 1 to 179 degrees"); return []
+			fov=v.fp(float(row.fov))
+		poses.append({"camera":cam,"fov":fov})
+	return poses
 
 
 func commit(prepared: Dictionary, outcome: Dictionary) -> Dictionary:

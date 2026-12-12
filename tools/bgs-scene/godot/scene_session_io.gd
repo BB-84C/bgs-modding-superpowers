@@ -4,6 +4,7 @@ extends RefCounted
 const Validation = preload("res://scene_package_validation.gd")
 const Admission = preload("res://scene_json_admission.gd")
 const CaptureConfig = preload("res://scene_capture_config.gd")
+const SceneControl = preload("res://scene_control.gd")
 const DEFAULTS = {"poll_ms":50,"max_requests":512,"max_request_bytes":65536,
 	"max_response_bytes":8388608,"max_captures":32,"max_session_output_bytes":1073741824}
 const DOMAINS = {"poll_ms":[1,1000],"max_requests":[1,100000],"max_request_bytes":[1,1048576],
@@ -220,12 +221,13 @@ func admit_operation(image_reserve: int = 0) -> Dictionary:
 	return {"ok":true,"error":{}}
 
 
-func begin_capture() -> Dictionary:
-	if capture_count>=int(limits.max_captures): return {"ok":false,"error":{"path":"$capture","code":"max_captures","message":"Capture count exhausted"}}
+func begin_capture(count: int = 1) -> Dictionary:
+	if count < 1 or count > SceneControl.MAX_CAPTURE_POSES or count > int(limits.max_captures)-capture_count:
+		return {"ok":false,"error":{"path":"$capture","code":"max_captures","message":"Cannot reserve all requested frames"}}
 	var reserve=int(capture_preflight.raw_bytes)+int(capture_preflight.png_reserve_bytes)
 	if reserve>int(capture.max_output_bytes)-int(limits.max_response_bytes):
 		return {"ok":false,"error":{"path":"$capture","code":"max_output_bytes","message":"Conservative image bound plus complete response exceeds single-capture cap"}}
-	return admit_operation(reserve)
+	return admit_operation(reserve*count)
 
 
 func new_capture_dir() -> String:

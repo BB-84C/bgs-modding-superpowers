@@ -8,6 +8,7 @@ export const WORKER_COMMANDS = [
     "world-capture",
     "view",
 ];
+export const MAX_CAPTURE_POSES = 8;
 const sessionArgs = (config) => [
     "--work-root",
     config.workRoot,
@@ -58,6 +59,8 @@ export function buildWorkerArgv(config, command, extras = {}) {
             argv.push(...sessionArgs(config));
             if (extras.fastCapture)
                 argv.push("--fast");
+            if (extras.poses)
+                argv.push("--poses", JSON.stringify(extras.poses));
             return argv;
         case "status":
             argv.push(...sessionArgs(config));
@@ -257,6 +260,32 @@ export function normalizeCamera(input) {
     if (typeof span !== "number" || !Number.isFinite(span) || span <= 0)
         throw new Error("camera.span needs a finite positive number");
     return { eye: vector("eye"), look_at: vector("look_at"), up: vector("up"), span };
+}
+export function normalizeCapturePoses(input) {
+    if (!Array.isArray(input) || input.length < 1 || input.length > MAX_CAPTURE_POSES) {
+        throw new Error(`poses must be an array of 1 to ${MAX_CAPTURE_POSES} absolute poses`);
+    }
+    return input.map((row, i) => {
+        const label = `poses[${i}]`;
+        if (!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).some((key) => !["eye", "look_at", "fov"].includes(key))) {
+            throw new Error(`${label} needs eye/look_at and optional fov`);
+        }
+        const vector = (name) => {
+            const raw = row[name];
+            if (!Array.isArray(raw) || raw.length !== 3 || raw.some((v) => typeof v !== "number" || !Number.isFinite(Math.fround(v)))) {
+                throw new Error(`${label}.${name} needs three finite f32 coordinates`);
+            }
+            return raw;
+        };
+        const pose = { eye: vector("eye"), look_at: vector("look_at") };
+        if (Object.hasOwn(row, "fov")) {
+            if (typeof row.fov !== "number" || !Number.isFinite(row.fov) || row.fov < 1 || row.fov > 179) {
+                throw new Error(`${label}.fov must be 1 to 179 degrees`);
+            }
+            pose.fov = row.fov;
+        }
+        return pose;
+    });
 }
 /**
  * Registry of live worker sessions inside one MCP server process. Resolution is

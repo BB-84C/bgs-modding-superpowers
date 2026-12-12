@@ -145,7 +145,15 @@ func setup_receipt() -> Dictionary:
 	return receipt
 
 
-func apply_absolute(camera: Dictionary, placements: Dictionary, camera_only: bool = false) -> bool:
+func camera_fov() -> Variant:
+	return _camera.fov if _camera.projection == Camera3D.PROJECTION_PERSPECTIVE else null
+
+
+func shadow_light_ids() -> Array:
+	return _shadow_casters.keys()
+
+
+func apply_absolute(camera: Dictionary, placements: Dictionary, camera_only: bool = false, fov: Variant = null) -> bool:
 	if not _main_thread() or not _v.error.is_empty(): return false
 	if not _assembled or _busy: return _v.fail("$runtime","state_busy","Apply requires an assembled runtime without an in-flight draw")
 	# This is a full merged state, not a patch. Prepare every matrix before any
@@ -177,6 +185,10 @@ func apply_absolute(camera: Dictionary, placements: Dictionary, camera_only: boo
 			var product=_v.mul_f32(placements[d.instance_id],_tables.surfaces[d.surface_id].source_world)
 			if not _v.matrix(product,"$runtime/draws/"+str(id)): return false
 			products[id]=product
+	if fov != null:
+		if camera_fov() == null or not _v.f(fov) or float(fov) < 1.0 or float(fov) > 179.0:
+			return _v.fail("$runtime/camera/fov","camera","Explicit FOV requires a perspective camera and 1..179 degrees")
+		if _camera.fov != float(fov): _camera.fov = float(fov)
 	_camera.position=P*_vec(c.eye)
 	_camera.size=float(c.span); _camera.look_at(P*_vec(c.look_at),P*_vec(c.up)); _camera.force_update_transform()
 	_place_cell_lights(_camera.position)
@@ -271,7 +283,7 @@ func _readback() -> Dictionary:
 		"viewport_visible_draw_calls": _viewport.get_render_info(Viewport.RENDER_INFO_TYPE_VISIBLE, Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME),
 		"viewport_shadow_draw_calls": _viewport.get_render_info(Viewport.RENDER_INFO_TYPE_SHADOW, Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME),
 		"video_memory_bytes": Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED),
-		"capture_mode":"manual_draw", "shadow_lights":_shadow_casters.size(),
+		"capture_mode":"manual_draw", "shadow_lights":_shadow_casters.size(), "shadow_light_ids":_shadow_casters.keys(),
 		"snapshot_begin_us":_snapshot_begin_us, "snapshot_end_us":snapshot_end_us,
 		"draw_state_check":"frame_stamp" if _draw_compact else "full_members"}
 	return {"ok":true,"image":image,"raw":data,"original_format":original,"quality_before":_draw_quality.duplicate(true),

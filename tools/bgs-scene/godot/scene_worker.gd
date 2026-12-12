@@ -33,6 +33,11 @@ var _diagnostic_quality: Dictionary = {}
 var _capture_dir=""
 var _capture_written_before=0
 var _capture_revision=0
+var _batch_frames: Array = []
+var _batch_start_stamp: Dictionary = {}
+var _batch_fov: Variant = null
+var _batch_pose_us := 0
+var _batch_shadow_wait_us := 0
 var _manual_draw_count=0
 var _runtime_state_consistent=true
 var _residency_capture: RefCounted
@@ -92,6 +97,7 @@ func _start_session() -> void:
 	var setup=_runtime.setup_receipt()
 	setup["compact_interaction_receipts"] = true
 	setup["fast_capture_raw"] = true
+	setup["max_capture_poses"] = SceneControl.MAX_CAPTURE_POSES
 	var ready={"schema":"bgs-scene-godot-ready/v1","session_id":_io.startup.session_id,"worker_pid":OS.get_process_id(),
 		"engine":Engine.get_version_info(),"scene":_scene,"scene_pin":_v.scene_pin,"dataset_id":_scene.dataset_id,"package_revision":_scene.revision,
 		"state_revision":_revision,"next_sequence":_sequence,"initial_state":_adopted,"members":_runtime.members(),
@@ -128,7 +134,9 @@ func _process(delta: float) -> bool:
 	_poll_elapsed+=delta*1000.0
 	if _poll_elapsed<float(_io.limits.poll_ms): return false
 	_poll_elapsed=0.0
+	var file_started := Time.get_ticks_usec()
 	var found=_io.next_file(_sequence)
+	var file_us := Time.get_ticks_usec()-file_started
 	if found.get("terminal",false): _terminal("request_io",found.error,73); return false
 	if not found.found:
 		var idle_ms := int(_io.startup.get("lifecycle",{}).get("idle_ms",1800000))
@@ -136,7 +144,9 @@ func _process(delta: float) -> bool:
 		return false
 	_last_command_ms=now_ms
 	_busy=true
+	var prepare_started := Time.get_ticks_usec()
 	_prepared=_model.prepare(found.raw,_sequence)
+	var prepare_us := Time.get_ticks_usec()-prepare_started
 	# A formally consumed oversize/read-rejected file still commits once. Never
 	# reuse the runtime validator for request validation or override its first error.
 	if not found.error.is_empty():
@@ -160,25 +170,50 @@ func _process(delta: float) -> bool:
 				_complete("rejected",_error("max_response_bytes","Complete post-apply response cannot fit conservative bound"),{}); return false
 			var candidate=_prepared.candidate_state
 			_runtime_state_consistent=false
+			var began := Time.get_ticks_usec()
 			var camera_only: bool = candidate.placements == _adopted.placements
 			if not _runtime.apply_absolute(candidate.camera,candidate.placements,camera_only): _terminal("runtime_apply",_v.error,79); return false
+			var applied := Time.get_ticks_usec()
 			var actual=_runtime.members()
+			var readback := Time.get_ticks_usec()
 			var transforms_match: bool = _same_placements(actual,_members_before) if camera_only else _source_products_match(actual,candidate)
 			if not _stable(actual) or not transforms_match: _terminal("runtime_apply_readback",_error("adoption","Actual source matrices/resources differ after runtime apply; no rollback claimed"),79); return false
+			var verified := Time.get_ticks_usec()
 			_adopted=candidate.duplicate(true)
-			_complete("applied",{},_interactive_state(actual))
+			var result := _interactive_state(actual)
+			if _prepared.compact:
+				result["phase_us"]={"worker_request_file":file_us,"worker_prepare":prepare_us,
+					"worker_admission_readback":_pre_draw_state_us,"worker_apply":applied-began,
+					"worker_applied_readback":readback-applied,"worker_verify":verified-readback,
+					"worker_adopt_receipt":Time.get_ticks_usec()-verified}
+			_complete("applied",{},result)
 		"capture":
 			# Capture does not modify placement state. Its two additional member
 			# snapshots must equal the current readback; bound their actual bytes
 			# instead of charging for hypothetical per-draw matrix mutations.
 			if not _prepared.compact and _capture_response_bound()>int(_io.limits.max_response_bytes):
 				_complete("rejected",_error("max_response_bytes","Complete capture response cannot fit conservative bound"),{}); return false
-			var capture_admission=_io.begin_capture()
+			var poses: Array = _prepared.poses
+			var reply_reserve := 4096 + 3072*poses.size()
+			if not poses.is_empty() and int(_io.limits.max_response_bytes)<reply_reserve:
+				_complete("rejected",_error("max_response_bytes","Batch capture needs a bounded receipt per pose"),{}); return false
+			_batch_fov = _runtime.camera_fov()
+			if _batch_fov == null:
+				for pose in poses:
+					if pose.fov != null:
+						_complete("rejected",_error("capture_poses","FOV override requires an already perspective session"),{}); return false
+			var capture_admission=_io.begin_capture(maxi(1,poses.size()))
 			if not capture_admission.ok: _complete("rejected",capture_admission.error,{}); return false
-			_capture_dir=_io.new_capture_dir()
-			if _capture_dir.is_empty(): _terminal("capture_output",_io.error,73); return false
 			_capture_revision=_revision
 			_capture_written_before=_io.written_bytes
+			if not poses.is_empty():
+				_batch_frames=[]
+				_batch_start_stamp=_runtime._frame_stamp()
+				_runtime_state_consistent=false
+				_draw_batch_pose()
+				return false
+			_capture_dir=_io.new_capture_dir()
+			if _capture_dir.is_empty(): _terminal("capture_output",_io.error,73); return false
 			if _prepared.fast:
 				_manual_draw_count+=1
 				if not _runtime.draw(_on_fast_colour, _prepared.compact): _terminal("runtime_draw",_v.error,79)
@@ -313,6 +348,45 @@ func _draw_colour() -> void:
 	if not _runtime.draw(_on_colour): _terminal("runtime_draw",_v.error,79)
 
 
+func _draw_batch_pose() -> void:
+	if _finished: return
+	var i := _batch_frames.size()
+	if i == _prepared.poses.size():
+		var restored := Time.get_ticks_usec()
+		if not _runtime.apply_absolute(_adopted.camera,{},true,_batch_fov) or _runtime._frame_stamp() != _batch_start_stamp:
+			_terminal("capture_pose_restore",_error("camera_restore","Batch did not restore the resident camera"),79); return
+		_runtime_state_consistent=true
+		var result := _interactive_state(_members_before)
+		result["frames"]=_batch_frames
+		result["base_fov"]=_batch_fov
+		result["phase_us"]={"request_state_readback":_pre_draw_state_us,"camera_restore":Time.get_ticks_usec()-restored}
+		_complete("completed",{},result)
+		_batch_frames=[]
+		_batch_start_stamp={}
+		return
+	var pose: Dictionary = _prepared.poses[i]
+	var began := Time.get_ticks_usec()
+	var previous_lights: Array = _runtime.shadow_light_ids()
+	if not _runtime.apply_absolute(pose.camera,{},true,pose.fov if pose.fov != null else _batch_fov):
+		_terminal("capture_pose",_v.error,79); return
+	_batch_pose_us = Time.get_ticks_usec()-began
+	# Godot RD's positional atlas retains allocations for 500 ms. Only a
+	# change of caster membership needs a settling window; don't delay ordinary
+	# poses or change the lighting settings of the existing single-shot path.
+	var current_lights: Array = _runtime.shadow_light_ids()
+	previous_lights.sort(); current_lights.sort()
+	_batch_shadow_wait_us=0
+	if previous_lights != current_lights:
+		var wait_started := Time.get_ticks_usec()
+		await create_timer(0.55).timeout
+		if _finished: return
+		_batch_shadow_wait_us=Time.get_ticks_usec()-wait_started
+	_capture_dir=_io.new_capture_dir()
+	if _capture_dir.is_empty(): _terminal("capture_output",_io.error,73); return
+	_manual_draw_count+=1
+	if not _runtime.draw(_on_fast_colour,true): _terminal("runtime_draw",_v.error,79)
+
+
 func _on_fast_colour(value: Dictionary) -> void:
 	if _finished or not _draw_ok(value): return
 	var started := Time.get_ticks_usec()
@@ -322,8 +396,7 @@ func _on_fast_colour(value: Dictionary) -> void:
 	# The client writes PNG into this capture directory after verifying the raw pin;
 	# charge its full reserved size now so later requests cannot overcommit the session.
 	_io.written_bytes += int(_io.capture_preflight.png_reserve_bytes)
-	var result := _interactive_state(_members_before if value.get("compact_snapshot_verified",false) else value.members)
-	result["capture"] = {"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,
+	var frame := {"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,
 		"request_id":_prepared.request_id,"state_revision":_revision,
 		"size":[value.image.get_width(),value.image.get_height()],"scene":_scene,"manual_draw_count":1,
 		"raw":{"path":_capture_dir+"/colour.rgba8","bytes":raw.size(),"sha256":_v.sha(raw)},
@@ -332,6 +405,18 @@ func _on_fast_colour(value: Dictionary) -> void:
 			"request_state_readback":_pre_draw_state_us},
 		"diagnostic_mode":"off","output_mode":"raw_for_fast_png",
 		"png_budget_bytes":int(_io.capture_preflight.png_reserve_bytes)}
+	if not _prepared.poses.is_empty():
+		var i := _batch_frames.size()
+		frame["pose_index"]=i
+		frame["camera"]=_prepared.poses[i].camera
+		frame["fov"]=_runtime.camera_fov()
+		frame.phase_us["camera_apply"]=_batch_pose_us
+		frame.phase_us["shadow_atlas_settle"]=_batch_shadow_wait_us
+		_batch_frames.append(frame)
+		call_deferred("_draw_batch_pose")
+		return
+	var result := _interactive_state(_members_before if value.get("compact_snapshot_verified",false) else value.members)
+	result["capture"]=frame
 	_complete("completed",{},result)
 
 
@@ -382,7 +467,10 @@ func _complete(status: String, problem: Dictionary, result: Dictionary, close: b
 	if _finished: return
 	# Only actual runtime success can commit applied. Every recoverably rejected
 	# consumed file also commits once, including malformed and IO-budget rejects.
+	var commit_started := Time.get_ticks_usec()
 	var response=_model.commit(_prepared,{"status":status,"error":problem})
+	if status=="applied" and result.has("phase_us"):
+		result.phase_us["worker_commit"]=Time.get_ticks_usec()-commit_started
 	if response.get("sequence",0)!=_sequence or response.get("next_sequence",0)!=_sequence+1 or response.get("status","")!=status or response.get("ok")!=(status!="rejected"):
 		_terminal("control_commit",response.get("error",_error("control_api","Commit did not advance exactly one authoritative sequence")),65); return
 	_revision=int(response.state_revision)
@@ -395,7 +483,7 @@ func _complete(status: String, problem: Dictionary, result: Dictionary, close: b
 	if not prospective_raw.is_empty() and raw!=prospective_raw:
 		_terminal("response_projection",_error("response_projection","Actual commit envelope differs from fully measured prospective response"),65); return
 	if raw.size()>int(_io.limits.max_response_bytes): _terminal("response_size",_error("max_response_bytes","Complete result exceeds admitted response bound; runtime state is NOT rolled back"),73); return
-	if _prepared.action=="capture" and status=="completed" and _io.written_bytes-_capture_written_before+raw.size()>int(_io.capture.max_output_bytes):
+	if _prepared.action=="capture" and status=="completed" and _io.written_bytes-_capture_written_before+raw.size()>int(_io.capture.max_output_bytes)*maxi(1,_prepared.poses.size()):
 		_terminal("capture_response_budget",_error("max_output_bytes","Actual images plus response exceed capture budget"),73); return
 	if not _io.publish("responses/%08d.json"%_last_sequence,raw): _terminal("response_publication",_io.error,73); return
 	_prepared={}

@@ -84,6 +84,21 @@ Ready 的 `setup.layered_materials` 给出实际选用的表面数、RendererDev
 以及变体状态；不能接入时仍用该材质自身的 Layer0（保留其 UV、色彩和纹理），不会
 丢掉表面。报告的负 per-stage limit 代表驱动没有给出该限制，不是物理纹理数。
 
+### 批量机位抓图
+
+`scene_capture` 的 `poses` 接收 1–8 个绝对 `{eye,look_at,fov?}`。一个常驻包 IPC
+`capture` 传 `poses`（同时要求 `compact:true` 和 `fast:true`），消耗一个 request
+sequence、按张计 capture budget。整批在第一张之前过输入、数量和累计输出预算；按
+数组顺序逐帧渲染、校验 RGBA8 pin、无损编码，然后返回 `data.frames`。真实 GPU
+或输出故障不会以成功的部分列表返回。用完恢复采用的 eye、look_at、span、up
+及透视 FOV，不增状态 revision；可选 FOV 只对这一帧生效。不要在已经启动的旧版
+worker 上假定支持，ready `setup.max_capture_poses` 是能力信号。
+
+批量输出是文件，不含 inline PNG；`out` 的每张复制结果单独标注，未复制的原路径
+随 `scene_close` 清理。单张不传 `poses` 时保留原行为。`scene_camera` 的 `ipc`
+与 `phase_us` 分别记录传输和 worker 相机应用核验耗时；worker 数据是 IPC wait 的
+组成部分，不加到总耗时第二次。
+
 ## 2. 启动配置与父控边界
 
 ### 精确九字段启动 JSON

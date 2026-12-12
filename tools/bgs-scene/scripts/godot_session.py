@@ -118,7 +118,7 @@ def overlaps(left, right):
 
 
 class SessionClient:
-    def __init__(self, work_root, session_dir, session_id, scene, protected_paths=()):
+    def __init__(self, work_root, session_dir, session_id, scene, protected_paths=(), *, ready_pin=None):
         self.raw_work_root = os.fspath(work_root)
         self.raw_session_dir = os.fspath(session_dir)
         self.work_root = Path(work_root)
@@ -126,6 +126,10 @@ class SessionClient:
         self.session_id = session_id
         self.scene = scene
         self.protected = tuple(Path(p) for p in protected_paths)
+        self._ready_pin = ready_pin
+        self._cached_ready = None
+        self.ready_hits = 0
+        self.ready_reads = 0
 
     def _context(self):
         if not windows_host():
@@ -168,13 +172,36 @@ class SessionClient:
             raise SessionError("identity_schema: stale or malformed session record")
         return value
 
+    @staticmethod
+    def _ready_signature(path):
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
     def _ready(self):
-        ready = self._identity(strict_json(self._read(self.session_dir / "ready.json", 16777216)), READY_SCHEMA)
+        path = self.session_dir / "ready.json"
+        pin = self._ready_pin
+        signature = None
+        if pin is not None:
+            guarded(path, "file")  # The warm path still checks the full path/reparse chain.
+            signature = self._ready_signature(path)
+            if self._cached_ready is not None and signature == self._cached_ready[0]:
+                self.ready_hits += 1
+                return self._cached_ready[1]
+            self._cached_ready = None
+        raw = self._read(path, 16777216)
+        self.ready_reads += 1
+        if pin is not None and (Path(pin["path"]) != path or len(raw) != pin["bytes"]
+                                or hashlib.sha256(raw).hexdigest() != pin["sha256"]
+                                or self._ready_signature(path) != signature):
+            raise SessionError("ready_pin: worker-ready bytes differ from the admitted pin")
+        ready = self._identity(strict_json(raw), READY_SCHEMA)
         if not integer(ready.get("worker_pid"), 1) or not integer(ready.get("state_revision")) or not integer(ready.get("next_sequence"), 1, 100001):
             raise SessionError("ready_schema: invalid process/revision/sequence")
         limits = ready.get("control_limits")
         if not isinstance(limits, dict) or not integer(limits.get("max_request_bytes"), 1, 1048576) or not integer(limits.get("max_response_bytes"), 4096, 16777216):
             raise SessionError("ready_limits: invalid bounded read limits")
+        if signature is not None:
+            self._cached_ready = (signature, ready)
         return ready
 
     def _closed(self, cap):
@@ -207,7 +234,14 @@ class SessionClient:
             if value["op"] == "state.apply":
                 allowed |= {"camera", "placements"}
             else:
-                allowed.add("fast")
+                allowed |= {"fast", "poses"}
+                if "poses" in payload:
+                    maximum = (ready.get("setup") or {}).get("max_capture_poses", 0)
+                    poses = payload["poses"]
+                    if (not integer(maximum, 1, 8) or not isinstance(poses, list)
+                            or not 1 <= len(poses) <= maximum or payload.get("fast") is not True
+                            or payload.get("compact") is not True):
+                        raise SessionError("request_payload: poses require worker support, 1..8 poses, fast and compact")
             if (set(payload) - allowed or not integer(payload.get("expected_state_revision"))
                     or type(payload.get("compact", False)) is not bool or type(payload.get("fast", False)) is not bool
                     or (value["op"] == "state.apply" and not ({"camera", "placements"} & set(payload)))):

@@ -212,7 +212,21 @@ scene_capture({ "session": "sc_…" })
 scene_capture({ "session": "sc_…", "out": "D:\\RE\\.dsh\\artifacts\\my-task" })  // keep a copy
 ```
 
-Returns the PNG inline. Hot captures are fast (about 0.6–1.5 s on this host); a **5 s per-frame budget** is the acceptance bar, so a capture that takes tens of seconds means something is wrong (see Errors).
+Without `poses`, `scene_capture` returns a single PNG inline by default. Use `delivery: "file"` to return its local path and hashes without putting the PNG in the tool response. A **5 s per-frame budget** is the acceptance bar for hot captures; tens of seconds usually indicate a problem (see Errors).
+
+**Want to look around? Pass `poses` instead of alternating camera and capture calls.** On a resident package session, pass one to eight absolute camera poses:
+
+```json
+scene_capture({
+  "session": "sc_…",
+  "poses": [
+    {"eye": [0,6,2], "look_at": [0,2,1.5]},
+    {"eye": [0,6,2], "look_at": [1,2,1.5], "fov": 60}
+  ]
+})
+```
+
+Read the ordered PNGs from `data.frames[i].path`; each has its own camera, effective `fov`, size, SHA-256, and timing. The batch keeps the existing up/span; `fov` is a per-frame override in degrees on a perspective camera. The original camera and FOV are restored and the scene revision is unchanged on success. Poses are file-only and cannot be combined with `diagnostic: true`; finite and streaming exteriors are not supported. `out` keeps the files after `scene_close`; without it the paths live only as long as the session. Input errors reject the whole list before drawing; a failed batch does not return a successful partial frame list. On Godot RenderingDevice, changing which lights cast shadows can incur a short atlas-settling delay. PNG and RGBA8 hashes always describe the actual captured frame. The lit-cabin comparison matched all eight frames byte-for-byte; in other scenes, do not assume cross-cadence byte identity. When comparing rendered pixels, the bounded acceptance tolerance is a maximum difference of 2 in an 8-bit channel and no more than 0.1% changed pixels per frame.
 
 Pass an absolute `out` directory to keep images. A live-cell `scene_start` writes its first frame as `<sc_id>-view.png` and returns `data.png.path`. One-shot `scene_view` also returns `data.png.path` (temporary without `out`). Both write a JSON sidecar by default; pass `receipt: "inline"` to save only the PNG while retaining the receipt in the tool response. Later `scene_capture` copies use `<sc_id>-<timestamp>.png` and return `data.outFile`; they already write only PNG to `out`. Set `width` and `height` on `scene_view` or `scene_start`, e.g. `640` and `360`; the default is 1280×720. Measure whole-call time separately from `draw_to_capture_us`, which measures rendering and readback inside the worker.
 

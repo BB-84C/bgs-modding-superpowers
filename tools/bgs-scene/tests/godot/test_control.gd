@@ -5,7 +5,7 @@ const Validation = preload("res://scene_package_validation.gd")
 # Only the pure response formatting/sizing methods are used; never SessionIO.new().
 const SessionIO = preload("res://scene_session_io.gd")
 const PREPARE_KEYS = ["ok", "error", "action", "sequence", "request_id",
-	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast"]
+	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast", "poses"]
 const COMMIT_KEYS = ["ok", "status", "error", "sequence", "request_id",
 	"request_sha256", "state_revision", "next_sequence"]
 # Frozen standard SHA-256 known-answer value, independent of Validation.sha.
@@ -101,6 +101,7 @@ func _initialize() -> void:
 	_test_configure()
 	_test_json_and_envelope()
 	_test_payloads()
+	_test_capture_poses()
 	_test_progression()
 	_test_commit_guards()
 	_test_io_admission_digest()
@@ -110,6 +111,26 @@ func _initialize() -> void:
 	print(JSON.stringify({"suite": "scene_control", "checks": results.size(),
 		"results": results, "failures": failures, "ok": failures.is_empty()}))
 	quit(0 if failures.is_empty() else 1)
+
+
+func _test_capture_poses() -> void:
+	var c = model()
+	var a := {"eye":[5,-7,4], "look_at":[0,0,0], "fov":65}
+	var b := {"eye":[-5,-7,4], "look_at":[0,0,0]}
+	var payload := {"expected_state_revision":0,"compact":true,"fast":true,"poses":[a,b]}
+	var p = prepare(c,request("capture",1,"pose-batch",payload))
+	expect(p.ok,true,"two ordered capture poses admitted")
+	if p.ok:
+		expect(p.poses.size(),2,"pose count")
+		expect(p.poses[0].camera.eye,[5.0,-7.0,4.0],"first eye preserved")
+		expect(p.poses[0].fov,65.0,"FOV preserved")
+		expect(p.poses[1].camera.up,[0.0,0.0,1.0],"up carried from session")
+		expect(c.commit(p,outcome("completed")).state_revision,0,"shots do not advance state revision")
+		expect(c.snapshot().camera,camera(),"batch leaves adopted camera unchanged")
+	for bad in [[],[a,a,a,a,a,a,a,a,a],[a,{"eye":[0,0,0],"look_at":[0,0,0]}],[a,{"eye":b.eye,"look_at":b.look_at,"fov":180}]]:
+		payload.poses=bad
+		var fail = prepare(model(),request("capture",1,"bad",payload))
+		expect(fail.ok,false,"invalid whole batch refused")
 
 
 func _test_sha_vectors() -> void:

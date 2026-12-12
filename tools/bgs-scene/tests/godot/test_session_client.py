@@ -61,6 +61,42 @@ class ClientTests(unittest.TestCase):
         self.assertFalse((self.session / "requests/.00000001.json.pending").exists())
         self.assertEqual((self.session / "requests/.00000002.json.pending").read_bytes(), b"unfinished")
 
+    def test_warm_ready_pin_loads_once_and_reloads_on_file_identity_change(self):
+        path = self.session / "ready.json"
+        admitted = path.read_bytes()
+        pin = {"path": str(path), "bytes": len(admitted), "sha256": hashlib.sha256(admitted).hexdigest()}
+        c = self.module.SessionClient(self.root, self.session, "owned", self.identity, ready_pin=pin)
+        c.submit(self.request(), 1)
+        c.result(1)
+        self.assertEqual((c.ready_reads, c.ready_hits), (1, 1))
+        pending = self.session / "ready-copy.json"
+        pending.write_bytes(admitted)
+        pending.replace(path)
+        c.result(1)  # Same pinned bytes, different ordinary file; readmit them.
+        self.assertEqual((c.ready_reads, c.ready_hits), (2, 1))
+        pending.write_bytes(admitted.replace(b'123', b'124', 1))
+        pending.replace(path)
+        with self.assertRaisesRegex(self.module.SessionError, "ready_pin"):
+            c.result(1)  # Same size and schema, but changed bytes cannot inherit trust.
+        self.assertEqual((c.ready_reads, c.ready_hits), (3, 1))
+
+    def test_pose_batches_require_advertised_bounded_worker_and_keep_single_sequence(self):
+        pose = {"eye": [1, 2, 3], "look_at": [0, 0, 0]}
+        payload = {"expected_state_revision": 0, "compact": True, "fast": True, "poses": [pose] * 8}
+        raw = self.request(op="capture", payload=payload)
+        with self.assertRaisesRegex(self.module.SessionError, "poses require worker support"):
+            self.client.submit(raw, 1)
+        self.assertFalse((self.session / "requests/00000001.json").exists())
+        self.ready["setup"] = {"max_capture_poses": 8}
+        self.put("ready.json", self.ready)
+        for malformed in ([], [pose] * 9):
+            with self.assertRaisesRegex(self.module.SessionError, "poses require worker support"):
+                self.client.submit(self.request(op="capture", payload={**payload, "poses": malformed}), 1)
+        result = self.client.submit(raw, 1)
+        self.assertEqual(result["status"], "submitted")
+        self.assertEqual((self.session / "requests/00000001.json").read_bytes(), raw)
+        self.assertEqual(self.client.result(1)["status"], "pending")
+
     def test_same_bytes_retry_reads_original_result_different_bytes_conflict(self):
         raw = self.request()
         self.client.submit(raw, 1)

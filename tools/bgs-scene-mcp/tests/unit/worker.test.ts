@@ -4,6 +4,7 @@ import {
   buildWorkerArgv,
   classifyWorkerFailure,
   normalizeCamera,
+  normalizeCapturePoses,
   parseWorkerStdout,
   sessionRefusalSummary,
   SessionTable,
@@ -79,6 +80,20 @@ describe("buildWorkerArgv", () => {
       expect(flagValue(argv, "--timeout")).toBe("120");
     }
     expect(flagValue(buildWorkerArgv(config(), "close"), "--exit-timeout")).toBe("60");
+  });
+
+  test("capture sends ordered poses in one worker request, keeping legacy argv unchanged", () => {
+    const first = { eye: [1, 2, 3], look_at: [0, 0, 0], fov: 65 };
+    const second = { eye: [2, 3, 4], look_at: [1, 2, 2] };
+    const poses = normalizeCapturePoses([first, second]);
+    const argv = buildWorkerArgv(config(), "capture", { poses, fastCapture: true });
+    expect(argv).toContain("--fast");
+    expect(JSON.parse(flagValue(argv, "--poses")!)).toEqual([first, second]);
+    expect(buildWorkerArgv(config(), "capture")).not.toContain("--poses");
+    for (const bad of [[], Array(9).fill(first), [{ ...first, up: [0, 0, 1] }],
+      [{ ...first, eye: [0, 1, 1e80] }], [{ ...first, fov: 0 }]]) {
+      expect(() => normalizeCapturePoses(bad)).toThrow(/pose/);
+    }
   });
 
   test("apply-records and world-capture carry their batch/config pins", () => {

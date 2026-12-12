@@ -761,21 +761,28 @@ def save_control(layout, control):
     return write_atomic_json(layout["control"], control)
 
 
+_interactive_client = None  # One admitted binding per warm Python process (never shared across processes).
+_interactive_stdio = False
+
+
 def make_client(control):
+    global _interactive_client
     worker_dir = control.get("worker_dir") or str(Path(control["session_dir"]) / "worker")
-    return godot_session.SessionClient(
-        control["work_root"],
-        worker_dir,
-        control["session_id"],
-        control["scene"],
-        tuple(control["protected_paths"]),
-    )
+    args = (control["work_root"], worker_dir, control["session_id"], control["scene"], tuple(control["protected_paths"]))
+    ready = control.get("ready_pin") if _interactive_stdio else None
+    if ready is None:
+        return godot_session.SessionClient(*args)
+    binding = (args, control["pid"], ready)
+    if _interactive_client is None or _interactive_client[0] != binding:
+        _interactive_client = (binding, godot_session.SessionClient(*args, ready_pin=ready))
+    return _interactive_client[1]
 
 
 def exchange(control, layout, op, payload, timeout, phases=None):
     """Publish one immutable request and wait for its response; persist sequence/revision."""
     began = time.perf_counter_ns()
     client = make_client(control)
+    hits, reads = client.ready_hits, client.ready_reads
     sequence = int(control["next_sequence"])
     request = {
         "schema": SCHEMA_CONTROL_OP,
@@ -816,7 +823,8 @@ def exchange(control, layout, op, payload, timeout, phases=None):
         phases.update(ipc_request_json=(encoded-began)//1000, ipc_submit=(submitted-encoded)//1000,
                       ipc_wait=(published-submitted)//1000, ipc_reply_read_parse=(parsed-published)//1000,
                       ipc_save_control=(time.perf_counter_ns()-parsed)//1000,
-                      ipc_request_bytes=len(raw), ipc_reply_bytes=response_path.stat().st_size)
+                      ipc_request_bytes=len(raw), ipc_reply_bytes=response_path.stat().st_size,
+                      ready_cache_hits=client.ready_hits-hits, ready_full_reads=client.ready_reads-reads)
     if not response["ok"]:
         raise WorkerError(
             "rejected",
@@ -918,6 +926,31 @@ def verify_capture(response, layout, expected_size):
     return shot
 
 
+def verify_capture_poses(response, layout, expected_size, poses):
+    result = response["result"]
+    frames = result.get("frames")
+    require(isinstance(frames, list) and len(frames) == len(poses), "capture_result", "Batch frame count differs from requested poses")
+    shots, last = [], None
+    f32 = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]
+    for i, (frame, pose) in enumerate(zip(frames, poses, strict=True)):
+        require(isinstance(frame, dict) and frame.get("pose_index") == i and
+                frame.get("output_mode") == "raw_for_fast_png" and frame.get("manual_draw_count") == 1 and
+                all(frame.get(k) == response.get(k) for k in ("sequence", "request_id", "state_revision", "scene")),
+                "capture_result", "Batch frame order/request binding differs")
+        sequence = frame.get("capture_sequence")
+        require(godot_session.integer(sequence, 1, 100000) and (last is None or sequence == last + 1),
+                "capture_result", "Batch capture sequences are not consecutive")
+        last = sequence
+        camera = frame.get("camera")
+        fov = f32(pose["fov"]) if "fov" in pose else result.get("base_fov")
+        require(isinstance(camera, dict) and all(camera.get(k) == [f32(x) for x in pose[k]] for k in ("eye", "look_at"))
+                and frame.get("fov") == fov, "capture_result", "Batch frame camera/FOV differs from request")
+        shot = verify_capture({"result": {"capture": frame}}, layout, expected_size)
+        shots.append({"pose_index": i, "capture_sequence": int(sequence),
+                      "camera": camera, "fov": fov, **shot})
+    return shots
+
+
 def state_camera(response):
     return (response["result"].get("adopted_state") or {}).get("camera")
 
@@ -1009,6 +1042,7 @@ def command_start(args):
         "capture_size": list(expected_size) if expected_size else None,
         "compact_interaction_receipts": (ready.get("setup") or {}).get("compact_interaction_receipts") is True,
         "fast_capture_raw": (ready.get("setup") or {}).get("fast_capture_raw") is True,
+        "max_capture_poses": (ready.get("setup") or {}).get("max_capture_poses", 0),
         "protected_paths": [str(Path(loaded["pin"]["path"]).parent), str(product_root)],
         "ready_pin": pin(layout["worker"] / "ready.json"),
         "ready_device": ready["device"],
@@ -1164,20 +1198,29 @@ def command_world_capture(args):
 
 
 def command_camera(args):
+    began = time.perf_counter_ns()
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
+    loaded = time.perf_counter_ns()
     camera = camera_from_arguments(args)
     require(camera is not None, "camera_arguments", "camera command needs --camera or --eye/--look-at/--span")
     payload = {"expected_state_revision": int(control["state_revision"]), "camera": camera}
     if control.get("compact_interaction_receipts"):
         payload["compact"] = True
-    response = exchange(control, layout, "state.apply", payload, args.timeout)
+    started = time.perf_counter_ns()
+    ipc = {}
+    response = exchange(control, layout, "state.apply", payload, args.timeout, ipc)
     return {
         "ok": True,
         "status": "applied",
         "sequence": int(response["sequence"]),
         "state_revision": int(response["state_revision"]),
         "camera": state_camera(response),
+        "ipc": ipc,
+        "phase_us": {**response["result"].get("phase_us", {}),
+                     "python_load_control": (loaded - began) // 1000,
+                     "python_camera_args": (started - loaded) // 1000,
+                     "python_request_reply": (time.perf_counter_ns() - started) // 1000},
     }
 
 
@@ -1197,10 +1240,27 @@ def command_capture(args):
         payload["compact"] = True
     if getattr(args, "fast", False) and control.get("fast_capture_raw"):
         payload["fast"] = True
+    poses = None
+    if getattr(args, "poses", None) is not None:
+        maximum = control.get("max_capture_poses", 0)
+        require(godot_session.integer(maximum, 1, 8), "capture_poses_unsupported", "Restart this session with a worker supporting batch poses")
+        poses = godot_session.strict_json(args.poses.encode("utf-8"))
+        require(isinstance(poses, list) and 1 <= len(poses) <= maximum, "capture_poses", f"Expected 1 to {maximum} ordered poses")
+        require(payload.get("fast") and payload.get("compact"), "capture_poses", "Poses require fast capture with compact receipts")
+        payload["poses"] = poses
     started = time.perf_counter_ns()
     ipc_phases = {}
     response = exchange(control, layout, "capture", payload, args.timeout, ipc_phases)
     exchanged = time.perf_counter_ns()
+    if poses is not None:
+        frames = verify_capture_poses(response, layout, control.get("capture_size"), poses)
+        control["last_capture"] = frames[-1]
+        save_control(layout, control)
+        return {"ok": True, "status": "completed", "sequence": int(response["sequence"]),
+                "state_revision": int(response["state_revision"]), "camera": state_camera(response),
+                "frames": frames, "ipc": ipc_phases,
+                "phase_us": {**response["result"].get("phase_us", {}),
+                             "python_request_reply": (exchanged - started) // 1000}}
     shot = verify_capture(response, layout, control.get("capture_size"))
     shot["ipc"] = ipc_phases
     shot["phase_us"]["python_request_reply"] = (exchanged - started) // 1000
@@ -4197,6 +4257,7 @@ def build_parser():
 
     capture = commands.add_parser("capture", help="capture one frame of the current worker state")
     capture.add_argument("--fast", action="store_true", help="single colour draw and lossless level-1 PNG; omit for full diagnostic audit")
+    capture.add_argument("--poses", help="JSON list of up to eight absolute poses; requires --fast")
     _add_session_arguments(capture)
 
     records = commands.add_parser("apply-records", help="apply one batch of xEdit record updates to the running worker")
@@ -4443,6 +4504,8 @@ HANDLERS = {
 
 def serve_interaction():
     """Private stdio channel, launched by the MCP, not a plugin or network listener."""
+    global _interactive_stdio
+    _interactive_stdio = True
     parser = build_parser()
     while raw := sys.stdin.buffer.readline(65537):
         if len(raw) > 65536 or not raw.endswith(b"\n"):
