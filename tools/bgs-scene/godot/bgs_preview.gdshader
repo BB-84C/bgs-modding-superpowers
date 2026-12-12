@@ -46,6 +46,8 @@ uniform bool detail_is_texture = false;
 uniform vec2 mask_constants;
 uniform bool diagnostic_normals = false;
 uniform bool two_sided_normals = false;
+// Exterior uses the face orientation shared by its single-layer path.
+uniform bool exterior_geometry = false;
 
 bool enabled(int bits, int i) { return (bits & (1 << i)) != 0; }
 int address_index(int x, int size, bool wrap_axis) {
@@ -144,7 +146,10 @@ void fragment() {
         if (valid) { ts = normalize(n0); }
     }
     vec3 n = NORMAL;
-    if (two_sided_normals && dot(n, VIEW) > 0.0) { n = -n; }
+    if (exterior_geometry) {
+        n = cross(dFdx(VERTEX), dFdy(VERTEX));
+        if (dot(n, VIEW) < 0.0) { n = -n; }
+    } else if (two_sided_normals && dot(n, VIEW) > 0.0) { n = -n; }
     valid = valid && valid_vector(n);
     if (valid_vector(n)) { n = normalize(n); }
     vec3 t = TANGENT - n * dot(n,TANGENT);
