@@ -225,6 +225,12 @@ var b = FileAccess.get_file_as_string(ProjectSettings.globalize_path("res://bgs_
             with self.subTest(expression=expression), self.assertRaises(ValueError):
                 stager.resource_dependencies(expression.encode())
 
+    def test_shader_include_is_a_pinned_dependency_not_a_gdscript_comment(self):
+        data = b'#include "res://position_contrast.gdshaderinc"\n'
+        self.assertEqual(stager.resource_dependencies(data, 'godot/bgs_preview.gdshader'),
+                         ['godot/position_contrast.gdshaderinc'])
+        self.assertEqual(stager.resource_dependencies(data, 'godot/scene_runtime.gd'), [])
+
     def test_cycles_are_bounded_and_duplicate_edges_collapse(self):
         with TemporaryDirectory(dir=SCRATCH, prefix='staging-') as temporary:
             root = Path(temporary); source = self.product(root); owner = root / 'owned'; owner.mkdir()

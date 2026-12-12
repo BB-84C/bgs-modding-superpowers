@@ -671,14 +671,29 @@ func _emissive(value: Variant, path: String) -> bool:
 	return true
 
 
+func _blender(b: Variant, surface: Dictionary, path: String) -> bool:
+	if not keys(b,["position","effective_contrast_uniform","mask_intensity","vertex_channel","use_vertex_mask","use_detail_mask","channels","normal_mode"],path):
+		return false
+	for name in ["position","effective_contrast_uniform","mask_intensity"]:
+		if not f(b[name]) or b[name]<0 or b[name]>1:
+			return fail(path+"/"+name,"blend_domain","Expected unit finite f32")
+	if not uint(b.vertex_channel,0,3,path+"/vertex_channel") or not uint(b.normal_mode,0,1,path+"/normal_mode") or not boolean(b.use_vertex_mask,path+"/use_vertex_mask") or not boolean(b.use_detail_mask,path+"/use_detail_mask") or not keys(b.channels,ROLES,path+"/channels"):
+		return false
+	for name in ROLES:
+		if not boolean(b.channels[name],path+"/channels/"+name): return false
+	return (not b.use_vertex_mask or int(surface.geometry.rgba8.count)>0) or fail(path.get_base_dir(),"missing_rgba","Vertex mask requires real RGBA stream")
+
+
 func _materials() -> bool:
 	for s in scene.surfaces:
 		var m = s.material
 		var p = "$/surfaces/"+s.surface_id+"/material"
-		if not m is Dictionary or not m.get("kind") in ["single-layer-v1","fixed-opaque-two-layer-v1"]:
+		if not m is Dictionary or not m.get("kind") in ["single-layer-v1","fixed-opaque-two-layer-v1","fixed-opaque-n-layer-v1"]:
 			return fail(p,"material_kind","Unsupported material")
 		var single = m.kind=="single-layer-v1"
-		var fields = ["kind","raster","bindings","uv","normal_strength","color_transform","vertex_color_affects_material"] if single else ["kind","raster","layers","blender","blender_mask","detail_mask","detail_enabled"]
+		var three = m.kind=="fixed-opaque-n-layer-v1"
+		var fields = ["kind","raster","bindings","uv","normal_strength","color_transform","vertex_color_affects_material"] if single else ["kind","raster","layers","detail_mask","detail_enabled"]
+		if not single: fields.append_array(["blends"] if three else ["blender","blender_mask"])
 		if m.has("emissive"):
 			if not single: return fail(p,"emissive","Emission requires a single-layer material")
 			fields.append("emissive")
@@ -705,25 +720,23 @@ func _materials() -> bool:
 			if not boolean(m.vertex_color_affects_material,p) or m.vertex_color_affects_material or not _layer(m,s,true,p):
 				return fail(p,"single_color","Single must not multiply vertex COLOR")
 		else:
-			if not m.layers is Array or m.layers.size()!=2:
-				return fail(p,"layers","Exactly two fixed layers required")
-			for i in range(2):
-				if not m.layers[i] is Dictionary or not _layer(m.layers[i],s,false,p+"/layers/%d"%i):
-					return false
-			var b = m.blender
-			if not keys(b,["position","effective_contrast_uniform","mask_intensity","vertex_channel","use_vertex_mask","use_detail_mask","channels","normal_mode"],p+"/blender"):
+			var layer_count := 3 if three else 2
+			if not m.layers is Array or m.layers.size()!=layer_count:
+				return fail(p,"layers","Expected exactly %d fixed layers"%layer_count)
+			for i in range(layer_count):
+				if not m.layers[i] is Dictionary: return fail(p+"/layers/%d"%i,"layer","Expected an object")
+				if not _layer(m.layers[i],s,false,p+"/layers/%d"%i): return false
+			if three:
+				if not m.blends is Array or m.blends.size()!=2:
+					return fail(p+"/blends","blends","Exactly two ordered blend stages required")
+				for i in range(2):
+					var stage = m.blends[i]
+					var q: String = p+"/blends/%d"%i
+					if not keys(stage,["blender","blender_mask"],q) or not _blender(stage.blender,s,q+"/blender") or not _mask(stage.blender_mask,"blender",s,q+"/blender_mask"):
+						return false
+			elif not _blender(m.blender,s,p+"/blender") or not _mask(m.blender_mask,"blender",s,p+"/blender_mask"):
 				return false
-			for name in ["position","effective_contrast_uniform","mask_intensity"]:
-				if not f(b[name]) or b[name]<0 or b[name]>1:
-					return fail(p+"/blender/"+name,"blend_domain","Expected unit finite f32")
-			if not uint(b.vertex_channel,0,3,p+"/blender/vertex_channel") or not uint(b.normal_mode,0,1,p+"/blender/normal_mode") or not boolean(b.use_vertex_mask,p+"/blender/use_vertex_mask") or not boolean(b.use_detail_mask,p+"/blender/use_detail_mask") or not boolean(m.detail_enabled,p+"/detail_enabled") or not keys(b.channels,ROLES,p+"/blender/channels"):
-				return false
-			for name in ROLES:
-				if not boolean(b.channels[name],p+"/blender/channels/"+name):
-					return false
-			if b.use_vertex_mask and int(s.geometry.rgba8.count)==0:
-				return fail(p,"missing_rgba","Vertex mask requires real RGBA stream")
-			if not _mask(m.blender_mask,"blender",s,p+"/blender_mask") or not _mask(m.detail_mask,"global_detail",s,p+"/detail_mask"):
+			if not boolean(m.detail_enabled,p+"/detail_enabled") or not _mask(m.detail_mask,"global_detail",s,p+"/detail_mask"):
 				return false
 	return true
 
@@ -979,6 +992,19 @@ func _validate_binary() -> bool:
 		var g = s.geometry
 		var v: PackedByteArray = buffers[g.vertices.file_id]
 		var frames: PackedByteArray = buffers[g.frames.file_id] if int(g.frames.count)>0 else PackedByteArray()
+		# Material admission checked the shape and stream selection. Validate
+		# the arithmetic for every UV owner, including inactive masks.
+		var m: Dictionary = s.material
+		var owners: Array = []
+		if m.kind=="single-layer-v1":
+			owners.append(m.uv)
+		else:
+			for layer in m.layers: owners.append(layer.uv)
+			if m.kind=="fixed-opaque-n-layer-v1":
+				for stage in m.blends: owners.append(stage.blender_mask.uv)
+			else:
+				owners.append(m.blender_mask.uv)
+			owners.append(m.detail_mask.uv)
 		for i in range(int(s.vertex_count)):
 			for n in range(5):
 				if not is_finite(v.decode_float(i*20+n*4)): return fail(s.surface_id,"vertex_finite","Nonfinite position/UV1")
@@ -999,8 +1025,6 @@ func _validate_binary() -> bool:
 				if int(uv.count)>0:
 					var bytes: PackedByteArray = buffers[uv.file_id]
 					if not is_finite(bytes.decode_float(i*8)) or not is_finite(bytes.decode_float(i*8+4)): return fail(s.surface_id,"uv2_finite","Nonfinite real UV2")
-			# Validate transformed UV multiply/add, including inactive material owners.
-			var owners = [s.material.uv] if s.material.kind=="single-layer-v1" else [s.material.layers[0].uv,s.material.layers[1].uv,s.material.blender_mask.uv,s.material.detail_mask.uv]
 			for uv in owners:
 				var coord = Vector2(v.decode_float(i*20+12),v.decode_float(i*20+16))
 				if int(uv.coordinates)==1:

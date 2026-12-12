@@ -27,11 +27,39 @@ uniform int l1_metalness_mips = 1;
 uniform int l1_occlusion_mips = 1;
 uniform int blender_mips = 1;
 uniform int detail_mips = 1;
+#ifdef BGS_THREE_LAYER
+uniform sampler2D l2_color : filter_nearest, repeat_disable;
+uniform sampler2D l2_normal : filter_nearest, repeat_disable;
+uniform sampler2D l2_roughness : filter_nearest, repeat_disable;
+uniform sampler2D l2_metalness : filter_nearest, repeat_disable;
+uniform sampler2D l2_occlusion : filter_nearest, repeat_disable;
+uniform sampler2D blender2_tex : filter_nearest, repeat_disable;
+uniform int l2_color_mips = 1;
+uniform int l2_normal_mips = 1;
+uniform int l2_roughness_mips = 1;
+uniform int l2_metalness_mips = 1;
+uniform int l2_occlusion_mips = 1;
+uniform int blender2_mips = 1;
+uniform vec4 constants[15];
+uniform vec4 uv_transform[6];
+uniform vec4 uv_modes[6];
+uniform vec4 tints[3];
+uniform vec4 layer_parameters[3];
+uniform bool blender2_is_texture = false;
+uniform float blender2_constant;
+uniform vec3 blend2_position_contrast_intensity;
+uniform int stage2_vertex_channel;
+uniform int stage2_normal_mode;
+uniform bool stage2_use_vertex_mask;
+uniform bool stage2_use_detail_mask;
+uniform int stage2_channel_bits;
+#else
 uniform vec4 constants[10];
 uniform vec4 uv_transform[4];
 uniform vec4 uv_modes[4];
 uniform vec4 tints[2];
 uniform vec4 layer_parameters[2];
+#endif
 uniform int texture_bits = 0;
 uniform bool two_layer = false;
 uniform vec3 blend_position_contrast_intensity;
@@ -46,10 +74,14 @@ uniform bool detail_is_texture = false;
 uniform vec2 mask_constants;
 uniform bool diagnostic_normals = false;
 uniform bool two_sided_normals = false;
+#ifndef BGS_THREE_LAYER
 uniform vec3 emissive_factor = vec3(0.0);
 uniform sampler2D emissive_tex : filter_nearest, repeat_disable;
 uniform int emissive_mips = 1;
 uniform bool emissive_has_texture = false;
+#endif
+
+#include "res://position_contrast.gdshaderinc"
 
 bool enabled(int bits, int i) { return (bits & (1 << i)) != 0; }
 int address_index(int x, int size, bool wrap_axis) {
@@ -129,14 +161,8 @@ void fragment() {
         float d = mask_constants.y;
         if (blender_is_texture) { b = sample_float(blender_tex,blender_mips,ub,uv_modes[2].yz).r; }
         if (detail_is_texture) { d = sample_float(detail_tex,detail_mips,ud,uv_modes[3].yz).r; }
-        float r = b * (use_vertex_mask ? COLOR[vertex_channel] : 1.0);
-        if (use_detail_mask && detail_enabled) { r *= d; }
-        r *= blend_position_contrast_intensity.z;
-        float position = blend_position_contrast_intensity.x;
-        float c = max(blend_position_contrast_intensity.y * min(position,1.0-position), 0.001);
-        float q = (position-0.5)*3.17;
-        float p = (q*q+1.0)*q+0.5;
-        float w = clamp((r-(p-c))/(2.0*c),0.0,1.0);
+        float w = bgs_position_contrast_weight(b, use_vertex_mask ? COLOR[vertex_channel] : 1.0,
+            use_detail_mask && detail_enabled ? d : 1.0, blend_position_contrast_intensity);
         if (enabled(channel_bits,0)) { albedo = min(mix(c0,c1,w),vec3(1.0)); }
         if (enabled(channel_bits,1)) { roughness = min(mix(r0,r1,w),1.0); }
         if (enabled(channel_bits,2)) { metalness = min(mix(m0,m1,w),1.0); }
@@ -148,6 +174,30 @@ void fragment() {
         valid = valid && valid_vector(n1) && valid_vector(ts) && finite_rgb(c1)
             && finite_scalar(r1) && finite_scalar(m1) && finite_scalar(a1)
             && finite_scalar(b) && finite_scalar(d) && finite_scalar(w);
+#ifdef BGS_THREE_LAYER
+        // Stage 2 blends into the *composite* produced by stage 1, not layer 0 or layer 1.
+        vec2 u2 = (uv_modes[4].x < 0.5 ? UV : UV2) * uv_transform[4].xy + uv_transform[4].zw;
+        vec2 ub2 = (uv_modes[5].x < 0.5 ? UV : UV2) * uv_transform[5].xy + uv_transform[5].zw;
+        vec3 c2 = color_op(binding_value(l2_color,l2_color_mips,10,u2,uv_modes[4].yz).rgb,2);
+        vec2 xy2 = binding_value(l2_normal,l2_normal_mips,11,u2,uv_modes[4].yz).xy;
+        float r2 = binding_value(l2_roughness,l2_roughness_mips,12,u2,uv_modes[4].yz).r;
+        float m2 = binding_value(l2_metalness,l2_metalness_mips,13,u2,uv_modes[4].yz).r;
+        float a2 = binding_value(l2_occlusion,l2_occlusion_mips,14,u2,uv_modes[4].yz).r;
+        vec3 n2 = rebuild(xy2 * layer_parameters[2].x);
+        float b2 = blender2_is_texture ? sample_float(blender2_tex,blender2_mips,ub2,uv_modes[5].yz).r : blender2_constant;
+        float w2 = bgs_position_contrast_weight(b2, stage2_use_vertex_mask ? COLOR[stage2_vertex_channel] : 1.0,
+            stage2_use_detail_mask && detail_enabled ? d : 1.0, blend2_position_contrast_intensity);
+        if (enabled(stage2_channel_bits,0)) { albedo = min(mix(albedo,c2,w2),vec3(1.0)); }
+        if (enabled(stage2_channel_bits,1)) { roughness = min(mix(roughness,r2,w2),1.0); }
+        if (enabled(stage2_channel_bits,2)) { metalness = min(mix(metalness,m2,w2),1.0); }
+        if (enabled(stage2_channel_bits,3)) { occlusion = min(mix(occlusion,a2,w2),1.0); }
+        if (enabled(stage2_channel_bits,4)) {
+            if (stage2_normal_mode == 0) { ts = rebuild(ts.xy + n2.xy * w2); }
+            else { ts = mix(ts,n2,w2); if (valid_vector(ts)) { ts = normalize(ts); } }
+        }
+        valid = valid && valid_vector(n2) && valid_vector(ts) && finite_rgb(c2)
+            && finite_scalar(r2) && finite_scalar(m2) && finite_scalar(a2) && finite_scalar(b2) && finite_scalar(w2);
+#endif
     } else {
         if (valid) { ts = normalize(n0); }
     }
@@ -180,7 +230,9 @@ void fragment() {
     if (diagnostic_normals) {
         ALBEDO = vec3(0.0);
         EMISSION = valid ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0);
-    } else if (any(greaterThan(emissive_factor, vec3(0.0)))) {
+    }
+#ifndef BGS_THREE_LAYER
+    else if (any(greaterThan(emissive_factor, vec3(0.0)))) {
         vec3 glow = vec3(1.0);
         if (emissive_has_texture) {
             vec3 rgb = sample_float(emissive_tex, emissive_mips, u0, uv_modes[0].yz).rgb;
@@ -189,4 +241,5 @@ void fragment() {
         }
         EMISSION = emissive_factor * glow;
     }
+#endif
 }

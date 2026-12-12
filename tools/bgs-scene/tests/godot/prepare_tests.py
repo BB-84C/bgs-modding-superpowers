@@ -27,13 +27,14 @@ _spec.loader.exec_module(sources)
 
 PRODUCT_FILES = ('godot/project.godot', 'godot/scene_import.gd',
                  'godot/scene_package_validation.gd', 'godot/scene_json_admission.gd',
-                 'godot/bgs_preview.gdshader', 'godot/scene_capture_config.gd',
+                 'godot/bgs_preview.gdshader', 'godot/position_contrast.gdshaderinc',
+                 'godot/scene_capture_config.gd',
                  'godot/scene_runtime.gd', 'godot/scene_control.gd',
                  'godot/scene_worker.gd', 'godot/scene_session_io.gd')
 GDSCRIPT_TEST_FILES = ('tests/godot/package_fixture.gd', 'tests/godot/test_admission.gd',
                       'tests/godot/test_filesystem.gd', 'tests/godot/test_capture_config.gd',
                       'tests/godot/test_control.gd', 'tests/godot/test_session_admission.gd',
-                      'tests/godot/test_runtime_contract.gd')
+                      'tests/godot/test_runtime_contract.gd', 'tests/godot/test_resident_layers.gd')
 # An allowlist, NOT a list to copy. Suites select roots, then only their actual
 # dependency closure is acquired. No count assertion and no directory crawl.
 SOURCE_FILES = PRODUCT_FILES + GDSCRIPT_TEST_FILES
@@ -45,6 +46,7 @@ SUITES = {
     'control': 'tests/godot/test_control.gd',
     'session_admission': 'tests/godot/test_session_admission.gd',
     'runtime_contract': 'tests/godot/test_runtime_contract.gd',
+    'resident_layers': 'tests/godot/test_resident_layers.gd',
     'worker_source': 'godot/scene_worker.gd',
 }
 DEFAULT_SUITES = ('legacy', 'admission', 'capture_config', 'filesystem')

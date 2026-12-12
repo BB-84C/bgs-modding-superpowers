@@ -73,6 +73,7 @@ CLOSURE = (
     "scene_residency_package.gd",
     "scene_cell_residency.gd",
     "bgs_preview.gdshader",
+    "position_contrast.gdshaderinc",
 )
 
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
