@@ -68,6 +68,7 @@ CLOSURE = (
     "scene_control.gd",
     "scene_runtime.gd",
     "signed_normal_texture.gd",
+    "scene_texture_upload.gd",
     "scene_capture_config.gd",
     "scene_package_validation.gd",
     "scene_json_admission.gd",
