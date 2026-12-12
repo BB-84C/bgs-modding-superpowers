@@ -7,7 +7,7 @@ const SceneControl = preload("res://scene_control.gd")
 const SessionIO = preload("res://scene_session_io.gd")
 const ResidencyCapture = preload("res://scene_residency_capture.gd")
 const DEPENDENCIES = ["scene_worker.gd","scene_session_io.gd","scene_control.gd","scene_runtime.gd",
-	"scene_capture_config.gd","scene_package_validation.gd","scene_json_admission.gd","bgs_preview.gdshader","project.godot"]
+	"scene_capture_config.gd","scene_package_validation.gd","scene_json_admission.gd","bgs_preview.gdshader","position_contrast.gdshaderinc","project.godot"]
 var _v=Validation.new()
 var _runtime=Runtime.new()
 var _model=SceneControl.new()

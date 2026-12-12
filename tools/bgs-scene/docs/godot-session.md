@@ -45,7 +45,7 @@ Starfield 两条明确选中、STAT base 的 REFR，经完整来源、CPU 包、
 原始资源、游戏安装、存档、临时目录和云盘都不能成为会话输出。保护目录由调用方显式
 提供；路径守卫不认证所有权，也不是 OS sandbox 或对恶意同机写者的 no-follow 事务。
 
-当前 worker 产品闭包为以下九份文件，保持 `res://` 相对位置：
+常驻 worker 的 shader 和其 include 都属于产品闭包，保持 `res://` 相对位置：
 
 ```text
 project.godot
@@ -56,7 +56,11 @@ scene_runtime.gd
 scene_capture_config.gd
 scene_package_validation.gd
 scene_json_admission.gd
+scene_residency_capture.gd
+scene_residency_package.gd
+scene_cell_residency.gd
 bgs_preview.gdshader
+position_contrast.gdshaderinc
 ```
 
 有限入口另用 `scene_import.gd`，其当前产品闭包共七份，详见
@@ -65,6 +69,20 @@ bgs_preview.gdshader
 `prepare_tests.py` 根据所选 suite 根、字面资源引用与已声明依赖生成闭包和
 `test-plan.json`；默认选择不等于全测试选择。以当次 manifest 的实际名单和 pins 为准。
 不从源码 checkout 启动引擎，不继承旧 `.godot` 缓存。
+
+### Starfield 室内分层材质
+
+`fixed-opaque-two-layer-v1` 保持一个 PositionContrast 阶段；`fixed-opaque-n-layer-v1`
+接收恰好三层和两个有序阶段。后一个阶段以第一个阶段的复合结果为输入。两者共享
+[`position_contrast.gdshaderinc`](../godot/position_contrast.gdshaderinc) 与
+[数值向量](position-contrast-v1-vectors.json)。每层和每张 mask 均验证实际 UV 流；
+各阶段独立选择 RGBA 通道和作用的材质分量，禁用的 vertex/detail 因子取 1。
+
+三层使用独立的 Forward+ 不透明变体：15 个材质纹理槽、2 个 blender mask 和
+1 个 global detail mask，无额外 emissive 槽。纹理描述符和采样器状态不是同一预算。
+Ready 的 `setup.layered_materials` 给出实际选用的表面数、RendererDevice 的限制读回
+以及变体状态；不能接入时仍用该材质自身的 Layer0（保留其 UV、色彩和纹理），不会
+丢掉表面。报告的负 per-stage limit 代表驱动没有给出该限制，不是物理纹理数。
 
 ## 2. 启动配置与父控边界
 

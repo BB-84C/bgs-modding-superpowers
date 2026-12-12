@@ -44,7 +44,8 @@ WORKER_SOURCE = 'godot/scene_worker.gd'
 # reachable closure is ever acquired.
 GODOT_FILES = ('godot/project.godot', 'godot/scene_import.gd',
                'godot/scene_package_validation.gd', 'godot/scene_json_admission.gd',
-               'godot/bgs_preview.gdshader', 'godot/scene_capture_config.gd',
+               'godot/bgs_preview.gdshader', 'godot/position_contrast.gdshaderinc',
+               'godot/scene_capture_config.gd',
                'godot/scene_runtime.gd', 'godot/scene_control.gd',
                'godot/scene_worker.gd', 'godot/scene_session_io.gd',
                'godot/scene_residency_capture.gd', 'godot/scene_residency_package.gd',
@@ -87,7 +88,7 @@ def _safe_relative(name):
             and all(part not in ('', '.', '..') for part in name.split('/')))
 
 
-def source_tokens(data):
+def source_tokens(data, *, shader_includes=False):
     """Small lexical scanner: comments/quoted strings/identifiers/punctuation.
 
     Not a GDScript semantic parser. Triple-quoted documentation is ignored;
@@ -96,6 +97,7 @@ def source_tokens(data):
     text = data.decode('utf-8', 'strict'); tokens = []; i = 0
     while i < len(text):
         if text[i].isspace(): i += 1; continue
+        if shader_includes and text.startswith('#include ', i): i += len('#include '); continue
         if text[i] == '#' or text.startswith('//', i):
             end = text.find('\n', i); i = len(text) if end < 0 else end + 1; continue
         if text.startswith('/*', i):
@@ -140,7 +142,7 @@ def _map_literal(value):
 def resource_dependencies(data, source_name=None, *, allowed, declared_dynamic_loads=None):
     """Closed literal ``res://`` dependencies; no regex or dynamic-load guessing."""
     allowed = set(allowed)
-    tokens = source_tokens(data); found = []
+    tokens = source_tokens(data, shader_includes=(source_name or '').endswith(('.gdshader', '.gdshaderinc'))); found = []
     for i, (kind, value) in enumerate(tokens):
         if kind == 'id' and value in ('load', 'preload') and tokens[i+1:i+2] == [('punct', '(')]:
             argument = tokens[i+2:i+4]

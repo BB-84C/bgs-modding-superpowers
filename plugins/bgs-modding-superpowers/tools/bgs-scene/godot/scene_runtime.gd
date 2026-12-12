@@ -15,6 +15,7 @@ var _scene_pin: Dictionary = {}
 var _budget_report: Dictionary = {}
 var _textures: Dictionary = {}
 var _uploaded_mips: Dictionary = {}
+var _biased_normal_textures: Dictionary = {}
 var _owned_texture_rids: Array[RID] = []
 # Compressed payload formats the package may carry. Payload bytes are the
 # authored source slices, so the upload hands them to Godot unchanged.
@@ -27,6 +28,9 @@ var _viewport: SubViewport
 var _world: Node3D
 var _camera: Camera3D
 var _shader: Shader
+var _three_layer_shader: Shader
+var _layered_materials: Dictionary = {"two_layers":0,"three_layers":0,"layer0_fallback":0}
+var _three_layer_budget: Dictionary = {}
 var _blend_shaders: Dictionary = {}
 var _bc1_alpha_textures: Dictionary = {}
 var _bc1_cutout_shader: Shader
@@ -126,6 +130,8 @@ func setup_receipt() -> Dictionary:
 	var receipt := {"uploads":_uploads.duplicate(true),"resource_counts":{"meshes":_meshes.size(),"materials":_materials.size(),"textures":_textures.size()},
 		"capture_preflight":_capture_preflight.duplicate(true),"quality_observed":_quality_history.duplicate(true),
 		"fixed_quality":_fixed_quality(),"initialization_exit_code":_initialization_exit_code}
+	if not _three_layer_budget.is_empty() or _layered_materials.two_layers > 0:
+		receipt["layered_materials"] = {"surfaces":_layered_materials.duplicate(),"three_layer_budget":_three_layer_budget.duplicate()}
 	if not _preview_fog.is_empty(): receipt["preview_fog"] = _preview_fog.duplicate()
 	if not _preview_synthetic_lights.is_empty():
 		receipt["preview_synthetic_lights"] = _preview_synthetic_lights.duplicate()
@@ -460,12 +466,14 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	var texture: Texture2D
 	var rid: RID
 	if signed_bc5:
-		# Image.FORMAT_RGTC_RG creates a BC5 UNORM view. Signed endpoints must
-		# reach the tangent-space shader through an SNORM view, not a remap.
+		# Retain the exact source RD audit separately from the portable sampled view.
 		rid = SignedNormalTexture.create(_rd,w,h,levels,upload)
 		if rid.is_valid():
 			_owned_texture_rids.append(rid)
-			texture = SignedNormalTexture.wrap(rid)
+			var preview := SignedNormalTexture.preview_image(w,h,upload,levels)
+			if preview == null: return _v.fail(t.texture_id,"preview_normal_decode","signed BC5 preview view could not be decoded")
+			texture = ImageTexture.create_from_image(preview)
+			_biased_normal_textures[t.texture_id] = true
 	else:
 		var image := Image.create_from_data(w,h,levels>1,image_format,upload)
 		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_width()!=w or image.get_height()!=h or image.get_data()!=upload:
@@ -490,7 +498,8 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	_uploaded_mips[t.texture_id] = levels
 	_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
 		"rd_format_enum":actual.format,"mips":levels,"bytes":upload.size(),"source_format":t.source_format,
-		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes)})
+		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes),
+		"preview_sampling":"biased-rgba8" if signed_bc5 else "source-rd"})
 	if int(_uploads[-1].mips) != (declared_mips if full_chain else 1):
 		return _v.fail(t.texture_id,"mip_chain","Uploaded mip levels disagree with the declared chain")
 	return true
@@ -581,10 +590,36 @@ func _uv_parameters(uv: Dictionary, legacy: bool) -> Dictionary:
 	return {"transform":Vector4(uv.scale[0],uv.scale[1],uv.offset[0],uv.offset[1]),"mode":Vector4(int(uv.coordinates),1 if wrap_u else 0,1 if wrap_v else 0,0)}
 
 
+func _bind_mask(mat: ShaderMaterial, mask: Dictionary, name: String) -> void:
+	mat.set_shader_parameter(name+"_is_texture",mask.kind=="texture")
+	if mask.kind=="texture":
+		mat.set_shader_parameter(name+"_tex",_textures[mask.texture_id])
+		mat.set_shader_parameter(name+"_mips",int(_uploaded_mips.get(mask.texture_id,_tables.textures[mask.texture_id].mip_count)))
+
+
+func _bind_blender(mat: ShaderMaterial, b: Dictionary, stage: int) -> void:
+	var prefix := "" if stage==0 else "stage2_"
+	var channels := 0
+	var order := ["color","roughness","metalness","occlusion","normal"]
+	for i in range(5):
+		if b.channels[order[i]]: channels |= 1 << i
+	for key in ["vertex_channel","normal_mode"]: mat.set_shader_parameter(prefix+key,int(b[key]))
+	for key in ["use_vertex_mask","use_detail_mask"]: mat.set_shader_parameter(prefix+key,b[key])
+	mat.set_shader_parameter(prefix+"channel_bits",channels)
+	var name := "blend_position_contrast_intensity" if stage==0 else "blend2_position_contrast_intensity"
+	mat.set_shader_parameter(name,Vector3(b.position,b.effective_contrast_uniform,b.mask_intensity))
+
+
 func _material(s: Dictionary) -> ShaderMaterial:
 	var src = s.material
 	var two = src.kind=="fixed-opaque-two-layer-v1"
-	var mat = ShaderMaterial.new(); mat.shader = _shader
+	var three = src.kind=="fixed-opaque-n-layer-v1"
+	var use_three: bool = three and _three_layer_shader != null
+	var use_blend: bool = two or use_three
+	if two: _layered_materials.two_layers += 1
+	if use_three: _layered_materials.three_layers += 1
+	elif three: _layered_materials.layer0_fallback += 1
+	var mat = ShaderMaterial.new(); mat.shader = _three_layer_shader if use_three else _shader
 	if src.raster.get("blend_mode") == "alpha_blend":
 		var double_sided: bool = src.raster.two_sided
 		if not _blend_shaders.has(double_sided):
@@ -613,17 +648,20 @@ func _material(s: Dictionary) -> ShaderMaterial:
 			mat.set_shader_parameter("emissive_tex", _textures[e.texture])
 			mat.set_shader_parameter("emissive_mips", int(_uploaded_mips.get(e.texture,_tables.textures[e.texture].mip_count)))
 			mat.set_shader_parameter("emissive_has_texture", true)
-	var constants = PackedVector4Array(); constants.resize(10)
-	var transforms = PackedVector4Array([Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0),Vector4(1,1,0,0)])
-	var modes = PackedVector4Array([Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0),Vector4(0,1,1,0)])
-	var tints = PackedVector4Array([Vector4(1,1,1,0),Vector4(1,1,1,0)])
-	var parameters = PackedVector4Array([Vector4(1,0,0,0),Vector4(1,0,0,0)])
-	var layers = src.layers if two else [src]
+	var slots := 3 if use_three else 2
+	var constants = PackedVector4Array(); constants.resize(slots*5)
+	var transforms = PackedVector4Array(); transforms.resize(slots*2); transforms.fill(Vector4(1,1,0,0))
+	var modes = PackedVector4Array(); modes.resize(slots*2); modes.fill(Vector4(0,1,1,0))
+	var tints = PackedVector4Array(); tints.resize(slots); tints.fill(Vector4(1,1,1,0))
+	var parameters = PackedVector4Array(); parameters.resize(slots); parameters.fill(Vector4(1,0,0,0))
+	var layers = src.layers if use_blend else ([src.layers[0]] if three else [src])
 	var bits = 0
+	var biased = 0
 	for i in range(layers.size()):
 		var layer = layers[i]
-		var uv = _uv_parameters(layer.uv,not two)
-		transforms[i]=uv.transform; modes[i]=uv.mode
+		var uv = _uv_parameters(layer.uv,not (two or three))
+		var uv_slot := 4 if i==2 else i
+		transforms[uv_slot]=uv.transform; modes[uv_slot]=uv.mode
 		tints[i]=_vec4(layer.color_transform.linear_tint)
 		parameters[i]=Vector4(layer.normal_strength,int(layer.color_transform.operation),0,0)
 		for role in range(5):
@@ -631,35 +669,31 @@ func _material(s: Dictionary) -> ShaderMaterial:
 			constants[i*5+role]=_vec4(b.constant)
 			if b.kind=="texture":
 				bits |= 1 << (i*5+role)
+				if ROLES[role] == "normal" and _biased_normal_textures.has(b.texture_id): biased |= 1 << i
 				var name = "l%d_%s"%[i,ROLES[role]]
 				mat.set_shader_parameter(name,_textures[b.texture_id])
 				mat.set_shader_parameter(name+"_mips",int(_uploaded_mips.get(b.texture_id,_tables.textures[b.texture_id].mip_count)))
-	if two:
-		var b = src.blender
-		var mask_values = Vector2.ZERO
-		for i in range(2):
-			var mask = src.blender_mask if i==0 else src.detail_mask
-			var uv = _uv_parameters(mask.uv,false)
-			transforms[i+2]=uv.transform; modes[i+2]=uv.mode; mask_values[i]=mask.linear_r
-			var name = "blender" if i==0 else "detail"
-			mat.set_shader_parameter(name+"_is_texture",mask.kind=="texture")
-			if mask.kind=="texture":
-				mat.set_shader_parameter(name+"_tex",_textures[mask.texture_id])
-				mat.set_shader_parameter(name+"_mips",int(_tables.textures[mask.texture_id].mip_count))
-		var channels = 0
-		var order = ["color","roughness","metalness","occlusion","normal"]
-		for i in range(5):
-			if b.channels[order[i]]: channels |= 1 << i
-		for key in ["vertex_channel","normal_mode"]: mat.set_shader_parameter(key,int(b[key]))
-		for key in ["use_vertex_mask","use_detail_mask"]: mat.set_shader_parameter(key,b[key])
+	if use_blend:
+		var stage: Dictionary = src.blends[0] if use_three else src
+		var masks := [stage.blender_mask,src.detail_mask]
+		var names := ["blender","detail"]
+		var uv_slots := [2,3]
+		if use_three:
+			masks.append(src.blends[1].blender_mask); names.append("blender2"); uv_slots.append(5)
+			_bind_blender(mat,src.blends[1].blender,1)
+			mat.set_shader_parameter("blender2_constant",float(masks[2].linear_r))
+		for i in range(masks.size()):
+			var uv = _uv_parameters(masks[i].uv,false)
+			transforms[uv_slots[i]]=uv.transform; modes[uv_slots[i]]=uv.mode
+			_bind_mask(mat,masks[i],names[i])
+		_bind_blender(mat,stage.blender,0)
 		mat.set_shader_parameter("detail_enabled",src.detail_enabled)
-		mat.set_shader_parameter("channel_bits",channels)
-		mat.set_shader_parameter("mask_constants",mask_values)
-		mat.set_shader_parameter("blend_position_contrast_intensity",Vector3(b.position,b.effective_contrast_uniform,b.mask_intensity))
-	mat.set_shader_parameter("two_layer",two); mat.set_shader_parameter("constants",constants)
+		mat.set_shader_parameter("mask_constants",Vector2(masks[0].linear_r,masks[1].linear_r))
+	mat.set_shader_parameter("two_layer",use_blend); mat.set_shader_parameter("constants",constants)
 	mat.set_shader_parameter("uv_transform",transforms); mat.set_shader_parameter("uv_modes",modes)
 	mat.set_shader_parameter("tints",tints); mat.set_shader_parameter("layer_parameters",parameters)
 	mat.set_shader_parameter("texture_bits",bits)
+	mat.set_shader_parameter("biased_normal_layers",biased)
 	return mat
 
 
@@ -670,6 +704,40 @@ func _preview_settings() -> Dictionary:
 	if not FileAccess.file_exists(path): return {}
 	var parsed = JSON.parse_string(FileAccess.get_file_as_string(path))
 	return parsed if typeof(parsed)==TYPE_DICTIONARY else {}
+
+
+func _prepare_three_layer(shader_source: String) -> void:
+	var method := RenderingServer.get_current_rendering_method()
+	# Godot binds a shared nearest/no-repeat sampler state for these texture
+	# uniforms. The texture descriptor budget is distinct from sampler states.
+	const MATERIAL_TEXTURES := 18 # Three sets of five roles, two blenders, one detail.
+	var textures_stage := _rd.limit_get(RenderingDevice.LIMIT_MAX_TEXTURES_PER_SHADER_STAGE)
+	var textures_set := _rd.limit_get(RenderingDevice.LIMIT_MAX_TEXTURES_PER_UNIFORM_SET)
+	_three_layer_budget = {"rendering_method":method,"required_material_textures":MATERIAL_TEXTURES,
+		"texture_stage_limit":textures_stage,"texture_set_limit":textures_set,
+		"sampler_stage_limit":_rd.limit_get(RenderingDevice.LIMIT_MAX_SAMPLERS_PER_SHADER_STAGE),
+		"sampler_set_limit":_rd.limit_get(RenderingDevice.LIMIT_MAX_SAMPLERS_PER_UNIFORM_SET),
+		"state":"unsupported_rendering_method"}
+	if method != "forward_plus": return
+	# D3D12 reports -1 for an unavailable per-stage limit. Do not treat
+	# that sentinel as a finite maximum; the material-set bound and actual
+	# variant reflection are still required on that backend.
+	if textures_set < MATERIAL_TEXTURES or (textures_stage >= 0 and textures_stage < MATERIAL_TEXTURES):
+		_three_layer_budget.state = "material_texture_limit"
+		return
+	var candidate := Shader.new()
+	candidate.code = shader_source.replace("shader_type spatial;", "shader_type spatial;\n#define BGS_THREE_LAYER")
+	var uniforms: Array = []
+	for row in candidate.get_shader_uniform_list(): uniforms.append(row.name)
+	var expected := ["blender_tex","blender2_tex","detail_tex","stage2_channel_bits"]
+	for i in range(3):
+		for role in ROLES: expected.append("l%d_%s" % [i,role])
+	for name in expected:
+		if not name in uniforms:
+			_three_layer_budget.state = "shader_compile"
+			return
+	_three_layer_shader = candidate
+	_three_layer_budget.state = "active"
 
 
 func _assemble() -> bool:
@@ -684,6 +752,10 @@ func _assemble() -> bool:
 	for row in _shader.get_shader_uniform_list(): names.append(row.name)
 	for name in ["l0_color","l0_color_mips","blender_mips","detail_mips","diagnostic_normals","two_layer"]:
 		if not name in names: return _v.fail("$shader","shader_compile","Shader/uniform reflection failed; retain raw native compiler log")
+	for s in _scene.surfaces:
+		if s.material.kind=="fixed-opaque-n-layer-v1":
+			_prepare_three_layer(shader_source)
+			break
 	_tree.root.disable_3d = true
 	_viewport = SubViewport.new(); _viewport.name="CaptureViewport"; _viewport.size=Vector2i(_args.width,_args.height)
 	_viewport.scaling_3d_mode=Viewport.SCALING_3D_MODE_BILINEAR; _viewport.scaling_3d_scale=1.0

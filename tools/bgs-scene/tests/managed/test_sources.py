@@ -96,7 +96,7 @@ WORKER_CONST = (b'const Validation = preload("res://scene_package_validation.gd"
                 b'const Residency = preload("res://scene_residency_capture.gd")\n'
                 b'const DEPENDENCIES = ["scene_worker.gd","scene_session_io.gd","scene_control.gd",\n'
                 b'\t"scene_runtime.gd","scene_capture_config.gd","scene_package_validation.gd",\n'
-                b'\t"scene_json_admission.gd","bgs_preview.gdshader","project.godot"]\n')
+                b'\t"scene_json_admission.gd","bgs_preview.gdshader","position_contrast.gdshaderinc","project.godot"]\n')
 
 GODOT = {
     'godot/project.godot': b'config_version=5\n',
@@ -109,7 +109,8 @@ GODOT = {
     'godot/scene_residency_capture.gd': b'const P = preload("res://scene_residency_package.gd")\n',
     'godot/scene_residency_package.gd': b'const C = preload("res://scene_cell_residency.gd")\n',
     'godot/scene_cell_residency.gd': b'extends RefCounted\n',
-    'godot/bgs_preview.gdshader': b'shader_type spatial;\n',
+    'godot/bgs_preview.gdshader': b'shader_type spatial;\n#include "res://position_contrast.gdshaderinc"\n',
+    'godot/position_contrast.gdshaderinc': b'// synthetic included shader\n',
 }
 SCRIPTS = {
     'scripts/godot_sources.py': b'# synthetic product module\n',
@@ -182,8 +183,9 @@ class SourceStageTests(unittest.TestCase):
     def test_worker_const_covers_every_actual_declared_read(self):
         actual = (PRODUCT / sources.WORKER_SOURCE).read_bytes()
         names = independent_const_names(actual)
-        # Observed actual pin loop: nine entries (self + eight stored companions).
-        self.assertEqual(len(names), 9)
+        # The shader include is both a transitive staged input and a direct worker pin.
+        self.assertIn('position_contrast.gdshaderinc', names)
+        self.assertEqual(len(names), len(set(names)))
         closure = self.closure(PRODUCT)
         required = {'godot/' + name for name in names}
         self.assertIn(sources.WORKER_SOURCE, required)
