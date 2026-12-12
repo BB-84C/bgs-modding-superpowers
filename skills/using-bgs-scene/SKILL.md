@@ -36,7 +36,7 @@ Everything is zero-configuration once you pass the xEdit **session id** (`xs_…
 
 **Rotation units.** `cell.references` reports rotation in **degrees** (explicit in the reply since contract 0.33); a `bgs-scene-cpu-package` takes **radians**. Convert exactly once — miss it and orientation is ~57× too large, do it twice and the object barely turns. `xedit_read_record` reports REFR rotation in degrees too; raw `elements.get` bit-round-trip text for angle fields is in radians and is not the placement display value.
 
-**Interior lighting is automatic.** A TES5 or FO4 cell view uses the cell's effective lighting (including values inherited from a lighting template) and placed lights. FO4 also uses the cell's authored height fog where present. No light-list file or switch is needed. This is a preview: not every game light or effect is reproduced. `preset: "interior"` is a local rig inside the cell, not a panorama camera; reframe with `scene_camera {orbit: {distance: 340, pitch: -6}}` (sets a 340-unit eye-to-target distance) or an absolute `camera`.
+**Interior lighting is automatic.** In Starfield, start with `scene_view {session,cell}` or use a resident interior if you plan to move the camera. No light or material switch is required for supported authored lights, shadows, transparent surfaces, or emissive materials. `data.cell.starfield_lighting` reports projected lights and degradations. Only eligible lights near the camera receive the limited shadow budget, and unsupported material effects can still differ from the game. A TES5 or FO4 cell view uses the cell's effective lighting (including values inherited from a lighting template) and placed lights. FO4 also uses the cell's authored height fog where present. No light-list file or switch is needed. This is a preview: not every game light or effect is reproduced. `preset: "interior"` is a local rig inside the cell, not a panorama camera; reframe with `scene_camera {orbit: {distance: 340, pitch: -6}}` (sets a 340-unit eye-to-target distance) or an absolute `camera`.
 
 **Changing only the span.** `span` may go alone or together with `orbit`/`move`, e.g. `{"session": "sc_…", "orbit": {"yaw": 25, "distance": 340}, "span": 520}`.
 
@@ -173,7 +173,8 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
   (innermost first); unpinned or stale documents are refused, not repaired.
 - A finite exterior uses the session's Data and game archives; do not assume this includes MO2 loose overrides. An MO2 resident stream on a supported game also takes its asset source from the selected profile. For a modded interior, check `data.cell.asset_source` and run `mo2_assets_resolve` on a model or texture actually used in that scene; a profile name or plugin count alone does not prove a particular override was drawn.
 - With `worldspace` and no `stream: true`, `scene_start` poses, captures and exits. Its `sc_…` is non-resident (`resident: false`); `scene_camera` / `scene_capture` answer `exterior_finite`. Use a new `scene_view` for another pose, or close this finite session with `scene_close`.
-- FO4 and Skyrim SE finite exteriors can draw authored water. `data.terrain.water_planes` reports how many planes were prepared (including `near`, `lod`, and `heights_bu` where present), not whether any are visible. A default view may look away from the river or be blocked by its bank. Open the PNG; if the water is out of view, try a higher `cameraHeight` or a `cameraYaw` looking across the channel, then verify the new image. Record default and adjusted shots separately. Do not add water or alter the game to compensate for framing.
+- Use `overview: true` on a **finite** Fallout 4 or Skyrim SE exterior to frame the authored world map. The `grid` still selects up to 5×5 cells of near LAND; an overview does not load every full-detail cell. Use `objectLod: true` to add bounded distant objects to a normal or streaming exterior in these games. An overview already enables them; `objectLod: false` turns off only distant objects, not near meshes, terrain LOD, or water. Do not combine `overview: true` with `stream: true`, or use these options for interiors or Starfield. Use the same explicit perspective camera for before/after comparisons.
+- FO4 and Skyrim SE finite exteriors can draw authored water. With no camera override, an eligible river view can choose a clearer shoreline angle. `data.terrain.water_planes` reports prepared planes (`near`, `lod`, and `heights_bu` where present), not visible water. Open the PNG: if the bank hides the river, try raising `cameraHeight` or setting `cameraYaw` across the channel. Record default and adjusted shots separately. Don't alter terrain or water to compensate for a camera angle.
 - Allow a few minutes for an exterior: the tool reads the roster, resolves terrain and object
   assets, exports the scene, and renders it. The inline frame is the success signal; do not retry
   a call that is still running.
@@ -185,7 +186,7 @@ scene_view({ "session": "xs_…", "worldspace": "0000003C", "grid": [6, 6, 8, 8]
 
 ### 2c. Stream an exterior and cross one cell
 
-In 0.13.2, `stream: true` supports **Fallout 4 and Skyrim SE Classic/NG**, with `stock-read-only` or a named MO2 instance and profile. It does not support `stock-owned-edit` or Starfield; use the finite BTD view for Starfield. The near window defaults to 5×5; `windowSize` is an odd integer from 1 to 9. The grid selects the starting region; you can leave that grid while the camera remains inside the session's fixed LOD coverage. Streaming sessions do not accept live record edits.
+In 0.14.0, `stream: true` supports **Fallout 4 and Skyrim SE Classic/NG** with `stock-read-only` or a named MO2 profile, and **Starfield with `stock-read-only` only**. Do not use `stock-owned-edit`. `windowSize` is an odd integer from 1 to 9; default near windows are 5×5 for Fallout/Skyrim and 3×3 for Starfield. Use a larger window only when you need more nearby cells. The grid selects the starting region; the camera must stay inside the session's terrain coverage. Streaming sessions prefetch upcoming cells, but do not accept live record edits.
 
 ```json
 scene_start({ "session": "xs_…", "worldspace": "0000003C", "grid": [4, -12, 6, -10], "stream": true })
@@ -200,7 +201,7 @@ scene_camera({ "session": "sc_…", "camera": { "eye": [26624, 0, 43008], "look_
 scene_capture({ "session": "sc_…" })
 ```
 
-The worker may adjust camera height above the sampled ground. Verify the move using `data.movement.center` and its `enter` / `leave` lists; for the example the new center is `[6,-11]`. On the same scene and worker, inspect the capture's `data.camera_cell`, `data.camera_cell_near_ready`, `data.resident_keys`, and `data.camera_cell_placements`. A changed center alone does not prove near terrain or objects loaded. If cells are pending, check their status and wait for the new center to be ready; empty residency, repeated asset errors, or a frame with nothing but far LOD is not a pass. Close the stream explicitly with `scene_close`.
+For Starfield, use `scene_start` with `worldspace: "Starfield.esm:0017910E"`, `grid: [0,0,0,0]`, and `stream: true` on the Eleos Stock session. Move 100 native units in X on both vectors to step one cell east, not the 4096 used in Fallout/Skyrim. The worker may adjust camera height above the sampled ground. Verify the move using `data.movement.center` and its `enter` / `leave` lists; for the example the new center is `[6,-11]`. On the same scene and worker, inspect the capture's `data.camera_cell`, `data.camera_cell_near_ready`, `data.resident_keys`, and `data.camera_cell_placements`. A changed center alone does not prove near terrain or objects loaded. If cells are pending, check their status and wait for the new center to be ready; empty residency, repeated asset errors, or a frame with nothing but far LOD is not a pass. Close the stream explicitly with `scene_close`.
 
 ### 3. Move the camera in a resident interior or record view
 
@@ -229,7 +230,7 @@ scene_capture({ "session": "sc_…" })
 scene_capture({ "session": "sc_…", "out": "D:\\RE\\.dsh\\artifacts\\my-task" })  // keep a copy
 ```
 
-Returns the PNG inline. Hot captures are fast (about 0.6–1.5 s on this host); a **5 s per-frame budget** is the acceptance bar, so a capture that takes tens of seconds means something is wrong (see Errors).
+Returns the PNG inline. For repeated views from different poses, keep the resident session and call `scene_capture` rather than re-exporting with `scene_view`. Capture reuses loaded scene data; a cold start or a newly entered streaming cell still has work to do. Use `width` and `height` at startup for smaller working frames; retain the same dimensions when comparing edits.
 
 Pass an absolute `out` directory to keep images. A live-cell `scene_start` writes its first frame as `<sc_id>-view.png` and returns `data.png.path`. One-shot `scene_view` also returns `data.png.path` (temporary without `out`). Both write a JSON sidecar by default; pass `receipt: "inline"` to save only the PNG while retaining the receipt in the tool response. Later `scene_capture` copies use `<sc_id>-<timestamp>.png` and return `data.outFile`; they already write only PNG to `out`. Set `width` and `height` on `scene_view` or `scene_start`, e.g. `640` and `360`; the default is 1280×720. Measure whole-call time separately from `draw_to_capture_us`, which measures rendering and readback inside the worker.
 
@@ -330,13 +331,13 @@ If a frame is entirely black or filled with a single material, first suspect tha
 | TES5 classic (SE 1.5.97) | ✅ | ✅ record and cell verified (cell `000133C6`: **484 placed references**, of which **145 distinct models** enter the package as **390 instances** — markers and model-less refs are not drawn) | ✅ verified (camera moves + edit pushed live) | Reference target; use it to check a suspected tool bug first. |
 | TES5 NG (SE 1.7.x) | ✅ | ✅ cell verified (same cell: 484 references → 145 models / 390 instances) and interactive session + capture verified, 2026-12-10 | ⚠️ `apply_records` not yet exercised on NG | Same engine generation and record set; expects the classic behavior. |
 | FO4 | ✅ | Zero-config `scene_view` for interiors (including lights and height fog) and exterior grids | Camera/capture available for resident scenes; `apply_records` unverified | Use `00001E44` for a lit interior or Commonwealth `[6,6,8,8]` for an exterior. |
-| Starfield | ✅ | Two-field Stock interior `scene_view {session,cell}` verified at `00000025`; automatic CDB resolution, with material/geometry limits. | Package-mode camera/capture; don't assume full live-edit coverage. | Finite BTD exterior only in 0.13.2; no classic LOD ring. |
+| Starfield | ✅ | Two-field Stock interior `scene_view {session,cell}`; automatic CDB and authored interior lighting. | Resident camera/capture; don't assume full live-edit coverage. | Finite and Stock read-only streaming BTD exteriors; no classic LOD ring. |
 
 **Read-only sessions can render.** `stock-read-only` is enough for both records and cells in supported games. `data.cell.rosterSource: "cell.references"` confirms the cell was read by the native daemon. Older builds can fall back to `script` or refuse the native read. Use a current daemon and Stock launcher for read-only rendering; do not switch to edit mode as a workaround.
 
 "Package mode" means someone already exported a `bgs-scene-cpu-package/v1` `scene.json`; pass it as `package` (or `scene`) to `scene_start`. It is not required for the TES5 and FO4 examples above.
 
-Exterior coverage: **TES5 and FO4 render near LAND, placed objects and distant LOD rings**; supported finite views include authored water planes, not a simulation of game water, weather or effects. Starfield finite views use a BTD grid and a Starfield WRLD selector. A working Starfield interior does not imply Starfield streaming support.
+Exterior coverage: **TES5 and FO4 render near LAND, placed objects and distant LOD rings**; supported finite views include authored water planes, not a simulation of game water, weather or effects. Starfield finite views use a BTD grid and a Starfield WRLD selector. Starfield streaming is Stock read-only and does not use `ring`, `objectLod`, or `overview`.
 
 ## Verification Checklist
 
