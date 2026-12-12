@@ -25,6 +25,7 @@ var _owner_probe_at_ms := 0
 var _last_command_ms := 0
 var _prepared: Dictionary = {}
 var _members_before: Dictionary = {}
+var _pre_draw_state_us := 0
 var _stable_members: Dictionary = {}
 var _diagnostic: Dictionary = {}
 var _diagnostic_raw_sha256=""
@@ -89,6 +90,8 @@ func _start_session() -> void:
 		var length=file.get_length(); file.close()
 		pins[name]={"bytes":length,"sha256":FileAccess.get_sha256(path)}
 	var setup=_runtime.setup_receipt()
+	setup["compact_interaction_receipts"] = true
+	setup["fast_capture_raw"] = true
 	var ready={"schema":"bgs-scene-godot-ready/v1","session_id":_io.startup.session_id,"worker_pid":OS.get_process_id(),
 		"engine":Engine.get_version_info(),"scene":_scene,"scene_pin":_v.scene_pin,"dataset_id":_scene.dataset_id,"package_revision":_scene.revision,
 		"state_revision":_revision,"next_sequence":_sequence,"initial_state":_adopted,"members":_runtime.members(),
@@ -143,26 +146,32 @@ func _process(delta: float) -> bool:
 		return false
 	var admission=_io.admit_operation()
 	if not admission.ok: _complete("rejected",admission.error,{}); return false
-	_members_before=_runtime.members().duplicate(true)
+	if _prepared.compact and int(_io.limits.max_response_bytes) < 16384:
+		_complete("rejected",_error("max_response_bytes","Compact interactive response needs a 16 KiB reserve"),{}); return false
+	var state_started := Time.get_ticks_usec()
+	_members_before=_runtime.members()
 	if not _stable(_members_before): _terminal("members_changed",_error("members_changed","Viewport/world/node/resource identity drifted between commands"),79); return false
+	_pre_draw_state_us = Time.get_ticks_usec() - state_started
 	match _prepared.action:
 		"state.get":
 			_complete_read_only(false)
 		"state.apply":
-			if _response_bound(_prepared.candidate_state)>int(_io.limits.max_response_bytes):
+			if not _prepared.compact and _response_bound(_prepared.candidate_state)>int(_io.limits.max_response_bytes):
 				_complete("rejected",_error("max_response_bytes","Complete post-apply response cannot fit conservative bound"),{}); return false
 			var candidate=_prepared.candidate_state
 			_runtime_state_consistent=false
-			if not _runtime.apply_absolute(candidate.camera,candidate.placements): _terminal("runtime_apply",_v.error,79); return false
+			var camera_only: bool = candidate.placements == _adopted.placements
+			if not _runtime.apply_absolute(candidate.camera,candidate.placements,camera_only): _terminal("runtime_apply",_v.error,79); return false
 			var actual=_runtime.members()
-			if not _stable(actual) or not _source_products_match(actual,candidate): _terminal("runtime_apply_readback",_error("adoption","Actual source matrices/resources differ after runtime apply; no rollback claimed"),79); return false
+			var transforms_match: bool = _same_placements(actual,_members_before) if camera_only else _source_products_match(actual,candidate)
+			if not _stable(actual) or not transforms_match: _terminal("runtime_apply_readback",_error("adoption","Actual source matrices/resources differ after runtime apply; no rollback claimed"),79); return false
 			_adopted=candidate.duplicate(true)
-			_complete("applied",{},_state_result())
+			_complete("applied",{},_interactive_state(actual))
 		"capture":
 			# Capture does not modify placement state. Its two additional member
 			# snapshots must equal the current readback; bound their actual bytes
 			# instead of charging for hypothetical per-draw matrix mutations.
-			if _capture_response_bound()>int(_io.limits.max_response_bytes):
+			if not _prepared.compact and _capture_response_bound()>int(_io.limits.max_response_bytes):
 				_complete("rejected",_error("max_response_bytes","Complete capture response cannot fit conservative bound"),{}); return false
 			var capture_admission=_io.begin_capture()
 			if not capture_admission.ok: _complete("rejected",capture_admission.error,{}); return false
@@ -170,9 +179,13 @@ func _process(delta: float) -> bool:
 			if _capture_dir.is_empty(): _terminal("capture_output",_io.error,73); return false
 			_capture_revision=_revision
 			_capture_written_before=_io.written_bytes
-			_runtime.set_diagnostic(true)
-			_manual_draw_count+=1
-			if not _runtime.draw(_on_diagnostic): _terminal("runtime_draw",_v.error,79)
+			if _prepared.fast:
+				_manual_draw_count+=1
+				if not _runtime.draw(_on_fast_colour, _prepared.compact): _terminal("runtime_draw",_v.error,79)
+			else:
+				_runtime.set_diagnostic(true)
+				_manual_draw_count+=1
+				if not _runtime.draw(_on_diagnostic): _terminal("runtime_draw",_v.error,79)
 		"session.close":
 			_complete_read_only(true)
 		_:
@@ -219,6 +232,20 @@ func _state_result() -> Dictionary:
 		"scope":"adopted source values plus actual runtime member readback; source values are not reverse-derived from camera pixels"}
 
 
+func _interactive_state(actual: Dictionary) -> Dictionary:
+	if not _prepared.compact: return _state_result()
+	return {"adopted_state":{"camera":_adopted.camera.duplicate(true)}, "device":_runtime.device_facts(),
+		"quality":_runtime.quality_snapshot(),"captures":_io.capture_count,
+		"receipt_detail":"compact","checked_draw_members":actual.nodes.size()}
+
+
+func _same_placements(left: Dictionary, right: Dictionary) -> bool:
+	if left.nodes.size() != right.nodes.size(): return false
+	for id in left.nodes:
+		if left.nodes[id] != right.nodes.get(id): return false
+	return true
+
+
 func _resource_identity(members: Dictionary) -> Dictionary:
 	var nodes: Dictionary = {}
 	for id in members.get("nodes",{}):
@@ -234,7 +261,7 @@ func _same(left: Dictionary, right: Dictionary) -> bool:
 
 
 func _stable(members: Dictionary) -> bool:
-	return _same(_resource_identity(members),_stable_members)
+	return _resource_identity(members) == _stable_members
 
 
 func _source_products_match(members: Dictionary, candidate: Dictionary) -> bool:
@@ -249,7 +276,8 @@ func _source_products_match(members: Dictionary, candidate: Dictionary) -> bool:
 
 func _draw_ok(value: Dictionary) -> bool:
 	if not value.get("ok",false): _terminal("runtime_draw",value.get("error",_v.error),79); return false
-	if _revision!=_capture_revision or not _same(value.members,_members_before) or not _stable(value.members):
+	var compact: bool = _prepared.fast and _prepared.compact and value.get("compact_snapshot_verified", false)
+	if _revision!=_capture_revision or (not compact and (value.members != _members_before or not _stable(value.members))):
 		_terminal("capture_members",_error("members_changed","Actual revision/members changed during capture"),79); return false
 	if not value.image is Image or value.image.is_empty() or value.image.get_format()!=Image.FORMAT_RGBA8 or value.image.get_size()!=Vector2i(int(_io.capture.width),int(_io.capture.height)) or value.raw!=value.image.get_data() or value.raw.size()!=int(_io.capture.width)*int(_io.capture.height)*4:
 		_terminal("capture_raw",_error("capture_raw","Actual image/RGBA8 dimensions/bytes differ"),74); return false
@@ -285,26 +313,52 @@ func _draw_colour() -> void:
 	if not _runtime.draw(_on_colour): _terminal("runtime_draw",_v.error,79)
 
 
+func _on_fast_colour(value: Dictionary) -> void:
+	if _finished or not _draw_ok(value): return
+	var started := Time.get_ticks_usec()
+	var raw: PackedByteArray = value.raw
+	if not _io.publish(_capture_dir+"/colour.rgba8",raw):
+		_terminal("capture_publication",_io.error,73); return
+	# The client writes PNG into this capture directory after verifying the raw pin;
+	# charge its full reserved size now so later requests cannot overcommit the session.
+	_io.written_bytes += int(_io.capture_preflight.png_reserve_bytes)
+	var result := _interactive_state(_members_before if value.get("compact_snapshot_verified",false) else value.members)
+	result["capture"] = {"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,
+		"request_id":_prepared.request_id,"state_revision":_revision,
+		"size":[value.image.get_width(),value.image.get_height()],"scene":_scene,"manual_draw_count":1,
+		"raw":{"path":_capture_dir+"/colour.rgba8","bytes":raw.size(),"sha256":_v.sha(raw)},
+		"render_performance":value.render_performance,"draw_to_capture_us":value.draw_to_capture_us,
+		"phase_us":{"diagnostic":0,"png_encode":0,"png_decode":0,"rgba_publish":Time.get_ticks_usec()-started,
+			"request_state_readback":_pre_draw_state_us},
+		"diagnostic_mode":"off","output_mode":"raw_for_fast_png",
+		"png_budget_bytes":int(_io.capture_preflight.png_reserve_bytes)}
+	_complete("completed",{},result)
+
+
 func _on_colour(value: Dictionary) -> void:
 	if _finished or not _draw_ok(value): return
 	if not _same(value.quality_before,_diagnostic_quality) or not _same(value.quality_after,_diagnostic_quality):
 		_terminal("capture_quality",_error("quality_changed","Quality changed between diagnostic and colour draw"),79); return
 	var raw: PackedByteArray = value.raw
+	var phase_started := Time.get_ticks_usec()
 	var png: PackedByteArray = value.image.save_png_to_buffer()
+	var png_encode_us := Time.get_ticks_usec()-phase_started
+	phase_started = Time.get_ticks_usec()
 	var decoded=Image.new()
 	if png.is_empty() or decoded.load_png_from_buffer(png)!=OK or decoded.get_size()!=value.image.get_size():
 		_terminal("png_encode_decode",_error("png_decode","Encoded PNG failed actual dimensions/decode"),74); return
 	decoded.convert(Image.FORMAT_RGBA8)
 	if decoded.get_data()!=raw: _terminal("png_integrity",_error("png_decode","Decoded PNG differs byte-for-byte from actual RGBA8"),74); return
+	var png_decode_us := Time.get_ticks_usec()-phase_started
 	if raw.size()+png.size()>int(_io.capture.max_output_bytes)-int(_io.limits.max_response_bytes):
 		_terminal("capture_output_bound",_error("max_output_bytes","Actual PNG/raw exceeded reserved per-capture bound"),73); return
 	var bound=int(_io.capture_preflight.raw_bytes)+int(_io.capture_preflight.png_reserve_bytes)
 	if raw.size()+png.size()>bound: _terminal("capture_output_bound",_error("image_bound","Actual encoded images exceed conservative preflight"),73); return
 	if not _io.publish(_capture_dir+"/colour.rgba8",raw) or not _io.publish(_capture_dir+"/colour.png",png):
 		_terminal("capture_publication",_io.error,73); return
-	var result=_state_result()
+	var result=_interactive_state(value.members)
 	result["capture"]={"capture_sequence":_io.capture_count,"sequence":_prepared.sequence,"request_id":_prepared.request_id,
-		"state_revision":_revision,"scene":_scene,"members_before":_members_before,"members_after":value.members,
+		"state_revision":_revision,"scene":_scene,
 		"diagnostic":_diagnostic,"diagnostic_raw_sha256":_diagnostic_raw_sha256,
 		"diagnostic_degraded":bool(_diagnostic.get("degraded",false)),"manual_draw_count":2,
 		"raw":{"path":_capture_dir+"/colour.rgba8","bytes":raw.size(),"sha256":_v.sha(raw)},
@@ -312,9 +366,15 @@ func _on_colour(value: Dictionary) -> void:
 		"png_decoded_raw_sha256":_v.sha(decoded.get_data()),"png_decoded_size":[decoded.get_width(),decoded.get_height()],
 		"size":[value.image.get_width(),value.image.get_height()],"original_format_enum":value.original_format,"stored_format_enum":Image.FORMAT_RGBA8,
 		"quality_before":value.quality_before,"quality_after":value.quality_after,"draw_to_capture_us":value.draw_to_capture_us,
+		"render_performance":value.render_performance,
+		"diagnostic_mode":"audit",
+		"phase_us":{"diagnostic":_diagnostic.draw_to_capture_us,"png_encode":png_encode_us,"png_decode":png_decode_us},
 		"image_domain":"actual viewport converted to RGBA8; not linear HDR",
 		"budget":{"image_actual_bytes":raw.size()+png.size(),"per_capture_limit":_io.capture.max_output_bytes,
 			"per_capture_limit_origin":_io.capture_origins.max_output_bytes,"conservative_preflight":_io.capture_preflight}}
+	if not _prepared.compact:
+		result.capture["members_before"] = _members_before
+		result.capture["members_after"] = value.members
 	_complete("completed",{},result)
 
 

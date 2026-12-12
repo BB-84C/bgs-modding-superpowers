@@ -203,8 +203,14 @@ class SessionClient:
         if value["op"] in ("state.get", "session.close") and payload:
             raise SessionError("request_payload: operation requires empty payload")
         if value["op"] in ("state.apply", "capture"):
-            allowed = {"expected_state_revision"} if value["op"] == "capture" else {"expected_state_revision", "camera", "placements"}
-            if set(payload) - allowed or not integer(payload.get("expected_state_revision")) or (value["op"] == "state.apply" and not ({"camera", "placements"} & set(payload))):
+            allowed = {"expected_state_revision", "compact"}
+            if value["op"] == "state.apply":
+                allowed |= {"camera", "placements"}
+            else:
+                allowed.add("fast")
+            if (set(payload) - allowed or not integer(payload.get("expected_state_revision"))
+                    or type(payload.get("compact", False)) is not bool or type(payload.get("fast", False)) is not bool
+                    or (value["op"] == "state.apply" and not ({"camera", "placements"} & set(payload)))):
                 raise SessionError("request_payload: invalid revision or payload keys")
         return value
 

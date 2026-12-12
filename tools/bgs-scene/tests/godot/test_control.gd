@@ -5,7 +5,7 @@ const Validation = preload("res://scene_package_validation.gd")
 # Only the pure response formatting/sizing methods are used; never SessionIO.new().
 const SessionIO = preload("res://scene_session_io.gd")
 const PREPARE_KEYS = ["ok", "error", "action", "sequence", "request_id",
-	"request_sha256", "before_state_revision", "candidate_state"]
+	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast"]
 const COMMIT_KEYS = ["ok", "status", "error", "sequence", "request_id",
 	"request_sha256", "state_revision", "next_sequence"]
 # Frozen standard SHA-256 known-answer value, independent of Validation.sha.
@@ -314,8 +314,11 @@ func _test_progression() -> void:
 	var get_prepared = prepare(c, request("state.get", 4, "get"), 4)
 	expect(get_prepared.candidate_state.placements.target, matrix(9.0), "get observes adopted not expected state")
 	expect(c.commit(get_prepared, outcome("completed")).state_revision, 2, "get completion does not revise")
-	var cap = prepare(c, request("capture", 5, "capture", {"expected_state_revision": 2}), 5)
+	var bad_compact = prepare(c, request("capture", 5, "bad-compact", {"expected_state_revision": 2, "compact": "yes"}), 5)
+	expect(bad_compact.ok, false, "capture rejects non-boolean receipt preference")
+	var cap = prepare(c, request("capture", 5, "capture", {"expected_state_revision": 2, "compact": true}), 5)
 	expect(cap.ok, true, "capture current revision accepted")
+	expect(cap.compact, true, "compact preference is carried through admission")
 	expect(c.commit(cap, outcome("completed")).state_revision, 2, "capture completion does not revise")
 	var close = prepare(c, request("session.close", 6, "close"), 6)
 	expect(c.snapshot().closed, false, "close prepare is pure")

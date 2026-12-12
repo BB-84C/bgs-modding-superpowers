@@ -775,8 +775,9 @@ def make_client(control):
     )
 
 
-def exchange(control, layout, op, payload, timeout):
+def exchange(control, layout, op, payload, timeout, phases=None):
     """Publish one immutable request and wait for its response; persist sequence/revision."""
+    began = time.perf_counter_ns()
     client = make_client(control)
     sequence = int(control["next_sequence"])
     request = {
@@ -789,22 +790,36 @@ def exchange(control, layout, op, payload, timeout):
         "payload": payload,
     }
     raw = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    encoded = time.perf_counter_ns()
     client.submit(raw, sequence)
+    submitted = time.perf_counter_ns()
     deadline = time.monotonic() + timeout
+    response_path = layout["worker"] / "responses" / f"{sequence:08d}.json"
     while True:
-        result = client.result(sequence)
-        if result["status"] == "responded":
-            response = result["response"]
-            break
+        # The worker publishes the complete response by rename. Until then, a
+        # full Client.result() only reparses ready.json and rehashes the same
+        # immutable request; perform the guarded, digest-bound read once it exists.
+        if os.path.lexists(response_path):
+            published = time.perf_counter_ns()
+            result = client.result(sequence)
+            if result["status"] == "responded":
+                response = result["response"]
+                parsed = time.perf_counter_ns()
+                break
         if not pid_alive(control["pid"]):
             raise WorkerError("process_exited", f"worker pid {control['pid']} is gone before response {sequence}", exit_code=EXIT_PROCESS)
         if time.monotonic() > deadline:
             raise WorkerError("timeout", f"no response for {op} sequence {sequence} within {timeout:.0f}s", exit_code=EXIT_TIMEOUT)
-        time.sleep(0.1)
+        time.sleep(0.02 if payload.get("compact") else 0.1)
     control["next_sequence"] = int(response["next_sequence"])
     control["state_revision"] = int(response["state_revision"])
     control["last"] = {"sequence": sequence, "op": op, "ok": response["ok"], "status": response["status"]}
     save_control(layout, control)
+    if phases is not None:
+        phases.update(ipc_request_json=(encoded-began)//1000, ipc_submit=(submitted-encoded)//1000,
+                      ipc_wait=(published-submitted)//1000, ipc_reply_read_parse=(parsed-published)//1000,
+                      ipc_save_control=(time.perf_counter_ns()-parsed)//1000,
+                      ipc_request_bytes=len(raw), ipc_reply_bytes=response_path.stat().st_size)
     if not response["ok"]:
         raise WorkerError(
             "rejected",
@@ -819,22 +834,84 @@ def png_size(raw):
     return int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
 
 
+def encode_fast_png(rgba, width, height):
+    """Lossless RGBA8 PNG, filter zero and zlib level 1. No color conversion."""
+    import zlib
+    stride = width * 4
+    require(len(rgba) == stride * height, "capture_size", "RGBA8 byte count differs")
+    scanlines = bytearray((stride + 1) * height)
+    for y in range(height):
+        offset = y * (stride + 1) + 1
+        scanlines[offset:offset + stride] = rgba[y * stride:(y + 1) * stride]
+    def chunk(kind, payload):
+        data = kind + payload
+        return struct.pack(">I", len(payload)) + data + struct.pack(">I", zlib.crc32(data))
+    return (PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(scanlines, 1)) + chunk(b"IEND", b""))
+
+
+def fast_capture_png(capture, layout, expected_size):
+    size = capture.get("size")
+    require(isinstance(size, list) and len(size) == 2 and
+            all(godot_session.integer(n, 1, 8192) for n in size) and
+            (expected_size is None or tuple(size) == tuple(expected_size)), "capture_size", "Invalid RGBA dimensions")
+    width, height = map(int, size)
+    pins = capture.get("raw") or {}
+    seq = capture.get("capture_sequence")
+    require(godot_session.integer(seq, 1, 100000), "capture_result", "Missing capture sequence")
+    leaf = f"captures/{int(seq):08d}/colour.rgba8"
+    require(pins.get("path") == leaf and pins.get("bytes") == width * height * 4,
+            "capture_file", "Unexpected RGBA artifact path or size")
+    source = layout["worker"] / leaf
+    start = time.perf_counter_ns()
+    godot_session.guarded(source, "file")
+    rgba = read_bounded(source, width * height * 4)
+    require(len(rgba) == pins["bytes"] and sha256(rgba) == pins.get("sha256"), "capture_file", "RGBA bytes differ from pin")
+    verified = time.perf_counter_ns()
+    png = encode_fast_png(rgba, width, height)
+    encoded = time.perf_counter_ns()
+    budget = capture.get("png_budget_bytes")
+    require(godot_session.integer(budget, 1, 256 * 1024 * 1024) and len(png) <= budget,
+            "capture_output_bound", "Fast PNG exceeds the worker's reservation")
+    path = source.with_suffix(".png")
+    pending = path.with_name(".colour.fast.png.pending")
+    require(not os.path.lexists(path), "capture_file", "PNG publication already exists")
+    with pending.open("xb") as stream:
+        stream.write(png)
+    pending.rename(path)
+    return path, png, {"python_rgba_verify": (verified - start) // 1000,
+                       "python_png_encode": (encoded - verified) // 1000,
+                       "python_png_publish": (time.perf_counter_ns() - encoded) // 1000}
+
+
 def verify_capture(response, layout, expected_size):
     capture = response["result"].get("capture")
     require(isinstance(capture, dict), "capture_result", "capture response has no capture record")
-    png = capture.get("png")
-    require(isinstance(png, dict) and isinstance(png.get("path"), str), "capture_result", "capture response has no PNG pin")
-    path = layout["worker"] / png["path"]
-    require(path.is_file(), "capture_file", "captured PNG is missing")
-    raw = read_bounded(path, 256 * 1024 * 1024)
-    require(len(raw) == png["bytes"] and sha256(raw) == png["sha256"], "capture_file", "captured PNG bytes differ from its pin")
+    phase = dict(capture.get("phase_us") or {})
+    if capture.get("output_mode") == "raw_for_fast_png":
+        path, raw, codec = fast_capture_png(capture, layout, expected_size)
+        phase.update(codec)
+    else:
+        started = time.perf_counter_ns()
+        png = capture.get("png")
+        require(isinstance(png, dict) and isinstance(png.get("path"), str), "capture_result", "capture response has no PNG pin")
+        path = layout["worker"] / png["path"]
+        require(path.is_file(), "capture_file", "captured PNG is missing")
+        raw = read_bounded(path, 256 * 1024 * 1024)
+        require(len(raw) == png["bytes"] and sha256(raw) == png["sha256"], "capture_file", "captured PNG bytes differ from its pin")
+        phase["python_png_verify"] = (time.perf_counter_ns() - started) // 1000
     size = png_size(raw)
     require(size == tuple(capture.get("png_decoded_size", size)), "capture_size", "PNG size differs from decoded size")
     if expected_size is not None:
         require(size == tuple(expected_size), "capture_size", f"capture is {size[0]}x{size[1]}, expected {expected_size[0]}x{expected_size[1]}")
     raw_pin = capture.get("raw") or {}
     shot = {"png": str(path), "bytes": len(raw), "sha256": sha256(raw), "size": list(size),
-            "raw_sha256": raw_pin.get("sha256")}
+            "raw_sha256": raw_pin.get("sha256"), "phase_us": phase,
+            "diagnostic_mode": capture.get("diagnostic_mode", "audit"),
+            "manual_draw_count": capture.get("manual_draw_count", 2)}
+    if isinstance(capture.get("render_performance"), dict):
+        shot["render_performance"] = {**capture["render_performance"],
+                                       "draw_to_capture_us": capture.get("draw_to_capture_us")}
     # An empty frame is published as a degraded capture, never as a session failure; surface the
     # coverage numbers so callers can distinguish "nothing in frame" from "renderer broke".
     if isinstance(capture.get("diagnostic"), dict):
@@ -933,6 +1010,8 @@ def command_start(args):
         "startup_pin": startup_pin,
         "capture_config_pin": config_pin,
         "capture_size": list(expected_size) if expected_size else None,
+        "compact_interaction_receipts": (ready.get("setup") or {}).get("compact_interaction_receipts") is True,
+        "fast_capture_raw": (ready.get("setup") or {}).get("fast_capture_raw") is True,
         "protected_paths": [str(Path(loaded["pin"]["path"]).parent), str(product_root)],
         "ready_pin": pin(layout["worker"] / "ready.json"),
         "ready_device": ready["device"],
@@ -1092,7 +1171,10 @@ def command_camera(args):
     control = load_control(layout)
     camera = camera_from_arguments(args)
     require(camera is not None, "camera_arguments", "camera command needs --camera or --eye/--look-at/--span")
-    response = exchange(control, layout, "state.apply", {"expected_state_revision": int(control["state_revision"]), "camera": camera}, args.timeout)
+    payload = {"expected_state_revision": int(control["state_revision"]), "camera": camera}
+    if control.get("compact_interaction_receipts"):
+        payload["compact"] = True
+    response = exchange(control, layout, "state.apply", payload, args.timeout)
     return {
         "ok": True,
         "status": "applied",
@@ -1113,8 +1195,18 @@ def remember_shot(layout, label, shot):
 def command_capture(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
-    response = exchange(control, layout, "capture", {"expected_state_revision": int(control["state_revision"])}, args.timeout)
+    payload = {"expected_state_revision": int(control["state_revision"])}
+    if control.get("compact_interaction_receipts"):
+        payload["compact"] = True
+    if getattr(args, "fast", False) and control.get("fast_capture_raw"):
+        payload["fast"] = True
+    started = time.perf_counter_ns()
+    ipc_phases = {}
+    response = exchange(control, layout, "capture", payload, args.timeout, ipc_phases)
+    exchanged = time.perf_counter_ns()
     shot = verify_capture(response, layout, control.get("capture_size"))
+    shot["ipc"] = ipc_phases
+    shot["phase_us"]["python_request_reply"] = (exchanged - started) // 1000
     control["last_capture"] = shot
     save_control(layout, control)
     return {"ok": True, "status": "completed", "sequence": int(response["sequence"]),
@@ -4358,6 +4450,7 @@ def build_parser():
     camera.add_argument("--span")
 
     capture = commands.add_parser("capture", help="capture one frame of the current worker state")
+    capture.add_argument("--fast", action="store_true", help="single colour draw and lossless level-1 PNG; omit for full diagnostic audit")
     _add_session_arguments(capture)
 
     records = commands.add_parser("apply-records", help="apply one batch of xEdit record updates to the running worker")
@@ -4610,7 +4703,35 @@ HANDLERS = {
 }
 
 
+def serve_interaction():
+    """Private stdio channel, launched by the MCP, not a plugin or network listener."""
+    parser = build_parser()
+    while raw := sys.stdin.buffer.readline(65537):
+        if len(raw) > 65536 or not raw.endswith(b"\n"):
+            return EXIT_USAGE  # framing lost: never continue from a partial message
+        try:
+            request = godot_session.strict_json(raw)
+            require(isinstance(request, dict) and set(request) == {"id", "argv"} and
+                    godot_session.integer(request["id"], 1), "worker_protocol", "Invalid interaction request")
+            argv = request["argv"]
+            require(isinstance(argv, list) and 1 <= len(argv) <= 20 and all(isinstance(x, str) for x in argv)
+                    and argv[0] in {"camera", "capture"}, "worker_protocol", "Unsupported interaction operation")
+            args = parser.parse_args(argv)
+        except (SystemExit, WorkerError, godot_session.SessionError, ValueError):
+            return EXIT_USAGE  # malformed framing is a transport failure, not a retry
+        try:
+            reply = {"ok": True, "data": {**HANDLERS[args.command](args), "python_client_pid": os.getpid()}}
+        except WorkerError as error:
+            reply = {"ok": False, "code": error.code, "message": str(error), "exitCode": error.exit_code}
+        except godot_session.SessionError as error:
+            reply = {"ok": False, "code": "session", "message": f"session: {error}", "exitCode": EXIT_USAGE}
+        print(json.dumps({"id": request["id"], **reply}, ensure_ascii=True, allow_nan=False), flush=True)
+    return EXIT_OK
+
+
 def main(argv=None):
+    if (sys.argv[1:] if argv is None else argv) == ["--interactive-stdio"]:
+        return serve_interaction()
     args = build_parser().parse_args(argv)
     try:
         result = HANDLERS[args.command](args)

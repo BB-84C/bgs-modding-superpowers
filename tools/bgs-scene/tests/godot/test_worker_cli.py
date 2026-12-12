@@ -484,6 +484,19 @@ class SessionLayoutTests(unittest.TestCase):
 
 
 class CaptureRecordTests(unittest.TestCase):
+    def test_level_one_png_preserves_rgba8_including_transparent_pixels(self):
+        import struct
+        import zlib
+        rgba = bytes((255, 12, 55, 0, 44, 128, 98, 1, 16, 0, 0, 128, 1, 2, 3, 255))
+        png = worker.encode_fast_png(rgba, 2, 2)
+        self.assertEqual(worker.png_size(png), (2, 2))
+        self.assertEqual(png[24:29], bytes((8, 6, 0, 0, 0)))
+        n = struct.unpack_from('>I', png, 33)[0]
+        self.assertEqual(png[37:41], b'IDAT')
+        self.assertEqual(zlib.decompress(png[41:41+n]), b'\0'+rgba[:8]+b'\0'+rgba[8:])
+        with self.assertRaises(worker.WorkerError):
+            worker.encode_fast_png(rgba[:-1], 2, 2)
+
     def _layout(self, folder):
         session = Path(folder) / "session"
         (session / "worker").mkdir(parents=True)

@@ -57,6 +57,9 @@ var _initialization_exit_code = 79
 var _draw_quality: Dictionary = {}
 var _draw_members: Dictionary = {}
 var _draw_started = 0
+var _snapshot_begin_us := 0
+var _draw_compact := false
+var _placement_epoch := 0
 
 
 func _notification(what: int) -> void:
@@ -139,7 +142,7 @@ func setup_receipt() -> Dictionary:
 	return receipt
 
 
-func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
+func apply_absolute(camera: Dictionary, placements: Dictionary, camera_only: bool = false) -> bool:
 	if not _main_thread() or not _v.error.is_empty(): return false
 	if not _assembled or _busy: return _v.fail("$runtime","state_busy","Apply requires an assembled runtime without an in-flight draw")
 	# This is a full merged state, not a patch. Prepare every matrix before any
@@ -161,23 +164,25 @@ func apply_absolute(camera: Dictionary, placements: Dictionary) -> bool:
 	if forward.is_empty(): return _v.fail("$runtime/camera/eye","camera","Eye must differ from look_at in f32")
 	var cross=[forward[1]*up[2]-forward[2]*up[1],forward[2]*up[0]-forward[0]*up[2],forward[0]*up[1]-forward[1]*up[0]]
 	if cross[0]==0.0 and cross[1]==0.0 and cross[2]==0.0: return _v.fail("$runtime/camera/eye","camera","Eye-target direction and up must not be parallel")
-	if not _v.keys(placements,_tables.instances.keys(),"$runtime/placements"): return false
-	for id in placements:
-		if not _v.matrix(placements[id],"$runtime/placements/"+str(id)): return false
 	var products: Dictionary = {}
-	for id in _nodes:
-		var d=_nodes[id].source
-		var product=_v.mul_f32(placements[d.instance_id],_tables.surfaces[d.surface_id].source_world)
-		if not _v.matrix(product,"$runtime/draws/"+str(id)): return false
-		products[id]=product
+	if not camera_only:
+		if not _v.keys(placements,_tables.instances.keys(),"$runtime/placements"): return false
+		for id in placements:
+			if not _v.matrix(placements[id],"$runtime/placements/"+str(id)): return false
+		for id in _nodes:
+			var d=_nodes[id].source
+			var product=_v.mul_f32(placements[d.instance_id],_tables.surfaces[d.surface_id].source_world)
+			if not _v.matrix(product,"$runtime/draws/"+str(id)): return false
+			products[id]=product
 	_camera.position=P*_vec(c.eye)
 	_camera.size=float(c.span); _camera.look_at(P*_vec(c.look_at),P*_vec(c.up)); _camera.force_update_transform()
 	_place_cell_lights(_camera.position)
 	if _fill_light != null:
 		_fill_light.look_at(P*_vec(c.look_at),P*_vec(c.up)); _fill_light.force_update_transform()
-	for id in _nodes:
+	for id in products:
 		_nodes[id].node.transform=_convert(products[id]); _nodes[id].node.force_update_transform()
 		_nodes[id].applied_source_world=products[id]
+	if not products.is_empty(): _placement_epoch += 1
 	return true
 
 
@@ -201,12 +206,24 @@ func set_msaa(samples: int) -> bool:
 	return quality_matches(observed)
 
 
-func draw(callback: Callable) -> bool:
+func _frame_stamp() -> Dictionary:
+	# The worker already verified every resource/member at admission. Placement
+	# changes are only possible through apply_absolute(), which rejects while busy.
+	return {"epoch":_placement_epoch,"viewport":_viewport.get_viewport_rid(),
+		"world":_viewport.find_world_3d().scenario,"camera":_camera.global_transform,
+		"projection":_camera.projection,"size":_camera.size,"fov":_camera.fov,
+		"near":_camera.near,"far":_camera.far,"nodes":_nodes.size()}
+
+
+func draw(callback: Callable, compact: bool = false) -> bool:
 	if not _main_thread() or not _v.error.is_empty(): return false
 	if not _ready or _busy or not callback.is_valid(): return _v.fail("$runtime","draw_admission","Draw requires ready, single-flight runtime and valid callback")
 	_draw_quality=quality_snapshot()
 	if not quality_matches(_draw_quality): return false
-	_draw_members=members()
+	var snap := Time.get_ticks_usec()
+	_draw_compact=compact
+	_draw_members=_frame_stamp() if compact else members()
+	_snapshot_begin_us=Time.get_ticks_usec()-snap
 	_busy=true
 	_draw_started=Time.get_ticks_usec()
 	# The one-shot bound argument retains this RefCounted until deferred readback
@@ -233,14 +250,31 @@ func _readback() -> Dictionary:
 	if not quality_matches(quality_after): return _draw_failure()
 	if quality_after!=_draw_quality:
 		_v.fail("$quality","quality_readback","Quality changed during draw/readback"); return _draw_failure()
-	var members_after=members()
-	if _members_hash(members_after)!=_members_hash(_draw_members):
+	var snapshot_started := Time.get_ticks_usec()
+	var members_after=_frame_stamp() if _draw_compact else members()
+	var snapshot_end_us := Time.get_ticks_usec()-snapshot_started
+	# These dictionaries come from the same in-process typed readback, not wire
+	# JSON. Deep equality keeps the same invariant without serializing the scene.
+	if members_after != _draw_members:
 		_v.fail("$frame","members_changed","Viewport/camera/node/resource state changed during draw/readback"); return _draw_failure()
 	var original=image.get_format(); image.convert(Image.FORMAT_RGBA8); var data=image.get_data()
 	if data.size()!=int(_args.width)*int(_args.height)*4:
 		_v.fail("$frame","raw_bytes","Actual RGBA8 image length differs"); return _draw_failure()
+	var rid := _viewport.get_viewport_rid()
+	var timing := {"viewport_cpu_ms": RenderingServer.viewport_get_measured_render_time_cpu(rid),
+		"viewport_gpu_ms": RenderingServer.viewport_get_measured_render_time_gpu(rid),
+		"engine_fps": Performance.get_monitor(Performance.TIME_FPS),
+		"engine_draw_calls": Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME),
+		"viewport_visible_draw_calls": _viewport.get_render_info(Viewport.RENDER_INFO_TYPE_VISIBLE, Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME),
+		"viewport_shadow_draw_calls": _viewport.get_render_info(Viewport.RENDER_INFO_TYPE_SHADOW, Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME),
+		"video_memory_bytes": Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED),
+		"capture_mode":"manual_draw", "shadow_lights":_shadow_casters.size(),
+		"snapshot_begin_us":_snapshot_begin_us, "snapshot_end_us":snapshot_end_us,
+		"draw_state_check":"frame_stamp" if _draw_compact else "full_members"}
 	return {"ok":true,"image":image,"raw":data,"original_format":original,"quality_before":_draw_quality.duplicate(true),
-		"quality_after":quality_after,"members":members_after,"draw_to_capture_us":Time.get_ticks_usec()-_draw_started}
+		"quality_after":quality_after,"members":members_after,"compact_snapshot_verified":_draw_compact,
+		"draw_to_capture_us":Time.get_ticks_usec()-_draw_started,
+		"render_performance":timing}
 
 
 func _draw_failure() -> Dictionary:
@@ -627,6 +661,7 @@ func _assemble() -> bool:
 	_viewport.scaling_3d_mode=Viewport.SCALING_3D_MODE_BILINEAR; _viewport.scaling_3d_scale=1.0
 	_viewport.use_hdr_2d=false; _viewport.use_taa=false; _viewport.screen_space_aa=Viewport.SCREEN_SPACE_AA_DISABLED
 	_viewport.own_world_3d=true; _viewport.render_target_update_mode=SubViewport.UPDATE_ALWAYS; _tree.root.add_child(_viewport)
+	RenderingServer.viewport_set_measure_render_time(_viewport.get_viewport_rid(),true)
 	if not set_msaa(int(_capture_effective.msaa_samples)): return false
 	_world = Node3D.new(); _world.name="Scene"; _viewport.add_child(_world)
 	# Native-dialect scenes (Classic/NG/FO4) are lit only by their NIF shader state and carry no
