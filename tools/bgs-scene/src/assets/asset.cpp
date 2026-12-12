@@ -88,6 +88,11 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
         }
         if(project_authored_alpha(s.material,shape.alpha_blend||material.alpha_blend,shape.alpha_test||material.alpha_test))
             feature(result.unconsumed_features,"authored_alpha_blend:block "+std::to_string(shape.block));
+        else if(s.material.alpha_blend&&s.diffuse) {
+            s.material.alpha_blend=false;s.material.alpha_test=true;s.material.alpha=1;
+            s.material.z_write=true;s.material.z_test=true;
+            feature(result.unsupported_features,"alpha_blend->alpha_test:block "+std::to_string(shape.block));
+        }
         auto probes=Json::array();
         for(const auto& vertex:s.vertices) {
             expand_bounds(result.world_bounds,transform_point(s.world,vertex.position));
@@ -100,7 +105,8 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
     // in the original unsupported ledger.
     for(const auto& [path,material]:materials) {
         if(!std::any_of(result.surfaces.begin(),result.surfaces.end(),[&](const Surface& s){return s.material.source.logical_path==path;}))continue;
-        if(std::any_of(result.surfaces.begin(),result.surfaces.end(),[&](const Surface& s){return s.material.source.logical_path==path&&!s.material.preview_alpha_blend;}))continue;
+        if(std::any_of(result.surfaces.begin(),result.surfaces.end(),[&](const Surface& s){return s.material.source.logical_path==path&&
+            !s.material.preview_alpha_blend&&(!s.diffuse||s.material.alpha_blend||!s.material.alpha_test);}))continue;
         for(const char* note:{"BGSM bAlphaBlend: ","BGSM nonopaque alpha: ","BGSM nonstandard depth state: "})
             std::erase(result.unsupported_features,std::string(note)+path);
     }
