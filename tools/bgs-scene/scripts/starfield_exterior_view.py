@@ -172,7 +172,7 @@ def btd_layer_weights(word, palette, slots):
     return bytes(packed), invalid
 
 
-def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FULL_GRID):
+def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FULL_GRID, *, cells=None):
     """Read the admitted BTDB height plane without making a mesh."""
     x0, y0, x1, y1 = grid
     if not (x0 <= x1 and y0 <= y1 and x1-x0 < 32 and y1-y0 < 32):
@@ -182,13 +182,16 @@ def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FUL
     heights = [0.0] * (width * height)
     for cx in range(x0, x1 + 1):
         for cy in range(y0, y1 + 1):
-            p = subprocess.run([str(btd_exe), "inspect-btd-cell", "--root", str(root),
-                                "--input", logical, "--x", str(cx), "--y", str(cy)],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
-            out = json.loads((p.stdout or "{}").strip().splitlines()[-1])
-            if not out.get("ok"):
-                raise SystemExit("btd cell %d,%d: %s" % (cx, cy, json.dumps(out.get("error"))[:300]))
-            data = out["data"]
+            if cells is None:
+                p = subprocess.run([str(btd_exe), "inspect-btd-cell", "--root", str(root),
+                                    "--input", logical, "--x", str(cx), "--y", str(cy)],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+                out = json.loads((p.stdout or "{}").strip().splitlines()[-1])
+                if not out.get("ok"):
+                    raise SystemExit("btd cell %d,%d: %s" % (cx, cy, json.dumps(out.get("error"))[:300]))
+                data = out["data"]
+            else:
+                data=cells[cx,cy]
             codes = data["height_codes"]
             lo = float(data["header_range"][0])
             hi = float(data["header_range"][1])

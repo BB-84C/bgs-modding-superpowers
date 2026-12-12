@@ -1,5 +1,7 @@
 """Resolve a live Starfield WRLD's authored overlay and build pinned BTD terrain inputs."""
+from concurrent.futures import ThreadPoolExecutor
 import json
+import starfield_cache as SFC
 import re
 import struct
 import subprocess
@@ -61,7 +63,8 @@ def subrecord(pipe, loc, signature):
 
 def inspect(exe, *args):
     done = subprocess.run([str(exe), *map(str, args)], capture_output=True, text=True,
-                          encoding='utf-8', errors='replace', timeout=60)
+                          encoding='utf-8', errors='replace', timeout=60,
+                          creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     lines = done.stdout.strip().splitlines()
     result = json.loads(lines[-1]) if lines else {}
     if not result.get('ok'):
@@ -83,7 +86,7 @@ def texture_for_ltex(pipe, file_for_id, diagnostic, cdb, value):
     raise ValueError('LTEX %s has no supported colour page' % form)
 
 
-def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, freeze):
+def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, freeze, *, cache=None):
     started = time.monotonic()
     x0, y0, x1, y1 = grid
     logical = overlay_path(pipe, file, form, file_for_id)
@@ -98,15 +101,31 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
     width, height = layout['sample_shape']
     docs = {}
     ids = set()
-    for y in range(ty0, ty1 + 1):
-        for x in range(tx0, tx1 + 1):
-            data = inspect(btd_exe, 'inspect-btd-surface-cell', '--root', root, '--input',
-                           logical, '--x', x, '--y', y)
-            quadrants = [BTD.btd_quadrant_layers(data['ltex_form_ids'], q['raw_bytes'])
-                         for q in data['quadrants']]
-            docs[x, y] = (data['surface_codes'], quadrants)
-            for base, layers in quadrants:
-                ids.update(form for form in (base, *layers) if form is not None)
+    tile_revision = SFC.digest(logical,SFC.file_hash(btd_exe),SFC.file_hash(root/logical)) if cache else None
+    tile_hits=0
+    heights_by_cell={}
+    def tile(xy):
+        x,y=xy
+        entry=cache/'cells'/SFC.digest(tile_revision,xy) if tile_revision else None
+        stored=SFC.read(entry)
+        if stored:
+            return stored,True
+        surface=inspect(btd_exe,'inspect-btd-surface-cell','--root',root,'--input',logical,'--x',x,'--y',y)
+        height_data=inspect(btd_exe,'inspect-btd-cell','--root',root,'--input',logical,'--x',x,'--y',y)
+        result=dict(surface={k:surface[k] for k in ('ltex_form_ids','quadrants','surface_codes')},
+                    height={k:height_data[k] for k in ('height_codes','header_range')})
+        SFC.publish(entry,result)
+        return result,False
+    coords=[(x,y) for y in range(ty0,ty1+1) for x in range(tx0,tx1+1)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for xy,(tile_data,hit) in zip(coords,pool.map(tile,coords)):
+            tile_hits+=int(hit)
+            data=tile_data['surface']
+            heights_by_cell[xy]=tile_data['height']
+            quadrants=[BTD.btd_quadrant_layers(data['ltex_form_ids'],q['raw_bytes']) for q in data['quadrants']]
+            docs[xy]=(data['surface_codes'],quadrants)
+            for base,layers in quadrants:
+                ids.update(form for form in (base,*layers) if form is not None)
     order = sorted(ids)
     if not order or len(order) > BTD.BTD_PALETTE_LIMIT:
         raise ValueError(f"BTD colour preview needs 1–{BTD.BTD_PALETTE_LIMIT} pages; got {len(order)}")
@@ -138,7 +157,7 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
                         plane[dest:dest+4] = chunk
                     dest += 4
     mesh, heights = out / 'terrain_mesh.bin', out / 'terrain_heights.bin'
-    full_heights, _, _ = BTD.terrain_height_samples(btd_exe, root, logical, grid=(tx0,ty0,tx1,ty1))
+    full_heights, _, _ = BTD.terrain_height_samples(btd_exe, root, logical, grid=(tx0,ty0,tx1,ty1), cells=heights_by_cell)
     heights.write_bytes(struct.pack("<%df" % len(full_heights), *full_heights))
     near = ((x0-tx0)*samples, (y0-ty0)*samples,
             min(width-1,(x1-tx0+1)*samples), min(height-1,(y1-ty0+1)*samples))
@@ -169,4 +188,4 @@ def build(pipe, file, form, file_for_id, btd_exe, diagnostic, root, out, grid, f
                      'pages': len(textures), 'surfaceProjection': 'quadrant-five-alpha-preview',
                       'materialFormIds': ['%08X' % f for f in order], 'authoredCellShape': [nx,ny],
                       'authoredCellGrid': [tx0,ty0,tx1,ty1], 'outOfTableSamples': unresolved,
-                     'elapsed_s': round(time.monotonic() - started, 2)}
+                     'tileCacheHits':tile_hits, 'elapsed_s': round(time.monotonic() - started, 2)}

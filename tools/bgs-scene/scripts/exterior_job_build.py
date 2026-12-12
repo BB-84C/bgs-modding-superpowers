@@ -51,6 +51,7 @@ import bgs_scene_worker as W          # noqa: E402  (the worker owns every wire 
 import scene_asset_freeze as FREEZE   # noqa: E402
 import xedit_pipe                     # noqa: E402
 import starfield_exterior_terrain as SF  # noqa: E402
+import starfield_cache as SFC  # noqa: E402
 
 GAMES = {
     "starfield": {"master": "Starfield.esm", "worldspace": None},
@@ -960,10 +961,12 @@ def starfield_frozen_assets(args, root, *, atomic_members=False, composite_names
         else:
             W._link_or_copy(source, target)
 
+    requested = set()
     def freeze(paths, *, required=False):
         archived = []
         for path in paths:
             path = path.replace("\\", "/").lower()
+            requested.add(path)
             if not re.fullmatch(r"(?:[a-z0-9 ._()-]+/)+[a-z0-9 ._()-]+", path) or any(
                     part in (".", "..") for part in path.split("/")):
                 unavailable.add(path)
@@ -1021,6 +1024,7 @@ def starfield_frozen_assets(args, root, *, atomic_members=False, composite_names
             raise ValueError("Required Starfield terrain assets are missing: %s" %
                              [path for path in paths if not (root / path).is_file()])
 
+    freeze.requested = requested
     return freeze, unavailable, reuse
 
 
@@ -1042,14 +1046,36 @@ def build_starfield(args):
     t = time.monotonic()
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         files = SF.call(pipe, "files.list", {}).get("files", [])
-        rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
-        additions, large_refs = starfield_large_refs(pipe, args.file, args.worldspace, grid, rows)
-        rows.extend(additions)
+        # Archive bytes have their own lease. Record reuse additionally requires
+        # the same uneditable daemon snapshot and ordered plugin revisions.
+        store = args.frozen_members / 'starfield-v1' if args.frozen_members and args.package_stream else None
+        stamp = SFC.record_stamp(args,files,SF.winning(pipe,args.file,args.worldspace)) if store else None
+        code = SFC.digest(*(SFC.file_hash(path) for path in (__file__,W.__file__,SFC.__file__,SF.__file__,SF.BTD.__file__)))
+        record_entry = store/'roster'/SFC.digest(code,stamp,grid) if stamp else None
+        stored = SFC.read(record_entry)
+        if stored:
+            rows, large_refs = stored['rows'], stored['large_refs']
+            query_s = rnam_s = 0.0
+        else:
+            rows = roster_from_pipe(pipe,args.file,args.worldspace,args.grid_min,args.grid_max)
+            rnam_tick = time.monotonic()
+            query_s = round(rnam_tick-t,3)
+            additions,large_refs = starfield_large_refs(pipe,args.file,args.worldspace,grid,rows)
+            rows.extend(additions)
+            rnam_s = round(time.monotonic()-rnam_tick,3)
+            SFC.publish(record_entry,dict(rows=rows,large_refs=large_refs))
         roster_s = round(time.monotonic() - t, 2)
         diagnostic = args.diagnostic or args.exporter.with_name("bgs-scene.exe")
-        terrain, terrain_receipt = SF.build(
-            pipe, args.file, args.worldspace, lambda form: W._file_for_form_id(files, form),
-            args.terrain, diagnostic, root, out, grid, lambda paths: freeze(paths, required=True))
+        terrain_entry = None
+        if stamp:
+            overlay = SF.overlay_path(pipe,args.file,args.worldspace,lambda f:W._file_for_form_id(files,f))
+            terrain_entry = store/'btd'/SFC.digest(code,stamp,grid,overlay,SFC.file_hash(args.terrain),
+                    SFC.file_hash(diagnostic),SFC.loose_stamp(args.data_dir,[SF.CDB,overlay]))
+        def make_terrain():
+            return SF.build(pipe,args.file,args.worldspace,lambda form:W._file_for_form_id(files,form),
+                    args.terrain,diagnostic,root,out,grid,lambda paths:freeze(paths,required=True),cache=store)
+        terrain, terrain_receipt = SFC.terrain(terrain_entry,make_terrain,root,out,
+                                               lambda paths:freeze(paths,required=True))
         from exterior_water import starfield_water_sources, starfield_persistent_water
         persistent = starfield_persistent_water(pipe,args.file,args.worldspace,roster_row)
         x0,y0,x1,y1 = grid
@@ -1085,7 +1111,28 @@ def build_starfield(args):
     model_freeze_s = round(time.monotonic() - t, 2)
     t = time.monotonic()
     shared_scan = bool(batches and b"--collect-missing" in args.exporter.read_bytes())
-    discovery, inventory = scan_starfield_dependencies(args, out, root, freeze, models, instances) if shared_scan else ({}, None)
+    snapshot = None
+    if store and shared_scan:
+        snapshot = store/'plans'/SFC.digest(code,args.file,args.worldspace,grid,models,instances,
+                SFC.file_hash(args.exporter),SFC.file_hash(args.cdb or root/SF.CDB))
+    saved = SFC.read(snapshot)
+    cache_identity = None
+    if saved and SFC.loose_stamp(args.data_dir,saved['paths']) == saved['loose']:
+        restore_tick = time.monotonic()
+        freeze(saved['paths'])
+        discovery = dict(saved['receipt'],cacheHit=True,scan_s=0,scannerInvocations=0,
+                         freeze_s=round(time.monotonic()-restore_tick,3))
+        inventory = ({key:set(values) for key,values in saved['inventory'].items()}
+                     if saved['inventory'] is not None else None)
+        cache_identity = SFC.digest(snapshot.name,saved['loose'])
+    else:
+        discovery,inventory = scan_starfield_dependencies(args,out,root,freeze,models,instances) if shared_scan else ({},None)
+        if snapshot:
+            paths = sorted(freeze.requested)
+            loose = SFC.loose_stamp(args.data_dir,paths)
+            serial = {key:sorted(values) for key,values in inventory.items()} if inventory is not None else None
+            SFC.publish(snapshot,dict(paths=paths,loose=loose,receipt=discovery,inventory=serial))
+            cache_identity = SFC.digest(snapshot.name,loose)
     estimates = None
     if inventory is not None and set(inventory) == set(models):
         paths = {path for assets in inventory.values() for path in assets}
@@ -1100,8 +1147,19 @@ def build_starfield(args):
     parallel = max(1, min(3, int(os.environ.get("BGS_SCENE_STARFIELD_EXPORT_WORKERS", "3")))) if shared_scan else 1
 
     def export(batch, label):
-        return export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid,
-                                      scan=not shared_scan)
+        tick = time.monotonic()
+        entry = store/'parts'/SFC.digest(cache_identity,label,batch) if cache_identity else None
+        target = out/label
+        hit = SFC.load_part(entry,root,target) if entry else None
+        if hit is not None:
+            info,carry = hit
+            info.update(native_export_s=0.0,cacheHit=True,elapsed_s=round(time.monotonic()-tick,3))
+            return pin(target/'scene.json'),info,carry
+        result,info,carry = export_starfield_batch(args,out,root,freeze,unavailable,models,batch,label,grid,
+                                                   scan=not shared_scan)
+        SFC.save_part(entry,target,info,carry)
+        info.update(cacheHit=False,elapsed_s=round(time.monotonic()-tick,3))
+        return result,info,carry
 
     # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.
     x0, y0, x1, y1 = grid
@@ -1120,7 +1178,7 @@ def build_starfield(args):
     if composite_names is not None:
         import starfield_object_lod
         job['object_lod'] = starfield_object_lod.build(root, out, terrain_receipt['logical'], grid,
-                                                      composite_names, freeze, diagnostic)
+                                                      composite_names, freeze, diagnostic, cache=store)
     consume = None
     if args.package_stream:
         from exterior_stream_control import PackageDelivery
@@ -1151,6 +1209,9 @@ def build_starfield(args):
                "water": {"planes": len(water["planes"]),"meshes":water["water_projected_approx"]},
                "package": package_info, "timings": {"archive_index_s": index_s, "roster_s": roster_s,
                "btd_s": terrain_receipt["elapsed_s"], "model_freeze_s": model_freeze_s,
+                 "cell_query_s":query_s, "rnam_s":rnam_s, "roster_cache_hit":bool(stored),
+                 "package_cache_hits":sum(1 for part in parts if part.get('cacheHit')),
+                 "package_cache_s":round(sum(part['elapsed_s']-part['native_export_s'] for part in parts),3),
                 "dependency_scan_s": discovery.get("scan_s", 0), "dependency_freeze_s": discovery.get("freeze_s", 0),
                 "export_only_wall_s": export_wall_s,
                 "native_export_sum_s": round(sum(p["native_export_s"] for p in parts), 2), "export_s": export_s}}
