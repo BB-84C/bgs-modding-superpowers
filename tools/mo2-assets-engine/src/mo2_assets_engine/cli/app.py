@@ -19,6 +19,7 @@ import typer
 
 from ..archive_order import Game
 from ..asset_resolver import AssetResolutionError, AssetResolver
+from ..bgs_archive import ArchiveExecutableUnavailable
 from ..conflict_resolver import resolve_tree
 from ..mod_enumerator import enumerate_archive_member_paths
 from ..profile import read_profile
@@ -360,7 +361,7 @@ def resolve_assets(
                 cache_dir=cache_dir,
                 use_cache=not rebuild_cache,
             )
-    except (AssetResolutionError, FileNotFoundError, ValueError) as error:
+    except (ArchiveExecutableUnavailable, AssetResolutionError, FileNotFoundError, ValueError) as error:
         raise typer.BadParameter(str(error)) from error
 
     resolutions = resolver.resolve(logical_paths, collect_losers=collect_losers)

@@ -145,14 +145,14 @@ selected_profile=Modding
       `[General]
 gameName=Starfield
 selected_profile=@ByteArray(BB84\\xe8\\x87\\xaa\\xe7\\x94\\xa8\\x32)
-gamePath=@ByteArray(D:\\\\SteamLibrary\\\\steamapps\\\\common\\\\Starfield)
+gamePath=@ByteArray(D:\\\\Fixture Starfield Root)
 `,
       "utf8",
     );
 
     const ini = await readMoIni(iniPath);
     expect(ini.general.selectedProfile).toBe("BB84自用2");
-    expect(ini.general.gamePath).toBe("D:\\SteamLibrary\\steamapps\\common\\Starfield");
+    expect(ini.general.gamePath).toBe("D:\\Fixture Starfield Root");
     expect(ini.general.gameName).toBe("Starfield");
   });
 });

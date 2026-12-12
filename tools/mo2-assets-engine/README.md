@@ -25,7 +25,7 @@ see* — a mod's loose file, a specific archive's entry, or nothing. With
 directory as its asset root.
 
     mo2-assets resolve-assets \
-      --root "C:\softwares\TES Skyrim JL V3\Mod Organizer 2" \
+      --root "<MO2_ROOT>" \
       --profile "JueLun V3" \
       --paths-file inn-hall-paths.txt \
       --collect-losers \
@@ -75,7 +75,7 @@ rank winning. `--root <instance> --profile <name>` is the MO2 mode; `--data-dir`
   INI lists, then by name.
 
 ```
-mo2-assets resolve-assets --data-dir "B:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data" \
+mo2-assets resolve-assets --data-dir "<SKYRIM_ROOT>\Data" \
     --plugins <profile>\plugins.txt --paths-file <paths> --materialize <dir>
 ```
 
@@ -138,7 +138,7 @@ a leading `Data/` are accepted on input.
 
 Archive members are read with the team's `bgs-archive` CLI (`--json list` /
 `--json extract --filter`); loose files are only read. Override the executable with
-`BGS_ARCHIVE_EXE` if it is not at `D:\RE\.dsh\tools\bgs-archive\bgs-archive.exe`.
+`BGS_ARCHIVE_EXE` if it is not at `<WORKSPACE>\.dsh\tools\bgs-archive\bgs-archive.exe`.
 
 ### JSON contract (`schema: mo2-assets-resolve/v1`)
 
