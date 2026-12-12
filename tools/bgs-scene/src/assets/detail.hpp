@@ -48,6 +48,9 @@ inline void feature(std::vector<std::string>& list,std::string value) {
 }
 inline std::string texture_path(std::string_view input) {
     auto result=normalize_logical_path(input);
+    // FaceGen and some BS100 texture sets encode a Data-relative path.
+    // Validate before stripping the exact prefix; a later Data is a real folder.
+    if(result.starts_with("data/textures/"))result.erase(0,5);
     if(!result.starts_with("textures/"))result="textures/"+result;
     if(!result.ends_with(".dds"))throw Error("unsupported_format","Diffuse requires a DDS logical path",Json::Object{{"logical_path",result}});
     return result;

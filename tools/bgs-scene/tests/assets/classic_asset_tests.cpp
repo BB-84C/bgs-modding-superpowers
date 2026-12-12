@@ -244,6 +244,7 @@ void transmissive_vs_decal() {
 void actor_partition_tests() {
     // BS100 FaceGen: the partition's first dword is UV, never inline XYZ.
     Fixture f;f.extra_types={"BSDynamicTriShape","BSDismemberSkinInstance","NiSkinPartition"};
+    f.blocks[3]=textures("Data\\Textures\\Synthetic\\Classic.dds");
     f.types[1]=4;f.types.push_back(5);f.types.push_back(6);
     auto& sh=f.blocks[1];sh.patch(sh.at["skin"],4);sh.b.resize(sh.at["descriptor"]);
     constexpr uint64_t descriptor=(uint64_t(2|64)<<44)|1;
