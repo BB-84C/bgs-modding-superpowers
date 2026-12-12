@@ -188,6 +188,9 @@ constexpr std::string_view accepted_notes[]{
     // degradation rather than an unread source.
     "classic nonopaque/refraction shader on block ",
     "classic nonstandard depth state on block ",
+    // Authored FO4 grass can request tree animation. Keep its real surface and
+    // alpha state, recording the absent wind/animation instead of discarding it.
+    "BGSM bTree: materials/landscape/grass/",
     // A shape the graph does not reach is not part of the object this adapter draws.
     "Unreachable BSTriShape "};
 Json notes_json(const std::vector<std::string>& notes) {
