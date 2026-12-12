@@ -6,7 +6,7 @@ domains: [engine, xedit, debugging]
 appliesTo:
   games: [SkyrimLE, SkyrimSE, SkyrimAE, SkyrimVR, Fallout4, Fallout4VR, Fallout3, FalloutNV, Starfield]
 canonical:
-  answer: PowerShell's `Get-Item.VersionInfo.FileVersion` is not a reliable staleness signal for xEdit because the contrib fork ships multiple builds under the same labelled version (4.1.5.0, 4.1.6, etc.) as continuous releases evolve. Two binaries with identical FileVersion strings can differ by megabytes and tens of contract-feature commits. The canonical staleness test is SHA-256 against the chosen reference source — either `D:\TES5Edit-contrib\Build\xEdit64.exe` for developers tracking the contrib fork, or the file returned by `fetch-xedit-release.ps1` for end-user release-channel installs. Surface both the hash mismatch AND the mtime gap so a human reader can quickly judge whether the drift is real or a build-metadata artifact.
+  answer: PowerShell's `Get-Item.VersionInfo.FileVersion` is not a reliable staleness signal for xEdit because the contrib fork ships multiple builds under the same labelled version (4.1.5.0, 4.1.6, etc.) as continuous releases evolve. Two binaries with identical FileVersion strings can differ by megabytes and tens of contract-feature commits. The canonical staleness test is SHA-256 against the chosen reference source — either `<XEDIT_CHECKOUT>\Build\xEdit64.exe` for developers tracking the contrib fork, or the file returned by `fetch-xedit-release.ps1` for end-user release-channel installs. Surface both the hash mismatch AND the mtime gap so a human reader can quickly judge whether the drift is real or a build-metadata artifact.
   confidence: high
 queryKeys:
   - xEdit stale detection

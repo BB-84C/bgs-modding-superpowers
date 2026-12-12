@@ -2,7 +2,7 @@
 
 Date: 2026-06-07
 Branch: feat/translator-tool
-Fixture: `D:\Starfield MO2\mods\adwryos-cc\adwryos.esm` (~600 entries, Starfield, form version 552-576)
+Fixture: `<MO2_ROOT>\mods\adwryos-cc\adwryos.esm` (~600 entries, Starfield, form version 552-576)
 Pipeline state: synthetic LLM (dest = source verbatim) — real LLM dispatch is profile-dependent runtime work
 
 ## Step 1 — `xtl project init` (parser + extractor + memory.sqlite seed)

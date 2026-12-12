@@ -209,7 +209,7 @@ Notes that save a round trip:
 
 ```json
 scene_capture({ "session": "sc_…" })
-scene_capture({ "session": "sc_…", "out": "D:\\RE\\.dsh\\artifacts\\my-task" })  // keep a copy
+scene_capture({ "session": "sc_…", "out": "<WORKSPACE>\\.dsh\\artifacts\\my-task" })  // keep a copy
 ```
 
 Returns the PNG inline. Hot captures are fast (about 0.6–1.5 s on this host); a **5 s per-frame budget** is the acceptance bar, so a capture that takes tens of seconds means something is wrong (see Errors).

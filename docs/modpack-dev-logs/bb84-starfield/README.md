@@ -1,6 +1,6 @@
 # BB84 Starfield Modpack — Plugin Substrate Mirror
 
-This directory mirrors `D:\Starfield MO2\docs\` from BB84's real-world Starfield
+This directory mirrors `<MO2_ROOT>\docs\` from BB84's real-world Starfield
 modpack (`BB84自用2` profile) as substrate examples for the
 `bgs-modding-superpowers` plugin.
 
@@ -10,7 +10,7 @@ substrate, and how the `evaluating-bgs-mods` / `curating-bgs-modpack` /
 `diagnosing-bgs-problems` / `testing-bgs-modpack` skills' "Senior Curator's
 Lens" sections look when applied by a real curator.
 
-**Source of truth**: `D:\Starfield MO2\docs\` is authoritative. This mirror
+**Source of truth**: `<MO2_ROOT>\docs\` is authoritative. This mirror
 is a snapshot for plugin substrate. Updates here happen by manual sync after
 real-modpack changes; the mirror is **not** a live link.
 

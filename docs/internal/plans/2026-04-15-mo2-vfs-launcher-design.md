@@ -175,7 +175,7 @@ Real validation is required because the feature is about inherited runtime seman
 
 Use the supplied MO2 instance and profile:
 
-- MO2 instance root: `B:\WastelandBlues 2.0`
+- MO2 instance root: `<MO2_ROOT>`
 - profile: `CK与调试`
 
 Verification should proceed in this order.

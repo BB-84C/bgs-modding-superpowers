@@ -146,7 +146,7 @@ xedit-cli no longer launches xEdit directly. It emits a launch request through t
 
 ### Slice 3: Real `load all`
 
-Under the project-local MO2 sandbox (`D:\awesome-bgs-mod-master\.artifacts\mo2`), real xEdit should launch under VFS and auto-confirm Module Selection.
+Under the project-local MO2 sandbox (`<REPO_ROOT>\.artifacts\mo2`), real xEdit should launch under VFS and auto-confirm Module Selection.
 
 ### Slice 4: Real `only`
 
@@ -165,7 +165,7 @@ This slice resolves any remaining ambiguity between synthetic fixture behavior a
 
 All real verification for this integration should use the project-local MO2 sandbox only:
 
-`D:\awesome-bgs-mod-master\.artifacts\mo2`
+`<REPO_ROOT>\.artifacts\mo2`
 
 This keeps verification reproducible and prevents accidental dependence on a developer's personal MO2/modpack state.
 

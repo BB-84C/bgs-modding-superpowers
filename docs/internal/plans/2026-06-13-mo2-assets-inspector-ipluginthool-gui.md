@@ -393,7 +393,7 @@ Write-Host "Deployment complete. Restart MO2 to load the plugin."
 
 Run (with MO2 NOT running):
 ```powershell
-$env:BGS_MO2_ROOT = "D:\awesome-bgs-mod-master\.artifacts\mo2"
+$env:BGS_MO2_ROOT = "<REPO_ROOT>\.artifacts\mo2"
 pwsh scripts/deploy-mo2-assets-inspector.ps1 -WhatIf
 ```
 
@@ -1816,7 +1816,7 @@ PREREQUISITE: MO2 is closed before deployment, then started normally. Plan A's C
 
 ```powershell
 # Confirm MO2 is not running. If it is, close it via its own UI; do not kill.
-$env:BGS_MO2_ROOT = "D:\awesome-bgs-mod-master\.artifacts\mo2"
+$env:BGS_MO2_ROOT = "<REPO_ROOT>\.artifacts\mo2"
 pwsh scripts/deploy-mo2-assets-inspector.ps1
 ```
 
@@ -1831,7 +1831,7 @@ Test-Path "$env:BGS_MO2_ROOT\plugins\Mo2AssetsInspector\vendored\mo2_assets_engi
 
 Per the project memory `40-mo2-launcher-architecture.md`:
 ```powershell
-Start-Process 'D:\awesome-bgs-mod-master\.artifacts\mo2\ModOrganizer.exe' `
+Start-Process '<REPO_ROOT>\.artifacts\mo2\ModOrganizer.exe' `
     -ArgumentList @('-p', 'Default')
 ```
 
@@ -1879,7 +1879,7 @@ Take a screenshot of MO2's built-in dialog and a screenshot of the plugin dialog
 # Plan B acceptance — GUI ↔ CLI ↔ MO2 cross-check
 
 Date: <YYYY-MM-DD>
-Harness: D:\awesome-bgs-mod-master\.artifacts\mo2 (FO4 profile Default)
+Harness: <REPO_ROOT>\.artifacts\mo2 (FO4 profile Default)
 Plugin version: <BgsAssetsInspectorPlugin.VERSION>
 Engine version: mo2-assets-engine 0.1.0-dev0
 
@@ -1952,8 +1952,8 @@ git commit -m "chore(plugin): materialize mo2_assets_inspector into portable tre
 
 ```powershell
 git push origin main
-git -C 'D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main
-git -C 'D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers' log --oneline -5
+git -C '<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main
+git -C '<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers' log --oneline -5
 ```
 
 Verify the vendor clone reflects both Plan A and Plan B commits. Grep for `BgsAssetsInspectorPlugin` in the vendor tree to confirm the materialized plugin landed.

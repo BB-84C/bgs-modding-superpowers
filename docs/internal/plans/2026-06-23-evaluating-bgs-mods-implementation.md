@@ -43,18 +43,18 @@ Expected: `Switched to a new branch 'feat/sixiang-evaluating-bgs-mods'`.
 
 **Files:**
 - Read: `.opencode/artifacts/sixiang-sources/articles/cv21859652.txt`, `.../opus_813053196219973664.txt`
-- Read (GBK source, decode with GB18030): `F:\my clip\Bethesda Breakdown\Bethesda_设计理念报告_视频稿完整版_BB84风格.txt`, `F:\my clip\FO4\MOD Tutorial\E12\Fallout 4 Mod整合搭建教程.txt`
+- Read (GBK source, decode with GB18030): `<REFERENCE_MEDIA>\Bethesda Breakdown\Bethesda_设计理念报告_视频稿完整版_BB84风格.txt`, `<REFERENCE_MEDIA>\FO4\MOD Tutorial\E12\Fallout 4 Mod整合搭建教程.txt`
 - Create: `.opencode/artifacts/sixiang-build/evaluating-bgs-mods/framework-extraction.md`
 
 - [ ] **Step 1: Make UTF-8 working copies of the two GBK source scripts**
 
 Run:
 ```powershell
-$dst='D:\awesome-bgs-mod-master\.opencode\artifacts\sixiang-build\evaluating-bgs-mods'
+$dst='<REPO_ROOT>\.opencode\artifacts\sixiang-build\evaluating-bgs-mods'
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 foreach($p in @(
-  @{src='F:\my clip\Bethesda Breakdown\Bethesda_设计理念报告_视频稿完整版_BB84风格.txt'; out='src-bb84-design-philosophy.txt'},
-  @{src='F:\my clip\FO4\MOD Tutorial\E12\Fallout 4 Mod整合搭建教程.txt'; out='src-e12-modpack-guide.txt'}
+  @{src='<REFERENCE_MEDIA>\Bethesda Breakdown\Bethesda_设计理念报告_视频稿完整版_BB84风格.txt'; out='src-bb84-design-philosophy.txt'},
+  @{src='<REFERENCE_MEDIA>\FO4\MOD Tutorial\E12\Fallout 4 Mod整合搭建教程.txt'; out='src-e12-modpack-guide.txt'}
 )){
   $b=[IO.File]::ReadAllBytes($p.src)
   try{ $t=[Text.UTF8Encoding]::new($false,$true).GetString($b) } catch { $t=[Text.Encoding]::GetEncoding('GB18030').GetString($b) }
@@ -166,7 +166,7 @@ If you are about to write a game-specific fact into THIS file, STOP — it belon
 
 Run:
 ```powershell
-$f='D:\awesome-bgs-mod-master\skills\evaluating-bgs-mods\SKILL.md'
+$f='<REPO_ROOT>\skills\evaluating-bgs-mods\SKILL.md'
 foreach($h in '## The Iron Law','## Route gate','## Process Flow','## KB query discipline','## Red Flags','## Rationalizations','## See also'){ if(-not (Select-String -LiteralPath $f -SimpleMatch $h)){ "MISSING: $h" } }
 Select-String -LiteralPath $f -Pattern 'precombine|Buffout|Nemesis|DynDOLOD|SFSE|\.NET Script' | ForEach-Object { "POSSIBLE INLINED GAME FACT: line $($_.LineNumber): $($_.Line.Trim())" }
 ```

@@ -31,7 +31,7 @@
 <!-- godot-persistent-control-2026-11-16-start -->
 ## 2026-11-16 有界接受：Godot 同进程持久文件控制
 
-已由主控接受`ACCEPT_BOUNDED_GODOT_PERSISTENT_CONTROL`，canonical为[本机接受](D:/RE/.opencode/artifacts/bgs-scene-godot-persistent-control-20261115/acceptance.md)。共享runtime供有限CLI/worker两入口复用；纯控制模型、文件IO及单次Python caller分工明确，既有CPU包/材质/根矩阵语义不变。操作见[产品指南](../../tools/bgs-scene/docs/godot-session.md)，展示见[四帧/18请求](D:/RE/.opencode/artifacts/bgs-scene-godot-persistent-control-20261115/delivery/index.html)。
+已由主控接受`ACCEPT_BOUNDED_GODOT_PERSISTENT_CONTROL`，canonical为[本机接受](<WORKSPACE>/.opencode/artifacts/bgs-scene-godot-persistent-control-20261115/acceptance.md)。共享runtime供有限CLI/worker两入口复用；纯控制模型、文件IO及单次Python caller分工明确，既有CPU包/材质/根矩阵语义不变。操作见[产品指南](../../tools/bgs-scene/docs/godot-session.md)，展示见[四帧/18请求](<WORKSPACE>/.opencode/artifacts/bgs-scene-godot-persistent-control-20261115/delivery/index.html)。
 
 GPU06实际同进程18请求、4对2560×1440 PNG/raw、8draw；相机/绝对目标/恢复/六次拒绝后继续及正常child/root/Job/SAME-held0闭合。目标15716像素变化、保守范围外0/Anchor0；finite新共享SOURCE回归保留旧H baseline/restored。最终CPU08实际控制1492/session223和旧68/703/15/解析/API通过；长名称拒绝诊断encoded-byte修补有真实文件IO及后续查询验证。9/10引擎源不变、模型成功路径保全，最终Source与GPU证据版本分开记录，不虚报补丁后新GPU。
 
@@ -44,7 +44,7 @@ GPU06实际同进程18请求、4对2560×1440 PNG/raw、8draw；相机/绝对目
 ## 2026-11-15 当前有界接受：硬件原生捕获质量
 
 **本片已由主控接受，SOURCE/运行证据、正式画廊UI及任务范围进程收尾已完成。**
-canonical为[H/acceptance.md](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/acceptance.md)，不扩大为整个产品/工程接受。旧G2A软件接受及下方所有历史段落保持原文。
+canonical为[H/acceptance.md](<WORKSPACE>/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/acceptance.md)，不扩大为整个产品/工程接受。旧G2A软件接受及下方所有历史段落保持原文。
 `S4Complete=false`，T5控制/传输后续再做；产品新鲜xEdit重接、三游戏Godot、完整
 CELL/world、分发安装仍未完成。
 
@@ -74,10 +74,10 @@ R4启动前修复只在实验父控：先建立owned USERPROFILE/AppData/Local�
 不能排除本轮间接影响；此前“外部所以无关”的排除已撤回。没有恢复或清理该目录。
 私有桌面/Job/环境重定向不构成完整文件系统隔离，LocalLow真实返回位置未冒称owned。
 
-私有审查入口：[final-review-brief](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/plan/final-review-brief.md)。
-实际读回：[1080p](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/verification/r4-HW1080-env04-main-readback.json)、
-[1440p AA](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/verification/r4-aa-HW1440-quality04-main-readback.json)。
-独立整审与正式canonical浏览器新鲜21项通过，62展示PNG引用尺寸/哈希/加载、自然1:1/fit双轴与48ROI不放大均成立；实际任务范围进程剩余0。正式[画廊](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/delivery/index.html)与[final-closeout.json](D:/RE/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/final-closeout.json)已落盘。
+私有审查入口：[final-review-brief](<WORKSPACE>/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/plan/final-review-brief.md)。
+实际读回：[1080p](<WORKSPACE>/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/verification/r4-HW1080-env04-main-readback.json)、
+[1440p AA](<WORKSPACE>/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/verification/r4-aa-HW1440-quality04-main-readback.json)。
+独立整审与正式canonical浏览器新鲜21项通过，62展示PNG引用尺寸/哈希/加载、自然1:1/fit双轴与48ROI不放大均成立；实际任务范围进程剩余0。正式[画廊](<WORKSPACE>/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/delivery/index.html)与[final-closeout.json](<WORKSPACE>/.opencode/artifacts/bgs-scene-godot-hardware-quality-20261114/final-closeout.json)已落盘。
 判读用1080/1440原图和1:1裁切，不用放大的小代理。只读回上述保存工件，不从它们
 推断此刻resident状态。本次只同步中文运行文档，不启动进程/测试/原生工具或MCP，
 不操作Git，不改代码、测试源、源码pin、AGENTS或memory。
@@ -1808,7 +1808,7 @@ This plugin exists for professional BGS modpack curation across Skyrim, Fallout 
 | mod evaluator | Shipped (judgment skill) 2026-06-23 | `skills/evaluating-bgs-mods/` — BB84 systems-simulationist framework (anti-checklist), game-agnostic body + core `mod-evaluation` KB records (`systemic-design-fit`, `quality-and-risk-signals`, `community-operational-signals` labeled non-BB84) + FO4 `fo4-previs` facts. First skill of the 思想论 judgment layer. Spec `docs/internal/plans/2026-06-23-sixiang-judgment-layer-architecture.md`; plan `docs/internal/plans/2026-06-23-evaluating-bgs-mods-implementation.md`. |
 | install planner | Scaffolded only | Moved to `docs/internal/future-skills/install-planner/`; no real workflow yet. |
 | conflict auditor | Shipped | The real workflow is now `skills/xedit-conflict-audit/` backed by the bundled xEdit MCP. |
-| archive/loose-file reasoning helpers | Shipped 2026-06-13 | `tools/mo2-assets-engine/` Python engine + `mo2-assets` CLI + `tools/mo2-control-plane/live-bridge/mo2_assets_inspector*` IPluginTool GUI. Single shared engine; CLI and GUI agree on every verdict. Coverage: FO4 vanilla BA2 (GNRL + DX10), Skyrim LE/SE/AE/VR BSA v104/v105, FO3/FNV BSA v104, Starfield BA2 v2/v3, loose-file enumeration, 6-bucket conflict resolution mirroring MO2's `doConflictCheck`. 54 automated tests passing; sampled against `B:\WastelandBlues 2.0` (803 mods / 421k files / 80k conflicts) across 7 diverse cases with no semantic bugs. Known scope limits: INI `SArchiveList` (non-standard-named archives like `Fallout4 - Textures1.ba2`) deferred to Phase 3; FO4 next-gen BA2 v7/v8 deferred. See `docs/internal/plans/2026-06-13-mo2-assets-engine-and-cli.md` and `docs/internal/plans/2026-06-13-mo2-assets-inspector-ipluginthool-gui.md`. |
+| archive/loose-file reasoning helpers | Shipped 2026-06-13 | `tools/mo2-assets-engine/` Python engine + `mo2-assets` CLI + `tools/mo2-control-plane/live-bridge/mo2_assets_inspector*` IPluginTool GUI. Single shared engine; CLI and GUI agree on every verdict. Coverage: FO4 vanilla BA2 (GNRL + DX10), Skyrim LE/SE/AE/VR BSA v104/v105, FO3/FNV BSA v104, Starfield BA2 v2/v3, loose-file enumeration, 6-bucket conflict resolution mirroring MO2's `doConflictCheck`. 54 automated tests passing; sampled against `<MO2_ROOT>` (803 mods / 421k files / 80k conflicts) across 7 diverse cases with no semantic bugs. Known scope limits: INI `SArchiveList` (non-standard-named archives like `Fallout4 - Textures1.ba2`) deferred to Phase 3; FO4 next-gen BA2 v7/v8 deferred. See `docs/internal/plans/2026-06-13-mo2-assets-engine-and-cli.md` and `docs/internal/plans/2026-06-13-mo2-assets-inspector-ipluginthool-gui.md`. |
 | diagnostics / crash-triage support | Planned | Should organize logs, crash indicators, and reproducible symptom framing before deeper workflow advice. |
 | benchmark or smoke-test harness | Planned | Direction only for now; later phases should add fast validation passes for install batches and release baselines. |
 | localization assistant | Scaffolded only | Moved to `docs/internal/future-skills/localization-assistant/`. |
@@ -1820,7 +1820,7 @@ This plugin exists for professional BGS modpack curation across Skyrim, Fallout 
 | native xEdit outer client | Shipped | `tools/mo2-vfs-launcher/xedit-client.ps1` launches native xEdit automation under MO2 and preserves session/plugin-file/launch artifacts. |
 | xEdit MCP runtime | Shipped (v0.1 dev shape) | `tools/xedit-mcp/` now ships `dist/`, non-blocking lifecycle tools, explicit `dataPath` / `pluginsFile` launch overrides, and dirty-state-safe stop/restart. |
 | MCP integrations beyond xEdit | Specified only | Specs live at `docs/internal/mcp-specs/` (`nexus-metadata`, `loot-metadata`, `translation-memory`). |
-| MO2 control MCP | Shipped 2026-06-14 (v1) / v1.1.x polish 2026-06-16 | `tools/mo2-mcp/` TS MCP server + `tools/mo2-mcp-sidecar/` Python JSON-RPC sidecar + extended `tools/mo2-control-plane/live-bridge/mo2_agent_control.py` broker (22 commands, snake_case). 34 agent-facing tools: 11 T1 reads (`mo2_status`, `mo2_machine_contract`, `mo2_modlist`, `mo2_pluginlist`, `mo2_mod_info`, `mo2_profile_ini_get`, `mo2_assets_summary`, `mo2_assets_conflicts`, `mo2_assets_resolve`, `mo2_search_files`, `mo2_list_executables`, `mo2_audit_query`), 5 T2 metadata writes (`mo2_set_mod_notes`, `mo2_edit_meta`, `mo2_profile_ini_set`, `mo2_backup_mod`, `mo2_backup_profile`), 18 T3 mutators (`mo2_toggle_mod`, `mo2_toggle_plugin`, `mo2_send_mod_to`, `mo2_rollback`, `mo2_restore_profile`, `mo2_install`, `mo2_run_tool`, `mo2_switch_profile`, `mo2_configure_executable`, `mo2_create_mod`, `mo2_create_separator`, `mo2_rename_mod`, `mo2_reinstall_mod`, `mo2_remove_mod`, `mo2_set_file_hidden`, `mo2_create_profile`, `mo2_clone_profile`, `mo2_rename_profile`). Architecture: plan/apply pattern with content-hash leases + snapshot-before-apply + cross-process file lock (`.mo2-mcp/leases/`) + JSONL audit. Safety pipeline: Zod `safeParse` central dispatch → 5 rules (STOCK001, PATHSAFE001, NAMESAFE001, CEILING001, future) → handler. FOMOD Pattern A non-interactive install via sidecar `pyfomod` integration. Cold-restart profile switching via broker `system.shutdown` + endpoint.json/status.json poll. Zip Slip rejection in archive extraction (`_validate_safe_member`). Cross-profile mutation guard (`assertActiveProfile`). Permission ceiling enforcement (T1=any, T2≥metadata-editable, T3=full-control). 315 unit tests + 64 sidecar pytest + 19 gated acceptance tests (set `MO2_MCP_ACCEPTANCE=1`; v15 run on 2026-06-16: 16 PASS / 3 SKIP env-gated / 0 FAIL against `.artifacts/mo2` harness + `B:\WastelandBlues 2.0` real-modpack fixtures). Two 3-lens oracle reviews + v1.1.x polish round resolved 10 v1 critical blockers + 5 round-2 polish + STOCK001 v1.1 (gamePath-derived deny instead of "Stock Game" literal) + `@ByteArray()` INI decode + broker `createMod` refresh-in-closure (per MO2 source `organizercore.cpp:705-732`) + sidecar auto-restart + `detectMo2Running` 3-signal ladder (process + profile-lock; shared-memory probe deferred) + WorldCache archive-content fingerprint + T3 ceiling fixture coverage + acceptance suite split (live + closed phases). Plans: `docs/internal/plans/2026-06-14-mo2-mcp-overview.md` + 9 stage plans + `PLAN-PATCH.md`; v1.1.x closeout in dated 2026-06-16 section below. Deferred to v1.2: TOCTOU file-level advisory locks (`LockFileEx` / `flock`), directory lease full-file `(relative_path,size,mtime_ms)` digest, `detectMo2Running` shared-memory probe completion. |
+| MO2 control MCP | Shipped 2026-06-14 (v1) / v1.1.x polish 2026-06-16 | `tools/mo2-mcp/` TS MCP server + `tools/mo2-mcp-sidecar/` Python JSON-RPC sidecar + extended `tools/mo2-control-plane/live-bridge/mo2_agent_control.py` broker (22 commands, snake_case). 34 agent-facing tools: 11 T1 reads (`mo2_status`, `mo2_machine_contract`, `mo2_modlist`, `mo2_pluginlist`, `mo2_mod_info`, `mo2_profile_ini_get`, `mo2_assets_summary`, `mo2_assets_conflicts`, `mo2_assets_resolve`, `mo2_search_files`, `mo2_list_executables`, `mo2_audit_query`), 5 T2 metadata writes (`mo2_set_mod_notes`, `mo2_edit_meta`, `mo2_profile_ini_set`, `mo2_backup_mod`, `mo2_backup_profile`), 18 T3 mutators (`mo2_toggle_mod`, `mo2_toggle_plugin`, `mo2_send_mod_to`, `mo2_rollback`, `mo2_restore_profile`, `mo2_install`, `mo2_run_tool`, `mo2_switch_profile`, `mo2_configure_executable`, `mo2_create_mod`, `mo2_create_separator`, `mo2_rename_mod`, `mo2_reinstall_mod`, `mo2_remove_mod`, `mo2_set_file_hidden`, `mo2_create_profile`, `mo2_clone_profile`, `mo2_rename_profile`). Architecture: plan/apply pattern with content-hash leases + snapshot-before-apply + cross-process file lock (`.mo2-mcp/leases/`) + JSONL audit. Safety pipeline: Zod `safeParse` central dispatch → 5 rules (STOCK001, PATHSAFE001, NAMESAFE001, CEILING001, future) → handler. FOMOD Pattern A non-interactive install via sidecar `pyfomod` integration. Cold-restart profile switching via broker `system.shutdown` + endpoint.json/status.json poll. Zip Slip rejection in archive extraction (`_validate_safe_member`). Cross-profile mutation guard (`assertActiveProfile`). Permission ceiling enforcement (T1=any, T2≥metadata-editable, T3=full-control). 315 unit tests + 64 sidecar pytest + 19 gated acceptance tests (set `MO2_MCP_ACCEPTANCE=1`; v15 run on 2026-06-16: 16 PASS / 3 SKIP env-gated / 0 FAIL against `.artifacts/mo2` harness + `<MO2_ROOT>` real-modpack fixtures). Two 3-lens oracle reviews + v1.1.x polish round resolved 10 v1 critical blockers + 5 round-2 polish + STOCK001 v1.1 (gamePath-derived deny instead of "Stock Game" literal) + `@ByteArray()` INI decode + broker `createMod` refresh-in-closure (per MO2 source `organizercore.cpp:705-732`) + sidecar auto-restart + `detectMo2Running` 3-signal ladder (process + profile-lock; shared-memory probe deferred) + WorldCache archive-content fingerprint + T3 ceiling fixture coverage + acceptance suite split (live + closed phases). Plans: `docs/internal/plans/2026-06-14-mo2-mcp-overview.md` + 9 stage plans + `PLAN-PATCH.md`; v1.1.x closeout in dated 2026-06-16 section below. Deferred to v1.2: TOCTOU file-level advisory locks (`LockFileEx` / `flock`), directory lease full-file `(relative_path,size,mtime_ms)` digest, `detectMo2Running` shared-memory probe completion. |
 | safety hooks | Foundation in place | Runtime hook code lives in `hooks/`; hook specs moved to `docs/internal/hook-specs/`. |
 | save-safety automation | Explicitly deferred | The design calls for it later, but no real save-safety automation should ship until a real curator loop exists. |
 | agentic cross-game BGS knowledge base | Shipped (KB-1..KB-6 complete 2026-06-02; Starfield zh-Hans glossary pack added 2026-06-09) | Sibling `tools/bgs-kb-mcp/` + hybrid records under `knowledge/bgs-kb/` + SQLite3+FTS5+BM25 prebuilt index. 6 packs loaded at runtime: `bgs-kb-core` (114) + `bgs-kb-skyrim` (33) + `bgs-kb-fallout4` (34) + `bgs-kb-fallout3-fnv` (28) + `bgs-kb-starfield` (20) + `bgs-l10n-starfield-zhhans` (151k glossary entries) = ~151,655 total records. MCP surface: `bgs_kb_status`, `bgs_kb_query`, `bgs_kb_get`, `bgs_kb_check_updates`, `bgs_kb_install_pack`. Distribution: bundled core + per-game GitHub Release artifacts (`kb-2026.06.02` tag) + end-user packs via `$BGS_KB_USER_PACKS` discovery. Authoring workflow lives in `scripts/dev-kb-author.ps1` (see repo `AGENTS.md` "KB Authoring Workflow"). Known follow-up bugs: `records_fts` UNION on glossary-shape packs (scope queries with `packIds`); FTS5 hyphen-digit token parse error (drop the digit suffix or quote). |
@@ -1894,7 +1894,7 @@ Future expansion (additional records, additional games, community-contributed pa
 
 The reshape to a Superpowers-shaped multi-harness plugin is complete in the local repo (`main`). Immediate next targets:
 
-1. **Archive / loose-file reasoning helpers — SHIPPED 2026-06-13** (merge commit `fb7f090`). `tools/mo2-assets-engine/` Python engine + `mo2-assets` CLI + `mo2_assets_inspector` MO2 IPluginTool GUI all on `main` and in the vendor clone. Single shared engine: 54 automated tests passing (40 engine + 14 inspector), 2 gated harness tests passing on dev box. Sampled against `B:\WastelandBlues 2.0` profile `BB84自用` (803 mods, 421k files, 80k conflicts) across 7 diverse mods with no semantic bugs. Deployed and visually verified in both `.artifacts/mo2` harness and `B:\WastelandBlues 2.0`. Sampling artifacts under `.opencode/artifacts/mo2-assets-inspector/acceptance/wastelandblues-sampling/`. Plans at `docs/internal/plans/2026-06-13-*.md`. Known Phase-1 scope limits (INI `SArchiveList`, FO4 next-gen BA2 v7/v8) documented and behaving as designed. See dated closeout below.
+1. **Archive / loose-file reasoning helpers — SHIPPED 2026-06-13** (merge commit `fb7f090`). `tools/mo2-assets-engine/` Python engine + `mo2-assets` CLI + `mo2_assets_inspector` MO2 IPluginTool GUI all on `main` and in the vendor clone. Single shared engine: 54 automated tests passing (40 engine + 14 inspector), 2 gated harness tests passing on dev box. Sampled against `<MO2_ROOT>` profile `BB84自用` (803 mods, 421k files, 80k conflicts) across 7 diverse mods with no semantic bugs. Deployed and visually verified in both `.artifacts/mo2` harness and `<MO2_ROOT>`. Sampling artifacts under `.opencode/artifacts/mo2-assets-inspector/acceptance/wastelandblues-sampling/`. Plans at `docs/internal/plans/2026-06-13-*.md`. Known Phase-1 scope limits (INI `SArchiveList`, FO4 next-gen BA2 v7/v8) documented and behaving as designed. See dated closeout below.
 2. **Unified MO2 control MCP — next major workstream.** Surfaced during the 2026-06-13 archive-helper construction. Today's MO2-facing capability is fragmented across four separate seams: `mo2-control-plane/live-bridge/mo2_agent_control.py` (headless launch + blocker watchdog over named-pipe), `mo2_assets_inspector.py` (asset conflicts GUI), `mo2-assets` CLI (asset conflicts agent surface), `mo2-vfs-launcher` (visible-start). The agent needs ONE coherent MCP that subsumes these and adds broader MO2 control (mod list / plugin list / archive enumeration / profile state / launch & blocker / save profile / tool invocation). Existing `mo2-control-plane` named-pipe broker is the natural transport. Design pending; this is the priority next workstream.
 3. **Portable publishability** — `scripts/build-portable-plugin.ps1` materializes `plugins/bgs-modding-superpowers/` directly onto `main` as part of the two-commit dev cycle (source commit + materialized commit; see AGENTS.md 2026-06-03). End-users consume the plugin tree by cloning or pulling the repo (vendor-pull pattern for the OpenCode harness, marketplace-pointed clone for Codex / Claude Code). A separate "release branch / release artifact" channel was once considered for the plugin tree but is unnecessary — Codex / OpenCode / Claude Code all consume `git clone`-shaped state. The release-artifact channel is reserved for KB packs (large binary blobs that do not belong in the main tree; current cadence: `kb-YYYY.MM.DD` tags). The KB track must respect this — only the core pack ships inline in the plugin tree, per-game packs are GitHub Release assets.
 4. **Read-only xEdit completion** — Batch 2 carry-forwards #2 / #4 / #5 / #6 are closed (see STATUS file). 2026-06-11 update: CF #7 closed-with-finding (PowerShell adapter ~3.5 s/call floor → Batch 3 must use direct Node named-pipe client; see `.opencode/artifacts/xedit-mcp/acceptance/batch2/cf7-latency/SUMMARY.md`); CF #3 agent half done (MCP envelopes for `Fallout4.esm` WRLD `0x0000003C` saved under `.opencode/artifacts/xedit-mcp/acceptance/batch2/manual-parity/fo4-WRLD-0000003C/`; human-side `xedit-gui.png` screenshot still pending); CF #1 (representative W2 matrix `breaking` fixture) deferred indefinitely until a real-world bug report justifies the fixture-hunt cost.
@@ -1962,15 +1962,15 @@ Target 3 ("Operator UX — smoothing first-run setup") was closed on 2026-06-01:
 **Delivered on `main` (11 fix commits + 1 KB release commit, `da2f800 → 9094ac4`):** four GitHub issues closed, KB core pack bumped, KB release published.
 
 - **#10** — `.opencode/plugins/bgs-modding-superpowers.js` `resolveMcpEntry` — layout-aware (dev checkout / git-spec clone / portable-as-root) with skip-and-log on unresolvable entries. Fixes the "MCP Connection closed on git-spec install" report.
-- **#22** — mo2 broker `plugins.set_priority` silent no-op race (200 ms `DelayedFileWriter` vs `organizer.refresh` rescan). Broker drops the racy refresh + verifies readback + returns structured `priority_not_applied` on MO2 refusal. TS `mo2_send_plugin_to` honestly echoes broker-verified `actual_priority`, surfaces broker error code via `BrokerEnrichedError`, adds resilient `disk_flush_confirmed` polling that never fails the call. Live E2E verified on `D:\Starfield MO2` against `BB84 Game Tweak.esm`: 187→100→187 round-trip, IPluginList readback matches, plugins.txt disk-flushed by DelayedFileWriter, plugins.txt SHA256 matches pre-E2E snapshot. Memory rules 30–33 in `.opencode/memory/45-mo2-mcp-internals.md`.
+- **#22** — mo2 broker `plugins.set_priority` silent no-op race (200 ms `DelayedFileWriter` vs `organizer.refresh` rescan). Broker drops the racy refresh + verifies readback + returns structured `priority_not_applied` on MO2 refusal. TS `mo2_send_plugin_to` honestly echoes broker-verified `actual_priority`, surfaces broker error code via `BrokerEnrichedError`, adds resilient `disk_flush_confirmed` polling that never fails the call. Live E2E verified on `<MO2_ROOT>` against `BB84 Game Tweak.esm`: 187→100→187 round-trip, IPluginList readback matches, plugins.txt disk-flushed by DelayedFileWriter, plugins.txt SHA256 matches pre-E2E snapshot. Memory rules 30–33 in `.opencode/memory/45-mo2-mcp-internals.md`.
 - **#23** — (a) `xedit_find_records_by_pattern` r7 contract 0.21 pagination (`offset` / `nextOffset` / `drainAll` with 20-page / 2000-match hard cap). `limit > 100` rejected client-side. `capabilities-digest.contractVersionExpected` bumped to `"0.21"`. (b) Starfield RedPill save-unlock trio (`-ItJustWorksTM -ThisIsFine -GiveMeTheRedPill`) default-on in `tools/mo2-vfs-launcher/lib/xedit-client.launch.ps1` with `starfieldRedPill: false` opt-out threaded TS → PS1. Skill doc + KB record `xedit.starfield-redpill-save-unlock.v1`. Live PS1 option-map probe verified all three cases (Starfield default → activate, Starfield opt-out → deactivate, Fallout4 → correctly ignored).
-- **#24** — `mo2_install` fire-and-forget refresh race (follow-up to #22). New broker handler `plugins.register_from_mod(mod_name)` uses `IPluginList.onRefreshed` (fires AFTER `PluginList::refresh` completes with fully re-materialized state) — NOT `IOrganizer.onNextRefresh` (fires too early, before `refreshLists()`; would see stale `pluginList()`; documented as trap in memory rule 34). One-shot guard flag + threading.Event cross-thread completion pattern. Auto-retry once when settlement check finds the plugin absent (in-flight external refresh raced our plugins.txt append). TS `mo2_install` prefers broker method; `method_not_found` → `registration_mode: "ts_fallback"` (rule 23 stale-broker compat); other broker errors surface via `BrokerEnrichedError`. Live E2E on `D:\Starfield MO2` against `BB84 ToolBox` mod: `plugins_added: []`, `refresh_settled: true`, correct state readback (priority=187, state=1 INACTIVE, is_master=true).
+- **#24** — `mo2_install` fire-and-forget refresh race (follow-up to #22). New broker handler `plugins.register_from_mod(mod_name)` uses `IPluginList.onRefreshed` (fires AFTER `PluginList::refresh` completes with fully re-materialized state) — NOT `IOrganizer.onNextRefresh` (fires too early, before `refreshLists()`; would see stale `pluginList()`; documented as trap in memory rule 34). One-shot guard flag + threading.Event cross-thread completion pattern. Auto-retry once when settlement check finds the plugin absent (in-flight external refresh raced our plugins.txt append). TS `mo2_install` prefers broker method; `method_not_found` → `registration_mode: "ts_fallback"` (rule 23 stale-broker compat); other broker errors surface via `BrokerEnrichedError`. Live E2E on `<MO2_ROOT>` against `BB84 ToolBox` mod: `plugins_added: []`, `refresh_settled: true`, correct state readback (priority=187, state=1 INACTIVE, is_master=true).
 
 **KB release `kb-2026.07.06` published:**
 
 - Core pack bumped `2026.07.05 → 2026.07.06` (186 records; adds `xedit.starfield-redpill-save-unlock.v1`).
 - Other packs unchanged (skyrim/fallout4/fallout3-fnv/starfield/l10n-starfield-zhhans at their prior versions).
-- `dist/kb-release/manifest-index.json` staged, `gh release create kb-2026.07.06` published, vendor clone at `D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers` pulled to `9094ac4`.
+- `dist/kb-release/manifest-index.json` staged, `gh release create kb-2026.07.06` published, vendor clone at `<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers` pulled to `9094ac4`.
 
 **Known residuals (documented, not blocking):**
 
@@ -1993,7 +1993,7 @@ Target 3 ("Operator UX — smoothing first-run setup") was closed on 2026-06-01:
 - The bootstrap router has become the practical integration point for the whole judgment layer. Source and materialized plugin tree both now advertise all 5 judgment skills.
 
 **Post-merge closeout (same day):**
-- Merged feature branch to `main` via fast-forward (`39f7858..db9f271`); vendor clone at `D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers` synced.
+- Merged feature branch to `main` via fast-forward (`39f7858..db9f271`); vendor clone at `<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers` synced.
 - Live acceptance pass: 6 packs / 151670 records loaded, 0 warnings; all 3 new core records returned at score 1.0 for expected queries; `Skill_tool` loads new judgment skills clean; all `(forthcoming)` markers verified gone.
 - Hotfix `fix(bgs-kb-mcp): wrap hyphen-bearing tokens as phrases` (commit `6359851`): live acceptance surfaced a pre-existing FTS5 query bug (`no such column: <suffix>` on tokens like `mis-attribution`, `CP-1252`, `UTF-8`). `sanitizeBare` now phrase-wraps any token containing chars outside `[\p{L}\p{N}_]` (Unicode-aware). 5 new regression tests in `tools/bgs-kb-mcp/tests/unit/sanitize.test.ts`; full suite 133/133 green. Existing OpenCode sessions must restart to load the fixed MCP code.
 - KB Release `kb-2026.06.23` updated in-place (no version bump): `core-2026.06.23.zip` grew from 298 KB / 125 records to 314 KB / 128 records. **Gotcha learned**: `scripts/build-kb-release.ps1` re-zips ALL packs (zip timestamps differ each run → new sha256 for every asset), so when the manifest-index sha256s are refreshed, every pack zip must also be `gh release upload --clobber`'d — uploading only `core` + `manifest-index.json` leaves the other 5 manifest entries claiming sha256s that no longer match the live assets, breaking `bgs_kb_install_pack` integrity verification for new users. Caught + fixed in the same round; all 7 assets now consistent. Trade-off accepted: `bgs_kb_check_updates` still says "no upgrade" for existing v2026.06.23 installs because the version string didn't change — explicit per-user decision to avoid a release-version bump cascade.
@@ -2002,7 +2002,7 @@ Target 3 ("Operator UX — smoothing first-run setup") was closed on 2026-06-01:
 
 ## 2026-06-23 — 思想论 judgment layer started (evaluating-bgs-mods shipped)
 
-**Delivered (merged to `main` ff via `feat/sixiang-evaluating-bgs-mods` -> commit `1d7962a`; KB Release `kb-2026.06.23` published; vendor clone at `D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers` synced):** the architecture spec for the whole 思想论 judgment layer (5 standalone skills + 5 tool-skill injections + KB plan) plus the FIRST skill `evaluating-bgs-mods`. Built subagent-driven, grounded in the curator's own tutorial corpus (F-drive scripts + Bilibili AI subtitles + Bethesda design-philosophy essays, archived under `.opencode/artifacts/sixiang-sources/`). Live acceptance passed: `bgs_kb_query` returns the 3 new `mod-evaluation` records at score 1.0 for expected queries; Skill_tool loads `evaluating-bgs-mods` with all 3 oracle-review fixes intact.
+**Delivered (merged to `main` ff via `feat/sixiang-evaluating-bgs-mods` -> commit `1d7962a`; KB Release `kb-2026.06.23` published; vendor clone at `<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers` synced):** the architecture spec for the whole 思想论 judgment layer (5 standalone skills + 5 tool-skill injections + KB plan) plus the FIRST skill `evaluating-bgs-mods`. Built subagent-driven, grounded in the curator's own tutorial corpus (F-drive scripts + Bilibili AI subtitles + Bethesda design-philosophy essays, archived under `.opencode/artifacts/sixiang-sources/`). Live acceptance passed: `bgs_kb_query` returns the 3 new `mod-evaluation` records at score 1.0 for expected queries; Skill_tool loads `evaluating-bgs-mods` with all 3 oracle-review fixes intact.
 
 - **Architecture**: hybrid carving (cross-stage judgment → standalone skills; tool-bound judgment → injected into the existing tool skill); game-agnostic skill body + per-game KB facts. Decided via multi-perspective brainstorm (oracle×2 + explorer + librarian + wildcard).
 - **evaluating-bgs-mods**: BB84 systems-simulationist, anti-checklist framework; Iron Law (fit the pack's 风格 + reinforce systemic feedback; popularity/visuals/downloads are inputs not proof); query-KB-never-inline discipline; route gate + terminal handoff to `interpreting-mod-author-instructions`.
@@ -2053,7 +2053,7 @@ Target 3 ("Operator UX — smoothing first-run setup") was closed on 2026-06-01:
 5. `scripts/run-mo2-mcp-acceptance.ps1` `Ensure-HarnessMo2Alive` renamed to `Ensure-Mo2Alive($Root)` and the LIVE phase now starts BOTH MO2 launchers (WL2 + harness) because the live suite mixes `realEnv()` and `harnessEnv()` tests in the same vitest run. Multiple MO2 GUI processes coexist fine.
 
 **Orthogonal closeout debt cleared in the same batch**:
-- WL2 broker plugin (`B:\WastelandBlues 2.0\plugins\mo2_agent_control.py`) was stale at v1 (no `organizer.refresh()` calls inside the `mods.create` / `installation.create_mod_from_directory` main-thread closures — the v1.1.x AT16 fix). v1.1.x closeout pushed `main` and synced the plugin vendor clone but missed broker redeploy per MO2 instance. Redeployed via `pwsh scripts/install-mo2-control-plane.ps1 -MO2Root "B:\WastelandBlues 2.0" -Force`; SHA256 now matches `tools/mo2-control-plane/live-bridge/mo2_agent_control.py`. Codified into `.opencode/memory/45-mo2-mcp-internals.md` rule 9 as a permanent closeout-audit step.
+- WL2 broker plugin (`<MO2_ROOT>\plugins\mo2_agent_control.py`) was stale at v1 (no `organizer.refresh()` calls inside the `mods.create` / `installation.create_mod_from_directory` main-thread closures — the v1.1.x AT16 fix). v1.1.x closeout pushed `main` and synced the plugin vendor clone but missed broker redeploy per MO2 instance. Redeployed via `pwsh scripts/install-mo2-control-plane.ps1 -MO2Root "<MO2_ROOT>" -Force`; SHA256 now matches `tools/mo2-control-plane/live-bridge/mo2_agent_control.py`. Codified into `.opencode/memory/45-mo2-mcp-internals.md` rule 9 as a permanent closeout-audit step.
 
 **Deferred to v1.2 proper (unchanged from the prior dated section above)**:
 - TOCTOU file-level advisory locks (`LockFileEx` / `flock`)
@@ -2068,7 +2068,7 @@ Target 3 ("Operator UX — smoothing first-run setup") was closed on 2026-06-01:
 - `tools/mo2-assets-engine/` Python package: profile reader, BA2/BSA enumerators, archive load-order resolver, mod enumerator (mohidden-aware), 6-bucket conflict resolver, rationale module, `mo2-assets` typer CLI with 4 subcommands (`summary`, `mod-conflicts`, `resolve-file`, `archive-inventory`). 40 unit tests + 2 gated harness tests.
 - `tools/mo2-control-plane/live-bridge/mo2_assets_inspector` MO2 IPluginTool: mobase paths bridge + main window (mod summary view) + mod detail dialog (3-section) + file detail panel (rationale + KB citation) + zh-Hans/en localization. 14 unit tests.
 - `scripts/deploy-mo2-assets-inspector.ps1` for in-place deployment into MO2's plugin tree (auto-vendors the engine package alongside the plugin).
-- Portable plugin tree (`plugins/bgs-modding-superpowers/`) and vendor clone (`D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers`) both carry the payload.
+- Portable plugin tree (`plugins/bgs-modding-superpowers/`) and vendor clone (`<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers`) both carry the payload.
 
 **Coverage**
 
@@ -2083,8 +2083,8 @@ Target 3 ("Operator UX — smoothing first-run setup") was closed on 2026-06-01:
 
 - Synthetic fixtures pass for both BA2 (GNRL + DX10) and BSA (v105) wire formats. Self-tested round-trip.
 - Gated harness tests pass on dev box against `.artifacts/mo2/profiles/Default` (FO4).
-- Real-modpack sampling against `B:\WastelandBlues 2.0` profile `BB84自用` (803 enabled mods, 421k files, 80k conflicts) across 7 diverse mods (LODGen overlay, 海之南 worldspace, 海之南 patch, Boston Natural, Sim Settlements 2, 捏脸菜单扩展, and an unattached-BA2 case). All 7 bucket attributions verified correct. Artifacts under `.opencode/artifacts/mo2-assets-inspector/acceptance/wastelandblues-sampling/` (`summary.json` + 7 `mod-conflicts-*.json` files).
-- GUI live-tested in MO2 against both `.artifacts/mo2` and `B:\WastelandBlues 2.0` instances. Plugin appears in Settings → Plugins, Tools menu shows `BGS 资源审计器`, window opens with mod table, double-click drills into 3-section detail dialog.
+- Real-modpack sampling against `<MO2_ROOT>` profile `BB84自用` (803 enabled mods, 421k files, 80k conflicts) across 7 diverse mods (LODGen overlay, 海之南 worldspace, 海之南 patch, Boston Natural, Sim Settlements 2, 捏脸菜单扩展, and an unattached-BA2 case). All 7 bucket attributions verified correct. Artifacts under `.opencode/artifacts/mo2-assets-inspector/acceptance/wastelandblues-sampling/` (`summary.json` + 7 `mod-conflicts-*.json` files).
+- GUI live-tested in MO2 against both `.artifacts/mo2` and `<MO2_ROOT>` instances. Plugin appears in Settings → Plugins, Tools menu shows `BGS 资源审计器`, window opens with mod table, double-click drills into 3-section detail dialog.
 
 **Now known**
 
@@ -2175,7 +2175,7 @@ The Windows file handle on `knowledge/bgs-kb/packs/core/kb.sqlite` got pinned du
 
 To clear: open a fresh PowerShell / shell, then:
 ```powershell
-cd D:\awesome-bgs-mod-master
+cd <REPO_ROOT>
 node tools/bgs-kb-mcp/dist/cli.js build knowledge/bgs-kb/packs/core
 git add knowledge/bgs-kb/packs/core/manifest.json
 git commit -m "chore(kb): rebuild core manifest post-KB-4 (113 records)"
@@ -2500,7 +2500,7 @@ Queries **merge hits from all loaded packs**, each result tagged `pack: <packId>
 
 1. User creates `~/my-modpack-kb/records/*.md` with YAML frontmatter (same schema as official packs).
 2. User runs `node tools/bgs-kb-mcp/dist/cli.js build ~/my-modpack-kb` → produces `kb.sqlite` + minimal `manifest.json`.
-3. User sets `BGS_KB_USER_PACKS=C:/Users/.../my-modpack-kb`. MCP discovers + loads on next start.
+3. User sets `BGS_KB_USER_PACKS=<USERPROFILE>/my-modpack-kb`. MCP discovers + loads on next start.
 4. `setting-up-bgs-modding-environment` grows a "register a custom pack" subroutine that handles 2+3 for users who'd rather not touch env vars.
 
 Official packs and user packs are equal citizens at query time — modularity by virtue of pack discovery with stable manifest shape.
@@ -2906,7 +2906,7 @@ ormalizeMcpInputSchema (BUG-13) |
 - Lane A (BUG-13): ~80 LOC, 7 tests in 
 ormalize-mcp-input-schema.test.ts. Hoists shared const/single-num properties from nyOf/oneOf/llOf branches into top-level properties while preserving the original union; gpt-5.x now sees an num anchor for argument decoding.
 - Lane B (ENRICHMENT L1+L2 + BrokerEnrichedError): ~350 LOC, 49 tests across 4 new files. pipe-client.ts call() now wraps every failure in BrokerEnrichedError, runs MO2 process Responding probe (L1) and mo2.log tail (L2), classifies the failure into mo2_gui_unresponsive / pipe_call_timeout / pipe_empty_response / pipe_parse_error / roker_error, and attaches structured details that dispatch.ts forwards to the agent envelope.
-- Lane C (BUG-11 Layer B): ~50 LOC, 10 tests in configure-executable-path-encoding.test.ts. _serializeValue(key, value) forward-slashes backslashes for PATH_KEYS = {binary, workingDirectory}; arguments and titles preserved verbatim. Recon verified MO2 itself stores inary=D:/awesome-bgs-mod-master/... with forward slashes, so this matches MO2's own dominant convention (no Qt double-backslash escape, no @ByteArray() wrap).
+- Lane C (BUG-11 Layer B): ~50 LOC, 10 tests in configure-executable-path-encoding.test.ts. _serializeValue(key, value) forward-slashes backslashes for PATH_KEYS = {binary, workingDirectory}; arguments and titles preserved verbatim. Recon verified MO2 itself stores inary=<REPO_ROOT>/... with forward slashes, so this matches MO2's own dominant convention (no Qt double-backslash escape, no @ByteArray() wrap).
 
 **False positives falsified during pre-dispatch recon**:
 - BUG-11 Layer A ("configure_executable schema missing payload fields under mode:apply") — actually correct plan/apply contract; both fixer-alpha and fixer-beta tried apply-direct based on a wrong PLAN.md expectation and got plan_expired_or_unknown. PLAN.md/BUGS.md to be updated; tool implementation is fine.
@@ -2991,7 +2991,7 @@ ormalize-mcp-input-schema.test.ts. Hoists shared const/single-num properties fr
 
 **Not yet done**:
 - Merge `feat/mo2-mcp-v1.2-batch1` to `main` (user call — feature-branch lifecycle is theirs)
-- Refresh vendor clone (`git -C 'D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main`) — pending main merge
+- Refresh vendor clone (`git -C '<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main`) — pending main merge
 - Per-MO2-instance broker redeploy hash audit (memory/45 rule 9) — pending main merge
 
 ## 2026-06-17 ## MO2 MCP v1.2 Batch 3 — fixture lanes + carryforward verify
@@ -3162,7 +3162,7 @@ Evidence preserved at `.opencode/artifacts/fomod-test-uniquenpcs/`.
 **Recommended merge sequence when user is ready**:
 1. Review feat branch (32 commits, +6,000-7,000 lines, 23 bug fixes)
 2. Fast-forward merge to main OR PR (no rebase needed; clean linear history)
-3. Vendor clone refresh: `git -C 'D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main`
+3. Vendor clone refresh: `git -C '<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main`
 4. Per-MO2-instance broker SHA audit (memory/45 rule 9) on harness + WL2
 5. End-of-cycle OpenCode restart to load merged-main MCP dist
 
@@ -3174,8 +3174,8 @@ Evidence preserved at `.opencode/artifacts/fomod-test-uniquenpcs/`.
 - Deleted stale branch eat/mo2-mcp-e2e-runner (5 commits, 1066 lines, never merged anywhere; was an early stdio-spawn runner approach abandoned in favor of OpenCode→MCP wire + subagent dispatch)
 - Fast-forward merged eat/mo2-mcp-v1.2-batch1 → main (35 commits, 9485 insertions, 1598 deletions across 171 files)
 - Pushed main to origin
-- Refreshed vendor clone at `D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers` (063c437 → 7bb8389)
-- Broker SHA audit (memory/45 rule 9): both harness (.artifacts/mo2) AND WL2 (B:\WastelandBlues 2.0) brokers MATCH source SHA 1CD81E88.... No redeploy needed.
+- Refreshed vendor clone at `<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers` (063c437 → 7bb8389)
+- Broker SHA audit (memory/45 rule 9): both harness (.artifacts/mo2) AND WL2 (<MO2_ROOT>) brokers MATCH source SHA 1CD81E88.... No redeploy needed.
 - Deleted merged eat/mo2-mcp-v1.2-batch1 (local + remote)
 
 **Cumulative on main @ 7bb8389**: 23 bug fixes shipped (BUG-1, 2, 3, 6, 7, 9, 10, 11, 12, 13, 14, 15, 18, 19, 20, 21, 22, 23, 24, 25a, 25b, 26 + Anthropic regression hotfix), 8 carryforward fixtures landed, 2 BUGs falsified, 1 env-resolved, 1 process-class deferred. 475 TS + 93 sidecar tests.
@@ -3301,7 +3301,7 @@ BUG-11 Layer B forward-slash conversion (\_serializeValue\ PATH_KEYS handling, L
 - 1 deferred process-class (BUG-17 mitigated)
 - **0 open bugs on main**
 
-main HEAD at \53ecd08\; 39 commits since main@\ 63c437\ Batch-1 baseline.
+main HEAD at \53ecd08\; 39 commits since main@\63c437\ Batch-1 baseline.
 
 ## 2026-06-17 ## B.3.4 + B.5.2 EMPIRICALLY VALIDATED — 66/70 (94.3%) achieved
 
@@ -3397,7 +3397,7 @@ End-to-end pipeline validated: configure_executable → MO2 boot → mo2_run_too
 
 ### v1.2 → v1.3 arc summary
 
-Started Batch 1 at main@\ 63c437\ with 395 tests. Ended at main@\<this commit>\ with 595 tests (+200). Closeout: **24 bugs fixed shipped on main, 0 critical open, 1 low-severity housekeeping-debt (BUG-28) deferred**. 66/70 e2e cases verified PASS via real OpenCode→MCP wire. mo2-mcp v1.3 is the stable mainline for downstream BGS modding workflows.
+Started Batch 1 at main@\63c437\ with 395 tests. Ended at main@\<this commit>\ with 595 tests (+200). Closeout: **24 bugs fixed shipped on main, 0 critical open, 1 low-severity housekeeping-debt (BUG-28) deferred**. 66/70 e2e cases verified PASS via real OpenCode→MCP wire. mo2-mcp v1.3 is the stable mainline for downstream BGS modding workflows.
 
 ---
 
@@ -3529,7 +3529,7 @@ Branch `feat/archive-papyrus-cli-tools` (35 commits): two standalone agent-nativ
 ### 2026-06-19 addendum — coverage gaps Q1/Q2 closed (pre-merge)
 
 - **Q2 real Starfield BA2**: v2 GNRL (`Constellation - Localization.ba2`, 27 entries) + v3 DX10/LZ4 (`Starfield - LODTextures02.ba2`, 658 entries). FOUND + FIXED a real bug — v3 LZ4-block texture extraction failed with `DecompressionFailed`; added an LZ4 decompression path before FO4/DX10 file write (commit `ba0c68d`, `lzzzz` direct dep). 658/658 `.dds` extract with valid `DDS ` magic. The prior "compressed-entry decompression unproven" open item is now CLOSED. (Note: `SFBGS006 - Textures.ba2` turned out to be v2/Zip; the real v3/LZ4 fixture is `Starfield - LODTextures02.ba2`.)
-- **Q1 FO4 compile**: FO4 CK `PapyrusCompiler 2.8.0.4` (at `B:\SteamLibrary\steamapps\common\Fallout 4\Papyrus Compiler\`, found via `libraryfolders.vdf` scan — a second Steam library on B:) compiled `BoSResQuestScript.psc` → valid FO4 `.pex` (magic `0xFA57C0DE`, ver 3.9, gameId 2) via our wrapper (commit `bf7bd85`).
+- **Q1 FO4 compile**: FO4 CK `PapyrusCompiler 2.8.0.4` (at `<FALLOUT4_ROOT>\Papyrus Compiler\`, found via `libraryfolders.vdf` scan — a second Steam library on B:) compiled `BoSResQuestScript.psc` → valid FO4 `.pex` (magic `0xFA57C0DE`, ver 3.9, gameId 2) via our wrapper (commit `bf7bd85`).
 - **Q1 FO4/Skyrim decompile**: Champollion via our tool → `WeaponLLInject` (FO4) + `MMX452_Sofia_MarkerOnOff` (Skyrim) valid `.psc` with ScriptName.
 - **Remaining honest gap**: Skyrim COMPILE not E2E-verified (Skyrim CK not installed on this machine). Identical wrapper/code path proven on Starfield + FO4; blocked only by the missing CK, not a tool defect.
 
@@ -3544,7 +3544,7 @@ Branch `feat/archive-papyrus-cli-tools` (35 commits): two standalone agent-nativ
 
 ### What this round delivered
 
-Substrate-only batch driven by BB84 questionnaire + 5-lane parallel recon (WL2 modpack / Starfield modpack / 废土蓝调 transcripts / Bethesda Breakdown corpus ×2 vendor-diverse explorers). Sign-off-gated 9-lane fan-out (1 spec design lane + 7 record lanes + 1 skills lane) on `main` (no feature branch — work was settled via brainstorm sign-off, not contested). 47 KB records landed in `kb+skills` commit `8cad137`, plugin mirror in `7050dc0`. Release `kb-2026.06.23` updated in-place (sha256 re-readback verified). Vendor clone at `D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers` fast-forwarded to `7050dc0`.
+Substrate-only batch driven by BB84 questionnaire + 5-lane parallel recon (WL2 modpack / Starfield modpack / 废土蓝调 transcripts / Bethesda Breakdown corpus ×2 vendor-diverse explorers). Sign-off-gated 9-lane fan-out (1 spec design lane + 7 record lanes + 1 skills lane) on `main` (no feature branch — work was settled via brainstorm sign-off, not contested). 47 KB records landed in `kb+skills` commit `8cad137`, plugin mirror in `7050dc0`. Release `kb-2026.06.23` updated in-place (sha256 re-readback verified). Vendor clone at `<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers` fast-forwarded to `7050dc0`.
 
 Records (47 = 45 new + 2 reworks):
 - per-game: skyrim / fo4 / fnv / starfield × (A-tier 4 + B-tier 4) = 32
@@ -3587,15 +3587,15 @@ Skills (5 SKILL.md): `evaluating-bgs-mods` / `curating-bgs-modpack` / `diagnosin
 
 ### What this round delivered
 
-Real-world workflow round on BB84's `D:\Starfield MO2\` instance — a live 393-mod Starfield modpack — to enrich skills + KB through actual use. Substrate-build batch (2026-06-23) had landed the perspective discipline + 47 new records the day before; this round exercised the new substrate against a real curator's environment.
+Real-world workflow round on BB84's `<MO2_ROOT>\` instance — a live 393-mod Starfield modpack — to enrich skills + KB through actual use. Substrate-build batch (2026-06-23) had landed the perspective discipline + 47 new records the day before; this round exercised the new substrate against a real curator's environment.
 
 **4 user-facing tasks all complete**:
 
 - **Task 1a** — 172 Nexus mods got Chinese `notes=` (1-2 句简短 + `[UPDATE→vX]` 标记 if stale). 4 fixer lanes parallel. 0 failures. 30 mods flagged from cached newestVersion.
 - **Task 1b** — 132 CC mod folders (79 originals + 53 SC) got Chinese `[CC]` / `[CC·汉化版]` notes. 3 fixer lanes parallel + Exa web search for Bethesda Creations marketplace names. 125/132 found (94.7%); 6 unique stems unfound (No Loading Ship, astrogate, bubegg, satou_sr2_destroy01, tankgirlsxenologyexpanded, rvexplore). 79 CC originals had NO meta.ini and required create-from-scratch.
-- **Task 2** — `docs/dev-log.md` + `docs/release-changelog.md` substrate at project-local `D:\Starfield MO2\docs\` + mirror at `docs/modpack-dev-logs/bb84-starfield/` for plugin substrate.
+- **Task 2** — `docs/dev-log.md` + `docs/release-changelog.md` substrate at project-local `<MO2_ROOT>\docs\` + mirror at `docs/modpack-dev-logs/bb84-starfield/` for plugin substrate.
 - **Task 3** — `docs/mod-update-audit.md` (initial stale-cache version showed 30 UPDATE; fresh-refresh pass via Option B uncovered **162 actual updates** + 8 removed/hidden on Nexus, exposing 132 missed by the stale ~2025-08 cache).
-- **Task 4** — SFSE 0.2.20 → 0.2.21 upgrade via full agent-driven workflow: Premium API `download_link.json` → 7 CDN mirrors → download to `F:\Starfield Mods\Utilities\` (BB84 personal rule) → 7-Zip extract → backup current 4 sfse_* files to `<MO2Root>/.backups/` → COPY new dll + REPLACE readme/whatsnew + DELETE old runtime dll → sha256 verify all 4. Game launch-ready against Steam Starfield 1.16.244.
+- **Task 4** — SFSE 0.2.20 → 0.2.21 upgrade via full agent-driven workflow: Premium API `download_link.json` → 7 CDN mirrors → download to `<MOD_DOWNLOADS>\Utilities\` (BB84 personal rule) → 7-Zip extract → backup current 4 sfse_* files to `<MO2Root>/.backups/` → COPY new dll + REPLACE readme/whatsnew + DELETE old runtime dll → sha256 verify all 4. Game launch-ready against Steam Starfield 1.16.244.
 
 **MO2 MCP bugfixes (Tier B codification)**:
 - BUG: `decodeIniValue` in `mo-ini.ts` only handled `\\` → `\` (double-backslash). Real MO2 instances with non-ASCII profile names store `selected_profile=@ByteArray(BB84\xe8\x87\xaa\xe7\x94\xa8\x32)`. The bug returned literal `BB84\xe8\x87...` as filename, causing ENOENT on every profile-aware tool call.
@@ -3610,7 +3610,7 @@ Real-world workflow round on BB84's `D:\Starfield MO2\` instance — a live 393-
   - `install-planning.cc-content-pipeline.v1` — Creation Club content's 3-stage pipeline (in-game download REQUIRES user → MO2 `overwrite/` → materialization script). Agent boundary is at the in-game step.
   - `install-planning.nexus-direct-api-update-check.v1` — Option B workflow documentation. mobase gap, endpoint shapes, write-back pattern, 20k/day budget.
   - `engine.xse-update-workflow.v1` — SFSE/SKSE/F4SE/NVSE update procedure. Game-root drop (NOT MO2 mods/), runtime-pinned dll, **7z archive expands to versioned subdir** (glob-find, never hardcode path), backup-before-replace + sha256 verify.
-  - `mod-evaluation.bb84-personal-download-organization.v1` — SUBJECTIVE record marked `kind: explanation`; documents BB84's `F:\Starfield Mods\<37-category>\` convention. Explicit "not a universal rubric" + perspective split body.
+  - `mod-evaluation.bb84-personal-download-organization.v1` — SUBJECTIVE record marked `kind: explanation`; documents BB84's `<MOD_DOWNLOADS>\<37-category>\` convention. Explicit "not a universal rubric" + perspective split body.
 - 3 new sections in `skills/maintaining-modding-environments/SKILL.md`:
   - "Refreshing Nexus update state without opening MO2 (Option B)" — full code template
   - "Reading Nexus credentials from MO2's Windows Credential Manager store" — P/Invoke CredRead pattern
@@ -3639,7 +3639,7 @@ Real-world workflow round on BB84's `D:\Starfield MO2\` instance — a live 393-
 
 - **Closed bugs**: MO2 MCP `@ByteArray` decoder limitation + game field resolution bug. Both have shipped fixes + regression tests in this round.
 - **New MCP capability candidate (Tier C deferred)**: `mo2_nexus_refresh_state` tool wrapping Option B for first-party agent access. Current workaround = call `mo2_edit_meta` from a fixer script that does the API calls itself; works but verbose. Defer until 2+ users request the convenience.
-- **Open Tier C**: full MO2 MCP rebuild + redeploy to BB84's instance to verify the Starfield enum fix in live binding round-trip. Currently the build artifacts are in `dist/` but `D:\Starfield MO2\plugins\Mo2AgentControl\bootstrap\` would need re-materialization for the broker to pick up. Broker had no changes (Python side) so deferred; if next round needs the bugfix live, re-materialize the bootstrap dir.
+- **Open Tier C**: full MO2 MCP rebuild + redeploy to BB84's instance to verify the Starfield enum fix in live binding round-trip. Currently the build artifacts are in `dist/` but `<MO2_ROOT>\plugins\Mo2AgentControl\bootstrap\` would need re-materialization for the broker to pick up. Broker had no changes (Python side) so deferred; if next round needs the bugfix live, re-materialize the bootstrap dir.
 - **Per-game KB version bump still deferred** (per 2026-06-23 closeout). 5 new core records justify a bundled `kb-2026.07.xx` release; defer until next codification round adds more.
 - **The 6 CC mods Exa couldn't find marketplace names for** (No Loading Ship, astrogate, bubegg, satou_sr2_destroy01, tankgirlsxenologyexpanded, rvexplore) may be:
   - Bethesda Creations content that was delisted post-purchase
@@ -3650,11 +3650,11 @@ Real-world workflow round on BB84's `D:\Starfield MO2\` instance — a live 393-
 ### Test state
 
 - **MO2 MCP**: `cd tools/mo2-mcp && npm test` — 79 test files, 504 tests passed, 0 failed, 19 skipped, 5.4s.
-- **KB pack**: `cli.js validate D:\awesome-bgs-mod-master\knowledge\bgs-kb\packs\core` — 145 records valid (was 140, +5 new).
+- **KB pack**: `cli.js validate <REPO_ROOT>\knowledge\bgs-kb\packs\core` — 145 records valid (was 140, +5 new).
 - **Production scripts**: `python -m py_compile scripts\install-cc-as-mods.py` + PowerShell AST parse both `.ps1` — all pass.
 - **Real-world semantic verification**:
   - 304 mod meta.ini files updated, sha256 of UTF-8 Chinese content verified via PowerShell explicit decoder.
-  - SFSE upgrade: 4 files in game root, all sha256 match staging, old `sfse_1_15_222.dll` removed, backup intact at `D:\Starfield MO2\.backups\sfse-0.2.20_pre-0.2.21-update_2026-06-24_1804\`.
+  - SFSE upgrade: 4 files in game root, all sha256 match staging, old `sfse_1_15_222.dll` removed, backup intact at `<MO2_ROOT>\.backups\sfse-0.2.20_pre-0.2.21-update_2026-06-24_1804\`.
   - Fresh refresh: 172 Nexus mods refreshed, 0 API errors, hourly budget 1825/2500 remaining, daily 19825/20000 remaining.
 
 ## 2026-06-27 Round Closeout: mo2-mcp conflict-preview + asset-engine substrate rebuild
@@ -3693,7 +3693,7 @@ Real-world workflow round on BB84's `D:\Starfield MO2\` instance — a live 393-
 - `tools/mo2-assets-engine`: 47 passed (was 41 at session start; +6 net for VirtualDataTree + archive-as-file regression guards).
 - `tools/mo2-mcp-sidecar`: 114 passed, unchanged.
 - `tools/mo2-mcp`: 585 passed / 19 skipped / 0 failed (incl smoke).
-- **Live verification on D:\Starfield MO2 BB84自用2** (374 mod profile, 174 enabled plugins):
+- **Live verification on <MO2_ROOT> BB84自用2** (374 mod profile, 174 enabled plugins):
   - `mo2_toggle_mod` disable + re-enable on `starfieldcompendium-cc - Loose Files`: `conflicts_preview` returned `files_total:4, files_winning:2, files_unique:2, top_overrides:[{Undelayed Menu - Latest Version, 2}]`. Disable view symmetric: `top_affected:[{Undelayed Menu - Latest Version, 2}]`. Same 2 files referenced from opposite angles.
   - MO2 `mo_interface.log` shows `[mo2-mcp] APPLY tool=... plan=... profile=BB84自用2 ...` lines via Qt qInfo, UTF-8 profile name intact.
   - Net modlist state restored end-to-end; no orphan plan IDs, no broker hangs.
@@ -3701,8 +3701,8 @@ Real-world workflow round on BB84's `D:\Starfield MO2\` instance — a live 393-
 ## 2026-07-05 — Starfield workstream migrated out + KB release kb-2026.07.05
 
 - **KB release kb-2026.07.05 published** (GitHub Release, gh-authenticated): core pack bumped 2026.06.23 -> 2026.07.05 with 7 new records from the BB84 Lane 3/3.5 track (navmesh-conflict-signature, partial-disable-requires-author-toggle, alternative-start-cascade-audit, cross-cutting-record-audit, tri-mod-integration-design, numerical-mainframe-pattern, xedit-launcher-game-specific-exe) plus the 4 post-06.23 committed batches. Other packs repackaged unchanged. `bgs_kb_check_updates` confirms the live manifest-index reads kb-2026.07.05.
-- **BB84 Starfield workstream formally migrated to `D:\Starfield MO2`**: real 施工 sessions now open that workspace directly; this repo returns to pure plugin/tool development. Moved: 6 artifact trees (bb84-starfield-audit-2026-06-24/-25, bb84-starfield-conflicts, bb84-starfield-lane3-audit, bb84-starfield-lane3-preflight, meta-recovery-5-empty-annotations; ~244 MB / 8642 files), 6 project memory files (20/46/47/48/48/49), and all Starfield operational sections of AGENTS.md (rewritten as `D:\Starfield MO2\AGENTS.md` router). Dev-repo AGENTS.md keeps a migration pointer + the tool-dev-facing residue (Mutation UX doctrine, xEdit daemon gotchas worth upstreaming, wiki-mirror KB-paraphrase policy).
-- **Now known**: `D:\Starfield MO2\opencode.json` xedit env had a stale `BGS_XEDIT_LAUNCHER_PATH` (xEdit64.exe -> SF1Edit64.exe) and a pinned minimal `BGS_XEDIT_PLUGINS_FILE` (removed; defaults to active profile). Suspected GBK-encoding of the profile value turned out to be a console display artifact — file codepoints were already correct UTF-8.
+- **BB84 Starfield workstream formally migrated to `<MO2_ROOT>`**: real 施工 sessions now open that workspace directly; this repo returns to pure plugin/tool development. Moved: 6 artifact trees (bb84-starfield-audit-2026-06-24/-25, bb84-starfield-conflicts, bb84-starfield-lane3-audit, bb84-starfield-lane3-preflight, meta-recovery-5-empty-annotations; ~244 MB / 8642 files), 6 project memory files (20/46/47/48/48/49), and all Starfield operational sections of AGENTS.md (rewritten as `<MO2_ROOT>\AGENTS.md` router). Dev-repo AGENTS.md keeps a migration pointer + the tool-dev-facing residue (Mutation UX doctrine, xEdit daemon gotchas worth upstreaming, wiki-mirror KB-paraphrase policy).
+- **Now known**: `<MO2_ROOT>\opencode.json` xedit env had a stale `BGS_XEDIT_LAUNCHER_PATH` (xEdit64.exe -> SF1Edit64.exe) and a pinned minimal `BGS_XEDIT_PLUGINS_FILE` (removed; defaults to active profile). Suspected GBK-encoding of the profile value turned out to be a console display artifact — file codepoints were already correct UTF-8.
 - **Later phases**: mo2-mcp issue #22 (send_plugin_to/send_mod_to live-apply silent no-op + rename offline-path broker desync) is the open tool-dev item feeding back from the migrated workstream; fix lands here, verification happens in the Starfield workspace.
 
 

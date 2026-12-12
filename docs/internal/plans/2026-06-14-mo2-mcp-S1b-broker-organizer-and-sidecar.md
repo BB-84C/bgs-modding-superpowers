@@ -359,7 +359,7 @@ pytestmark = pytest.mark.skipif(
     reason="Requires running MO2 instance; set MO2_HARNESS=1 to enable"
 )
 
-MO2_ROOT = Path(os.environ.get("BGS_MO2_ROOT", r"D:\awesome-bgs-mod-master\.artifacts\mo2"))
+MO2_ROOT = Path(os.environ.get("BGS_MO2_ROOT", r"<REPO_ROOT>\.artifacts\mo2"))
 ENDPOINT_FILE = MO2_ROOT / "plugins" / "Mo2AgentControl" / "bootstrap" / "runtime" / "endpoint.json"
 
 def _send_pipe(method, payload):
@@ -413,7 +413,7 @@ def test_smoke_executables_list_includes_opencode_xedit():
 
 ```bash
 $env:MO2_HARNESS = "1"
-$env:BGS_MO2_ROOT = "D:\awesome-bgs-mod-master\.artifacts\mo2"
+$env:BGS_MO2_ROOT = "<REPO_ROOT>\.artifacts\mo2"
 # Start MO2 manually first via Start-Process .artifacts\mo2\ModOrganizer.exe
 pytest tools/mo2-control-plane/live-bridge/tests/test_broker_smoke.py -v
 ```

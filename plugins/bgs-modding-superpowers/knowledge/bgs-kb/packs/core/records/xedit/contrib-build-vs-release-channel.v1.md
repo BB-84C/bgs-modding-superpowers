@@ -6,7 +6,7 @@ domains: [xedit, install-planning]
 appliesTo:
   games: [SkyrimLE, SkyrimSE, SkyrimAE, SkyrimVR, Fallout4, Fallout4VR, Fallout3, FalloutNV, Starfield]
 canonical:
-  answer: Two reference sources exist for the agent-friendly xEdit binary. (1) Local contrib dev build at `D:\TES5Edit-contrib\Build\` (or wherever the developer's TES5Edit-contrib checkout lives) — continuously rebuilt during fork development, captures unreleased contract features and fixes. (2) GitHub release artifacts fetched via the plugin's `scripts/fetch-xedit-release.ps1` from `BB-84C/TES5Edit` — tagged stable releases with reproducible manifests. For developers working on the xEdit fork or needing latest contract features (current contract 0.20 adds WRLD parent, reverse navigation, multi-pattern OR), use the contrib build. For end-user installs, reproducible modpack chains, or any scenario where the user is not authoring the binary, use the release channel. When ambiguous (deployed install, third-party support), ask which source the user wants before swapping.
+  answer: Two reference sources exist for the agent-friendly xEdit binary. (1) Local contrib dev build at `<XEDIT_CHECKOUT>\Build\` (or wherever the developer's TES5Edit-contrib checkout lives) — continuously rebuilt during fork development, captures unreleased contract features and fixes. (2) GitHub release artifacts fetched via the plugin's `scripts/fetch-xedit-release.ps1` from `BB-84C/TES5Edit` — tagged stable releases with reproducible manifests. For developers working on the xEdit fork or needing latest contract features (current contract 0.20 adds WRLD parent, reverse navigation, multi-pattern OR), use the contrib build. For end-user installs, reproducible modpack chains, or any scenario where the user is not authoring the binary, use the release channel. When ambiguous (deployed install, third-party support), ask which source the user wants before swapping.
   confidence: high
 queryKeys:
   - xEdit reference source
@@ -36,7 +36,7 @@ schemaVersion: 1
 
 ### Source 1: local contrib dev build
 
-Path (BB84's machine): `D:\TES5Edit-contrib\Build\`. Other developer machines will have their own equivalent — the convention is `<contrib-checkout>/Build/` after running the Delphi build.
+Path (BB84's machine): `<XEDIT_CHECKOUT>\Build\`. Other developer machines will have their own equivalent — the convention is `<contrib-checkout>/Build/` after running the Delphi build.
 
 What it produces:
 - `xEdit.exe` (32-bit)
@@ -93,7 +93,7 @@ See `engine.xedit-stale-detection-via-hash.v1` for the SHA-256 method that compa
 ```powershell
 # Determine reference source by user role
 if ($UserIsContribDev -or $NeedsUnreleasedFeatures) {
-  $RefSource = "D:\TES5Edit-contrib\Build\xEdit64.exe"
+  $RefSource = "<XEDIT_CHECKOUT>\Build\xEdit64.exe"
 } else {
   # Run the plugin script to get latest release; it returns the unpacked binary path
   & "<plugin>\scripts\fetch-xedit-release.ps1" -MO2Root $MO2_Root

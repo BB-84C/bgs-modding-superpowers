@@ -126,7 +126,7 @@ Examples:
   ```json
   {
     "mcp": {
-      "xedit": { "env": { "BGS_MO2_ROOT": "D:\\Starfield MO2" } }
+      "xedit": { "env": { "BGS_MO2_ROOT": "<MO2_ROOT>" } }
     }
   }
   ```
@@ -135,7 +135,7 @@ Examples:
 
   ```toml
   [mcp_servers.xedit.env]
-  BGS_MO2_ROOT = "D:\\Starfield MO2"
+  BGS_MO2_ROOT = "<MO2_ROOT>"
   ```
 
 - Claude Code: edit the materialized plugin's `.mcp.json` env block, or set the env var in the shell that launches Claude Code.

@@ -117,7 +117,7 @@ Inherits the v2 INTEGRATION.md acceptance plan plus additions from oracle traps:
 
 | Test | Method | Pass criterion |
 |---|---|---|
-| T1 11-tool coverage | All against `B:\WastelandBlues 2.0` (803 mods / 421k files) | Bounded output, <5s per call, no truncation crash, asset results match `mo2-assets` CLI |
+| T1 11-tool coverage | All against `<MO2_ROOT>` (803 mods / 421k files) | Bounded output, <5s per call, no truncation crash, asset results match `mo2-assets` CLI |
 | Live-detect ladder | MO2 closed → open → re-call `mo2_status` | First offline; second online + correct PID + all 3 tiers reported |
 | Plan/apply (toggle) | `mo2_toggle_mod plan` → `apply` | Diff matches; snapshot present; audit logged with plan_id chain |
 | Lease enforcement | Plan → manually touch modlist.txt → apply | Refused with `lease_violation` + drifted file details |
@@ -141,7 +141,7 @@ Inherits the v2 INTEGRATION.md acceptance plan plus additions from oracle traps:
 
 ## See also
 
-- `D:\awesome-bgs-mod-master\.opencode\artifacts\mo2-mcp-design\INTEGRATION.md` — full design synthesis (v3)
+- `<REPO_ROOT>\.opencode\artifacts\mo2-mcp-design\INTEGRATION.md` — full design synthesis (v3)
 - `.opencode/artifacts/mo2-mcp-design/IMPLEMENTATION-TRAPS.md` — 41 oracle-identified traps
 - `.opencode/artifacts/mo2-mcp-design/librarian-alpha-full.md` — 893-line mobase + charrdge recon
 - `.opencode/artifacts/mo2-mcp-design/librarian-beta-source-pins.md` — MCP spec elicitation + filesystem-mcp + git source pins

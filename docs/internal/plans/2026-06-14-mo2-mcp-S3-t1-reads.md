@@ -680,7 +680,7 @@ Then start S4 (T2 metadata writes + core T3 mutations).
 
 ## End-of-S3 acceptance gate (run before S4)
 
-Against real `B:\WastelandBlues 2.0` (FO4, 803 mods, 421k files):
+Against real `<MO2_ROOT>` (FO4, 803 mods, 421k files):
 
 | Tool | Method | Pass |
 |---|---|---|

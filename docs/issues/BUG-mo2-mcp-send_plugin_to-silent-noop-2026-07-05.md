@@ -3,7 +3,7 @@
 > **GitHub issue: https://github.com/BB-84C/bgs-modding-superpowers/issues/22** (filed 2026-07-05, BB84 将在 parallel session 修复)
 > **2026-07-05 追加判别 (最终证据矩阵见 issue #22)**: (a) xEdit 完全关闭后 rows 复现 → VFS-lock 理论排除; (b) broker 内存态 (`mo2_pluginlist enrich`) 同样未变 → 非 plugins.txt 写回滞后; (c) 预存插件 `BB84_DevKit.esm` 第一次挪动成功、紧接的两次回挪全部 no-op → 非"新装插件"单因子, 呈竞态/连续挪动敏感; (d) 头号嫌疑 = mutation 路径新增的 auto GUI refresh 用旧态回读冲掉刚 set 的 priority (45-memory rules 1-2 同族)。当前残留态: DevKit 在 fuel/O2 之间 (line 136, 记录不相交无害), Default_Settings_Patch 在末位 (功能等价)。
 
-**Date**: 2026-07-05 | **Env**: D:\Starfield MO2, profile BB84自用2, MO2 live (broker connected, pid 39596), 177-line plugins.txt, 12 foreign officials
+**Date**: 2026-07-05 | **Env**: <MO2_ROOT>, profile BB84自用2, MO2 live (broker connected, pid 39596), 177-line plugins.txt, 12 foreign officials
 
 ## Symptom
 

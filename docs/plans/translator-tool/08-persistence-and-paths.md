@@ -9,7 +9,7 @@ The user has pre-approved touching `bgs-kb`'s storage location to consolidate ev
 ```
 
 `~` resolves correctly on all platforms:
-- Windows: `C:\Users\<name>\.bgs-modding-superpowers\`
+- Windows: `<USERPROFILE>\.bgs-modding-superpowers\`
 - Linux: `$HOME/.bgs-modding-superpowers/`
 - macOS: `$HOME/.bgs-modding-superpowers/`
 

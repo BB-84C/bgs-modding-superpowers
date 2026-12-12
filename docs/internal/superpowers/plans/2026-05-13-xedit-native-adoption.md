@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Remove the legacy hook/wrapper xEdit control path, move the surviving MO2-facing xEdit client responsibilities next to `mo2-vfs-launcher`, and make native xEdit automation from `D:\TES5Edit-contrib` the only owner of xEdit business semantics.
+**Goal:** Remove the legacy hook/wrapper xEdit control path, move the surviving MO2-facing xEdit client responsibilities next to `mo2-vfs-launcher`, and make native xEdit automation from `<XEDIT_CHECKOUT>` the only owner of xEdit business semantics.
 
 **Architecture:** Keep `tools/mo2-vfs-launcher` generic, add an xEdit-specific outer client beside it, and route all real xEdit work through native `-automation-serve` / `-automation-call` instead of wrapper-owned conflict/index/hook behavior. The external client continues to own session-scoped `plugins.txt`, launcher normalization, MO2/control-plane launch, PID lifecycle, and artifact preservation.
 
@@ -712,7 +712,7 @@ Create `tools/mo2-vfs-launcher/xedit-client.md` with this core content:
 
 `xedit-client.ps1` is the MO2-facing outer client for native xEdit automation.
 
-It does not own records, conflicts, jobs, scripts, or patch semantics. Those belong to native xEdit in `D:\TES5Edit-contrib`.
+It does not own records, conflicts, jobs, scripts, or patch semantics. Those belong to native xEdit in `<XEDIT_CHECKOUT>`.
 
 It owns only:
 

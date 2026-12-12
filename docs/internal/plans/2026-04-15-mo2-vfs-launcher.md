@@ -237,7 +237,7 @@ git commit -m "feat: add xedit cli mo2 launcher handoff"
 
 **Step 1: Identify a mod-only probe target in the `CK与调试` profile**
 
-Run the minimum inspection needed against `B:\WastelandBlues 2.0` to choose one file that is visible through MO2/profile semantics and absent from the plain game view.
+Run the minimum inspection needed against `<MO2_ROOT>` to choose one file that is visible through MO2/profile semantics and absent from the plain game view.
 
 **Step 2: Capture the normal-shell baseline**
 
@@ -249,7 +249,7 @@ Expected: the chosen mod-only file is not visible or the plugins view differs fr
 Run a real command shaped like:
 
 ```bash
-& "B:\WastelandBlues 2.0\ModOrganizer.exe" -p "CK与调试" run -e "OpenCodeVfsLauncher" -a "..."
+& "<MO2_ROOT>\ModOrganizer.exe" -p "CK与调试" run -e "OpenCodeVfsLauncher" -a "..."
 ```
 
 Expected: the probe now sees the mod-only file and reports the profile-backed `plugins.txt` state.

@@ -17,7 +17,7 @@
 - **Seed rule `LOAD001`** (CRITICAL): refuses operations against a file not in the active load order, with `appliesTo` covering the read-side tools and the atomic-passthrough escape valve.
 - **Rule registry mechanism** decoupled from the pipeline (`tools/xedit-mcp/src/rules/`), one file per rule; ready to accept the remaining nine seed rules from spec §6 as later batches land their target tools.
 - **Append-only JSONL audit logger** with a documented best-effort / never-throws contract (`audit.ts`).
-- **Curated 49-command capabilities digest** matched against the live xEdit fork source; `keyArgs` independently verified against `D:\TES5Edit-contrib\xEdit\xeAutomationCommands*.pas` during Batch 1.
+- **Curated 49-command capabilities digest** matched against the live xEdit fork source; `keyArgs` independently verified against `<XEDIT_CHECKOUT>\xEdit\xeAutomationCommands*.pas` during Batch 1.
 - **Skills layer** under `.opencode/skills/`:
   - `xedit-automation/SKILL.md` — hub: capability digest + routing doctrine (CLI vs MCP vs sub-agent) + anti-pattern bans + confidence/dry-run discipline + role-agnostic delegation recipes.
   - `xedit-automation/xedit-knowledgebase.md` — deep reference covering all 49 commands, error-code namespace, save semantics, locator format, UESP CK wiki pointer, glossary, lessons log.
