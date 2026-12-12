@@ -198,7 +198,20 @@ static func import_partial(bytes: PackedByteArray, game: String) -> Dictionary:
 			return _reject("partial_budget", "parts")
 		var parsed := _geometry_arrays(p,Vector3.ZERO,1.0)
 		if not parsed.ok: return parsed
+		var authored := false
+		if p.get("normals") is Array and p.normals.size()==int(p.vertex_count):
+			var m: Array=p.source_world_matrix_row_major
+			var f:=Basis(Vector3(m[0],m[4],m[8]),Vector3(m[1],m[5],m[9]),Vector3(m[2],m[6],m[10]))
+			if absf(f.determinant())>0.000001:
+				var normals:=PackedVector3Array()
+				var basis:=f.inverse().transposed()
+				for n in p.normals:
+					if not Bounds._float_tuple(n,3): return _reject("partial_normal", "parts.normals")
+					var v: Vector3=basis*Vector3(n[0],n[1],n[2])
+					normals.append(Vector3(v.x,v.z,-v.y).normalized())
+				parsed.arrays[Mesh.ARRAY_NORMAL]=normals
+				authored=true
 		var mesh := ArrayMesh.new()
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,parsed.arrays)
-		rows.append({"mesh":mesh,"name":p.name,"block_index":p.block_index,"texture_set_block":p.texture_set_block})
+		rows.append({"mesh":mesh,"name":p.name,"block_index":p.block_index,"texture_set_block":p.texture_set_block,"authored_normals":authored})
 	return {"ok":true,"parts":rows,"texture_sets":data.texture_sets}

@@ -1325,7 +1325,7 @@ struct Parser {
                 keys.emplace(tx,key);
                 bindings.push_back(Json::Object{{"texture_set_block",tx},{"texture_keys",Json::Array{key}}});
             }
-            Json::Array pos,uv,ix;
+            Json::Array pos,uv,ix,normals;
             size_t dropped=0;
             for(size_t k=0;k<s.indices.size();k+=3) {
                 const auto a=s.indices[k], c=s.indices[k+1], d=s.indices[k+2];
@@ -1339,9 +1339,21 @@ struct Parser {
             if(parts.size()>=96||triangle_total+ix.size()/3>150000)fail("resource_limit","Skyrim BTO preview geometry",b.offset,"Tile publication budget exceeded");
             triangle_total+=ix.size()/3;
             for(const auto& v:s.vertices){pos.push_back(vector_json(v.position));uv.push_back(uv_json({v.uv.x*uv_scale.x+uv_off.x,v.uv.y*uv_scale.y+uv_off.y}));}
+            // Both admitted BS100 descriptors store normal.xyz as three bytes at
+            // offset 20. Tangents are not needed for this diffuse projection.
+            const auto stride=unsigned(desc&15)*4;
+            const auto vertex_at=b.offset+probe.offset()+8;
+            for(size_t k=0;k<s.vertices.size();++k){
+                const auto* n=file.bytes.data()+vertex_at+k*stride+20;
+                const auto lane=[](uint8_t v){return float(v)*(2.f/255.f)-1.f;};
+                Vec3 normal{lane(n[0]),lane(n[1]),lane(n[2])};
+                const auto length=normal.x*normal.x+normal.y*normal.y+normal.z*normal.z;
+                if(length<.5f||length>1.5f){normals.clear();break;}
+                normals.push_back(vector_json(normal));
+            }
             parts.push_back(Json::Object{{"block_index",i},{"name",s.name},{"texture_set_block",tx},
                 {"source_local_matrix_row_major",matrix_json(s.local)},{"source_world_matrix_row_major",matrix_json(m)},
-                {"positions",std::move(pos)},{"uvs",std::move(uv)},{"vertex_count",s.vertices.size()},{"triangle_count",ix.size()/3},
+                {"positions",std::move(pos)},{"uvs",std::move(uv)},{"normals",std::move(normals)},{"vertex_count",s.vertices.size()},{"triangle_count",ix.size()/3},
                 {"indices",std::move(ix)},{"dropped_triangles",dropped}});
           }catch(const Error& e){omitted.push_back(Json::Object{{"block_index",i},{"code",e.code()},{"detail",e.what()}});}
           out.shapes.resize(before);

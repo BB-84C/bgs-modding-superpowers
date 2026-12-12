@@ -12,6 +12,9 @@ render_mode cull_disabled, unshaded;
 uniform vec3 lod_sun_direction = vec3(0.42,0.79,0.44);
 uniform vec3 lod_sun_color = vec3(1.0,0.97,0.90);
 uniform bool snow_variant = false;
+uniform bool use_authored_normals = false;
+uniform bool tile_repeat = false;
+uniform sampler2D tiled_color : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform bool bound_atlas_irradiance = false;
 uniform sampler2D color_image : source_color, filter_linear_mipmap, repeat_disable;
 uniform sampler2D owner_image : filter_nearest, repeat_disable;
@@ -39,10 +42,10 @@ void fragment() {
 	ivec2 extent = textureSize(owner_image,0);
 	if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,extent))) discard;
 	if (int(round(texelFetch(owner_image,cell,0).r*255.0)) != object_level) discard;
-	vec4 texel = use_color_image ? texture(color_image,UV) : vec4(0.34,0.34,0.30,1.0);
+	vec4 texel = use_color_image ? (tile_repeat ? texture(tiled_color,UV) : texture(color_image,UV)) : vec4(0.34,0.34,0.30,1.0);
 	if (alpha_capable && clip_enabled && !alpha_pass(texel.a)) discard;
 	vec3 n_view = normalize(cross(dFdx(VERTEX), dFdy(VERTEX)));
-	vec3 n = mat3(INV_VIEW_MATRIX) * (dot(n_view, VIEW) < 0.0 ? -n_view : n_view);
+	vec3 n = mat3(INV_VIEW_MATRIX) * (use_authored_normals ? normalize(NORMAL) : (dot(n_view, VIEW) < 0.0 ? -n_view : n_view));
 	// Object packets have no vertex normals. Use the same directional light as
 	// terrain, with a neutral diffuse floor instead of double-sided sky-only BRDF.
 	float diffuse = clamp(0.25 + 0.75*dot(n,lod_sun_direction),0.0,1.0);
@@ -83,6 +86,32 @@ static func ownership(bounds: Array, near: Array, tiles: Array, resident: Dictio
 	return image
 
 
+# A stock MountainSlab BC1 chain stops at 2x2 while Godot's Image requires
+# a complete chain for mipmapped upload. Keep every authored mip; add just 1x1.
+static func _mountain_bc1(data: PackedByteArray) -> Image:
+	if data.size()<136 or data.slice(0,4).get_string_from_ascii()!="DDS " or data.slice(84,88).get_string_from_ascii()!="DXT1":
+		return null
+	if data.decode_u32(4)!=124 or data.decode_u32(76)!=32 or data.decode_u32(112)!=0:
+		return null
+	var h := int(data.decode_u32(12))
+	var w := int(data.decode_u32(16))
+	if w!=h or w<4 or w>4096 or w&(w-1):
+		return null
+	var extent:=128
+	var levels:=0
+	var n:=w
+	while n>=1:
+		extent+=maxi(1,(n+3)>>2)*maxi(1,(n+3)>>2)*8
+		levels+=1
+		n>>=1
+	if levels-1!=int(data.decode_u32(28)) or data.size()!=extent-8:
+		return null
+	var payload:=data.slice(128)
+	payload.append_array(data.slice(data.size()-8))
+	var image:=Image.create_from_data(w,h,true,Image.FORMAT_DXT1,payload)
+	return image if image!=null and not image.is_empty() else null
+
+
 static func _pin(row: Variant, cap: int) -> PackedByteArray:
 	if not row is Dictionary or not row.get("path") is String or not row.get("sha256") is String:
 		return PackedByteArray()
@@ -114,6 +143,7 @@ static func attach(root: Node3D, bytes: PackedByteArray, stream_state: Dictionar
 	var fallback := ImageTexture.create_from_image(gray)
 	var textures := {}
 	var texture_gaps := {}
+	var atlas_approximations := {}
 	var alpha_atlases := {}
 	for row in layer.tiles:
 		# v1 jobs without the explicit alpha list are old frozen BTO jobs;
@@ -124,9 +154,19 @@ static func attach(root: Node3D, bytes: PackedByteArray, stream_state: Dictionar
 		var row: Dictionary = layer.textures[key]
 		var data := _pin(row,33554432)
 		var image := Image.new()
-		var rc := image.load_png_from_buffer(data) if row.path.ends_with(".png") else image.load_dds_from_buffer(data)
-		if rc == OK and image.get_width() <= 8192 and image.get_height() <= 8192:
-			var uploaded := TextureUpload.create(image, alpha_atlases.has(key))
+		var mountain := str(key).begins_with("textures/landscape/mountains/")
+		if mountain:
+			var recovered := _mountain_bc1(data)
+			if recovered != null:
+				image = recovered
+				atlas_approximations[key] = "one absent 1x1 BC1 mip regenerated from the last authored block"
+		if image.is_empty():
+			if row.path.ends_with(".png"):
+				image.load_png_from_buffer(data)
+			else:
+				image.load_dds_from_buffer(data)
+		if not image.is_empty() and image.get_width() <= 8192 and image.get_height() <= 8192:
+			var uploaded := TextureUpload.create(image, alpha_atlases.has(key) and not mountain)
 			if uploaded != null:
 				textures[key] = uploaded
 		if not textures.has(key):
@@ -179,8 +219,12 @@ static func attach(root: Node3D, bytes: PackedByteArray, stream_state: Dictionar
 				for atlas in result.get("texture_sets",[result.get("atlas",{})]):
 					if int(atlas.get("texture_set_block",-1)) == int(part.texture_set_block): key = str(atlas.texture_keys[0])
 				material.set_shader_parameter("color_image",textures.get(key,fallback))
-				material.set_shader_parameter("alpha_capable",textures.has(key))
-				material.set_shader_parameter("clip_enabled",textures.has(key))
+				var tiled := key.begins_with("textures/landscape/mountains/")
+				material.set_shader_parameter("tile_repeat",tiled)
+				if tiled: material.set_shader_parameter("tiled_color",textures.get(key,fallback))
+				material.set_shader_parameter("use_authored_normals",part.get("authored_normals",false))
+				material.set_shader_parameter("alpha_capable",textures.has(key) and not tiled)
+				material.set_shader_parameter("clip_enabled",textures.has(key) and not tiled)
 				material.set_shader_parameter("alpha_threshold",0.45)
 			if not textures.has(key):
 				texture_gaps[key] = true
@@ -214,7 +258,7 @@ static func attach(root: Node3D, bytes: PackedByteArray, stream_state: Dictionar
 	root.add_child(container)
 	return {"ok":true,"tiles":accepted.size(),"levels":stats,"triangles":triangles,"parts":nodes.size(),
 		"build_ms":layer.get("build_ms"),"packet_bytes":layer.get("packet_bytes"),"authored_atlas_parts":authored_parts,"texture_gaps":texture_gaps.keys(),"skipped":skipped,
-		"omissions":accepted.reduce(func(t,row): return t+int(row.omitted),0),
+		"omissions":accepted.reduce(func(t,row): return t+int(row.omitted),0),"atlas_approximations":atlas_approximations,
 		"partial_tiles":accepted.filter(func(row): return row.command=="inspect-objects-partial" and int(row.get("level",0))>0).map(func(row): return {"tile":row.tile,"omitted_parts":row.get("approximations",[]),"dropped_triangles":row.get("dropped_triangles",0)})}
 
 
