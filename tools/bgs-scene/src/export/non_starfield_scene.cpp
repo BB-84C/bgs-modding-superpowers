@@ -117,6 +117,8 @@ constexpr std::string_view accepted_notes[]{
     // authored bind pose; bones and weights are not evaluated.
     "NIF skin dependency on block ",
     "skinned_geometry_admitted_bind_pose:block ",
+    "skinned_bind_pose_approx:block ",
+    "NIF block type BSDecalPlacementVectorExtraData at ",
     "skinned_strip_triangle_count:block ",
     // A NiAlphaProperty cutout is projected as an alpha test instead of an opaque card.
     "alpha_test_projected_from_nif:block ",

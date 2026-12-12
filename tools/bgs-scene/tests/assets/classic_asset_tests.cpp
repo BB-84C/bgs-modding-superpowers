@@ -241,7 +241,32 @@ void transmissive_vs_decal() {
             "authored source-over glass uses texture alpha even at scalar alpha 1; decal/cutout stay tested");
     }
 }
+void actor_partition_tests() {
+    // BS100 FaceGen: the partition's first dword is UV, never inline XYZ.
+    Fixture f;f.extra_types={"BSDynamicTriShape","BSDismemberSkinInstance","NiSkinPartition"};
+    f.types[1]=4;f.types.push_back(5);f.types.push_back(6);
+    auto& sh=f.blocks[1];sh.patch(sh.at["skin"],4);sh.b.resize(sh.at["descriptor"]);
+    constexpr uint64_t descriptor=(uint64_t(2|64)<<44)|1;
+    sh.u64(descriptor);sh.u16(0);sh.u16(3);sh.u32(0);sh.u32(0);sh.mark("dynamic_size");sh.u32(48);
+    for(int i=0;i<3;++i){sh.f(float(i));sh.f(1);sh.f(float(100+i));sh.f(0);}
+    Wire skin;skin.u32(none);skin.u32(5);skin.u32(0);skin.u32(0);skin.u32(1);skin.u16(0x101);skin.u16(32);
+    Wire part;part.u32(1);part.u32(12);part.u32(4);part.u64(descriptor);
+    for(int i=0;i<3;++i){part.u16(0x3800);part.u16(0x3c00);}
+    part.u16(3);part.u16(1);part.u16(0);part.u16(0);part.u16(0);
+    for(int i=0;i<6;++i)part.u8(0);
+    part.u64(descriptor);part.u16(0);part.u16(1);part.u16(2);
+    f.blocks.push_back(skin);f.blocks.push_back(part);f.rebuild();Memory src(f);
+    const auto actor=load_skyrim_ng_asset(src,"meshes/classic.nif");
+    const auto& face=actor.surfaces.at(0);
+    check(face.vertices.at(2).position.z==102.f&&face.vertices.at(0).uv.x==.5f&&face.indices.at(2)==2,
+        "dynamic actor must pair authored XYZ with partition UV and global triangle indices");
+    auto wrong=f;wrong.blocks[1].patch(wrong.blocks[1].at["dynamic_size"],32);wrong.rebuild();Memory bad_size(wrong);
+    rejects("malformed_input",[&]{load_skyrim_ng_asset(bad_size,"meshes/classic.nif");});
+    auto bad_skin=f;bad_skin.blocks[4].b.pop_back();bad_skin.rebuild();Memory bad_extent(bad_skin);
+    rejects("malformed_input",[&]{load_skyrim_ng_asset(bad_extent,"meshes/classic.nif");});
+}
 void tests() {
+    actor_partition_tests();
     transmissive_vs_decal();
     {
         Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags2"],1|(1<<6));

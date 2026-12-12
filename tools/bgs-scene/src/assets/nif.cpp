@@ -32,6 +32,10 @@ struct Parser {
     // whole block table is read because the skin block can follow its shape.
     std::map<uint32_t,std::array<uint32_t,3>> skin_instances;
     std::vector<uint32_t> pending_skinned_shapes;
+    // FaceGen keeps position and bitangent X in its own float4 buffer. UV,
+    // normal/tangent bytes and triangles still live in NiSkinPartition.
+    std::map<uint32_t,std::span<const uint8_t>> dynamic_positions;
+    std::map<uint32_t,std::vector<uint32_t>> skin_bones;
     // A classic NiTriShape holds a reference to its separate NiTriShapeData block,
     // which can follow it, so the geometry is resolved after the block table.
     std::map<size_t,uint32_t> classic_data_ref;
@@ -232,6 +236,20 @@ struct Parser {
         // material texturing them by world position), so a missing UV channel is admitted
         // and recorded rather than refused; the caller derives a planar UV from the model.
         const bool has_uv=(flags&2)!=0;
+        if(profile.bs_version==100&&b.type=="BSDynamicTriShape") {
+            const auto tris=r.u16(),vertices=r.u16();const auto data_size=r.u32();
+            if(skin==no_ref||!vertices||tris||data_size||(flags&1)||!(flags&64)||!has_uv)
+                fail("unsupported_feature","dynamic descriptor",descriptor_offset,"Expected BS100 partition-backed dynamic vertices");
+            const auto particles=r.u32(),bytes=r.u32();
+            if(particles||bytes!=size_t(vertices)*16||r.remaining()!=bytes)
+                fail("malformed_input","dynamic vertices",b.offset+r.offset(),"Dynamic XYZ/bitangent count or extent mismatch");
+            j["skin_ref"]=skin;j["shader_ref"]=shader;j["alpha_ref"]=alpha;j["block_index"]=index;
+            j["geometry_origin"]="BSDynamicTriShape float4 + NiSkinPartition";
+            j["dynamic_vertex_offset"]=b.offset+r.offset();j["dynamic_vertex_count"]=vertices;
+            dynamic_positions.emplace(index,r.bytes(bytes));
+            s.metadata=std::move(j);out.shapes.push_back(std::move(s));pending_skinned_shapes.push_back(out.shapes.size()-1);
+            return;
+        }
         if(!(flags&1))
             fail("unsupported_feature","vertex descriptor",descriptor_offset,"Descriptor declares no vertex position");
         if((flags&~allowed_flags)||(desc&((uint64_t(1)<<44)-1)&~allowed_low))
@@ -368,7 +386,22 @@ struct Parser {
             const auto vertex_offset=size_t(pb.offset)+r.offset();
             auto raw=r.bytes(data_size);
             s.vertices.reserve(vertex_count);
-            decode_vertices(raw.data(),vertex_count,layout,"NiSkinPartition",s,vertex_offset);
+            if(const auto positions=dynamic_positions.find(s.block);positions!=dynamic_positions.end()) {
+                if(positions->second.size()!=size_t(vertex_count)*16||(flags&1)||!(flags&2)||vertex_size>60||
+                    layout.uv_offset+4>vertex_size||(layout.shading_frames&&
+                    (layout.normal_offset+4>vertex_size||layout.tangent_offset+4>vertex_size)))
+                    fail("malformed_input","dynamic skin partition",pb.offset,"FaceGen streams disagree with the position owner");
+                // Present a checked interleaved view to the same vertex decoder.
+                layout.stride+=16;layout.position_size=16;layout.f32_position=true;
+                layout.uv_offset+=16;layout.normal_offset+=16;layout.tangent_offset+=16;
+                std::vector<uint8_t> combined(checked_multiply(vertex_count,layout.stride,"FaceGen vertices"));
+                for(size_t i=0;i<vertex_count;++i) {
+                    auto* dst=combined.data()+i*layout.stride;
+                    std::copy_n(positions->second.data()+i*16,16,dst);
+                    std::copy_n(raw.data()+i*vertex_size,vertex_size,dst+16);
+                }
+                decode_vertices(combined.data(),vertex_count,layout,"BSDynamicTriShape",s,vertex_offset);
+            } else decode_vertices(raw.data(),vertex_count,layout,"NiSkinPartition",s,vertex_offset);
             s.indices.clear();
             // Field order mirrored from nifly NiSkinPartition::Sync (src/Skin.cpp) for
             // user version 12 / stream 100, which is what both Skyrim lines use. The
@@ -448,6 +481,7 @@ struct Parser {
                 }
             }
             feature(out.unsupported,"skinned_geometry_admitted_bind_pose:block "+std::to_string(s.block));
+            if(profile.bs_version==100)feature(out.unsupported,"skinned_bind_pose_approx:block "+std::to_string(s.block));
         }
     }
     // A classic shape (BSVER 83) keeps only its identity here: the geometry lives in
@@ -828,7 +862,7 @@ struct Parser {
                         if(effects)fail("unsupported_feature","node effect refs",at,"Active node effects are not static base-color draws");
                     }
                     j["block_index"]=index;j["children"]=std::move(children);node_table.push_back(std::move(j));
-                } else if(b.type=="BSTriShape")shape(r,b,o,index,av(r,b,o,index));
+                } else if(b.type=="BSTriShape"||(profile.bs_version==100&&b.type=="BSDynamicTriShape"))shape(r,b,o,index,av(r,b,o,index));
                 else if(b.type=="BSMeshLODTriShape"||b.type=="BSSubIndexTriShape")lod_trishape(r,b,o,index);
                 else if(b.type=="NiTriShape"||b.type=="NiTriStrips"||b.type=="BSLODTriShape")classic_shape(r,b,o,index,av(r,b,o,index));
                 else if(b.type=="NiTriShapeData"||b.type=="NiTriStripsData") {
@@ -836,13 +870,20 @@ struct Parser {
                     feature(out.unconsumed,"opaque "+b.type+" block "+std::to_string(index));
                     r.skip(r.remaining());
                 }
-                else if(b.type=="NiSkinInstance") {
+                else if(b.type=="NiSkinInstance"||(profile.bs_version==100&&b.type=="BSDismemberSkinInstance")) {
                     // Data, partition and skin-transform refs plus the bone list; only
                     // the partition binding is needed for a bind-pose projection.
                     auto data=ref(r,b.offset,"skin data");auto partition=ref(r,b.offset,"skin partition");
                     auto transform=ref(r,b.offset,"skin transform");auto bones=r.u32();
                     skin_instances.emplace(index,std::array<uint32_t,3>{data,partition,transform});
-                    r.skip(r.remaining());(void)bones;
+                    count(r,bones,4,"skin bone references");
+                    for(uint32_t bone=0;bone<bones;++bone)skin_bones[index].push_back(ref(r,b.offset,"skin bone"));
+                    if(b.type=="BSDismemberSkinInstance") {
+                        const auto n=r.u32();count(r,n,4,"dismember body parts");
+                        if(r.remaining()!=size_t(n)*4)fail("malformed_input","dismember parts",b.offset+r.offset(),"Unexpected body-part list extent");
+                        entry["body_part_count"]=n;
+                    }
+                    r.skip(r.remaining());
                 }
                 else if(b.type.starts_with("BSSkin::")) {
                     // FO4 keeps a skinned mesh's geometry inline in the shape and puts the
@@ -1513,6 +1554,7 @@ struct Parser {
         std::vector<uint32_t> parents(blocks.size());for(const auto& o:objects)for(auto c:o.children)if(c!=no_ref&&++parents[c]>1)
             fail("unsupported_feature","node DAG",blocks[c].offset,"Multiple parents/duplicate child links require explicit instancing support");
         std::vector<bool> visited(blocks.size());
+        std::map<uint32_t,Mat4> bone_world;
         std::function<void(uint32_t,const Mat4&,size_t)> visit=[&](uint32_t i,const Mat4& parent,size_t depth) {
             if(i==no_ref)return;
             // validate() memoizes by block ID, not by footer-root depth. Bound
@@ -1525,9 +1567,28 @@ struct Parser {
             // and the decision is recorded by block.
             if(o.hidden) {feature(out.unsupported,"hidden_av_object_not_drawn:block "+std::to_string(i));return;}
             auto world=multiply(parent,o.local);if(o.shape)out.instances.push_back({o.shape_index,world});
+            if(!dynamic_positions.empty()&&o.node&&o.name=="NPC Head [Head]")bone_world.emplace(i,world);
             for(auto child:o.children)visit(child,world,depth+1);
         };
         for(auto root:roots)visit(root,identity_matrix(),0);
+        // FaceGen's main head already carries its bind translation. Other
+        // head-local parts often have an identity placement; attach only via
+        // the referenced and reachable head bone, never a guessed height.
+        for(auto& inst:out.instances) {
+            auto& s=out.shapes.at(inst.shape);
+            if(!dynamic_positions.contains(s.block))continue;
+            const auto skin=objects[s.block].skin_ref;
+            const auto root=skin_instances.at(skin)[2];
+            const auto& local=objects[s.block].local;
+            if(root==no_ref||objects[root].name!="BSFaceGenNiNodeSkinned"||
+               local.m[3]!=0 || local.m[7]!=0 || local.m[11]!=0)continue;
+            const auto it=skin_bones.find(skin);if(it==skin_bones.end())continue;
+            for(const auto bone:it->second)if(const auto found=bone_world.find(bone);found!=bone_world.end()) {
+                inst.world=multiply(found->second,local);
+                s.metadata["facegen_bind_bone"]=bone;
+                break;
+            }
+        }
         for(const auto& s:out.shapes)if(!visited[s.block])feature(out.unsupported,"Unreachable BSTriShape "+std::to_string(s.block));
         auto root_json=Json::array();for(auto r:roots)root_json.push_back(r);
         out.metadata["roots"]=std::move(root_json);out.metadata["blocks"]=std::move(table);out.metadata["strings"]=std::move(string_table);
