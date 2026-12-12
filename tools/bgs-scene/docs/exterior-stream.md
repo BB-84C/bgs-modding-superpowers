@@ -1,8 +1,31 @@
 # Resident exterior streaming
 
+## Live near-object edits
+
+`scene_apply_records {session: "sc_…", records: ["Preview.esp:0002AD11"]}`
+refreshes 1–16 distinct placed REFRs from the **original live xEdit session**.
+For a temporary edit start xEdit in `stock-owned-edit` mode and edit a private
+in-memory override. No save or renderer restart is required. The same command
+handles a new model-backed REFR and a winning override marked deleted or initially
+disabled. A record from another worldspace, a raw batch or a rebind request is
+refused; a physically removed record has no winner to read. This operation does
+not edit LAND, water planes or far LOD.
+
+The controller verifies the winning record, its CELL/WRLD ancestry and the live
+cell roster, and exports only the requested object packages. Godot acknowledges
+their manifest hashes before the controller reclaims them. The override takes
+precedence over any ordinary or prefetched draw with that full load-order ID.
+`data.records.applied` lists overlays in visible cells, `pending` lists those
+outside the window, and `removed` lists tombstones. A hidden prefetch is not
+visible. The last explicitly applied version appears when its current position's
+cell enters the window. `scene_capture` returns that same record state, the
+renderer PID and the actual camera; compare those along with the PNG. Session
+close discards the overlays. TES5 terrain contact lifts buried base placements
+only; it never pushes an already raised object farther above the terrain.
+
 ## Starfield fixed-world BTD
 
-Use `scene_start {session, worldspace, grid, stream: true, windowSize}` with a stock read-only xEdit session. Starfield uses the same perspective `scene_camera`, `scene_capture`, `scene_status` and `scene_close` calls. Coordinates are native Starfield units with 100 units per cell (Godot Z = −native Y); the camera stays within the authored BTD footprint. The odd window has the same meaning as for LAND, clipped to that footprint. Starfield defaults to 3×3; `windowSize: 1` measures one cell, and `windowSize: 5` requests a 5×5 object window.
+Use `scene_start {session, worldspace, grid, stream: true, windowSize}` with a stock read-only or stock-owned-edit xEdit session. Starfield uses the same perspective `scene_camera`, `scene_capture`, `scene_status` and `scene_close` calls. Coordinates are native Starfield units with 100 units per cell (Godot Z = −native Y); the camera stays within the authored BTD footprint. The odd window has the same meaning as for LAND, clipped to that footprint. Starfield defaults to 3×3; `windowSize: 1` measures one cell, and `windowSize: 5` requests a 5×5 object window.
 
 The resident Godot worker loads BTD terrain once. Two background producers prioritize the camera cell and then the next two cells in the last movement direction (the initial heading comes from the camera). A prefetched cell is attached but hidden outside the visible window; crossing into it reveals the completed cell and does not repeat the export. Other cells in the window fill in the background. Mount ACK verifies the manifest SHA before deleting each on-disk package, and leaving a cell releases its object nodes and signed normal texture handles. Returning to a dropped cell re-exports its objects from the shared frozen cache. The camera reply lists entered cells, per-cell export/ready elapsed times, remaining pending cells, and the renderer PID. Fixed BTD terrain stays visible while object cells change. Stock fixed-world support only; MO2 and unattended CLI routes are still classic-only.
 

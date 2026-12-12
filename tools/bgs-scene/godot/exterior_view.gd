@@ -102,6 +102,11 @@ var _ground_meshes: Array[MeshInstance3D] = []
 var _stream_object_lod: Dictionary = {}
 var _stream_directory := ""
 var _stream_cell_roots: Dictionary = {}
+# Base draw membership belongs to a mounted/prefetched cell; record edits
+# remain session-local and take precedence over stale package completion.
+var _stream_base_draws: Dictionary = {}
+var _stream_edits: Dictionary = {}
+var _stream_edit_revision := 0
 var _stream_pending: Dictionary = {}
 var _stream_ring_materials: Array[ShaderMaterial] = []
 var _stream_mask: ImageTexture
@@ -1065,7 +1070,8 @@ func _load_object_packages() -> Dictionary:
 	return total
 
 
-func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: Node3D = null) -> Dictionary:
+func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: Node3D = null,
+		cell_key: String = "", explicit_edit: bool = false) -> Dictionary:
 	var raw := _read(str(package_cfg.path), int(package_cfg.bytes), 268435456)
 	if raw.is_empty() or _sha(raw) != str(package_cfg.sha256):
 		_fail("package_pin", 65)
@@ -1151,7 +1157,8 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 		if not instance_min.has(instance) or lowest < float(instance_min[instance][0]):
 			instance_min[instance] = [lowest, lowest_x, lowest_y]
 	var offsets: Dictionary = {}
-	if bool(_config.get("ground_objects", true)) and not _terrain.is_empty():
+	# A live xEdit position is authoritative, including deliberately raised Z.
+	if not explicit_edit and bool(_config.get("ground_objects", true)) and not _terrain.is_empty():
 		var heights: Dictionary = {}
 		for key in _terrain_cells.keys():
 			heights[key] = _terrain_cells[key].heights
@@ -1168,11 +1175,9 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 				ground = LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
 			if _terrain_source == "land_layers" and str(scene.get("game", "")) == "fallout4":
 				tolerance = FO4_LAND_CONTACT_TOLERANCE_BU
-			var offset := float(values[0]) - ground
-			if is_finite(tolerance):
-				offset = _ground_contact_offset(float(values[0]), ground, tolerance)
-				if not is_finite(offset):
-					continue
+			var offset := _ground_contact_offset(float(values[0]), ground, tolerance) if is_finite(tolerance) else _skyrim_ground_lift(float(values[0]), ground)
+			if not is_finite(offset):
+				continue
 			offsets[instance] = offset
 			grounded += 1
 
@@ -1208,6 +1213,13 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 		if bool(object_material.get_shader_parameter("has_normal")):
 			normal_mapped += 1
 		node.transform = _basis(positioned)
+		if not cell_key.is_empty():
+			var id := instance.to_lower()
+			if not _stream_base_draws.has(cell_key): _stream_base_draws[cell_key] = {}
+			var by_record: Dictionary = _stream_base_draws[cell_key]
+			if not by_record.has(id): by_record[id] = []
+			by_record[id].append(node)
+			node.visible = not _stream_edits.has(id)
 		root.add_child(node)
 		if _config.has("overview_clearance"):
 			_occluder_bounds.append({"instance": instance, "bounds": node.global_transform * mesh.get_aabb()})
@@ -1217,6 +1229,13 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
 		"missing": missing, "normal_mapped_draws": normal_mapped, "texture_count": _package_images.size() + _package_signed_normals.size(),
 		"unique_placements": local_instances.size()}
+
+
+## TES5: preserve authored height above the terrain, e.g. a barrel on a
+## raised wooden platform. Adding (lowest - terrain) used to double that gap.
+static func _skyrim_ground_lift(lowest_z: float, terrain_z: float) -> float:
+	var lift := terrain_z - lowest_z
+	return lift if is_finite(lift) and lift > 0.0 else NAN
 
 
 ## Snap only plausible terrain contacts; hanging meshes and raised structures
@@ -1601,7 +1620,7 @@ func _stream_mount(key: String, spec: Dictionary) -> void:
 		_surface_cache.clear()
 		_material_cache.clear()
 		_package_images.clear()
-		_load_objects(pin, seen, holder)
+		_load_objects(pin, seen, holder, key)
 		if _fail_code != 0:
 			return
 	_stream_cell_roots[key] = holder
@@ -1627,7 +1646,7 @@ func _stream_mount_btd(key: String, spec: Dictionary) -> void:
 		_surface_cache.clear()
 		_material_cache.clear()
 		_package_images.clear()
-		_load_objects(pin, _stream_cell_seen[key], _stream_cell_roots[key])
+		_load_objects(pin, _stream_cell_seen[key], _stream_cell_roots[key], key)
 		if _fail_code != 0:
 			return
 		_stream_cell_normal_rids[key].append_array(_owned_normal_rids)
@@ -1650,6 +1669,7 @@ func _stream_apply(message: Dictionary) -> void:
 			_world.remove_child(holder)
 			holder.queue_free()
 			_stream_cell_roots.erase(key)
+			_stream_base_draws.erase(key)
 			_terrain_cells.erase(key)
 			if _stream_cell_normal_rids.has(key):
 				_stream_free_normals(_stream_cell_normal_rids[key])
@@ -1701,6 +1721,73 @@ func _stream_apply(message: Dictionary) -> void:
 		material.set_shader_parameter("resident_rect", Vector3(origin.x, origin.y, size))
 
 
+func _stream_edit_state() -> Dictionary:
+	var applied: Array = []
+	var pending: Array = []
+	var removed: Array = []
+	for edit in _stream_edits.values():
+		if edit.action != "upsert":
+			removed.append(edit.instance_id)
+			continue
+		# A prefetched BTD root is not a visible cell. Never draw its overlay early.
+		var mount: Node3D = _stream_cell_roots.get(edit.cell)
+		var active := mount != null and mount.visible
+		edit.root.visible = active
+		if active: applied.append(edit.instance_id)
+		else: pending.append(edit.instance_id)
+	return {"revision":_stream_edit_revision,"applied":applied,"pending":pending,"removed":removed}
+
+
+func _stream_apply_records(message: Dictionary) -> void:
+	var staged: Dictionary = {}
+	var accepted: Array = []
+	var packages: Array = []
+	var updates: Array = []
+	for edit in message.edits:
+		var id := str(edit.instance_id).to_lower()
+		var row := {"instance_id":edit.instance_id,"action":edit.action,
+			"source_file":edit.source_file,"parent_cell":edit.parent_cell,"draws":0}
+		var entry := {"action":edit.action,"instance_id":edit.instance_id,"root":null,"rids":[]}
+		if edit.action == "upsert":
+			var holder := Node3D.new()
+			holder.visible = false
+			_world.add_child(holder)
+			_surface_cache.clear()
+			_material_cache.clear()
+			_package_images.clear()
+			var seen: Dictionary = {}
+			var stats := _load_objects(edit.package,seen,holder,"",true)
+			if _fail_code != 0: return
+			if seen.size()!=1 or not seen.has(id) or int(stats.instances)==0:
+				_fail("stream_edit_membership",65)
+				return
+			entry.root = holder
+			entry.rids = _owned_normal_rids.duplicate()
+			_owned_normal_rids.clear()
+			entry["cell"] = edit.cell
+			packages.append(edit.package.sha256)
+			row["cell"] = edit.cell
+			row["translation"] = edit.translation
+			row["draws"] = stats.instances
+		staged[id] = entry
+		accepted.append(edit.instance_id)
+		updates.append(row)
+	# No visible state changes until every replacement resource has loaded.
+	for id in staged:
+		for cell in _stream_base_draws.values():
+			for draw in cell.get(id,[]): draw.visible=false
+		if _stream_edits.has(id):
+			var previous: Dictionary = _stream_edits[id]
+			if previous.root != null:
+				previous.root.visible = false
+				previous.root.queue_free()
+				_stream_free_normals(previous.rids)
+		_stream_edits[id]=staged[id]
+	_stream_edit_revision += 1
+	_stream_publish("%d.json"%_stream_seq,{"ok":true,"seq":_stream_seq,"pid":OS.get_process_id(),
+		"accepted":accepted,"package_sha256":packages,"updates":updates,"records":_stream_edit_state()})
+
+
 func _stream_visible_keys() -> Array:
 	var keys: Array = []
 	for key in _stream_cell_roots:
@@ -1719,7 +1806,8 @@ func _stream_process() -> void:
 		_shoot()
 		if _fail_code == 0:
 			_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq,
-				"frame": _frames.pop_back(), "resident_keys": _stream_visible_keys()})
+				"frame": _frames.pop_back(), "resident_keys": _stream_visible_keys(),
+				"records":_stream_edit_state()})
 		_stream_pending = {}
 		return
 	var request := _stream_directory.path_join("request-%d.json" % (_stream_seq + 1))
@@ -1738,12 +1826,16 @@ func _stream_process() -> void:
 		_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq})
 		quit(_fail_code)
 		return
+	if message.get("op") == "apply-records":
+		_stream_apply_records(message)
+		return
 	if message.get("op") not in ["frame", "update"]:
 		_fail("stream_operation", 65)
 		return
 	_stream_apply(message)
 	if _fail_code != 0:
 		return
+	if not _stream_edits.is_empty(): _stream_edit_state()
 	_poses = [message.pose]
 	_pose_index = 0
 	_begin_pose()

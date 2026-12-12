@@ -774,7 +774,7 @@ def run(args):
         with CellCache(builder.cell, workers=2, cancel=builder.cancel) as cache:
             live = LiveWindow(renderer, cache, size)
             if args.interactive:
-                serve(W, live, poses[0], result, lod['levels'][0]['world_rect'])
+                serve(W, live, poses[0], result, lod['levels'][0]['world_rect'], builder=builder)
             else:
                 for i, pose in enumerate(poses):
                     delay = 0 if i == 0 and job.get('capture_cold_start') else float(job.get('wait_for_camera_cell_s', 0.0))
@@ -793,7 +793,7 @@ def run(args):
     return result
 
 
-def serve(W, live, initial, result, bounds, *, starfield=False):
+def serve(W, live, initial, result, bounds, *, starfield=False, builder=None):
     def publish(**row):
         print(json.dumps(row, ensure_ascii=True, allow_nan=False), flush=True)
 
@@ -845,8 +845,15 @@ def serve(W, live, initial, result, bounds, *, starfield=False):
                     movement = live.camera(pose)
                     camera, _ = live.sync(force=True)
                 publish(ok=True, seq=seq, movement=movement, camera=camera['camera'], ground=camera['ground'])
+            elif msg['op'] == 'apply-records':
+                from exterior_records import apply_records
+                if type(seq) is not int or seq < 1:
+                    raise ValueError('Invalid update sequence')
+                ack = apply_records(live, live if starfield else builder, msg.get('records'), seq, starfield=starfield)
+                publish(ok=True, seq=seq, **ack)
             elif msg['op'] == 'capture':
                 frame = live.frame(dict(live.pose, id=f'shot-{seq}'))
+                frame['pid'] = result['pid']
                 publish(ok=True, seq=seq, **{k: v for k,v in frame.items() if k not in ('ok','seq')})
             elif msg['op'] == 'status':
                 if starfield:
@@ -862,7 +869,7 @@ def serve(W, live, initial, result, bounds, *, starfield=False):
                             pending_cells=state['pending'], peak_parallel=state['peak_parallel'])
             else:
                 raise ValueError('unsupported exterior stream request')
-        except (KeyError, ValueError, RuntimeError, W.WorkerError) as error:
+        except (KeyError, ValueError, RuntimeError, OSError, W.WorkerError) as error:
             publish(ok=False, seq=seq, error=str(error))
             if starfield and live.aborted:
                 raise

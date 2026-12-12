@@ -23,7 +23,13 @@ func _initialize() -> void:
 			or not is_nan(View._ground_contact_offset(-0.25, NAN, 0.75)):
 		_fail("Starfield corrects near contact, preserves raised fixtures and rejects absent terrain")
 		return
-	print("PASS signed FO4 LAND and Starfield BTD contact, hanging placements, and missing terrain")
+	if View._skyrim_ground_lift(-16.0, -8.0) != 8.0 \
+			or not is_nan(View._skyrim_ground_lift(12.0, -8.0)) \
+			or not is_nan(View._skyrim_ground_lift(12.0, NAN)) \
+			or not is_nan(View._skyrim_ground_lift(-8.254852, -113.234375)):
+		_fail("TES5 must only lift buried placements, never offset a barrel already above LAND")
+		return
+	print("PASS TES5 lift-only, signed FO4 LAND and Starfield BTD contact, hanging placements, and missing terrain")
 	quit()
 
 

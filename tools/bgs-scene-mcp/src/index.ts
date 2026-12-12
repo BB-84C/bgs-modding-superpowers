@@ -139,6 +139,7 @@ class SceneSession implements SessionLike {
   xeditSession?: string;
   game?: string;
   xeditPid?: number;
+  xeditReadySince?: number;
   xeditSource?: string;
   trackedRecords: string[] = [];
   recordUpdatePending = false;
@@ -191,6 +192,7 @@ class SceneSession implements SessionLike {
     if (!this.xeditSession) return null;
     const record = readXeditSession(this.xeditSession);
     const connected = !!record && record.daemonPid === this.xeditPid && isPidAlive(record.daemonPid)
+      && (this.xeditReadySince === undefined || this.xeditReadySince === record.readySince)
       && (!this.xeditSource || xeditSourceIdentity(record) === this.xeditSource);
     return { status: connected ? "connected" : "disconnected", session: this.xeditSession,
       pid: this.xeditPid ?? null, trackedRecords: this.trackedRecords.length };
@@ -746,10 +748,10 @@ async function main(): Promise<void> {
             if (xsession.launchMode === "mo2") {
               if (!xsession.moRoot || !xsession.moProfile) throw new Error("MO2 streaming requires an identified instance and profile");
               assetSource = `mo2:${xsession.moRoot}:${xsession.moProfile}`;
-            } else if (xsession.launchMode !== "stock-read-only") {
-              throw new Error("streaming requires an MO2 or stock-read-only xEdit session");
+            } else if (xsession.launchMode !== "stock-read-only" && xsession.launchMode !== "stock-owned-edit") {
+              throw new Error("streaming requires an MO2 or Stock xEdit session");
             }
-            if (game === "starfield" && assetSource) throw new Error("Starfield streaming currently requires stock-read-only");
+            if (game === "starfield" && assetSource) throw new Error("Starfield streaming currently requires a Stock session");
             const worldspace = String(args.worldspace).trim();
             if (grid[2] < grid[0] || grid[3] < grid[1] || grid[2] - grid[0] >= 32 || grid[3] - grid[1] >= 32) {
               throw new Error("streaming grid must be ordered and at most 32x32 cells");
@@ -782,6 +784,8 @@ async function main(): Promise<void> {
             session.stream = stream;
             session.xeditSession = xeditSelector;
             session.xeditPid = xsession.daemonPid;
+            session.xeditSource = xeditSourceIdentity(xsession);
+            session.xeditReadySince = xsession.readySince;
             session.outDir = outDir;
             session.game = game;
             stream.exited.then(() => {
@@ -1225,6 +1229,20 @@ async function main(): Promise<void> {
 
     if (session.stream) {
       try {
+        if (name === "scene_apply_records") {
+          const records = args.records;
+          if (args.batch !== undefined || args.batchPath !== undefined || args.xeditSession !== undefined ||
+              !Array.isArray(records) || records.length < 1 || records.length > 16 ||
+              records.some(r => typeof r !== "string" || !/^[^:/\\\x00-\x1f]+\.(?:esm|esp|esl):(?:0x)?[0-9a-f]{1,8}$/i.test(r))) {
+            return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "An exterior stream accepts 1..16 FILE:FORMID records only; batches and xEdit rebinding are unsupported." }, true);
+          }
+          if (!session.xeditSource || session.xeditStatus()?.status !== "connected") {
+            return jsonResult({ ok: false, tool: name, code: "xedit_disconnected", summary: "The original xEdit session must remain live for exterior record updates." }, true);
+          }
+          const data = await session.stream.request("apply-records", { records });
+          if (data.pid !== session.pid) throw new Error("Renderer PID changed during record update");
+          return jsonResult({ ok: true, tool: name, sessionId: session.id, data });
+        }
         if (name === "scene_camera") {
           const camera = streamCamera(args.camera ?? { eye: args.eye, look_at: args.look_at, up: args.up, fov: args.fov });
           const data = await session.stream.request("camera", { camera });
@@ -1252,7 +1270,7 @@ async function main(): Promise<void> {
           const cleanup = removeSessionWorkRoot(settings.workRoot, session.id);
           return jsonResult({ ok: true, tool: name, sessionId: session.id, data: { status: "closed", exitCode, cleanup } });
         }
-        throw new Error("streaming supports perspective camera, capture, status and close; record edits are not live in this cache");
+        throw new Error("streaming supports perspective camera, capture, selected REFR updates, status and close");
       } catch (error) {
         return jsonResult({ ok: false, tool: name, code: "exterior_stream", summary: (error as Error).message }, true);
       }
