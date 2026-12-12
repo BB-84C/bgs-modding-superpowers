@@ -19,7 +19,7 @@ const STOCK_READ = new Set([
     // Contract 0.30/0.31 read-only commands. They were missing here, so an owned-edit
     // session refused them as if they were writes and the cell roster fell back to a
     // Pascal script for no reason.
-    "cell.references", "terrain.land_layers", "records.diff_against_master",
+    "cell.references", "terrain.land_layers", "world.large_references", "records.diff_against_master",
     // Builds an index in process memory; does not edit or save plugins.
     "system.build_references",
 ]);
