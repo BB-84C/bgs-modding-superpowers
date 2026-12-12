@@ -178,6 +178,10 @@ constexpr std::string_view accepted_notes[]{
     // Extra-data and effect-shader blocks: labels and emissive/glow layers. The draw
     // keeps the opaque single-layer material instead of the authored glow.
     "NIF block type NiStringExtraData at ",
+    "NIF block type NiStringsExtraData at ",
+    "NIF block type NiBooleanExtraData at ",
+    "static_leaf_node:block ",
+    "static_blast_node:block ",
     "NIF block type BSEffectShaderProperty at ",
     // A glass or baked-depth shape drawn opaque: potions and hay keep their authored
     // cutout mask and lose the blended pass, which is the documented single-layer

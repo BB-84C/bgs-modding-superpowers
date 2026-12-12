@@ -242,6 +242,13 @@ void transmissive_vs_decal() {
     }
 }
 void tests() {
+    {
+        Fixture leaf;leaf.types[0]=4;leaf.extra_types.push_back("BSLeafAnimNode");
+        leaf.blocks[3]=textures("skyrimhd\\build\\pc\\data\\textures\\synthetic\\classic.dds");leaf.rebuild();
+        Memory source(leaf);const auto shrub=load_skyrim_ng_asset(source,"meshes/classic.nif");
+        check(shrub.surfaces.size()==1&&shrub.surfaces.front().material.diffuse_logical=="textures/synthetic/classic.dds",
+            "static leaf node must retain its child and use the real texture after removing the known authoring prefix");
+    }
     transmissive_vs_decal();
     {
         Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags2"],1|(1<<6));

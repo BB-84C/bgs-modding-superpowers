@@ -818,14 +818,20 @@ struct Parser {
                 // the multi-bound ref) are named as a block tail by the generic check
                 // below instead of being interpreted.
                 if(b.type=="NiNode"||b.type=="BSFadeNode"||b.type=="BSOrderedNode"||b.type=="NiSwitchNode"||
-                    b.type=="BSTreeNode"||b.type=="BSMultiBoundNode"||b.type=="NiBillboardNode") {
+                    b.type=="BSTreeNode"||b.type=="BSMultiBoundNode"||b.type=="NiBillboardNode"||
+                    b.type=="BSLeafAnimNode"||b.type=="BSBlastNode") {
                     o.node=true;auto j=av(r,b,o,index);auto n=r.u32();count(r,n,4,"node children");auto children=Json::array();
+                    if(b.type=="BSLeafAnimNode")feature(out.unsupported,"static_leaf_node:block "+std::to_string(index));
                     for(uint32_t k=0;k<n;++k){auto child=ref(r,b.offset,"node child");o.children.push_back(child);children.push_back(child);}
                     if(profile.node_effects) {
                         auto at=b.offset+r.offset();auto effects=r.u32();count(r,effects,4,"node effect refs");auto refs=Json::array();
                         for(uint32_t k=0;k<effects;++k)refs.push_back(ref(r,b.offset,"node effect"));
                         j["effect_refs_source_offset"]=at;j["effect_refs"]=std::move(refs);
                         if(effects)fail("unsupported_feature","node effect refs",at,"Active node effects are not static base-color draws");
+                    }
+                    if(b.type=="BSBlastNode") {
+                        if(r.remaining()!=3)fail("unsupported_feature","blast node metadata",b.offset+r.offset(),"Unexpected blast node extent");
+                        r.skip(3);feature(out.unsupported,"static_blast_node:block "+std::to_string(index));
                     }
                     j["block_index"]=index;j["children"]=std::move(children);node_table.push_back(std::move(j));
                 } else if(b.type=="BSTriShape")shape(r,b,o,index,av(r,b,o,index));

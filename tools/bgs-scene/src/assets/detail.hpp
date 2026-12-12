@@ -48,6 +48,11 @@ inline void feature(std::vector<std::string>& list,std::string value) {
 }
 inline std::string texture_path(std::string_view input) {
     auto result=normalize_logical_path(input);
+    // Vanilla BS100 models occasionally retain the authoring build prefix.
+    // Strip only the known path components, after full path validation.
+    constexpr std::string_view build_prefix="skyrimhd/build/pc/data/";
+    if(result.starts_with(build_prefix)&&std::string_view(result).substr(build_prefix.size()).starts_with("textures/"))
+        result.erase(0,build_prefix.size());
     if(!result.starts_with("textures/"))result="textures/"+result;
     if(!result.ends_with(".dds"))throw Error("unsupported_format","Diffuse requires a DDS logical path",Json::Object{{"logical_path",result}});
     return result;
