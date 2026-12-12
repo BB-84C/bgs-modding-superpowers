@@ -130,6 +130,10 @@ constexpr std::string_view accepted_notes[]{
     // The scene-dependent refraction layer is absent; sibling opaque draws remain.
     "refraction_not_drawn:block ",
     "material_constant_grey:block ",
+    "texture_role_format_degraded:block ",
+    "alpha_blend->alpha_test:block ",
+    "BGSM bGrayscaleToPaletteColor: ",
+    "BGEM_lit_effect_as_diffuse:",
     // A cube or volume texture is projected from its first face.
     "texture_cube_first_face:",
     // A header whose extended caps are not interpretable is read the same way, with the

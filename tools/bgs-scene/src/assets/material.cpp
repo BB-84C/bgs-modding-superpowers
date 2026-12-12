@@ -71,11 +71,19 @@ LocalMaterial read_material(const FileData& file,std::vector<std::string>& unsup
         for(auto key:{"FalloffStartAngle","FalloffStopAngle","FalloffStartOpacity","FalloffStopOpacity","LightingInfluence"})f.number(key);
         f.integer("EnvmapMinLOD",true);f.number("SoftDepth");
         if(f.r.remaining())fail("unsupported_feature","BGEM tail",f.r.offset(),"Uninterpreted trailing effect material bytes");
-        if(lit||blood||!valid_emission(e))fail("unsupported_feature","BGEM emission",0,"Only unlit effect source color is qualified for emission");
-        if(!base.empty())e.logical_texture=texture_path(base);
-        m.emissive=std::move(e);
+        if(!valid_emission(e))fail("malformed_input","BGEM emission",0,"Invalid effect RGB or intensity");
         m.metadata=Json::Object{{"version",2},{"fields",std::move(f.fields)}};
-        feature(unconsumed,"BGEM_emission_projected_approx:"+file.source.logical_path);
+        if(lit||blood) {
+            // Only authenticated unlit sources may use the emission arm. A
+            // lit/blood effect with a base page keeps that page as diffuse.
+            if(base.empty())fail("unsupported_feature","BGEM base",0,"A lit effect without base colour is not drawable in the static preview");
+            m.diffuse_logical=texture_path(base);
+            feature(unsupported,"BGEM_lit_effect_as_diffuse:"+file.source.logical_path);
+        } else {
+            if(!base.empty())e.logical_texture=texture_path(base);
+            m.emissive=std::move(e);
+            feature(unconsumed,"BGEM_emission_projected_approx:"+file.source.logical_path);
+        }
         return m;
     }
     constexpr const char* roles[]={"Diffuse","Normal","SmoothSpec","Greyscale","Envmap","Glow","InnerLayer","Wrinkles","Displacement"};

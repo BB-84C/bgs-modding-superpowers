@@ -6,7 +6,7 @@ import { ownedCommandAllowed, ownedReadTimeoutSeconds } from "../../src/owned.js
 describe("owned Stock command policy", () => {
   // Contract 0.30/0.31 added read-only commands; an owned-edit session must not treat
   // them as writes, or the scene roster silently falls back to the Pascal script.
-  it.each(["cell.references", "terrain.land_layers", "records.diff_against_master", "system.build_references"])("%s is admitted on both routes", (command) => {
+  it.each(["cell.references", "terrain.land_layers", "world.large_references", "records.diff_against_master", "system.build_references"])("%s is admitted on both routes", (command) => {
     expect(ownedCommandAllowed(command, false)).toBe(true);
     expect(ownedCommandAllowed(command, true)).toBe(true);
     // The launcher independently checks the same read before opening the pipe.

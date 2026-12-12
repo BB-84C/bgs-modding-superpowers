@@ -346,7 +346,7 @@ function Assert-XeditClientOwnedReadRequest($Request, [bool]$MutationConsent = $
         throw 'Invalid owned read envelope'
     }
     # Reads and the in-memory reference index must pass both this policy and xedit-mcp's STOCK_READ.
-    $allowed = @('system.ping','system.describe','system.capabilities','system.build_references','session.get_dirty_state','files.list','files.get','files.get_header','files.get_masters','records.find_by_editor_id','records.find_by_form_id','records.get','records.list','records.base_record','records.winning_override','records.conflict_status','records.referenced_by','records.references','records.children','records.master_or_self','records.apply_filter','records.diff_against_master','elements.get','elements.children','cell.references','terrain.land_layers')
+    $allowed = @('system.ping','system.describe','system.capabilities','system.build_references','session.get_dirty_state','files.list','files.get','files.get_header','files.get_masters','records.find_by_editor_id','records.find_by_form_id','records.get','records.list','records.base_record','records.winning_override','records.conflict_status','records.referenced_by','records.references','records.children','records.master_or_self','records.apply_filter','records.diff_against_master','elements.get','elements.children','cell.references','terrain.land_layers','world.large_references')
     # An owned-edit session may also change records in memory. Saving/writing stays impossible:
     # only this fixed edit set is admitted, and the daemon never receives a save command.
     $allowedEdit = @('elements.set_value','elements.set_values','records.create','records.copy_into','records.delete','records.mark_deleted','files.create')
