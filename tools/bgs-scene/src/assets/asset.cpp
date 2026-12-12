@@ -57,7 +57,7 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
             }
             material_ptr=&materials.at(material_path);
         }
-        const auto& material=*material_ptr;
+        auto material=*material_ptr;
         std::shared_ptr<const DdsTexture> diffuse;
         if(!material.diffuse_logical.empty()) {
             if(!textures.contains(material.diffuse_logical)) {
@@ -66,6 +66,14 @@ LoadedAsset load_fo4_asset(ResourceProvider& provider,std::string_view logical_n
                 catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"required_dependency",material.diffuse_logical},{"detail",e.context()}});}
             }
             diffuse=textures.at(material.diffuse_logical);
+            // A validated two-channel normal cannot supply a colour page. Keep
+            // authored geometry with the ordinary fileless neutral colour.
+            if(diffuse->format==TextureFormat::Bc5Unorm) {
+                feature(result.unsupported_features,"texture_role_format_degraded:block "+std::to_string(shape.block)+
+                    ":color:"+material.diffuse_logical+":legacy_BC5U_neutral");
+                material.diffuse_logical.clear();diffuse.reset();
+                material.metadata["diffuse_tint"]="neutral preview: BC5U has no authored RGB colour";
+            }
         }
         Surface s;s.block_index=shape.block;s.name=shape.name;s.world=instance.world;
         s.vertices=shape.vertices;s.indices=shape.indices;s.metadata=shape.metadata;

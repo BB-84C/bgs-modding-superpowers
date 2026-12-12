@@ -182,6 +182,10 @@ Json run_emittance_nonzero() {
 }
 void run_synthetic(const std::filesystem::path& root) {
     run_depth_limit();run_material_nonzero();run_emittance_nonzero();
+    Fixture bc5;bc5.texture=dds("DXT5");bc5.texture.b[84]='B';bc5.texture.b[85]='C';bc5.texture.b[86]='5';bc5.texture.b[87]='U';
+    Memory bc5p(bc5);const auto neutral=load_fo4_asset(bc5p,"meshes/test.nif");
+    check(neutral.surfaces.size()==2&&!neutral.surfaces.front().diffuse&&neutral.surfaces.front().material.diffuse_logical.empty(),"BC5U diffuse cannot remove geometry or masquerade as RGB");
+    check(std::any_of(neutral.unsupported_features.begin(),neutral.unsupported_features.end(),[](const auto& n){return n.starts_with("texture_role_format_degraded:");}),"BC5U neutral binding is attributed");
     Fixture f;Memory p(f);auto a=load_fo4_asset(p,"MESHES\\TEST.NIF");
     check(a.surfaces.size()==2,"all two shapes must survive");
     check(a.required_files.size()==3,"unique required resources, not wet/lighting refs");

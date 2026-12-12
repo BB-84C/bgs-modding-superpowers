@@ -69,6 +69,14 @@ void palette_tests() {
         check(t.format==TextureFormat::Bc5Snorm&&!t.srgb_tagged&&t.file->bytes==f.bytes,"signed raw endpoint facts retained");
         rejects("unsupported_format",[&]{assets::read_dds(std::make_shared<FileData>(f));});
     }
+    auto legacy=fixture(bc5);put(legacy,84,0x55354342); // BC5U, same 16-byte storage
+    block(legacy,128,64,0,all(0));block(legacy,136,160,0,all(0));
+    const auto dds_file=std::make_shared<FileData>(file(legacy));const auto legacy_texture=assets::read_dds(dds_file);
+    check(legacy_texture->format==TextureFormat::Bc5Unorm,"legacy unsigned BC5 remains distinct from signed BC5");
+    const auto n=probe_lit_texel(*legacy_texture,LitRole::normal,0,0,0);
+    const auto x=128.f/255-1,y=320.f/255-1;
+    near(n[0],x);near(n[1],y);near(n[2],std::sqrt(1-x*x-y*y));
+    rejects("unsupported_format",[&]{probe_lit_texel(*legacy_texture,LitRole::color,0,0,0);});
     auto b=fixture();block(b,128,255,0,all(2));
     near(probe_lit_texel(read_lit_dds(file(b),LitRole::roughness),LitRole::roughness,0,0,0)[0],6.0f/7);
     check(std::abs(6.0f/7-218.0f/255)>1e-4f,"interpolation discriminator excludes BC3 integer-alpha decoder");

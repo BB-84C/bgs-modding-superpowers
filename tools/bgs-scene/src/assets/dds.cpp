@@ -47,6 +47,7 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
         else if(fourcc==0x35545844)t->format=TextureFormat::Bc3,block_bytes=16;
         else if(lit&&fourcc==0x55344342)t->format=TextureFormat::Bc4Unorm,block_bytes=8;
         else if(lit&&fourcc==0x53354342)t->format=TextureFormat::Bc5Snorm,block_bytes=16;
+        else if(fourcc==0x55354342)t->format=TextureFormat::Bc5Unorm,block_bytes=16; // legacy BC5U
         else if(fourcc==0x32495441)t->format=TextureFormat::Bc5Snorm,block_bytes=16;
         else if(fourcc==0x30315844) {
             // Read the entire extension before classifying support. A short DX10
@@ -262,7 +263,8 @@ DdsTexture read_lit_dds(const FileData& file,LitRole role) {
 }
 
 std::array<float,4> probe_lit_texel(const DdsTexture& t,LitRole role,uint32_t level,uint32_t x,uint32_t y) {
-    assets::require_role(t.format,role);
+    const bool unorm_normal=role==LitRole::normal&&t.format==TextureFormat::Bc5Unorm;
+    if(!unorm_normal)assets::require_role(t.format,role);
     if(level>=t.mips.size())throw Error("invalid_arguments","Lit DDS mip index out of range");
     const auto& mip=t.mips[level];
     if(x>=mip.width||y>=mip.height)throw Error("invalid_arguments","Lit DDS texel coordinate out of range");
@@ -282,8 +284,12 @@ std::array<float,4> probe_lit_texel(const DdsTexture& t,LitRole role,uint32_t le
     const auto block=std::span<const uint8_t>(t.file->bytes).subspan(offset,block_bytes);
     const uint32_t pixel=(y%4)*4+x%4;
     const bool normal=role==LitRole::normal;
-    const float red=assets::rgtc_texel(block.first(8),pixel,normal);
-    const float green=normal?assets::rgtc_texel(block.subspan(8,8),pixel,true):0.0f;
+    const float red=assets::rgtc_texel(block.first(8),pixel,normal&&!unorm_normal);
+    const float green=normal?assets::rgtc_texel(block.subspan(8,8),pixel,!unorm_normal):0.0f;
+    if(unorm_normal) {
+        const float x=red*2-1,y=green*2-1;
+        return {x,y,std::sqrt(std::max(0.f,1-x*x-y*y)),1};
+    }
     return {red,green,0,1};
 }
 } // namespace bgs::scene
