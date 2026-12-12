@@ -282,6 +282,16 @@ void curvature_and_strict_policy() {
     LitTiny controller;controller.add(103,controller.controller,{});rejects([&]{object_project(controller);},"unsupported_empty_controller");
 }
 void glass_export_projection() {
+    for(const auto shader:{"TranslucentTwoSided1Layer","TranslucentThin1Layer"}) {
+        LitTiny t;t.shader_value(shader);t.path(0,"tests/canopy_color.dds");
+        auto file=t.build();StarfieldLitMaterialRequest req{std::string(query),context()};
+        std::shared_ptr<Database> cache;
+        auto projected=detail::project_starfield_object_surface_materials_cached(file,std::span(&req,1),cache);
+        const auto& leaf=std::get<StarfieldLitMaterial>(projected.at(0));
+        require(!leaf.base.preview_alpha_blend&&leaf.base.z_write&&leaf.degradation_reason!="glass_projected_approx"&&
+            leaf.bindings[0].kind==LitBindingKind::texture&&leaf.bindings[0].logical_path=="textures/tests/canopy_color.dds",
+            "generic translucency is not proof of glass and must retain the authored colour page");
+    }
     for(bool authored:{false,true}) {
         LitTiny t;t.shader_value("1LayerEffectGlass");
         t.path(0,"tests/structural_metal_color.dds");
