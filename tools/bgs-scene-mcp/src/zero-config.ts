@@ -249,7 +249,7 @@ const CONTENT_ENTRY = /^(stock-[0-9a-f]{64}|snapshot-[0-9a-f]{20})$/;
 
 export function leaseExteriorMembers(workRoot: string, game: ViewGame, session: XeditSessionRecord) {
   const key = stockArchiveSourceId(game, session);
-  if (!key || game !== "starfield") return undefined;
+  if (!key || !["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"].includes(game)) return undefined;
   const shared = frozenCacheRoot(workRoot);
   mkdirSync(shared, { recursive: true });
   if (!lstatSync(shared).isDirectory()) throw new Error("Frozen cache root must be an ordinary directory");
