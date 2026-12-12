@@ -103,6 +103,14 @@ func _start_session() -> void:
 		"package_budget_report":_v.budget_report,"control_limits":_io.limits,"control_limit_origins":_io.origins,
 		"lifecycle_authority":"resident owner watchdog and idle timeout; terminal intent is not OS exit proof",
 		"lifecycle":_io.startup.get("lifecycle",{})}
+	if _v.scene_pin.has("parts"):
+		# The validated composed roster can have many draws per instance.
+		# Keep the complete REFR state; attest per-draw identity by digest
+		# only after _source_products_match has checked every source matrix.
+		var instance_ids := {}
+		for node in ready.members.nodes.values(): instance_ids[node.instance_id]=true
+		ready["members"]=_response_members(ready.members)
+		ready.members["instance_ids"]=instance_ids.keys()
 	var admission=_io.admit_operation()
 	if not admission.ok: _terminal("ready_budget",admission.error,73); return
 	if not _io.publish_json("ready.json",ready): _terminal("ready_publication",_io.error,73); return
@@ -198,13 +206,18 @@ func _response_bound(candidate: Dictionary) -> int:
 	# get/close measure their complete actual response instead; no fixed 16 KiB
 	# estimate is allowed to defeat legitimate low response budgets.
 	var current=_runtime.members()
+	if _v.scene_pin.has("parts"):
+		# The full placement state and member IDs stay in the worker. Only
+		# the camera, counts and fixed-width digests cross this response.
+		return JSON.stringify(candidate.camera,"",true,true).to_utf8_buffer().size()+16384
 	var encoded=JSON.stringify({"state":candidate,"members":current},"",true,true).to_utf8_buffer().size()
 	return encoded*4+_v.scene.draws.size()*16*32*4+16384
 
 
 func _capture_response_bound() -> int:
 	var projected := _state_result()
-	projected["capture"] = {"members_before":_members_before,"members_after":_members_before}
+	var stamp := _response_members(_members_before)
+	projected["capture"] = {"members_before":stamp,"members_after":stamp}
 	# Remaining capture fields are fixed-shape metadata and digests. Image
 	# bytes are stored separately; _complete checks the exact final JSON size.
 	return JSON.stringify(projected,"",true,true).to_utf8_buffer().size()+16384
@@ -226,7 +239,19 @@ func _complete_read_only(close: bool) -> void:
 	_complete("completed",{},result,close,measured.raw)
 
 
+func _response_members(actual: Dictionary) -> Dictionary:
+	if not _v.scene_pin.has("parts"): return actual
+	return {"scope":"cell-set-member-digest-v1","nodes_count":actual.nodes.size(),
+		"sha256":_v.sha(JSON.stringify(actual,"",true,true).to_utf8_buffer())}
+
+
 func _state_result() -> Dictionary:
+	if _v.scene_pin.has("parts"):
+		return {"adopted_state":{"camera":_adopted.camera.duplicate(true),"placement_count":_adopted.placements.size(),
+			"placements_sha256":_v.sha(JSON.stringify(_adopted.placements,"",true,true).to_utf8_buffer())},
+			"members":_response_members(_runtime.members()),"device":_runtime.device_facts(),
+			"quality":_runtime.quality_snapshot(),"captures":_io.capture_count,
+			"scope":"multipart cell: verified actual member and placement digests; full source checks remain local"}
 	return {"adopted_state":_adopted.duplicate(true),"members":_runtime.members(),"device":_runtime.device_facts(),
 		"quality":_runtime.quality_snapshot(),"captures":_io.capture_count,
 		"scope":"adopted source values plus actual runtime member readback; source values are not reverse-derived from camera pixels"}
@@ -373,8 +398,8 @@ func _on_colour(value: Dictionary) -> void:
 		"budget":{"image_actual_bytes":raw.size()+png.size(),"per_capture_limit":_io.capture.max_output_bytes,
 			"per_capture_limit_origin":_io.capture_origins.max_output_bytes,"conservative_preflight":_io.capture_preflight}}
 	if not _prepared.compact:
-		result.capture["members_before"] = _members_before
-		result.capture["members_after"] = value.members
+		result.capture["members_before"] = _response_members(_members_before)
+		result.capture["members_after"] = _response_members(value.members)
 	_complete("completed",{},result)
 
 

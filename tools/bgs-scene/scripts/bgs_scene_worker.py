@@ -992,6 +992,15 @@ def command_start(args):
     nodes = (ready.get("members") or {}).get("nodes") or {}
     instances = sorted({node.get("instance_id") for node in nodes.values()
                         if isinstance(node, dict) and isinstance(node.get("instance_id"), str) and node.get("instance_id")})
+    if Path(args.scene).name == "scene-set.json":
+        members = ready.get("members") or {}
+        ids = members.get("instance_ids")
+        placements = (ready.get("initial_state") or {}).get("placements") or {}
+        require(members.get("scope") == "cell-set-member-digest-v1" and isinstance(ids, list)
+                and len(ids) == len(placements) and set(ids) == set(placements)
+                and members.get("nodes_count", 0) >= len(ids), "ready_members",
+                "Multipart worker did not adopt the complete cell instance roster")
+        instances = sorted(ids)
     require(bool(instances), "ready_members", "ready record lists no instance members")
     control = {
         "schema": SCHEMA_CONTROL,
@@ -2268,6 +2277,30 @@ def frame_camera(bounds, target_fill=1.0):
     return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": span}
 
 
+def interior_entry_camera(pages):
+    """FO4/TES5 authored arrival marker, not the AABB centre of several disconnected rooms."""
+    for page in pages:
+        for ref in page.get("references", []):
+            if (ref.get("deleted") or ref.get("initiallyDisabled") or
+                    (ref.get("base") or {}).get("editorId") != "COCMarkerHeading"):
+                continue
+            position, rotation = ref.get("position") or {}, ref.get("rotation") or {}
+            if not position.get("present") or not rotation.get("present"):
+                continue
+            if rotation.get("unit", page.get("rotationUnit")) != "degrees":
+                continue
+            x, y, z = (float(position[k]) for k in ("x", "y", "z"))
+            yaw = math.radians(float(rotation["z"]))
+            if not all(math.isfinite(v) for v in (x, y, z, yaw)):
+                continue
+            # Entry markers can be inside the loading-door plug. Step through
+            # the threshold along the authored heading, towards the playable room.
+            dx, dy = math.sin(yaw), math.cos(yaw)
+            return {"eye": [x+152*dx, y+152*dy, z+100], "look_at": [x+664*dx, y+664*dy, z+76],
+                    "up": [0.0, 0.0, 1.0], "span": 640.0}
+    return None
+
+
 def instance_bounds(instances):
     """Cheap room extent from REFR placements, for cameras that do not need model extents."""
     if not instances:
@@ -3495,14 +3528,77 @@ def command_view(args):
         instance_id = _resident_instance_id(row["record"]["formId"])
         argv.extend(["--place-matrix", instance_id, model_ids[row["nif"]]])
         argv.extend("%.17g" % value for value in row["placement"])
+    max_part = min(4096, getattr(args, "max_instances", None) or 4096)
+    split_cell = (cell_view is not None and args.game != "starfield" and roster_pages
+                  and roster_pages[0].get("cell", {}).get("exterior") is False
+                  and len(instances) > max_part)
+    # The old single-room defaults (512 models, 8192 draws) are smaller than
+    # one spatial part of a large CELL. The native package limits still apply;
+    # always honour an explicitly supplied, more restrictive caller limit.
+    max_models = args.max_models if args.max_models is not None else (4096 if split_cell else 512)
+    max_draws = args.max_draws if args.max_draws is not None else (65536 if split_cell else 8192)
     argv.extend(["--out", str(package_dir), "--work-root", str(layout["work_root"]),
                  "--dataset-id", args.session_id[:48], "--revision", "1",
                  "--source-manifest", str(manifest), "--json",
-                 "--max-scene-models", str(args.max_models),
+                 "--max-scene-models", str(max_models),
                  "--max-scene-instances", str(getattr(args, "max_instances", None) or 4096),
-                 "--max-scene-draws", str(args.max_draws)])
+                 "--max-scene-draws", str(max_draws)])
     degraded = []
-    if cell_view is not None:
+    combined_document = None
+    if split_cell:
+        from exterior_job_build import partition_starfield_placements
+        batches = partition_starfield_placements(instances, limit=max_part)
+        require(2 <= len(batches) <= 4, "cell_parts_limit", "An interior view accepts up to four bounded parts")
+        require("--place-matrix-file" in argv and b"--collect-missing" in exporter.read_bytes(), "cell_parts_exporter",
+                "Interior part set needs a dependency-scan-capable matrix-file exporter")
+        package_dir.mkdir()
+        part_pins, part_receipts = [], []
+        combined_document = {"counts":{},"surfaces":[]}
+        def ensure_part_dependencies(paths):
+            if freezer is not None:
+                freeze_paths(export_root, paths)
+            elif args.asset_source:
+                materialize_mo2_paths(args.asset_source, paths, export_root, cache_dir=cache_root / "dependency-index")
+        for i, batch in enumerate(batches):
+            part = package_dir / f"part-{i}"
+            path = package_dir / f"part-{i}.txt"
+            write_place_matrix_file(path, {r["logical"]:models[r["logical"]] for r in batch}, batch, model_blocks)
+            command = list(argv)
+            command[command.index("--out")+1] = str(part)
+            command[command.index("--place-matrix-file")+1] = str(path)
+            command[command.index("--max-scene-instances")+1] = str(max_part)
+            if i and "--light-list" in command:
+                at = command.index("--light-list"); del command[at:at+2]
+            sequence = 0
+            def scan_part():
+                nonlocal sequence
+                sequence += 1
+                report = package_dir / f"scan-{i}-{sequence}.json"
+                reply = run_stage("scan", _exporter_payload, exporter, command + ["--collect-missing", str(report)],
+                                  timeout=max(0.001, convergence_deadline-time.monotonic()))
+                return _checked_missing_report(reply, read_json(report) if report.is_file() else None)
+            if freezer is not None or args.asset_source:
+                materialize_until_complete(scan_part, export_root, ensure_part_dependencies,
+                                           attempts=convergence_rounds, deadline=convergence_deadline)
+            payload = run_stage("export", _exporter_payload, exporter, command,
+                                timeout=max(0.001, convergence_deadline-time.monotonic()))
+            require(payload.get("ok") is True, "cell_part_export", "Interior part %d failed: %s" % (i, json.dumps(payload.get("error"))[:900]))
+            doc_path = part / "scene.json"
+            doc = read_json(doc_path)
+            part_pins.append({"bytes":doc_path.stat().st_size,"sha256":_file_digest(doc_path)})
+            part_receipts.append({"index":i,"entered":len(batch),"manifest_sha256":part_pins[-1]["sha256"],"counts":doc["counts"]})
+            combined_document["surfaces"].extend(doc.get("surfaces") or [])
+            for k,v in doc["counts"].items():
+                combined_document["counts"][k] = combined_document["counts"].get(k,0)+v
+            if i == 0 and doc.get("cell_lighting"):
+                combined_document["cell_lighting"] = doc["cell_lighting"]
+            for line in _skipped_ledger(payload):
+                logical, code, detail = _split_skip(line)
+                degraded.append({"logical_nif":logical,"reason":code,"detail":detail[:200],"instances":sum(1 for r in batch if r["logical"]==logical)})
+        (package_dir / "scene-set.json").write_text(json.dumps({"schema":"bgs-scene-cell-parts/v1","dataset_id":args.session_id[:48],"revision":1,"game":args.game,"parts":part_pins})+"\n",encoding="utf-8")
+        cell_view["package_parts"] = part_receipts
+        cell_view["degraded"] = degraded
+    elif cell_view is not None:
         # The roster export reports every skipped model as `<nif>:<code>:<message>` and a missing
         # dependency appends its logical path, so freeze those paths and re-export until the
         # skipped set stops naming anything new.
@@ -3614,8 +3710,8 @@ def command_view(args):
     else:
         _run_exporter(exporter, argv)
     timings["export"] = round(time.time() - clock0, 2)
-    scene = package_dir / "scene.json"
-    _scene_document = json.loads(scene.read_text(encoding="utf-8"))
+    scene = package_dir / ("scene-set.json" if split_cell else "scene.json")
+    _scene_document = combined_document if split_cell else json.loads(scene.read_text(encoding="utf-8"))
     timings["scene_read"] = round(time.time() - clock0, 2)
     raster_degraded = _raster_degradations(_scene_document)
     if raster_degraded and cell_view is not None:
@@ -3629,6 +3725,8 @@ def command_view(args):
     if camera is None and cell_view is not None:
         if args.game == "starfield" and frame == "interior":
             camera = starfield_cell_camera(instances, rows)
+        elif split_cell and frame == "interior":
+            camera = interior_entry_camera(roster_pages)
         else:
             camera = cached_camera(cache_root, package_dir.name, frame)
     if camera is None:
@@ -3641,7 +3739,7 @@ def command_view(args):
         if overview and cell_bounds is not None:
             camera = overview_camera(cell_bounds, floors, instances)
         elif bounds is None:
-            bounds = package_world_bounds(scene)
+            bounds = instance_bounds(instances) if split_cell else package_world_bounds(scene)
             camera = frame_camera(bounds) if not inside else None
         if inside and camera is None:
             camera = interior_camera(bounds, instances, room_floor_z(instances))
@@ -3654,7 +3752,7 @@ def command_view(args):
     default_fov = 90.0 if frame == "cell" else (70.0 if args.game == "starfield" else 75.0)
     fov = args.fov if args.fov is not None else (default_fov if projection == "perspective" else None)
     if cell_view is not None:
-        scene_document = read_json(scene)
+        scene_document = _scene_document
         scene_counts = scene_document.get("counts") or {}
         if scene_document.get("cell_lighting"):
             cell_view["cell_lighting"] = "package"
@@ -4618,12 +4716,12 @@ def build_parser():
     view.add_argument("--frozen-members", type=Path, help=argparse.SUPPRESS)
     view.add_argument("--terrain", type=Path,
                       help="bgs-scene-terrain executable (else next to --exporter)")
-    view.add_argument("--max-models", type=int, default=512,
-                      help="model ceiling handed to the exporter (default 512)")
+    view.add_argument("--max-models", type=int,
+                      help="model ceiling per package (default 512; large-room parts: 4096)")
     view.add_argument("--max-instances", type=int, default=4096,
                       help="instance ceiling handed to the exporter (default: 4096)")
-    view.add_argument("--max-draws", type=int, default=8192,
-                      help="draw ceiling handed to the exporter (default 8192)")
+    view.add_argument("--max-draws", type=int,
+                      help="draw ceiling per package (default 8192; large-room parts: 65536)")
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
     view.add_argument("--bounded-starfield-cell", action="store_true",

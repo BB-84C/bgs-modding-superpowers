@@ -33,6 +33,13 @@ std::string material_name(std::string_view nif_logical) {
 void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
     auto& m=surface.material;
     if(m.preview_alpha_blend)return; // source-over explicitly does not write depth
+    // Some FO4 effect and cutout materials store overbright multipliers in
+    // the opacity lane. Never send those outside the consumer's [0,1] range.
+    if(std::isfinite(m.alpha)&&(m.alpha<0.f||m.alpha>1.f)) {
+        base.unconsumed_features.push_back("authored_alpha_clamped:block "+std::to_string(surface.block_index)+
+            ":"+std::to_string(m.alpha));
+        m.alpha=std::clamp(m.alpha,0.f,1.f);
+    }
     // Alpha, alpha-test and two-sided state project through the opaque arm with the
     // authored cutout mask (the same alpha-test approximation the NiAlphaProperty
     // note records). A source that switches depth testing off is authored as a decal

@@ -652,6 +652,26 @@ session admission223项；其余为两次parse、68/703/15/API。此前硬件十
 细节见[会话指南](godot-session.md#7-有界接受依据与保留边界)。产品侧新鲜xEdit接入、三游戏、完整CELL/world、
 安装发布仍未交付，不声称完整游戏/PBR、性能或文件系统隔离。
 
+## Bounded FO4 and TES5 interior part sets
+
+An oversized interior view splits its unchanged model placements into up to
+four disjoint spatial batches (at most 4,096 placements per native package,
+or the lower caller limit). The worker resolves and pins each ordinary native
+package, then submits a `scene-set.json` descriptor with schema
+`bgs-scene-cell-parts/v1` to the same resident worker used by a small room.
+
+The descriptor pins `part-0/scene.json`, `part-1/scene.json`, etc. in order:
+only length and SHA-256 appear in each part row; a description cannot select an
+external package path. Before it exposes a camera, the consumer independently
+admits each part with the ordinary validator; game, dataset, revision, producer,
+provider and coordinates must agree, and each REFR placement may occur in only
+one part. The consumer namespaces internal model/draw/geometry/resource IDs
+without renaming the REFRs. It checks aggregate payload and working-set bounds,
+keeps lights and cell lighting in the first part, and assembles all admitted
+geometry in one runtime, render viewport and camera. Small rooms still take
+the existing single-package path. This does not imply exterior residency or
+new semantics for `scene_apply_records`.
+
 ## Stage and run the finite Godot consumer (G2A historical software procedure)
 
 以下英文操作原文保留 G2A 软件接受时点的配置与五文件 roster。当前运行必须使用
