@@ -207,6 +207,7 @@ Fo4ObjectLod load_fo4_object_lod(ResourceProvider&, std::string_view logical_bto
 Json fo4_object_lod_to_json(const Fo4ObjectLod&);
 // Bounded BS100 object geometry and authored atlas metadata; preserve the explicit input edition.
 Json inspect_skyrim_object_lod(ResourceProvider&, std::string_view game, std::string_view logical_bto);
+Json inspect_skyrim_object_lod_partial(ResourceProvider&, std::string_view game, std::string_view logical_bto);
 // Explicit Classic-only CPU diagnostic; not an ordinary object-LOD packet.
 Json inspect_skyrim_classic_object_geometry(ResourceProvider&, std::string_view logical_bto);
 Json inspect_fo4_model_geometry(ResourceProvider&, std::string_view logical_nif, uint32_t block);

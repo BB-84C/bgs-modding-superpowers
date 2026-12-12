@@ -171,3 +171,34 @@ static func import_objects(bytes:PackedByteArray, expected_game:String, center_n
 		parts.append(part)
 	if mixed: return {"ok":true,"edition":expected_game,"source":d.source,"texture_sets":d.texture_sets,"parts":parts,"error":null}
 	return {"ok":true,"edition":expected_game,"source":d.source,"atlas":d.atlas,"parts":parts,"error":null}
+
+
+static func import_partial(bytes: PackedByteArray, game: String) -> Dictionary:
+	var checked := Admission.new().admit(bytes, 16777216)
+	if not checked.ok or not checked.value is Dictionary:
+		return _reject("partial_json", "envelope")
+	var envelope: Dictionary = checked.value
+	var data: Variant = envelope.get("data")
+	if envelope.get("ok") != true or envelope.get("command") != "inspect-objects-partial" or not data is Dictionary or data.get("schema") != "bgs-scene-skyrim-object-lod-partial/v1" or data.get("game") != game or data.get("bs_version") != 100:
+		return _reject("partial_identity", "data")
+	if not data.get("parts") is Array or data.parts.size()>96 or not data.get("texture_sets") is Array or data.texture_sets.size()>96:
+		return _reject("partial_budget", "data")
+	var textures := {}
+	for binding in data.texture_sets:
+		if not binding is Dictionary or not Bounds._is_uint(binding.get("texture_set_block"),0,511) or not binding.get("texture_keys") is Array or binding.texture_keys.size()!=1 or not Bounds._logical_key(binding.texture_keys[0],"textures/",".dds"):
+			return _reject("partial_texture", "texture_sets")
+		textures[int(binding.texture_set_block)] = true
+	var rows := []
+	var triangles := 0
+	for p in data.parts:
+		if not p is Dictionary or not Bounds._is_uint(p.get("block_index"),0,511) or not p.get("name") is String or not textures.has(int(p.get("texture_set_block",-1))) or not _geometry_counts(p):
+			return _reject("partial_geometry", "parts")
+		triangles += int(p.triangle_count)
+		if triangles > 150000:
+			return _reject("partial_budget", "parts")
+		var parsed := _geometry_arrays(p,Vector3.ZERO,1.0)
+		if not parsed.ok: return parsed
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,parsed.arrays)
+		rows.append({"mesh":mesh,"name":p.name,"block_index":p.block_index,"texture_set_block":p.texture_set_block})
+	return {"ok":true,"parts":rows,"texture_sets":data.texture_sets}

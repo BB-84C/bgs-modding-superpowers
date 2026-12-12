@@ -153,6 +153,8 @@ static func attach(root: Node3D, bytes: PackedByteArray, stream_state: Dictionar
 				result = FO4.import_partial_objects(packet,layer.game,Vector3.ZERO,Vector3.ZERO,1.0,palette,shader)
 			else:
 				result = FO4.import_objects(packet,layer.game,Vector3.ZERO,Vector3.ZERO,1.0,palette,shader)
+		elif row.command == "inspect-objects-partial":
+			result = TES5.import_partial(packet,layer.game)
 		else:
 			result = TES5.import_objects(packet,layer.game,Vector3.ZERO,1.0)
 		if not result.ok:
@@ -212,7 +214,8 @@ static func attach(root: Node3D, bytes: PackedByteArray, stream_state: Dictionar
 	root.add_child(container)
 	return {"ok":true,"tiles":accepted.size(),"levels":stats,"triangles":triangles,"parts":nodes.size(),
 		"build_ms":layer.get("build_ms"),"packet_bytes":layer.get("packet_bytes"),"authored_atlas_parts":authored_parts,"texture_gaps":texture_gaps.keys(),"skipped":skipped,
-		"omissions":accepted.reduce(func(t,row): return t+int(row.omitted),0)}
+		"omissions":accepted.reduce(func(t,row): return t+int(row.omitted),0),
+		"partial_tiles":accepted.filter(func(row): return row.command=="inspect-objects-partial" and int(row.get("level",0))>0).map(func(row): return {"tile":row.tile,"omitted_parts":row.get("approximations",[]),"dropped_triangles":row.get("dropped_triangles",0)})}
 
 
 static func update_resident(state: Dictionary, resident: Dictionary) -> void:

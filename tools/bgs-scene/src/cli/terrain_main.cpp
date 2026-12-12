@@ -10,7 +10,7 @@ namespace {
 constexpr std::string_view usage="inspect-land --game fallout4|skyrim-se-classic|skyrim-ng --root FROZEN_DATA --input LOGICAL_BTR";
 constexpr std::string_view objects_usage="inspect-objects --game fallout4|skyrim-se-classic|skyrim-ng --root FROZEN_DATA --input LOGICAL_BTO";
 constexpr std::string_view geometry_usage="inspect-objects-geometry --game skyrim-se-classic --root FROZEN_DATA --input LOGICAL_BTO";
-constexpr std::string_view partial_usage="inspect-objects-partial --game fallout4 --root FROZEN_DATA --input LOGICAL_BTO";
+constexpr std::string_view partial_usage="inspect-objects-partial --game fallout4|skyrim-se-classic|skyrim-ng --root FROZEN_DATA --input LOGICAL_BTO";
 constexpr std::string_view water_usage="inspect-water --game fallout4|skyrim-se-classic|skyrim-ng --root FROZEN_DATA --input LOGICAL_BTR";
 Json envelope(std::string_view command,bool ok,Json data,Json error=nullptr) {
     return Json::Object{{"command",command},{"ok",ok},{"data",std::move(data)},{"error",std::move(error)}};
@@ -49,11 +49,11 @@ int wmain(int argc,wchar_t** argv) {
         }
         if(geometry&&game!="skyrim-se-classic")
             throw Error("unsupported_game","Geometry diagnostic requires skyrim-se-classic");
-        if(objects&&game!="fallout4"&&(partial||(game!="skyrim-ng"&&game!="skyrim-se-classic")))
-            throw Error("unsupported_game",partial?"Partial object LOD requires fallout4":"Object LOD requires fallout4, skyrim-se-classic or skyrim-ng");
+        if(objects&&game!="fallout4"&&(game!="skyrim-ng"&&game!="skyrim-se-classic"))
+            throw Error("unsupported_game","Object LOD requires fallout4, skyrim-se-classic or skyrim-ng");
         auto data=geometry?inspect_skyrim_classic_object_geometry(provider,input):water?(game=="fallout4"?fo4_terrain_water_to_json(load_fo4_terrain_water(provider,input)):
                        skyrim_terrain_water_to_json(load_skyrim_terrain_water(provider,game,input))):
-            partial?fo4_object_lod_partial_to_json(load_fo4_object_lod_partial(provider,input)):
+            partial?(game=="fallout4"?fo4_object_lod_partial_to_json(load_fo4_object_lod_partial(provider,input)):inspect_skyrim_object_lod_partial(provider,game,input)):
             (objects?(game=="fallout4"?fo4_object_lod_to_json(load_fo4_object_lod(provider,input)):inspect_skyrim_object_lod(provider,game,input)):
              (game=="fallout4"?fo4_terrain_land_to_json(load_fo4_terrain_land(provider,input)):
               skyrim_terrain_land_to_json(load_skyrim_terrain_land(provider,game,input))));

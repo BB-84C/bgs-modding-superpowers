@@ -202,7 +202,7 @@ struct Parser {
             {"threshold_8bit",threshold8},{"evaluated",true}};
         return tested;
     }
-    void shape(Reader& r,const Block& b,Object& o,uint32_t index,Json j,bool terrain_land=false,bool object_lod=false,bool diagnostic_model=false) {
+    void shape(Reader& r,const Block& b,Object& o,uint32_t index,Json j,bool terrain_land=false,bool object_lod=false,bool diagnostic_model=false,bool skyrim_partial=false) {
         o.shape=true;o.shape_index=out.shapes.size();Shape s;s.block=index;s.name=o.name;s.local=o.local;
         auto bounds=Json::array();auto bounds_offset=b.offset+r.offset();for(unsigned k=0;k<4;++k)bounds.push_back(finite(r));
         auto skin=ref(r,b.offset,"skin"),shader=ref(r,b.offset,"shader"),alpha=ref(r,b.offset,"alpha");s.shader=shader;s.alpha=alpha;
@@ -266,7 +266,7 @@ struct Parser {
         // The strict FO4 object-LOD adapter publishes XYZ/UV/indices, not
         // tangent space. Its exact descriptor still validates the lane layout;
         // don't turn unconsumed bitangent bytes into a draw-admission failure.
-        const bool shading_frames=!object_lod&&(flags&8)&&(flags&16);
+        const bool shading_frames=!object_lod&&!skyrim_partial&&(flags&8)&&(flags&16);
         auto count_offset=b.offset+r.offset();uint32_t tris=profile.narrow_triangles?r.u16():r.u32();uint16_t vertices=r.u16();uint32_t size=r.u32();
         // A skinned SSE shape keeps its vertex buffer and triangles in the
         // NiSkinPartition its NiSkinInstance names, and leaves the inline Data Size at
@@ -298,7 +298,7 @@ struct Parser {
         if(!has_uv)j["uv_channel"]="absent; caller derives a planar UV from the model position";
         decode_vertices(raw.data(),vertices,layout,b.type,s,vertex_offset);
         const auto index_offset=b.offset+r.offset();s.indices.reserve(size_t(tris)*3);
-        for(size_t i=0;i<size_t(tris)*3;++i){auto v=r.u16();if(v>=vertices)fail("malformed_input","triangle index",b.offset+r.offset()-2,"Triangle index exceeds vertex count");s.indices.push_back(v);}
+        for(size_t i=0;i<size_t(tris)*3;++i){auto v=r.u16();if(!skyrim_partial&&v>=vertices)fail("malformed_input","triangle index",b.offset+r.offset()-2,"Triangle index exceeds vertex count");s.indices.push_back(v);}
         std::ostringstream descriptor_hex;descriptor_hex<<"0x"<<std::hex<<std::setfill('0')<<std::setw(16)<<desc;
         j["block_index"]=index;j["source_bounds"]=std::move(bounds);j["bounds_source_offset"]=bounds_offset;
         j["skin_ref"]=skin;j["shader_ref"]=shader;j["alpha_ref"]=alpha;
@@ -1271,6 +1271,86 @@ struct Parser {
         }
         return result;
     }
+    Json skyrim_object_lod_partial(std::string_view game) {
+        if(file.bytes.size()>8*1024*1024)fail("resource_limit","Skyrim BTO",0,"Preview input exceeds 8 MiB");
+        read_table();
+        if(roots.size()!=1||blocks.size()>512)fail("unsupported_feature","Skyrim BTO table",0,"Preview requires one root and at most 512 blocks");
+        Json::Array parts, omitted, bindings;
+        std::vector<bool> visited(blocks.size());
+        std::map<uint32_t,std::string> keys;
+        size_t triangle_total=0;
+        auto reader=[&](uint32_t i,std::string_view type) {
+            if(i>=blocks.size()||blocks[i].type!=type)fail("unsupported_feature","Skyrim BTO binding",0,"Unexpected object LOD binding type");
+            const auto& b=blocks[i];return Reader(std::span(file.bytes).subspan(b.offset,b.size),b.type);
+        };
+        std::function<void(uint32_t,const Mat4&,unsigned)> visit=[&](uint32_t i,const Mat4& parent,unsigned depth) {
+          if(i==no_ref)return;
+          if(i>=blocks.size()||depth>12||visited[i])fail("malformed_input","Skyrim BTO graph",0,"Invalid, cyclic or aliased AV hierarchy");
+          visited[i]=true;
+          const auto& b=blocks[i];auto r=reader(i,b.type);std::vector<uint32_t> children;
+          const auto before=out.shapes.size();
+          try {
+            if(b.type!="NiNode"&&b.type!="BSMultiBoundNode"&&b.type!="BSOrderedNode"&&b.type!="BSSubIndexTriShape")
+                fail("unsupported_feature","Skyrim BTO branch",b.offset,"Unknown static AV block type");
+            auto j=av(r,b,objects[i],i);
+            if(j["controller"]!=Json(no_ref))fail("unsupported_feature","Skyrim BTO controller",b.offset,"Active transform controller");
+            if(objects[i].hidden){omitted.push_back(Json::Object{{"block_index",i},{"code","authored_hidden"}});return;}
+            const auto m=multiply(parent,objects[i].local);
+            for(float v:m.m)if(!std::isfinite(v))fail("malformed_input","Skyrim BTO transform",b.offset,"Nonfinite composed transform");
+            if(b.type!="BSSubIndexTriShape") {
+                const auto n=r.u32();count(r,n,4,"Skyrim BTO preview children",128);
+                for(uint32_t k=0;k<n;++k)children.push_back(ref(r,b.offset,"Skyrim BTO child"));
+                for(auto child:children)visit(child,m,depth+1);
+                return;
+            }
+            auto probe=r;probe.skip(16);
+            if(probe.u32()!=no_ref)fail("unsupported_feature","Skyrim BTO skin",b.offset,"Skinned LOD is not projected");
+            probe.skip(8);const auto desc=probe.u64();
+            if(desc!=0x0001b00000650407ULL&&desc!=0x0003b00007650408ULL)
+                fail("unsupported_feature","Skyrim BTO descriptor",b.offset,"Expected authored BS100 28/32-byte atlas shape");
+            shape(r,b,objects[i],i,std::move(j),false,false,false,true);
+            const auto& s=out.shapes.back();
+            auto sh=reader(s.shader,"BSLightingShaderProperty");
+            const auto subtype=sh.u32();
+            if(subtype!=0)fail("unsupported_feature","Skyrim BTO shader subtype",b.offset,"Only embedded diffuse preview is supported");
+            Object so;auto sj=net(sh,blocks[s.shader].offset,so,s.shader);
+            if(sj["controller"]!=Json(no_ref)||!so.name.empty())fail("unsupported_feature","Skyrim BTO shader binding",b.offset,"Dynamic or external material");
+            sh.skip(8);const Vec2 uv_off{finite(sh),finite(sh)},uv_scale{finite(sh),finite(sh)};
+            const auto tx=ref(sh,blocks[s.shader].offset,"Skyrim BTO texture set");
+            if(!keys.contains(tx)) {
+                auto tr=reader(tx,"BSShaderTextureSet");auto scratch=Json::object();std::array<std::string,9> slots;
+                classic_texture_set(tr,blocks[tx],tx,scratch,&slots);
+                auto key=normalize_logical_path(slots[0]);if(key.starts_with("data/"))key.erase(0,5);
+                if(!key.starts_with("textures/")||!key.ends_with(".dds"))fail("unsupported_feature","Skyrim BTO slot 0",b.offset,"Missing authored diffuse DDS");
+                keys.emplace(tx,key);
+                bindings.push_back(Json::Object{{"texture_set_block",tx},{"texture_keys",Json::Array{key}}});
+            }
+            Json::Array pos,uv,ix;
+            size_t dropped=0;
+            for(size_t k=0;k<s.indices.size();k+=3) {
+                const auto a=s.indices[k], c=s.indices[k+1], d=s.indices[k+2];
+                if(a>=s.vertices.size()||c>=s.vertices.size()||d>=s.vertices.size()||a==c||a==d||c==d) {++dropped;continue;}
+                const auto& p=s.vertices[a].position;const auto& q=s.vertices[c].position;const auto& t=s.vertices[d].position;
+                const double x=q.x-p.x,y=q.y-p.y,z=q.z-p.z, u=t.x-p.x,v=t.y-p.y,w=t.z-p.z;
+                if(y*w-z*v==0&&z*u-x*w==0&&x*v-y*u==0) {++dropped;continue;}
+                ix.push_back(a);ix.push_back(c);ix.push_back(d);
+            }
+            if(ix.empty())fail("malformed_input","Skyrim BTO triangles",b.offset,"No valid triangles remain");
+            if(parts.size()>=96||triangle_total+ix.size()/3>150000)fail("resource_limit","Skyrim BTO preview geometry",b.offset,"Tile publication budget exceeded");
+            triangle_total+=ix.size()/3;
+            for(const auto& v:s.vertices){pos.push_back(vector_json(v.position));uv.push_back(uv_json({v.uv.x*uv_scale.x+uv_off.x,v.uv.y*uv_scale.y+uv_off.y}));}
+            parts.push_back(Json::Object{{"block_index",i},{"name",s.name},{"texture_set_block",tx},
+                {"source_local_matrix_row_major",matrix_json(s.local)},{"source_world_matrix_row_major",matrix_json(m)},
+                {"positions",std::move(pos)},{"uvs",std::move(uv)},{"vertex_count",s.vertices.size()},{"triangle_count",ix.size()/3},
+                {"indices",std::move(ix)},{"dropped_triangles",dropped}});
+          }catch(const Error& e){omitted.push_back(Json::Object{{"block_index",i},{"code",e.code()},{"detail",e.what()}});}
+          out.shapes.resize(before);
+        };
+        visit(roots.front(),identity_matrix(),0);
+        return Json::Object{{"schema","bgs-scene-skyrim-object-lod-partial/v1"},{"game",game},{"bs_version",100},
+            {"scope","Static authored atlas and geometry preview; collision, effects, DOLRED, shader variants and segment draw rules not evaluated"},
+            {"parts",std::move(parts)},{"texture_sets",std::move(bindings)},{"omitted_parts",std::move(omitted)}};
+    }
     Json skyrim_object_lod(std::string_view game,bool diagnostic_geometry=false) {
         constexpr uint32_t diagnostic_flags=0x2080000Eu, ordinary_flags=14u;
         // Dedicated BS100 qualification; the sibling BS130 scanner and its
@@ -2118,7 +2198,7 @@ Json object_lod_json(const Fo4ObjectLod& source,bool partial) {
 Fo4ObjectLod load_fo4_object_lod(ResourceProvider& p,std::string_view key) {return load_object_lod(p,key,false);}
 Fo4ObjectLod load_fo4_object_lod_partial(ResourceProvider& p,std::string_view key) {return load_object_lod(p,key,true);}
 namespace {
-Json inspect_bs100_objects(ResourceProvider& provider,std::string_view game,std::string_view logical_bto,bool diagnostic_geometry) {
+Json inspect_bs100_objects(ResourceProvider& provider,std::string_view game,std::string_view logical_bto,bool diagnostic_geometry,bool partial=false) {
     if(game!="skyrim-se-classic"&&game!="skyrim-ng")throw Error("unsupported_game","BS100 object LOD requires an explicit Skyrim SE classic or NG input line");
     const auto logical=normalize_logical_path(logical_bto);
     if(!logical.starts_with("meshes/terrain/")||logical.find("/objects/")==std::string::npos||!logical.ends_with(".bto"))
@@ -2126,13 +2206,16 @@ Json inspect_bs100_objects(ResourceProvider& provider,std::string_view game,std:
     const auto file=provider.read(logical);
     if(!file)throw Error("missing_asset","Resource provider returned no BTO",Json::Object{{"logical_path",logical}});
     try {
-        assets::Parser parser(*file,assets::NifDialect::SkyrimSeClassicBs100);auto data=parser.skyrim_object_lod(game,diagnostic_geometry);
+        assets::Parser parser(*file,assets::NifDialect::SkyrimSeClassicBs100);auto data=partial?parser.skyrim_object_lod_partial(game):parser.skyrim_object_lod(game,diagnostic_geometry);
         data["source"]=assets::source_json(file->source);data["provider_scope"]=provider.scope();return data;
     }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"logical_path",logical},{"detail",e.context()}});}
 }
 }
 Json inspect_skyrim_object_lod(ResourceProvider& provider,std::string_view game,std::string_view key) {
     return inspect_bs100_objects(provider,game,key,false);
+}
+Json inspect_skyrim_object_lod_partial(ResourceProvider& provider,std::string_view game,std::string_view key) {
+    return inspect_bs100_objects(provider,game,key,false,true);
 }
 Json inspect_skyrim_classic_object_geometry(ResourceProvider& provider,std::string_view key) {
     return inspect_bs100_objects(provider,"skyrim-se-classic",key,true);

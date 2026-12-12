@@ -181,6 +181,14 @@ void objects(){
     const auto ng=inspect_skyrim_ng_object_lod(p,key);classic["game"]="skyrim-ng";
     check(classic==ng&&p.reads==std::vector<std::string>{std::string(key),std::string(key)},"only edition differs; no DDS read");
     const auto patch=[&](size_t at,uint32_t v){for(unsigned b=0;b<4;++b)p.file->bytes[at+b]=uint8_t(v>>(b*8));};
+    auto partial=inspect_skyrim_object_lod_partial(p,"skyrim-ng",key);
+    check(partial["parts"].dump().find("\"indices\":[0,1,2]")!=std::string::npos,"static preview accepts a valid authored triangle");
+    const auto pristine=p.file->bytes;
+    const auto index_at=shape_at+shape.b.size()-23; // particle size and 13-byte segment tail follow the six indices bytes
+    p.file->bytes[index_at]=0xff;
+    auto broken=inspect_skyrim_object_lod_partial(p,"skyrim-ng",key);
+    check(broken["parts"]==Json::array()&&broken["omitted_parts"].dump().find("No valid triangles remain")!=std::string::npos,"invalid triangle is omitted rather than poisoning the parser");
+    p.file->bytes=pristine;
     const auto diag=[&]{return inspect_skyrim_classic_object_geometry(p,key);};
     refuses("unsupported_feature",diag); // ordinary flags are not a diagnostic match
     patch(shape_at+12,0x2080000Eu);

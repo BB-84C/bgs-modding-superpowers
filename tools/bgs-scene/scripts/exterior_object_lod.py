@@ -64,7 +64,7 @@ def build(args, out, root, index, plan, map_bounds, *, local=False, materialize=
                         import shutil
                         (root/logical).parent.mkdir(parents=True,exist_ok=True)
                         shutil.copyfile(args.data_dir/logical,root/logical)
-                options = ['inspect-objects', 'inspect-objects-partial'] if args.game == 'fallout4' else ['inspect-objects']
+                options = ['inspect-objects', 'inspect-objects-partial']
                 failures = []
                 for op in options:
                     import subprocess
@@ -113,7 +113,9 @@ def build(args, out, root, index, plan, map_bounds, *, local=False, materialize=
                 packet = layer/(Path(logical).stem+'.json')
                 packet.write_bytes(proc.stdout)
                 admitted.append(dict(tile=logical,level=level,x=x,y=y,packet=W.pin(packet),atlas=keys,alpha_atlas=alpha_keys,
-                                     triangles=count,command=op,omitted=len(data.get('omitted_parts',[]))))
+                                     triangles=count,command=op,omitted=len(data.get('omitted_parts',[])),
+                                     dropped_triangles=sum(p.get('dropped_triangles',0) for p in data['parts']),
+                                     approximations=data.get('omitted_parts',[])[:96] if args.game != 'fallout4' else []))
                 triangles += count
                 level_triangles += count
                 total_bytes += len(proc.stdout)
