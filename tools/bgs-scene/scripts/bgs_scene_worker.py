@@ -1744,6 +1744,19 @@ def read_cell_rows(pipe, file_name, cell_form, collect=None):
     return native, "cell.references"
 
 
+def interior_actors(pipe, files, game, references):
+    if game != 'skyrim-ng':
+        return [], []
+    import tes5_actor_preview
+    return tes5_actor_preview.expand(pipe, lambda form: _file_for_form_id(files, form, game), references)
+
+
+def _actor_parts(pipe, files, game, pages):
+    if not pages or (pages[0].get('cell') or {}).get('exterior') is not False:
+        return [], []
+    return interior_actors(pipe, files, game, (r for page in pages for r in page.get('references', [])))
+
+
 def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
     """Collapse roster rows into the exporter's model/instance groups, skipping non-content.
 
@@ -1774,7 +1787,7 @@ def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
             models[logical] = "m%03d_%s" % (len(models), _model_id(logical))
         radians = row["angles"]
         form = row["refr"].upper().zfill(8)
-        instances.append({"refr": _resident_instance_id(form, full=full_form_ids),
+        instances.append({"refr": row.get("instance_id") or _resident_instance_id(form, full=full_form_ids),
                           "logical": logical, "model": models[logical],
                           "translation": row["translation"], "angles": row["angles"],
                           "scale": row["scale"],
@@ -2539,12 +2552,15 @@ def command_roster(args):
             rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers, effects = build_cell_scene(rows)
+            actor_parts, actors = _actor_parts(pipe, files, args.game, roster_pages)
+            models, instances, markers, effects = build_cell_scene(rows + actor_parts)
             payload["kind"] = "cell"
             payload["cell"] = {"file": cell_file, "formId": cell_id, "rows": len(rows),
                                "markers": markers, "effects": effects,
                                "instances": len(instances),
                                "rosterSource": roster_source}
+            if actors:
+                payload["cell"]["actors"] = actors
             payload["nifs"] = sorted(models)
         else:
             records = []
@@ -3315,7 +3331,8 @@ def command_view(args):
             rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers, effects = build_cell_scene(rows)
+            actor_parts, actors = _actor_parts(pipe, files, args.game, roster_pages)
+            models, instances, markers, effects = build_cell_scene(rows + actor_parts)
             require(bool(models), "cell_roster", "every REFR under the cell is a marker or an effect")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
@@ -3330,6 +3347,8 @@ def command_view(args):
                          "markers": markers, "models": len(models), "instances": len(instances),
                          "rosterSource": roster_source,
                          "identity": identity.get("object")}
+            if actors:
+                cell_view["actors"] = actors
             read = []
             timed("roster")
         else:
@@ -3608,6 +3627,9 @@ def command_view(args):
     timings["export"] = round(time.time() - clock0, 2)
     scene = package_dir / "scene.json"
     _scene_document = json.loads(scene.read_text(encoding="utf-8"))
+    if cell_view is not None and cell_view.get("actors"):
+        import tes5_actor_preview
+        tes5_actor_preview.mark_exported(cell_view["actors"], _scene_document)
     timings["scene_read"] = round(time.time() - clock0, 2)
     raster_degraded = _raster_degradations(_scene_document)
     if raster_degraded and cell_view is not None:
