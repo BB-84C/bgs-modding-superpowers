@@ -139,7 +139,11 @@ class StockBuilder:
         self.root, self.mirror = directory/'assets', directory/'mirror'
         self.root.mkdir()
         inputs = classic.GAMES[args.game]
-        archive_paths = [args.data_dir/n for n in [*inputs['meshes'], *inputs['textures']]]
+        from exterior_grass import archive_names
+        self.grass = bool(getattr(args,'grass',False))
+        self.grass_supported = None
+        archive_paths = [args.data_dir/n for n in (archive_names(args.game,inputs) if self.grass else [*inputs['meshes'],*inputs['textures']])
+                         if (args.data_dir/n).is_file()]
         self.index = None
         if not args.asset_source:
             self.index = classic.FREEZE.ArchiveIndex(args.bgs_archive, archive_paths)
@@ -173,6 +177,12 @@ class StockBuilder:
         plan = BTO.local_plan(rects,[*lo,*hi],tuple(b['level'] for b in bands['levels']),moving=True)
         return BTO.build(self.args,self.directory,self.root,self.index,plan,BTO.inclusive_bounds(rects[-1]),
                          local=True,materialize=self.freeze if self.args.asset_source else None)
+
+    def tree_lod(self, bands, lo, hi):
+        import exterior_tree_lod as trees
+        from exterior_object_lod import inclusive_bounds
+        return trees.build(self.args,self.directory,self.root,inclusive_bounds(bands['levels'][-1]['world_rect']),
+                           [*lo,*hi],self.freeze)
 
     def freeze(self, paths):
         if not self.args.asset_source:
@@ -294,12 +304,23 @@ class StockBuilder:
         stamp = time.perf_counter
         timings = dict(exporter_ms=0.0, exporter_calls=0, dependency_freeze_ms=0.0,
                        dependency_files=0, mirror_ms=0.0, seed_freeze_ms=0.0, seed_files=0)
+        water = None
         with self.input_lock, B.xedit_pipe.XeditPipe(a.xedit_pid) as pipe:
             started = stamp()
-            doc = W._xedit_call(pipe, 'terrain.land_layers', dict(file=a.file, formId=a.worldspace,
-                       gridMin=list(cell), gridMax=list(cell), maxCells=1, includeHeight=True), 'stream LAND')
+            query = dict(file=a.file, formId=a.worldspace, gridMin=list(cell), gridMax=list(cell), maxCells=1, includeHeight=True)
+            if self.grass:
+                if self.grass_supported is None:
+                    self.grass_supported = (W._xedit_call(pipe,'system.capabilities',{},'grass capabilities').get('supports') or {})
+                if self.grass_supported.get('terrainGrassMetadata'):
+                    query['includeGrass'] = True
+                if self.grass_supported.get('cellWaterMetadata'):
+                    query['includeWater'] = True
+            doc = W._xedit_call(pipe,'terrain.land_layers',query,'stream LAND')
             if len(doc.get('cells', [])) != 1 or tuple(doc['cells'][0]['grid']) != cell:
                 raise ValueError(f'no LAND for {cell}')
+            if self.grass and doc.get('grass') is not None:
+                import exterior_water
+                water = exterior_water.collect_water(pipe,doc,cell,cell,False,a.game)
             timings['land_ms'] = (stamp()-started)*1000
             started = stamp()
             rows = B.roster_from_pipe(pipe, a.file, a.worldspace, cell, cell)
@@ -352,11 +373,36 @@ class StockBuilder:
                     continue
                 pins.append(B.pin(scene))
                 count += W.read_json(scene)['counts']['instances']
-        return dict(land=B.pin(land), terrain_pages=B.pin(pages), packages=pins, placements=count, timings=timings)
+        grass = None
+        if self.grass:
+            import exterior_grass
+            def freeze_grass(paths):
+                with self.input_lock:
+                    self.freeze(paths)
+                    self.extend_mirror(paths)
+            def export_grass(models):
+                part = out/'grass-models'; work = part/'work'
+                work.mkdir(parents=True)
+                roster, manifest = part/'refr-list.txt', part/'source.json'
+                with self.input_lock:
+                    aliases = dict(self.aliases)
+                W.write_cell_refr_list(roster,[dict(refr=key,logical=model,translation=[0.,0.,0.],angles=[0.,0.,0.],scale=1.)
+                                              for key,model in models],aliases,'radians')
+                W.write_new_json(manifest,dict(schema=W.SCHEMA_VIEW_MANIFEST,game=a.game,
+                    view=dict(root=str(self.root),session_id=out.name,camera={'frame':'exterior'},asset_source=''),
+                    xedit=dict(pid=a.xedit_pid,files=[a.file],identity={'formId':a.worldspace}),records=[]))
+                try:
+                    scene = self.export(part,work,roster,manifest,timings)
+                    return B.pin(scene) if scene else {'export_error':'native exporter skipped all grass models'}
+                except (W.WorkerError,ValueError) as error:
+                    return {'export_error':str(error)[:600]}
+            grass = exterior_grass.build(a,out,doc,water,freeze_grass,export_grass)
+        return dict(land=B.pin(land), terrain_pages=B.pin(pages), packages=pins, placements=count, timings=timings,
+                    **({'grass':grass} if grass else {}))
 
 
 class Renderer:
-    def __init__(self, args, layout, lod, product, *, terrain=None, water_planes=None, object_lod=None):
+    def __init__(self, args, layout, lod, product, *, terrain=None, water_planes=None, object_lod=None, tree_lod=None):
         import bgs_scene_worker as W
         self.W, self.layout, self.seq = W, layout, 0
         self.root = layout['session_dir']
@@ -373,6 +419,8 @@ class Renderer:
             job["water_planes"] = water_planes
         if object_lod:
             job['object_lod'] = object_lod
+        if tree_lod:
+            job['tree_lod'] = tree_lod
         config = W.write_new_json(layout['staged_config'], job)
         W.stage_project(product, layout['stage'], W.EXTERIOR_CLOSURE)
         W.prepare_profile(layout)
@@ -789,7 +837,8 @@ def run(args):
     lod = builder.lod(lo, hi)
     requested = getattr(args,'object_lod',None)
     objects = builder.object_lod(lod,lo,hi) if requested is True else None
-    renderer = Renderer(args, layout, lod, args.product_root, object_lod=objects)
+    tree = builder.tree_lod(lod,lo,hi) if requested is True else None
+    renderer = Renderer(args, layout, lod, args.product_root, object_lod=objects, tree_lod=tree)
     renderer.object_lod = {"requested":requested,"enabled":bool(objects),**renderer.ready.get('object_lod',{})}
     result = dict(schema='bgs-scene-exterior-stream-result/v1', window_size=size, pid=renderer.process.pid,
                   session_id=args.session_id, scan=builder.can_scan, frames=[], transitions=[], exports=[])
@@ -824,7 +873,8 @@ def serve(W, live, initial, result, bounds, *, starfield=False):
         live.camera(initial)
         live.sync(force=True)
     publish(ok=True, ready=True, pid=result['pid'], size=live.size, coverage=bounds,
-            **({'movement':result['transitions'][0]} if starfield else {'object_lod':live.renderer.object_lod}))
+            **({'movement': result['transitions'][0]} if starfield else {
+                'object_lod': live.renderer.object_lod, 'tree_lod': live.renderer.ready.get('tree_lod', {})}))
     x0,x1,y0,y1 = bounds
     requests = queue.Queue()
 

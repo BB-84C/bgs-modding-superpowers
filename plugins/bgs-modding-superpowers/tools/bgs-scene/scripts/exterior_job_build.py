@@ -1146,6 +1146,7 @@ def main(argv=None):
     parser.add_argument("--no-ring", action="store_true", help="build without the far LOD ring")
     parser.add_argument("--world-overview", action="store_true", help="expand terrain to winning WRLD map bounds (up to 5x5 near LAND)")
     parser.add_argument("--object-lod", action="store_true", help="attach archived object BTOs")
+    parser.add_argument("--grass", action="store_true", help="preview authored near LAND grasses")
     parser.add_argument("--fov", type=float, default=68.0)
     parser.add_argument("--eye", type=float, nargs=3, default=None)
     parser.add_argument("--look-at", type=float, nargs=3, default=None)
@@ -1177,6 +1178,7 @@ def main(argv=None):
 
     # 1. Ground document, water and roster.
     water_pin = None
+    water = None
     map_bounds = None
     if args.land_json and args.roster_json:
         land = json.loads(args.land_json.read_text(encoding="utf-8"))
@@ -1203,6 +1205,8 @@ def main(argv=None):
                 "maxCells": len(block_grids(args.grid_min, args.grid_max)), "includeHeight": True}
             if (capabilities.get("supports") or {}).get("cellWaterMetadata"):
                 query["includeWater"] = True
+            if args.grass and (capabilities.get("supports") or {}).get("terrainGrassMetadata"):
+                query["includeGrass"] = True
             land_started = stamp()
             reply = pipe.call("terrain.land_layers", query)
             timings["xedit_land_ms"] = 1000*(stamp()-land_started)
@@ -1253,8 +1257,10 @@ def main(argv=None):
     # 3. Frozen asset root and the object package.
     root = out / "root"
     root.mkdir(exist_ok=True)
-    archives = [args.data_dir / name
-                for name in list(GAMES[args.game]["meshes"]) + list(GAMES[args.game]["textures"])]
+    sources = list(GAMES[args.game]["meshes"]) + list(GAMES[args.game]["textures"])
+    if args.grass and args.game == "fallout4":
+        sources.append("Fallout4 - Materials.ba2")
+    archives = [args.data_dir / name for name in sources]
     missing_archives = [str(path) for path in archives if not path.is_file()]
     if missing_archives:
         raise SystemExit("missing archives: %s" % ", ".join(missing_archives))
@@ -1393,6 +1399,24 @@ def main(argv=None):
         job['world_overview'] = dict(cell_bounds=map_bounds, render_cell_bounds=render_bounds, asset_envelope=coverage)
         summary['world_overview'] = job['world_overview']
         job['poses'] = overview_cameras(render_bounds,args.grid_min,args.grid_max)
+    if args.grass:
+        import exterior_grass
+        def freeze_grass(paths):
+            created,_ = freeze_paths(args,FREEZE_INDEX,root,paths)
+            if created:
+                W.cell_asset_mirror(root,mirror)
+        def export_grass(models):
+            grass_work = out/'grass-build'
+            grass_work.mkdir()
+            roster = grass_work/'refr-list.txt'
+            W.write_cell_refr_list(roster,[dict(refr=key,logical=path,translation=[0.,0.,0.],angles=[0.,0.,0.],scale=1.)
+                                          for key,path in models], {}, 'radians')
+            try:
+                scene,_=export_package(args,out,grass_work,root,mirror,roster,out/'source-manifest.json')
+            except (W.WorkerError, ValueError, SystemExit) as error:
+                return {"export_error":str(error)[:600]}
+            return pin(scene)
+        job['grass'] = exterior_grass.build(args,out,land,water,freeze_grass,export_grass)
     if args.object_lod and bands:
         import exterior_object_lod as BTO
         if map_bounds:
@@ -1403,6 +1427,11 @@ def main(argv=None):
             bounds = BTO.inclusive_bounds(outer_rect)
         job['object_lod'] = BTO.build(args,out,root,FREEZE_INDEX,selection,bounds,local=not map_bounds)
         summary['object_lod'] = job['object_lod']
+        import exterior_tree_lod as trees
+        tree = trees.build(args,out,root,bounds,[*args.grid_min,*args.grid_max],
+                           lambda paths: freeze_paths(args,FREEZE_INDEX,root,paths),overview=bool(map_bounds))
+        if tree:
+            job['tree_lod'] = tree
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
