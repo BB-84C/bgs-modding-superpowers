@@ -28,6 +28,9 @@ struct LitExportLoadPolicy {
     uint64_t manifest_reserve_bytes;
     uint64_t decode_scratch_reserve_bytes;
     uint64_t max_source_file_bytes;
+    // Only package-only consumers may omit replay evidence. A caller that can
+    // inspect LitAsset JSON must continue receiving the complete audit tree.
+    bool package_only{};
 };
 struct LitExportLoadStats {
     uint64_t max_object_input_bytes{}, max_object_geometry_bytes{};
