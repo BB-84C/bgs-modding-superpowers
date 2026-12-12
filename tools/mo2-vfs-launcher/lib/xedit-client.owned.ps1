@@ -16,7 +16,7 @@ public static class XeditOwnedNative {
 
 function Get-XeditClientOwnedFullPath([string]$Path) {
     # A caller that pastes a Windows path often brings a wrapping quote, trailing
-    # space or a doubled separator along ("C:\Softwares\...\Data\", '\"C:\...\Data\"').
+    # space or a doubled separator along ("<APPLICATIONS_ROOT>\...\Data\", '\"C:\...\Data\"').
     # Normalize those before the fully-qualified test instead of refusing a path
     # that is in fact absolute; the error still names what was rejected.
     $candidate = $Path

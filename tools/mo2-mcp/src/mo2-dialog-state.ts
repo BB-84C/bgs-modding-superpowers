@@ -1,7 +1,7 @@
 /**
  * MO2 startup-diagnostics state reader.
  *
- * The machine-level watchdog (`D:\RE\.dsh\tools\mo2-dialogs\watcher.ps1`, scheduled
+ * The machine-level watchdog (`<WORKSPACE>\.dsh\tools\mo2-dialogs\watcher.ps1`, scheduled
  * task `DSH-Mo2DialogWatcher`) owns the act of looking at MO2: it enumerates every
  * `ModOrganizer.exe`'s visible top-level dialogs, records them, clicks
  * acknowledgement-only ones, and groups the E/W lines of the current run out of
@@ -89,14 +89,11 @@ export interface DialogEvent {
 /**
  * Where the watchdog keeps its state. Resolution order:
  *   1. BGS_MO2_DIALOGS_DIR (explicit; the watchdog honours the same variable)
- *   2. D:\RE\.dsh\tools\mo2-dialogs (team deployment on this machine)
- *   3. %LOCALAPPDATA%\bgs-mo2-dialogs
+ *   2. %LOCALAPPDATA%\bgs-mo2-dialogs
  */
 export function dialogsStateDir(): string {
   const explicit = process.env.BGS_MO2_DIALOGS_DIR?.trim();
   if (explicit) return explicit;
-  const teamDir = "D:\\RE\\.dsh\\tools\\mo2-dialogs";
-  if (existsSync(teamDir)) return teamDir;
   const local = process.env.LOCALAPPDATA?.trim();
   return join(local && local.length > 0 ? local : ".", "bgs-mo2-dialogs");
 }

@@ -6,7 +6,7 @@
 
 **Goal:** Replace the current `all` / `only` / `exclude` launch semantics with a single load path that always materializes a session-scoped `plugins.txt`, passes it to xEdit through `-P:`, and uses the hook bridge only to auto-confirm `Module Selection` and emit diagnostics.
 
-**Architecture:** Keep all implementation work inside the active worktree `D:\awesome-bgs-mod-master\.worktrees\xedit-step1-hooks`. Add one wrapper-owned helper for session plugin-file creation, update process launch so xEdit always receives a session `plugins.txt`, and shrink the hook bridge back to load-only behavior. Continue using root-level `.artifacts\mo2` as the real verification sandbox, but do not move this slice into `D:\TES5Edit-contrib`.
+**Architecture:** Keep all implementation work inside the active worktree `<REPO_ROOT>\.worktrees\xedit-step1-hooks`. Add one wrapper-owned helper for session plugin-file creation, update process launch so xEdit always receives a session `plugins.txt`, and shrink the hook bridge back to load-only behavior. Continue using root-level `.artifacts\mo2` as the real verification sandbox, but do not move this slice into `<XEDIT_CHECKOUT>`.
 
 **Tech Stack:** PowerShell wrapper scripts, Delphi hook DLL, MO2 control-plane launch path, xEdit native `-P:` plugins file seam, Pester-style PowerShell tests, real sandbox verification under `.artifacts\mo2`.
 
@@ -205,7 +205,7 @@ Do not commit unless the user explicitly asks for it.
 **Files:**
 - Modify or replace: `tests/xedit-cli/mo2-sandbox-model-selection-real.test.ps1`
 - Modify or delete: `tests/xedit-cli/mo2-sandbox-subset-real.test.ps1`
-- Test against shared assets: `D:\awesome-bgs-mod-master\.artifacts\mo2`
+- Test against shared assets: `<REPO_ROOT>\.artifacts\mo2`
 
 **Step 1: Write the failing real test update**
 
@@ -306,7 +306,7 @@ Do not commit unless the user explicitly asks for it.
 ### Task 6: Run Final End-to-End Verification For This Worktree Slice
 
 **Files:**
-- Verify current worktree only: `D:\awesome-bgs-mod-master\.worktrees\xedit-step1-hooks`
+- Verify current worktree only: `<REPO_ROOT>\.worktrees\xedit-step1-hooks`
 - Use shared sandbox assets under the repository root `.artifacts`
 
 **Step 1: Run the local wrapper/test verification set**

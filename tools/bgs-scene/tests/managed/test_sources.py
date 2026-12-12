@@ -2,7 +2,7 @@
 
 No Godot, native target, MCP, build, Git or supervised OS process is started.
 Synthetic products match the producer shape (literal ``const DEPENDENCIES`` +
-``res://`` preloads) and live only under the caller-owned scratch root.
+``res://`` preloads) and live only under the caller-owned BGS_SCENE_OWNED_SCRATCH root.
 The real product is also staged to check its actual transitive SOURCE pins.
 """
 import importlib.util

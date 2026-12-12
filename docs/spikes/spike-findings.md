@@ -172,7 +172,7 @@ Cancellation billing semantics: NOT documented by any provider; must be probed a
 
 **Verdict: STRUCTURALLY READY, requires bgs-kb-side prep PR before Chunk G can ship.**
 
-bgs-kb located at `D:\awesome-bgs-mod-master\tools\bgs-kb-mcp\` (TS/Node MCP) + `knowledge/bgs-kb/` (record sources as Markdown + YAML frontmatter).
+bgs-kb located at `<REPO_ROOT>\tools\bgs-kb-mcp\` (TS/Node MCP) + `knowledge/bgs-kb/` (record sources as Markdown + YAML frontmatter).
 
 ### Current record kinds (from `knowledge/bgs-kb/schema/record.schema.json`)
 - `rule`, `workflow`, `gotcha`, `explanation`, `source-map`, `rule-candidate`

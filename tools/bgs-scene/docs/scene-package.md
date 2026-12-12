@@ -507,7 +507,7 @@ and `NiAlphaProperty` notes, so it is inspectable but still refused for export u
 that dependency's semantics are decided.
 
 The same recipe drives the NG line against the 1.7.104 install
-(`B:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data`): the BSAs split by
+(`<SKYRIM_ROOT>\Data`): the BSAs split by
 kind, so `norextrubblepile03.nif` comes out of `Skyrim - Meshes0.bsa` while its
 three slot-0 diffuses (`ridgedstone05/06`, `rubblepile02`) come out of
 `Skyrim - Textures4.bsa`. That four-surface rock (416 v / 1500 i, 3 textures) is

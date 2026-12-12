@@ -27,7 +27,7 @@ The first live slice should therefore answer a smaller question with strong evid
 
 The live sandbox already exists at:
 
-- `D:\awesome-bgs-mod-master\.artifacts\mo2`
+- `<REPO_ROOT>\.artifacts\mo2`
 
 Key observed facts:
 
@@ -98,7 +98,7 @@ This subtree should contain:
 
 Deploy into the real sandbox under:
 
-- `D:\awesome-bgs-mod-master\.artifacts\mo2\plugins\`
+- `<REPO_ROOT>\.artifacts\mo2\plugins\`
 
 The bridge should be visible to MO2 as a real Python plugin.
 
@@ -108,7 +108,7 @@ The first live slice should publish evidence through files, not a live IPC serve
 
 Recommended runtime file root:
 
-- `D:\awesome-bgs-mod-master\.artifacts\mo2\plugins\data\mo2-agent-control\`
+- `<REPO_ROOT>\.artifacts\mo2\plugins\data\mo2-agent-control\`
 
 Recommended files:
 

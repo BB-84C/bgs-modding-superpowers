@@ -54,7 +54,7 @@
   - `Astrogate 4.0 Beta`: `[UPDATE→4.0.1.0] 提供飞船 FTL/Supercruise、autopilot 与系统内/星系间航行体验...`
   - `Souls of Cities 4.4`: `[UPDATE→7.0.0.0] 以 SFSE 框架替换/增强城市 crowd NPC 系统...`
 - 工作流：每个 fixer 走 4 phase — extract JSON → translate JSON → write script → readback verify
-- artifact: `D:\awesome-bgs-mod-master\.opencode\artifacts\bb84-starfield-audit-2026-06-24\nexus-lanes\lane-*-{extract,notes,readback}.{json,txt}`
+- artifact: `<REPO_ROOT>\.opencode\artifacts\bb84-starfield-audit-2026-06-24\nexus-lanes\lane-*-{extract,notes,readback}.{json,txt}`
 
 #### Task 1b — CC mods 备注（132/132 ✓ 0 失败）
 
@@ -71,8 +71,8 @@
 
 #### Task 2 — Substrate ✓
 
-- `D:\Starfield MO2\docs\dev-log.md`（本文件） + `release-changelog.md` 已创建
-- 镜像至 `D:\awesome-bgs-mod-master\docs\modpack-dev-logs\bb84-starfield\` 含 README + mod-update-audit 镜像
+- `<MO2_ROOT>\docs\dev-log.md`（本文件） + `release-changelog.md` 已创建
+- 镜像至 `<REPO_ROOT>\docs\modpack-dev-logs\bb84-starfield\` 含 README + mod-update-audit 镜像
 
 #### Task 3 — Update audit ✓（双版本：缓存 + fresh）
 
@@ -102,10 +102,10 @@
 **Nexus API workflow（Premium 直接下载）**：
 1. `GET /v1/games/starfield/mods/106/files.json` → 找到 file_id=67782 (MAIN, v0.2.21)
 2. `GET /v1/games/starfield/mods/106/files/67782/download_link.json` → 7 CDN mirrors，选 Chicago premium
-3. 下载 380962 bytes → `F:\Starfield Mods\Utilities\SFSE-106-0-2-21-1781567173.7z`（**实践 BB84 的 F:\ 收纳约定**）
+3. 下载 380962 bytes → `<MOD_DOWNLOADS>\Utilities\SFSE-106-0-2-21-1781567173.7z`（**实践 BB84 的 F:\ 收纳约定**）
 4. 7-Zip 解压到 staging（**注意 7z 解到 `sfse_0_2_21/` 子目录，不 flat！**）
 5. Diff vs game root：sfse_loader.exe 同 hash 跳过，sfse_1_16_244.dll 新增，readme/whatsnew hash 不同，sfse-0.2.21.tar.gz 是源码不进 game root
-6. **4 文件备份**到 `D:\Starfield MO2\.backups\sfse-0.2.20_pre-0.2.21-update_2026-06-24_1804\`
+6. **4 文件备份**到 `<MO2_ROOT>\.backups\sfse-0.2.20_pre-0.2.21-update_2026-06-24_1804\`
 7. COPY/REPLACE/DELETE → verify sha256 全 match
 
 **Game root 终态**：`sfse_1_16_244.dll` + `sfse_loader.exe` + `sfse_readme.txt` + `sfse_whatsnew.txt`，与 Starfield 1.16.244 runtime 完美匹配。
@@ -132,14 +132,14 @@
 6. **CC marketplace 名查找 94.7% 成功率**（Exa search "Bethesda Creations Starfield <stem>"）— 6 个失败的 stem 多为 modder 资源或 delisted CC。
 7. **Console UTF-8 渲染陷阱**：PowerShell 默认 GBK codepage 把 UTF-8 字节渲染成乱码。`[Console]::OutputEncoding = [Text.Encoding]::UTF8` 必须在脚本头声明。
 8. **CC 的下载/安装必须留给用户**（comment #3）：游戏内 UX 操作，agent 不可代劳。`bb84_plugins/Make-Starfield-CC-as-mods-in-MO2/make_mods_from_cc.py` 通用化后是物化步骤的 plugin asset。
-9. **BB84 个人规则**（comment #4）：非 CC mods 下载到 `F:\Starfield Mods\<分类>\` — subjective 收纳约定，不强加他人。
+9. **BB84 个人规则**（comment #4）：非 CC mods 下载到 `<MOD_DOWNLOADS>\<分类>\` — subjective 收纳约定，不强加他人。
 
 
 ### 后续 plugin 工作（本轮 audit 衍生）
 
 - (Comment #3) **CC 整合通用规则**入 KB：所有 BGS 游戏 CC 内容 = 游戏内下载 → 退出游戏 → MO2 `overwrite/` 出现 → 用脚本物化为独立 mod。游戏内 UX 必须用户完成，agent 不可代劳。
 - (Comment #3) `bb84_plugins/Make-Starfield-CC-as-mods-in-MO2/make_mods_from_cc.py` 通用化（去掉硬编码 Starfield / MO2 路径），移入 plugin `scripts/`。
-- (Comment #4) **BB84 个人规则**入 subjective KB（不强加用户）：非 CC Starfield mod 下载到 `F:\Starfield Mods\<分类>\`。
+- (Comment #4) **BB84 个人规则**入 subjective KB（不强加用户）：非 CC Starfield mod 下载到 `<MOD_DOWNLOADS>\<分类>\`。
 - 上述 2 个 MCP bugs 补 KB + roadmap product-gap。
 
 ---
@@ -229,7 +229,7 @@ API budget 余额 hourly 1952 / daily 19952。Premium download_link 总下载 ~7
 4. ⚠️ **Chrome `--remote-debugging-port` + CDP**：技术上可行，但每个 session 都需要重启 Chrome 带 debug 端口。侵入用户工作流。
 5. ⚠️ **第三方 ABE 解密工具**（如 `xaitax/Chrome-App-Bound-Encryption-Decryption`）：需要往 Chrome elevation service 进程注入代码。技术行为类似 infostealer malware，**不推荐 codify 到我们的 skills**。
 6. ✓ **Premium APIKEY**：当前 BB84 走这条，从 MO2 `ModOrganizer2_APIKEY` (Win Credential Manager) 读出。已 codified 到 `maintaining-modding-environments` skill。
-7. ✓ **浏览器手动下载 → agent 接管 process**：用户在 Chrome 浏览器手动点击 "Manual Download"（经 Cloudflare 验证）→ 文件落到约定路径（如 `F:\Starfield Mods\<分类>\`）→ agent 检测到新文件后接管解压 / install / meta 写入。这是免 Premium 的**唯一安全 agent 友好路径**。
+7. ✓ **浏览器手动下载 → agent 接管 process**：用户在 Chrome 浏览器手动点击 "Manual Download"（经 Cloudflare 验证）→ 文件落到约定路径（如 `<MOD_DOWNLOADS>\<分类>\`）→ agent 检测到新文件后接管解压 / install / meta 写入。这是免 Premium 的**唯一安全 agent 友好路径**。
 
 **结论**：免 Premium 用户无法做到 agent 全自动 Nexus 下载。推荐工作流：
 - 用户：浏览器手动下载 (10-30 秒，含 Cloudflare 验证)，文件落到约定路径
@@ -313,7 +313,7 @@ Nexus #6850 changelog：
 - 0 missing（全部都已经在 plugins.txt 中有 line）
 
 ### 备份
-- `D:\Starfield MO2\.backups\cc-materialize-20260625-003626\` 含原 modlist.txt + plugins.txt
+- `<MO2_ROOT>\.backups\cc-materialize-20260625-003626\` 含原 modlist.txt + plugins.txt
 - 35 个新 mod folder 本身是新加进 mods/ 的，rollback 只需删 mod folder + restore 备份
 
 ### 方法论捕获（待 KB 化）
@@ -345,7 +345,7 @@ Nexus #6850 changelog：
 > 这个因为 data 文件夹里的 materials 导致的，删掉这个就行了，用 ck 的时候再从回收站还原这个文件
 
 ### 实测过程
-1. 检查 `D:\SteamLibrary\steamapps\common\Starfield\Data\Materials\` — 48,486 个 `.mat` 文件，全部 LastWrite=2024-09-16，总 547.9 MB。当时是 BB84 装 CK 的日期，CK 自动从 `Tools\ContentResources.zip` 把材质 authoring 文件 extract 到了 game root。
+1. 检查 `<STARFIELD_ROOT>\Data\Materials\` — 48,486 个 `.mat` 文件，全部 LastWrite=2024-09-16，总 547.9 MB。当时是 BB84 装 CK 的日期，CK 自动从 `Tools\ContentResources.zip` 把材质 authoring 文件 extract 到了 game root。
 2. 验证：`.mat` 是 JSON 文本（authoring-time 输入），runtime 读的是 `Starfield - Materials.ba2` 里的 compiled `.cdb` material database。
 3. `ContentResources.zip` 当前版本 155.7 MB / 2026-06-23 = 跟当前 patch 配套。任何时候 extract 都拿回 fresh + 当前版本。
 4. **删除决策**：archive invalidation 在 profile INI 中是开的 → loose `.mat` 永远覆盖新 BA2 → 老 material definitions + 新 mesh/shader pipeline = purple/iridescent。
@@ -443,7 +443,7 @@ Nexus #6850 changelog：
 
 ### 产物
 
-- 报告: `D:\Starfield MO2\docs\mod-staleness-audit-2026-06-25.md` (40 KB / 333 lines)
+- 报告: `<MO2_ROOT>\docs\mod-staleness-audit-2026-06-25.md` (40 KB / 333 lines)
 - Merged 数据: `merged-audit-results.json` (146 KB)
 - Per-lane raw: `lane-{A,B,C,D}-{results,fate-results}.json` (8 文件)
 - API cache: `api-cache/<modid>.json` (per-mod Nexus response)
@@ -623,7 +623,7 @@ Lane C fixer 发现：**11706 Smart Aiming** 名字下 BB84 分裂成 2 个 MO2 
 
 **Source**: Nexus #16176, latest Main file (待 API 查询)
 
-**Target folder**: `D:\Starfield MO2\mods\Vanilla Biomes Enhanced - A GRiNDTerra Mod\`
+**Target folder**: `<MO2_ROOT>\mods\Vanilla Biomes Enhanced - A GRiNDTerra Mod\`
 
 **modlist 位置**: GRiNDTerra cluster 内 (priority ~336-338，Less Rocks 旁)
 
@@ -647,7 +647,7 @@ Lane C fixer 发现：**11706 Smart Aiming** 名字下 BB84 分裂成 2 个 MO2 
 **File installed**: GRiNDTerraVBO-16176-3-5-1778633197.zip (737 KB, file_id 65825, version 3.5)
 **Download mirror**: Chicago Premium CDN, 0.5s
 **Archive structure**: `GRiNDTerraVBO/Data/GRiNDTerraVBO.esm` → flattened to mod folder root
-**Mod folder**: `D:\Starfield MO2\mods\Vanilla Biomes Enhanced - A GRiNDTerra Mod\` (1 file, 3.6 MB)
+**Mod folder**: `<MO2_ROOT>\mods\Vanilla Biomes Enhanced - A GRiNDTerra Mod\` (1 file, 3.6 MB)
 **ESM**: `GRiNDTerraVBO.esm`
 **modlist priority**: ~336 (after "Other Mods" separator, before Trees Rescaled)
 **plugins.txt**: `*GRiNDTerraVBO.esm` inserted after the archived GRiNDTerra plugins
@@ -877,7 +877,7 @@ User picks (from BATCH B/C/D/E/F closeout):
 - ✅ Starfield Extended - Craftable Quality - TA Patch - SC v4.1
 - Old cluster (4 folders at modlist priorities 381-384 inside 版本已过期 group) kept as before — user opted to treat previous as deprecated, not delete
 
-**Just-downloaded for user manual install** (2 mods, in D:\Starfield MO2\downloads\):
+**Just-downloaded for user manual install** (2 mods, in <MO2_ROOT>\downloads\):
 - 📥 More Visualized Docking-4679-1-3-2-1777320685.zip (0.95 MB)
 - 📥 UCMO - Complete Edition - FOMOD-12085-1-3-1776039836.7z (1.3 GB)
 
@@ -908,7 +908,7 @@ Workarounds used: bash extract-on-top for updates, bash install for .rar + Data/
 | 30% Slower | Longer cinematic |
 | Instant Docking | Skip cutscene entirely (for "Instant Docking" sub-mod) |
 
-Mod left at installed v1.4.0 (not updated to 1.4.1) pending user re-pick. Archive downloaded and ready at \D:\Starfield MO2\downloads\More Immersive Landings And Takeoffs-2835-1-4-1-1772883619.zip\.
+Mod left at installed v1.4.0 (not updated to 1.4.1) pending user re-pick. Archive downloaded and ready at \<MO2_ROOT>\downloads\More Immersive Landings And Takeoffs-2835-1-4-1-1772883619.zip\.
 
 ### State changes
 - modlist.txt: +6 new SECQ entries (lines 2-7 disabled), +1 new Astrogate (line 8 disabled), Xeno Master Addon TA moved priority 69→374, Starvival - Immersive Survival Addon (old dup) already in 版本已过期 from prior batch
@@ -917,9 +917,9 @@ Mod left at installed v1.4.0 (not updated to 1.4.1) pending user re-pick. Archiv
 - New ESMs in mod folders, NOT YET in plugins.txt for fresh installs: Starfield Extended - Craftable Quality.esm + Starfield Extended - Craftable Quality - Shattered Space Patch.esm + Starfield Extended - Craftable Quality - Terran Armada Patch.esm (BUG-E workaround pending; all SECQ stay disabled so no functional impact)
 
 ### Backups
-- D:\Starfield MO2\.backups\modlist-decision-batch-20260625-174028.txt
-- D:\Starfield MO2\.backups\plugins-decision-batch-20260625-174028.txt
-- D:\Starfield MO2\.backups\plugins-astrogate-fix-<ts>.txt
+- <MO2_ROOT>\.backups\modlist-decision-batch-20260625-174028.txt
+- <MO2_ROOT>\.backups\plugins-decision-batch-20260625-174028.txt
+- <MO2_ROOT>\.backups\plugins-astrogate-fix-<ts>.txt
 - Per-mod backups: \mods\Xeno Master\.backup-20260625-174028\\\ (old 1.1.5 content), \mods\Left Align XP Bar\.backup-<ts>\\\ (old f1.05 content)
 
 ## 2026-06-25 -- Round-4 followup: 严格归类 + NMT 诊断 + 元数据同步
@@ -935,7 +935,7 @@ User feedback closeout:
 - 7 SECQ v4.1 mods moved 观望 -> 武器装备 - 调整 group (disabled). Reasoning: SECQ is a weapon/armor crafting quality framework; functionally peers with UCMO + No More Tiers + Weapons of Fate already in 武器装备 - 调整.
 - 1 Astrogate v5.8 moved 观望 -> 沉浸感增强 - 功能体验 group (disabled). Reasoning: Astrogate changes FTL/grav-jump cinematic experience; functionally peers with Seamless Grav Jump 2.2 already in this group.
 - 观望 group now CLEAN: only the 4 truly-watching mods (Airlocks - Modders Resource, NPCNOSPREAD, Skill Challenges Removed, HBI - Breakable Window) — per BB84 convention these are mods kept as visible reminders rather than items pending evaluation.
-- Backup: D:\Starfield MO2\.backups\modlist-decision-final-20260625-183246.txt
+- Backup: <MO2_ROOT>\.backups\modlist-decision-final-20260625-183246.txt
 
 ### NMT Plus 1.3 三方诊断
 
@@ -977,8 +977,8 @@ Same author (jkruse05) also has:
 - Comment marker [USER-INSTALLED 2026-06-25] added — but FOMOD variant choice unknown (Default/Semi-Immersive/Simple/Vanilla Enhanced/Alternative/Instant Undocking). Will ask BB84 to fill in.
 
 ### Plug-ins.txt + modlist file backups
-- D:\Starfield MO2\.backups\modlist-decision-final-20260625-183246.txt
-- D:\Starfield MO2\.backups\plugins-decision-final-20260625-183246.txt
+- <MO2_ROOT>\.backups\modlist-decision-final-20260625-183246.txt
+- <MO2_ROOT>\.backups\plugins-decision-final-20260625-183246.txt
 
 ### 观望 separator semantics (BB84 private convention)
 
@@ -1006,7 +1006,7 @@ ewestVersion\, \lastNexusQuery\, \lastNexusUpdate\
 - \comments\ marker
 
 But it DID NOT update:
-- **\installationFile\ field** ← THIS WAS THE BUG. Still pointed at the OLD archive path (e.g. \F:/Starfield Mods/Armors/UC Military Overhaul - All-In-One-11350-2-1-1727279254.7z\).
+- **\installationFile\ field** ← THIS WAS THE BUG. Still pointed at the OLD archive path (e.g. \<MOD_DOWNLOADS>/Armors/UC Military Overhaul - All-In-One-11350-2-1-1727279254.7z\).
 - **\
 exusFileStatus\ field** ← stayed at whatever it was before the update.
 
@@ -1018,7 +1018,7 @@ The mod folder CONTENT was actually correct (v2.2 ESMs in place from my extract-
 ### Sweep + fix (17 mods)
 
 For each session-touched mod: queried Nexus current MAIN file_id (newest uploaded_timestamp where category_name=MAIN), updated \installationFile\ to new archive path, set \
-exusFileStatus=1\ (MAIN), moved new archive from \D:\Starfield MO2\downloads\\\ to BB84's \F:\Starfield Mods\<category>\\\ organization (category inferred from old installationFile path).
+exusFileStatus=1\ (MAIN), moved new archive from \<MO2_ROOT>\downloads\\\ to BB84's \<MOD_DOWNLOADS>\<category>\\\ organization (category inferred from old installationFile path).
 
 Mods fixed (16 success + 1 TGAH retry):
 - Dark Universe - Takeover (POI - New)
@@ -1041,7 +1041,7 @@ Mods fixed (16 success + 1 TGAH retry):
 
 ### NMT 1.3 -> 1.4 actual upgrade (per user 'NMT 1.3 → 1.4 升级 你去做')
 
-- Downloaded file 54961 v1.4 (2025-07-21) to F:\Starfield Mods\Game Play\
+- Downloaded file 54961 v1.4 (2025-07-21) to <MOD_DOWNLOADS>\Game Play\
 - Extracted on top of mod folder
 - meta.ini: version 1.3.0.0 -> 1.4.0.0, nexusFileStatus=1, installationFile updated
 - **Folder renamed** "No More Tiers Plus 1.3" -> "No More Tiers Plus 1.4" + modlist.txt entry updated to match (1 entry changed)
@@ -1181,7 +1181,7 @@ Community Spaceship Expansion, Dark Universe - Takeover, Dark Universe Overtime,
 
 **status=1000 audit**: 11 mods scanned. All 11 modids resolve to real Nexus mods. Several should be re-tagged status=1 (MAIN) after BB84 confirms — these are mostly mods where installed version matches current Nexus MAIN file but BB84 set 1000 manually because uncertain about the Option B refresh state. List preserved for follow-up.
 
-**RRLAC update**: v1.1.0.0 → v1.2 via Update-NexusMod-Complete helper. Archive moved to F:\Starfield Mods\Worldspace\.
+**RRLAC update**: v1.1.0.0 → v1.2 via Update-NexusMod-Complete helper. Archive moved to <MOD_DOWNLOADS>\Worldspace\.
 
 **UCMO-CE notes write**: `[INVESTIGATION 2026-06-25]` UCMO family load-order analysis written to UCMO-CE meta.ini notes field. After the recovery pass, notes correctly contains both `[USER-INSTALLED ...]` (recovered from comments) + `[INVESTIGATION ...]` (the analysis I wrote manually) joined with `\n`.
 
@@ -1194,8 +1194,8 @@ Community Spaceship Expansion, Dark Universe - Takeover, Dark Universe Overtime,
    - Correct vs incorrect PowerShell helper pattern
    - Regex bug (\\s* crosses lines) with right pattern ([\\t ]*)
    - 3-case unit-test fixture requirement before batch dispatch
-3. `D:\Starfield MO2\.opencode-scripts\migrate-comment-to-note.ps1` renamed to `...BROKEN-DO-NOT-USE` to prevent re-execution
-4. `D:\Starfield MO2\.opencode-scripts\recover-comment-from-notes.ps1` preserved for any future re-recovery needs
+3. `<MO2_ROOT>\.opencode-scripts\migrate-comment-to-note.ps1` renamed to `...BROKEN-DO-NOT-USE` to prevent re-execution
+4. `<MO2_ROOT>\.opencode-scripts\recover-comment-from-notes.ps1` preserved for any future re-recovery needs
 
 ### Lesson
 
@@ -1224,7 +1224,7 @@ Root cause: MO2 backend uses Qt QSettings to parse INI. When a value starts with
 
 Fix: wrap value in double quotes. Qt strips outer quotes and returns bracketed content correctly. Verified by BB84 on Xeno Master (one quick MO2 refresh, no restart needed).
 
-**Sweep across BB84 Starfield modpack**: 220 meta.ini files affected. Both pre-existing comments=[CC] description patterns AND this-session notes=[UPDATED/ARCHIVED/OBSOLETE/...] markers. All wrapped in double quotes. Backup at D:\Starfield MO2\.backups\meta-qt-quote-fix-20260626-003856\.
+**Sweep across BB84 Starfield modpack**: 220 meta.ini files affected. Both pre-existing comments=[CC] description patterns AND this-session notes=[UPDATED/ARCHIVED/OBSOLETE/...] markers. All wrapped in double quotes. Backup at <MO2_ROOT>\.backups\meta-qt-quote-fix-20260626-003856\.
 
 UCMO-CE had same display-empty issue before BB84 manually re-added notes via MO2 GUI (which auto-quoted on serialize, side-stepping the bug).
 

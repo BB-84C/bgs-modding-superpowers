@@ -451,15 +451,24 @@ When in doubt, load it.
    with legacy single-target defaults may allow an argument-free start, but
    do not mix a new explicit selection with those defaults.
 
-   - **MO2 / VFS:** Inspect `mo2_session({})`; when needed, bind with
-     `mo2_session({ mo2Root, profile })`. Read `mo2_status` and confirm the
-     running Organizer's profile independently. A disk binding is not a live
-     VFS proof. Derive `dataPath` from that instance's `ModOrganizer.ini`
-     `gamePath` plus `Data`. Call
-     `xedit_start({ launchMode: "mo2", moRoot, moProfile, launcherPath, gameMode, dataPath })`.
-     If the host does not expose `launchMode`, MO2 is the ordinary route.
-     For a custom load order, pass `pluginsFile` from the selected profile or
-     an agent-owned artifact prepared using `writing-bgs-load-order`.
+   - **MO2 / VFS:** Call `xedit_start({ launchMode: "mo2", moRoot, moProfile, gameMode, dataPath })`.
+     With managed desktop launch configured, `moProfile` works when MO2 is closed:
+     the supervisor starts the requested profile and restores the previous selection
+     after the Organizer exits. Do not pre-open MO2 or change its INI. `dataPath`
+     is the game's Data directory. If no host default executable is configured,
+     also pass `launcherPath`; use `pluginsFile` only for a deliberate custom roster.
+     A large profile can take several minutes to prepare its VFS and load plugins.
+     Poll the returned `xs_…` and leave the host's 900-second readiness budget in place.
+     Do not start a second daemon while the session is `starting`.
+   - **Verify a MO2 target:** `mo2_session({ mo2Root, profile })` binds MO2 tools;
+     it does not switch the live profile or retarget xEdit. Verify the game/Data with
+     `system.describe`, consent and daemon identity with `xedit_session`, and
+     the loaded plugins with `files.list`. Cross-check distinctive plugins against
+     `mo2_pluginlist({ profile, enrich: true })` when the broker is online. The
+     desktop window title and the bound profile alone are not live roster evidence;
+     xEdit may load implicit masters absent from MO2's enabled count. If a
+     host-allowlisted `mo2_observe_target` refuses with `target_observation_not_granted`,
+     do not guess IDs or change permissions; report the missing attestation separately.
    - **Physical stock data:** If the host exposes and enables `stock-read-only`,
      call `xedit_start({ launchMode: "stock-read-only", gameMode, dataPath })`
      with a host-approved physical `Data` directory. The host supplies its trusted
@@ -474,6 +483,13 @@ When in doubt, load it.
    entry. If a previous process may still be alive, establish its identity and
    safe disposition before retrying. Do not fix a routing error by cloning
    a game-specific server or launcher.
+
+For a light (`FE…`) or medium (`FD…`) record, use the full FormID and filename
+returned by this live session. For an override, verify the winner before and after
+editing; do not guess index bytes or reuse a FormID from another load order.
+The 0.13.2 renderer resolves both kinds of FormID when reading and refreshing a
+placed record. If a parent-scoped pattern query rejects an empty files list,
+pass the relevant plugin in `file` and keep the `parentFormId` filter.
 
 ## Starfield save unlock (RedPill switches)
 

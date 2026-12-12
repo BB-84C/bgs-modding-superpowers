@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+import os
 
 import pytest
 from typer.testing import CliRunner
 
-ADWRYOS = Path(r"D:\Starfield MO2\mods\adwryos-cc\adwryos.esm")
+ADWRYOS = Path(os.environ.get("BGS_TRANSLATOR_ADWRYOS_FIXTURE", str(Path(__file__).parent / "fixtures" / "adwryos.esm")))
 
 
 @pytest.mark.skipif(not ADWRYOS.exists(), reason="adwryos Starfield fixture missing")

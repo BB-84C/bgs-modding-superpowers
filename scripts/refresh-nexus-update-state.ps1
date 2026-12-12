@@ -20,7 +20,7 @@ Show intended writes without modifying meta.ini files.
 Optional wildcard filter applied to MO2 mod folder names, e.g. "Star*".
 
 .EXAMPLE
-pwsh scripts/refresh-nexus-update-state.ps1 -MO2Root "D:\Starfield MO2" -Game starfield -DryRun
+pwsh scripts/refresh-nexus-update-state.ps1 -MO2Root "<MO2_ROOT>" -Game starfield -DryRun
 
 .EXAMPLE
 pwsh scripts/refresh-nexus-update-state.ps1 -MO2Root "D:\MO2-FO4" -Game fallout4 -ModFilter "Sim Settlements*"

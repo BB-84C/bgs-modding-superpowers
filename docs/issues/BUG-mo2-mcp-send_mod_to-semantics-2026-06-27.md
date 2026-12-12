@@ -36,7 +36,7 @@ Combined effect: **cannot programmatically move a mod across separator boundarie
 
 ## Environment
 
-- MO2 instance: `D:\Starfield MO2`
+- MO2 instance: `<MO2_ROOT>`
 - Profile: `BB84自用2` (Chinese name, UTF-8 / `@ByteArray(\xHH)`-encoded)
 - MO2 state: running (broker connected, sidecar ready)
 - Permission ceiling: `full-control`
@@ -147,7 +147,7 @@ Most likely: combination of A + C. Broker may have an off-by-N section identific
 
 ## Linked context
 
-- Lane 3 v3 supplement: `D:\awesome-bgs-mod-master\.opencode\artifacts\bb84-starfield-lane3-preflight\report-v3-supplement.md`
+- Lane 3 v3 supplement: `<REPO_ROOT>\.opencode\artifacts\bb84-starfield-lane3-preflight\report-v3-supplement.md`
 - Phase A session log (this incident): orchestrator-delta session 2026-06-27, search "rbt_suitup_creations-cc"
 - Project memory rule about parallel session worktrees: AGENTS.md "Parallel fixer dispatches share the working tree; commit your own paths only" (2026-06-17)
 - Existing mo2-mcp T3 bug tracker: issue #14 (BUG-E plugins.txt auto-register + BUG-F parallel-plan lease + BUG-A stale PID cache)

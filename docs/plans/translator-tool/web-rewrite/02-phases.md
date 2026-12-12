@@ -39,7 +39,7 @@ Lay down the directory shell, branch, dependencies, and Playwright fixture so su
 - [ ] **0.1** Branch off `feat/translator-tool` to `feat/translator-web-rewrite`.
 
   ```bash
-  cd D:\awesome-bgs-mod-master
+  cd <REPO_ROOT>
   git checkout feat/translator-tool
   git pull --ff-only origin feat/translator-tool
   git checkout -b feat/translator-web-rewrite
@@ -113,7 +113,7 @@ Lay down the directory shell, branch, dependencies, and Playwright fixture so su
 - [ ] **0.6** Run smoke:
 
   ```bash
-  cd D:\awesome-bgs-mod-master\tools\bgs-translator
+  cd <REPO_ROOT>\tools\bgs-translator
   pip install -e .[test]
   playwright install chromium
   pytest tests/web_e2e/test_smoke.py -v
@@ -214,7 +214,7 @@ Replace `EventQueueBridge` semantics with a sqlite-backed event log + best-effor
 - [ ] **1.7** Run full suite, fix anything that broke:
 
   ```bash
-  cd D:\awesome-bgs-mod-master\tools\bgs-translator
+  cd <REPO_ROOT>\tools\bgs-translator
   pytest -x -q
   ruff check bgs_translator tests
   mypy bgs_translator

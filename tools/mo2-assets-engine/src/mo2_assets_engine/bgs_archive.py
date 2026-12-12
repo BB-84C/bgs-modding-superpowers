@@ -23,17 +23,21 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_EXECUTABLE = Path(r"D:\RE\.dsh\tools\bgs-archive\bgs-archive.exe")
 _EXECUTABLE_ENV = "BGS_ARCHIVE_EXE"
 
 
 class ArchiveToolError(RuntimeError):
     """bgs-archive was missing, failed, or answered something unusable."""
+
+
+class ArchiveExecutableUnavailable(ArchiveToolError):
+    """Archive lookup cannot run without the configured executable."""
 
 
 @dataclass(frozen=True)
@@ -73,8 +77,9 @@ class BgsArchiveReader:
         timeout_seconds: float = 300.0,
         runner: Callable[[list[str]], str] | None = None,
     ) -> None:
-        resolved = executable or os.environ.get(_EXECUTABLE_ENV) or DEFAULT_EXECUTABLE
-        self.executable = Path(resolved)
+        resolved = executable or os.environ.get(_EXECUTABLE_ENV) or shutil.which("bgs-archive")
+        # Keep loose-file resolution usable even when the optional archive CLI is absent.
+        self.executable = Path(resolved) if resolved else None
         self.timeout_seconds = timeout_seconds
         self._runner = runner
         self._list_cache: dict[tuple[str, int, int], list[ArchiveMember]] = {}
@@ -168,7 +173,7 @@ class BgsArchiveReader:
 
     # -- internals ------------------------------------------------------
     def _invoke(self, arguments: list[str]) -> dict[str, Any]:
-        stdout = self._run([str(self.executable), *arguments])
+        stdout = self._run([str(self.executable) if self.executable else "bgs-archive", *arguments])
         try:
             payload = json.loads(stdout)
         except json.JSONDecodeError as error:
@@ -181,8 +186,10 @@ class BgsArchiveReader:
     def _run(self, command: list[str]) -> str:
         if self._runner is not None:
             return self._runner(command)
-        if not self.executable.exists():
-            raise ArchiveToolError(
+        if self.executable is None:
+            raise ArchiveExecutableUnavailable(f"bgs-archive not found on PATH; set {_EXECUTABLE_ENV} to its executable path")
+        if not self.executable.is_file():
+            raise ArchiveExecutableUnavailable(
                 f"bgs-archive not found at {self.executable}; set {_EXECUTABLE_ENV} to its path"
             )
         try:

@@ -29,7 +29,7 @@ Defaults to 30. Set to 0 to skip the wait.
 .\scripts\start-mo2.ps1 -MO2Root "D:\ModOrganizer2"
 
 .EXAMPLE
-.\scripts\start-mo2.ps1 -MO2Root "D:\awesome-bgs-mod-master\.artifacts\mo2" -Profile "Default" -KillStale
+.\scripts\start-mo2.ps1 -MO2Root "<REPO_ROOT>\.artifacts\mo2" -Profile "Default" -KillStale
 #>
 param(
     [Parameter(Mandatory = $true)]

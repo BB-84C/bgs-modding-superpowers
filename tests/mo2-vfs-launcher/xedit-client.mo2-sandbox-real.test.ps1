@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$liveMo2Root = "D:\awesome-bgs-mod-master\.artifacts\mo2"
+$liveMo2Root = $env:BGS_MO2_LIVE_SANDBOX_ROOT
 $profileName = "Default"
 $mo2ExecutablePath = Join-Path $liveMo2Root "ModOrganizer.exe"
 $modOrganizerIniPath = Join-Path $liveMo2Root "ModOrganizer.ini"
@@ -152,7 +152,10 @@ function Wait-ForRuntimeFiles {
 }
 
 if (-not $AllowLiveSandbox) {
-    throw "This real harness touches D:\awesome-bgs-mod-master\.artifacts\mo2. Re-run with -AllowLiveSandbox to opt in."
+    throw "This test touches a real harness. Set BGS_MO2_LIVE_SANDBOX_ROOT to your sandbox and pass -AllowLiveSandbox."
+}
+if (!$liveMo2Root -or ![IO.Path]::IsPathFullyQualified($liveMo2Root)) {
+    throw "Set BGS_MO2_LIVE_SANDBOX_ROOT to an absolute sandbox path."
 }
 
 foreach ($requiredPath in @($liveMo2Root, $mo2ExecutablePath, $modOrganizerIniPath, $cliPath, $realXeditLauncherPath)) {

@@ -296,7 +296,7 @@ git commit -m "feat: add live bootstrap runtime writer"
 
 Create `tests/mo2-control-plane/live-bootstrap-real.test.ps1` as a real-environment test harness that:
 
-- targets `D:\awesome-bgs-mod-master\.artifacts\mo2`
+- targets `<REPO_ROOT>\.artifacts\mo2`
 - clears the bootstrap runtime directory
 - verifies the runtime files are missing before MO2 starts
 - then checks for fresh recreation after the operator starts or restarts MO2

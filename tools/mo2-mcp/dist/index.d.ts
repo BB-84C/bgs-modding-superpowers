@@ -96,7 +96,7 @@ import "./tools/mo2-rename-profile.js";
  *   shape preserved for some external consumer, add a SEPARATE field
  *   (e.g. `x-branches`) outside the JSON Schema standard keyword set; do
  *   NOT use anyOf/oneOf/allOf at the top level.
- *   See also: D:\awesome-bgs-mod-master\AGENTS.md — "MCP inputSchema
+ *   See also: <REPO_ROOT>\AGENTS.md — "MCP inputSchema
  *   Anthropic Compatibility (2026-06-17)".
  */
 export declare function normalizeMcpInputSchema(schema: Record<string, unknown>): Record<string, unknown>;

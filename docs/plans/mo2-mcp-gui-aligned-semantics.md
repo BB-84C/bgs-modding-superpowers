@@ -238,7 +238,7 @@ Universal addendum on every priority-touching response. Single source of truth f
 - `mo2_reinstall_mod` with new plugin in the archive auto-registers it in plugins.txt
 - Deprecated mode names still work and emit `deprecation_warnings`
 
-**Live acceptance against `D:\Starfield MO2`** — required after Phase 2:
+**Live acceptance against `<MO2_ROOT>`** — required after Phase 2:
 - `mo2_send_mod_to wins_over: 版本已过期_separator` for some test mod → readback confirms mod inside 版本已过期 section (priorities 395+)
 - `mo2_send_mod_to loses_to: 版本已过期_separator` for some test mod → readback confirms mod just below separator in priority = OUTSIDE section, visually above separator header in GUI
 - `mo2_modlist` returns `section: "观望_separator"` for Real Fuel - BETA - SC (priority 384, in 观望 section)

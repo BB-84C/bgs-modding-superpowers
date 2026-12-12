@@ -14,7 +14,7 @@
 - Install the built plugin payload under `.artifacts/mo2/plugins/Mo2AgentControl/`.
 - Deploy `mo2_agent_control.py` to `.artifacts/mo2/plugins/mo2_agent_control.py` so MO2 scans it on startup.
 - Keep the plugin payload inside the sandboxed MO2 tree, not in source control.
-- Deploy the Python live bridge with `pwsh -NoProfile -File tools/mo2-control-plane/live-bridge/deploy-live-bridge.ps1 -Mo2Root D:\awesome-bgs-mod-master`.
+- Deploy the Python live bridge with `pwsh -NoProfile -File tools/mo2-control-plane/live-bridge/deploy-live-bridge.ps1 -Mo2Root <REPO_ROOT>`.
 - Treat the built MO2 plugin payload and `mo2_agent_control.py` as separate requirements for the green run; the Python bridge belongs at the plugin root, while runtime files are recreated under `.artifacts/mo2/plugins/Mo2AgentControl/bootstrap/runtime`.
 
 ## Live Bootstrap Harness
@@ -22,7 +22,7 @@
 - Run the real bootstrap harness only with explicit opt-in because it clears `.artifacts/mo2/plugins/Mo2AgentControl/bootstrap/runtime`.
 - Red check before deployment/load: `pwsh -NoProfile -File tests/mo2-control-plane/live-bootstrap-real.test.ps1 -AllowLiveSandbox`.
 - Green check with bridge deployment and an MO2 restart: `pwsh -NoProfile -File tests/mo2-control-plane/live-bootstrap-real.test.ps1 -AllowLiveSandbox -DeployBridge -RestartMo2`.
-- The harness targets `D:\awesome-bgs-mod-master\.artifacts\mo2`, verifies `status.json`, `capabilities.json`, and `endpoint.json` are missing before startup, then waits for fresh recreation after MO2 starts or restarts.
+- The harness targets `<REPO_ROOT>\.artifacts\mo2`, verifies `status.json`, `capabilities.json`, and `endpoint.json` are missing before startup, then waits for fresh recreation after MO2 starts or restarts.
 - `status.json` now includes `mo2Pid` so the broker can reject stale bootstrap evidence from a dead MO2 process.
 - `endpoint.json` now locks `transport: named-pipe` plus an endpoint field carrying the pipe name or endpoint value.
 - File-bootstrap remains the discovery and liveness layer; local `system.*` broker requests now use the named-pipe endpoint for real request/response transport.

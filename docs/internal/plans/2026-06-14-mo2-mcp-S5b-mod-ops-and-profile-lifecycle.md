@@ -467,7 +467,7 @@ git commit -am "feat(mo2-mcp): mo2_rename_profile (T3 dir rename + selected_prof
 
 ## Task S5.14: Final v1 acceptance gate
 
-Run end-to-end against real `B:\WastelandBlues 2.0` and `D:\awesome-bgs-mod-master\.artifacts\mo2`. Captures evidence to `.opencode/artifacts/mo2-mcp/acceptance/` for future audit.
+Run end-to-end against real `<MO2_ROOT>` and `<REPO_ROOT>\.artifacts\mo2`. Captures evidence to `.opencode/artifacts/mo2-mcp/acceptance/` for future audit.
 
 **Files:** `tools/mo2-mcp/tests/acceptance-v1.test.ts`, `scripts/run-mo2-mcp-acceptance.ps1`
 
@@ -480,8 +480,8 @@ import { spawn } from "node:child_process";
 import { writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
-const MO2_ROOT = process.env.BGS_MO2_ROOT || String.raw`B:\WastelandBlues 2.0`;
-const ARTIFACTS = String.raw`D:\awesome-bgs-mod-master\.opencode\artifacts\mo2-mcp\acceptance`;
+const MO2_ROOT = process.env.BGS_MO2_ROOT || String.raw`<MO2_ROOT>`;
+const ARTIFACTS = String.raw`<REPO_ROOT>\.opencode\artifacts\mo2-mcp\acceptance`;
 
 const skipUnlessHarness = process.env.MO2_MCP_ACCEPTANCE === "1";
 
@@ -557,7 +557,7 @@ async function spawnMcp(env: Record<string, string>): Promise<any> {
 
 ```powershell
 # scripts/run-mo2-mcp-acceptance.ps1
-param([string]$Mo2Root = "B:\WastelandBlues 2.0")
+param([string]$Mo2Root = "<MO2_ROOT>")
 $env:MO2_MCP_ACCEPTANCE = "1"
 $env:BGS_MO2_ROOT = $Mo2Root
 Push-Location "$PSScriptRoot\..\tools\mo2-mcp"
@@ -591,6 +591,6 @@ After S5b (7 tasks):
 
 **Final review gate:** `requesting-code-review` on full v1 before merging to main. Then `finishing-a-development-branch` skill for proper merge + vendor refresh.
 
-After main merge: refresh `D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers\` via `git pull --ff-only origin main`. Verify symbols readable: `grep -r "mo2_status" plugins/bgs-modding-superpowers/tools/mo2-mcp/dist/`.
+After main merge: refresh `<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers\` via `git pull --ff-only origin main`. Verify symbols readable: `grep -r "mo2_status" plugins/bgs-modding-superpowers/tools/mo2-mcp/dist/`.
 
 End-user dispatch: bump `bgs-modding-superpowers` semver minor, update `docs/release-changelog.md`, optional KB record `mo2-mcp.workflows.v1.md`.

@@ -6,7 +6,7 @@
 
 ## Summary
 
-Adopt the native xEdit automation surface from `D:\TES5Edit-contrib` as the single owner of xEdit business semantics, remove the legacy `tools/xedit-hook-bridge` path entirely, and retire the xEdit-semantic portions of `tools/xedit-cli`.
+Adopt the native xEdit automation surface from `<XEDIT_CHECKOUT>` as the single owner of xEdit business semantics, remove the legacy `tools/xedit-hook-bridge` path entirely, and retire the xEdit-semantic portions of `tools/xedit-cli`.
 
 The remaining external responsibilities — MO2/VFS bootstrap, session-scoped `plugins.txt` generation, launcher normalization, PID lifecycle, and run-artifact preservation — will be kept in this repo and moved into an xEdit-specific outer client layer adjacent to `tools/mo2-vfs-launcher`.
 
@@ -36,7 +36,7 @@ This repo currently carries two older xEdit-side layers:
 
 Those layers were reasonable when the external wrapper had to compensate for missing native automation seams.
 
-That is no longer the design center. The fork at `D:\TES5Edit-contrib` now already proves native automation against the current MO2 harness, including real patching and conflict-driven workflows. Keeping parallel xEdit control semantics in this repo would duplicate substrate, preserve obsolete scaffolding, and blur the boundary between xEdit logic and MO2 harness logic.
+That is no longer the design center. The fork at `<XEDIT_CHECKOUT>` now already proves native automation against the current MO2 harness, including real patching and conflict-driven workflows. Keeping parallel xEdit control semantics in this repo would duplicate substrate, preserve obsolete scaffolding, and blur the boundary between xEdit logic and MO2 harness logic.
 
 ## Goals
 
@@ -102,7 +102,7 @@ These responsibilities remain real, but they should no longer live in a director
 
 ### Native xEdit owns
 
-The xEdit fork at `D:\TES5Edit-contrib` is the single owner of:
+The xEdit fork at `<XEDIT_CHECKOUT>` is the single owner of:
 
 - CLI / serve / call automation protocol,
 - files / records / elements / scripts / jobs surfaces,
@@ -112,7 +112,7 @@ The xEdit fork at `D:\TES5Edit-contrib` is the single owner of:
 
 ### This repo owns
 
-`D:\awesome-bgs-mod-master` remains the single owner of:
+`<REPO_ROOT>` remains the single owner of:
 
 - MO2 runtime harness state under `.artifacts/mo2`,
 - control-plane and launcher integration,
@@ -261,6 +261,6 @@ Proceed with the following end state:
 2. retire the xEdit-semantic surfaces of `tools/xedit-cli`,
 3. keep only the external MO2/harness responsibilities,
 4. move those responsibilities into an xEdit-specific outer client adjacent to `tools/mo2-vfs-launcher`,
-5. treat native xEdit automation from `D:\TES5Edit-contrib` as the sole owner of xEdit business semantics.
+5. treat native xEdit automation from `<XEDIT_CHECKOUT>` as the sole owner of xEdit business semantics.
 
 This keeps the long-term seam narrow, honest, and maintainable.

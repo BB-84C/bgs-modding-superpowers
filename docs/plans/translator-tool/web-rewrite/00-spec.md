@@ -2,7 +2,7 @@
 
 > **Audience:** the engineer (human or agent) who will implement and ship the NiceGUI-based control panel that replaces the current Tk GUI.
 > **Status:** APPROVED 2026-06-08 by project owner.
-> **Decision pre-history:** see `D:\awesome-bgs-mod-master\.opencode\artifacts\web-rewrite-research\` (3 lens consultation: librarian-alpha NiceGUI, librarian-beta HTMX+Alpine, oracle architecture).
+> **Decision pre-history:** see `<REPO_ROOT>\.opencode\artifacts\web-rewrite-research\` (3 lens consultation: librarian-alpha NiceGUI, librarian-beta HTMX+Alpine, oracle architecture).
 > **Predecessor:** the Tk control panel under `tools/bgs-translator/bgs_translator/gui/` (kept running during transition; deleted on cut-over).
 
 ---

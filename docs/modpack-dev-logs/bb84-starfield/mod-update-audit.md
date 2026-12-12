@@ -250,7 +250,7 @@ Refreshed all 172 Nexus mods via direct API (/v1/games/starfield/mods/{id}.json)
 - Take Your Time
 - Xeno Master Carpwalker naming and Aceles keyword fix
 
-> Full version numbers in each mod's `meta.ini` `notes=` field. Use `D:\awesome-bgs-mod-master\.opencode\artifacts\bb84-starfield-audit-2026-06-24\nexus-lanes\lane-*-extract.json` for `version → newestVersion` mapping.
+> Full version numbers in each mod's `meta.ini` `notes=` field. Use `<REPO_ROOT>\.opencode\artifacts\bb84-starfield-audit-2026-06-24\nexus-lanes\lane-*-extract.json` for `version → newestVersion` mapping.
 
 ## CC mods where web-search did not find marketplace name
 
@@ -289,6 +289,6 @@ CC files don't have Nexus version metadata. The `mtime` of `<stem>.esm` reflects
 
 ## See also
 
-- `D:\Starfield MO2\docs\dev-log.md` — this audit round's full execution log
-- `D:\Starfield MO2\docs\release-changelog.md` — pending changes list
-- `D:\awesome-bgs-mod-master\.opencode\artifacts\bb84-starfield-audit-2026-06-24\mo2-update-check-investigation.md` — full Option B substrate
+- `<MO2_ROOT>\docs\dev-log.md` — this audit round's full execution log
+- `<MO2_ROOT>\docs\release-changelog.md` — pending changes list
+- `<REPO_ROOT>\.opencode\artifacts\bb84-starfield-audit-2026-06-24\mo2-update-check-investigation.md` — full Option B substrate

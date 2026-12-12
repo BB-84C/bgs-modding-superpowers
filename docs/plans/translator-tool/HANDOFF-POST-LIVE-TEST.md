@@ -97,7 +97,7 @@ Not done yet:
 
 ### Web rewrite decision (2026-06-08)
 
-Three perspectives consulted (saved under `D:\awesome-bgs-mod-master\.opencode\artifacts\web-rewrite-research\`):
+Three perspectives consulted (saved under `<REPO_ROOT>\.opencode\artifacts\web-rewrite-research\`):
 - `nicegui-eval.md` — librarian-alpha: NiceGUI strong fit, ~6–7 dev-days, FastAPI-native, `.mark()` for Playwright
 - `fastapi-htmx-alpine-eval.md` — librarian-beta: HTMX+Alpine also good fit, ~3–5k LOC, standard web stack
 - `architecture-review.md` — oracle: parallel migration strategy, first slice = Prompt approve handshake on synthetic, sqlite-backed event log + WS broadcast replaces process-local bridge

@@ -29,7 +29,7 @@ Skip the interactive confirmation prompt before writing to GameRoot.
 Query Nexus and print intended actions without writing, downloading, extracting, or backing up.
 
 .EXAMPLE
-pwsh scripts/install-xse-update.ps1 -GameRoot "D:\SteamLibrary\steamapps\common\Starfield" -XseMod sfse -MO2Root "D:\Starfield MO2" -DryRun
+pwsh scripts/install-xse-update.ps1 -GameRoot "<STARFIELD_ROOT>" -XseMod sfse -MO2Root "<MO2_ROOT>" -DryRun
 
 .EXAMPLE
 pwsh scripts/install-xse-update.ps1 -GameRoot "C:\Games\Skyrim Special Edition" -XseMod skse -MO2Root "D:\MO2-Skyrim" -Force

@@ -12,7 +12,7 @@
  * Real MO2 INIs (verified at orchestrator inspection time, e.g.
  * `.artifacts/mo2/ModOrganizer.ini`) store these values with forward
  * slashes and no @ByteArray wrapper:
- *   1\binary=D:/awesome-bgs-mod-master/.artifacts/mo2/Stock Game/Fallout 4/f4se_loader.exe
+ *   1\binary=D:/Fixture Repo Root/.artifacts/mo2/Stock Game/Fallout 4/f4se_loader.exe
  * This test pins the serializer to that convention.
  */
 import { describe, it, expect } from "vitest";

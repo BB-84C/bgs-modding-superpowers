@@ -394,7 +394,7 @@ If both fail (rare; usually corrupt plugin), the entry is flagged with `lockedTr
 
 ## 8. Test fixture
 
-The user-provided test fixture: `D:\Starfield MO2\mods\adwryos-cc\adwryos.esm` (~600 translatable entries across diverse signatures).
+The user-provided test fixture: `<MO2_ROOT>\mods\adwryos-cc\adwryos.esm` (~600 translatable entries across diverse signatures).
 
 Tests against this fixture (per `11-acceptance-and-spikes.md` §3) verify:
 - Walk completes without parser errors
@@ -402,4 +402,4 @@ Tests against this fixture (per `11-acceptance-and-spikes.md` §3) verify:
 - Extracted TranslationUnit count matches xTranslator's view of the same file (cross-tool consistency check)
 - cpTranslate-flagged subrecord routing matches xTranslator's `listIndex` assignments
 
-Reference SSTs from `D:\SteamLibrary\steamapps\common\Starfield\Tools\xTranslator-313-1-4-5-alpha-1694868294\_xTranslator\UserDictionaries\Starfield\` provide the diff target for SST emit round-trip tests.
+Reference SSTs from `<STARFIELD_ROOT>\Tools\xTranslator-313-1-4-5-alpha-1694868294\_xTranslator\UserDictionaries\Starfield\` provide the diff target for SST emit round-trip tests.

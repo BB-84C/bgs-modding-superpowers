@@ -1,9 +1,17 @@
 [CmdletBinding()]
 param(
-  [string]$Mo2Root = "B:\WastelandBlues 2.0",
-  [string]$Profile = "BB84自用",
+  [Parameter(Mandatory)] [string]$Mo2Root,
+  [Parameter(Mandatory)] [string]$Profile,
+  [string]$HarnessMo2Root = $env:BGS_MO2_HARNESS_ROOT,
+  [string]$WorkDir = $env:BGS_MO2_ACCEPTANCE_WORK_DIR,
   [ValidateSet("all", "live", "closed")] [string]$Mode = "all"
 )
+
+foreach ($entry in @{ Mo2Root = $Mo2Root; HarnessMo2Root = $HarnessMo2Root; WorkDir = $WorkDir }.GetEnumerator()) {
+  if (!$entry.Value -or ![IO.Path]::IsPathFullyQualified($entry.Value)) {
+    throw "Specify -$($entry.Key) as an absolute path before running acceptance."
+  }
+}
 
 function Ensure-Mo2Alive {
   param([string]$Root)
@@ -34,6 +42,8 @@ function Stop-AllMo2 {
 $env:MO2_MCP_ACCEPTANCE = "1"
 $env:BGS_MO2_ROOT = $Mo2Root
 $env:BGS_MO2_PROFILE = $Profile
+$env:BGS_MO2_HARNESS_ROOT = $HarnessMo2Root
+$env:BGS_MO2_ACCEPTANCE_WORK_DIR = $WorkDir
 
 Push-Location "$PSScriptRoot\..\tools\mo2-mcp"
 try {
@@ -49,7 +59,7 @@ try {
     # Live suite mixes realEnv (WL2) tests and harnessEnv (.artifacts/mo2) tests
     # in the same vitest run -- both MO2 launchers must be alive simultaneously.
     Ensure-Mo2Alive -Root $Mo2Root
-    Ensure-Mo2Alive -Root "D:\awesome-bgs-mod-master\.artifacts\mo2"
+    Ensure-Mo2Alive -Root $HarnessMo2Root
     npx vitest run tests/acceptance-live.test.ts
     $liveExit = $LASTEXITCODE
   }

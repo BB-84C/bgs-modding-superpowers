@@ -11,7 +11,7 @@
 
 ## 1. Goal & Problem Statement
 
-The fork at `D:\TES5Edit-contrib` already exposes a non-GUI-blocking JSON-over-named-pipe automation surface (47 commands across 8 groups, contract documented at `docs/notes/automation-contract/`). The fork is *capable*. The agents are not *competent*. Two failure modes have been observed and are explicitly the target of this design:
+The fork at `<XEDIT_CHECKOUT>` already exposes a non-GUI-blocking JSON-over-named-pipe automation surface (47 commands across 8 groups, contract documented at `docs/notes/automation-contract/`). The fork is *capable*. The agents are not *competent*. Two failure modes have been observed and are explicitly the target of this design:
 
 - **Problem A — wrong-path drift.** Weaker models, given a CLI/daemon, bypass it and write Python to hand-parse `.esp` files. The daemon is the right path but is not the obvious path.
 - **Problem B — context decay.** Any model, when troubleshooting or exploring a solution, ends up in long back-and-forth atomic-op storms with the daemon. The orchestrator's context fills with raw JSON envelopes; token cost compounds; reasoning quality degrades.
@@ -33,7 +33,7 @@ Confirmed by reconnaissance (preserved verbatim in conversation; key paths quote
 - **Consent gate (current)**: `-IKnowWhatImDoing` at daemon launch enables mutating commands.
 - **Existing harness layer**: `tools/mo2-vfs-launcher/xedit-client.ps1` is the mature PowerShell outer client; the MCP wraps this boundary rather than opening a parallel extraction path.
 - **Note**: the `KYWD/MISC` whitelist on `records.create` has been removed in the fork. The MCP must read supported signatures from `system.capabilities` at runtime; no signature whitelist is hard-coded.
-- **README drift**: `D:\TES5Edit-contrib\README.md` still documents `-AutomationPipe:<pipe-name>` which does not exist. Authoritative source is the `xeAutomation*.pas` units. The MCP follows source.
+- **README drift**: `<XEDIT_CHECKOUT>\README.md` still documents `-AutomationPipe:<pipe-name>` which does not exist. Authoritative source is the `xeAutomation*.pas` units. The MCP follows source.
 
 ## 3. Architecture Overview
 
@@ -295,7 +295,7 @@ Snapshots are retained per session; cleanup policy is age-based (configurable, d
 
 ## 8. xEdit-side Coordination Change (MCP-only mode)
 
-To close the bypass hole, the fork ships a new daemon flag and a token mechanism. This change is **owned by the xEdit fork repo** (`D:\TES5Edit-contrib`); this spec documents the contract the MCP needs.
+To close the bypass hole, the fork ships a new daemon flag and a token mechanism. This change is **owned by the xEdit fork repo** (`<XEDIT_CHECKOUT>`); this spec documents the contract the MCP needs.
 
 ### Daemon flag
 
@@ -605,7 +605,7 @@ type Envelope<T = unknown> = {
 - Skills: `.opencode/skills/xedit-automation/`, `.opencode/skills/xedit-<workflow>/`.
 - Spec: `docs/superpowers/specs/2026-05-26-xedit-skills-and-harness-mcp-design.md` (this file).
 - Plan: to be created by `writing-plans` skill at `docs/superpowers/plans/2026-05-26-xedit-skills-and-harness-mcp.md`.
-- Fork-side coordination: tracked separately in `D:\TES5Edit-contrib`; this spec documents the contract only.
+- Fork-side coordination: tracked separately in `<XEDIT_CHECKOUT>`; this spec documents the contract only.
 
 ---
 

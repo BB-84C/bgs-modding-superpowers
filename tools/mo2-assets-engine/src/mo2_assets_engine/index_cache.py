@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .bgs_archive import ArchiveMember, BgsArchiveReader
+from .bgs_archive import ArchiveExecutableUnavailable, ArchiveMember, BgsArchiveReader
 from .mod_enumerator import enumerate_projected_loose_paths
 from .profile import MO2Profile
 
@@ -209,6 +209,8 @@ def rebuild_index(
         else:
             try:
                 members = {member.path: member.size for member in reader.list_members(archive_path)}
+            except ArchiveExecutableUnavailable:
+                raise
             except Exception:  # noqa: BLE001 - an unreadable archive contributes nothing
                 members = {}
             result.stats.archives_relisted += 1
