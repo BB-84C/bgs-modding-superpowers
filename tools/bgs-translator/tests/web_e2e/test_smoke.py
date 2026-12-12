@@ -1197,7 +1197,7 @@ schema_version = 1
 name = "sf-demo"
 game = "Starfield"
 target_lang = "zh-cn"
-source_plugin_path = "D:\\\\Starfield MO2\\\\mods\\\\demo\\\\demo.esm"
+source_plugin_path = "D:\\\\Fixture Mo2 Root\\\\mods\\\\demo\\\\demo.esm"
 """.strip(),
         encoding="utf-8",
     )

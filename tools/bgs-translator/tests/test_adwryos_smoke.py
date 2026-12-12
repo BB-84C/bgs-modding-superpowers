@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+import os
 
 import pytest
 
@@ -13,7 +14,7 @@ def test_adwryos_fixture_smoke() -> None:
     from bgs_translator.parsers.extractor import extract_translation_units
     from bgs_translator.parsers.tes4_family import TES4FamilyWalker
 
-    fixture = Path(r"D:\Starfield MO2\mods\adwryos-cc\adwryos.esm")
+    fixture = Path(os.environ.get("BGS_TRANSLATOR_ADWRYOS_FIXTURE", str(Path(__file__).parent / "fixtures" / "adwryos.esm")))
     if not fixture.exists():
         pytest.skip("adwryos.esm fixture not present")
 

@@ -5057,12 +5057,13 @@ def _plugin_dialog_initial_dir(current_path: str) -> Path | None:
             return candidate.parent
         if candidate.is_dir():
             return candidate
-    for candidate in (
-        Path("D:/Starfield MO2/mods"),
-        Path("D:/awesome-bgs-mod-master/.artifacts/bgs-mod-plugins"),
-    ):
-        if candidate.is_dir():
-            return candidate
+    preferred = os.environ.get("BGS_TRANSLATOR_PLUGIN_DIR", "").strip()
+    if preferred:
+        candidate = Path(preferred).expanduser()
+        if not candidate.is_dir():
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "BGS_TRANSLATOR_PLUGIN_DIR must name an existing directory.")
+        return candidate
+    # No configured preference: leave the native picker at its usual default.
     return None
 
 
