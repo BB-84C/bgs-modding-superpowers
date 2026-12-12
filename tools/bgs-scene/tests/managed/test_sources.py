@@ -2,9 +2,7 @@
 
 No Godot, native target, MCP, build, Git or supervised OS process is started.
 Synthetic products match the producer shape (literal ``const DEPENDENCIES`` +
-``res://`` preloads) and live only under the lane-owned scratch root:
-
-    D:/RE/.opencode/artifacts/bgs-scene-managed-entry-20261117/lane-D/tmp
+``res://`` preloads) and live only under the configured BGS_SCENE_OWNED_SCRATCH directory.
 
 The real product SOURCE is read only for the actual worker-constant coverage
 test and for old/new stager closure equivalence.
@@ -21,9 +19,7 @@ HERE = Path(__file__).resolve().parent
 PRODUCT = HERE.parents[1]
 SHARED_PATH = PRODUCT / 'scripts' / 'godot_sources.py'
 PREPARE_PATH = PRODUCT / 'tests' / 'godot' / 'prepare_tests.py'
-N2 = Path('D:/RE/.opencode/artifacts/bgs-scene-managed-entry-20261117')
-OLD_STAGER_PATH = N2 / 'source-before' / 'tests' / 'godot' / 'prepare_tests.py'
-MARKER_PARTS = ('lane-d', 'bgs-scene-managed-entry-20261117')
+OLD_STAGER_PATH = Path(os.environ.get('BGS_SCENE_OLD_STAGER', str(HERE / 'fixtures' / 'old-prepare-tests.py')))
 
 
 def _load(name, path):
@@ -44,13 +40,12 @@ prepare = _load('bgs_scene_prepare_tests', PREPARE_PATH)
 def scratch_base():
     """Owned lane scratch only; no system temp, drive root or cloud root."""
     value = os.environ.get('BGS_SCENE_OWNED_SCRATCH')
-    base = Path(value) if value else N2 / 'lane-D' / 'tmp'
+    if not value:
+        raise unittest.SkipTest('set BGS_SCENE_OWNED_SCRATCH to a private directory')
+    base = Path(value)
     if not base.is_absolute() or base == Path(base.anchor):
         raise SystemExit('absolute non-drive-root scratch required')
     resolved = base.resolve()
-    folded = {part.casefold() for part in resolved.parts}
-    if not all(marker in folded for marker in MARKER_PARTS):
-        raise SystemExit('scratch must stay under N2/lane-D: ' + str(resolved))
     for key in ('TEMP', 'TMP'):
         configured = os.environ.get(key)
         if configured and resolved.is_relative_to(Path(configured).resolve()):

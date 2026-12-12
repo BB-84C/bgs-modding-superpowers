@@ -21,7 +21,7 @@ def test_env_override_finds_starfield_compiler(tmp_path, monkeypatch):
 def test_parse_libraryfolders_extracts_paths():
     from bgs_papyrus.detect import _parse_library_paths
 
-    sample = '"libraryfolders"\n{\n  "0"\n  {\n    "path"  "C:\\\\Program Files (x86)\\\\Steam"\n  }\n  "1"\n  {\n    "path"  "D:\\\\SteamLibrary"\n  }\n}'
+    sample = '"libraryfolders"\n{\n  "0"\n  {\n    "path"  "C:\\\\Program Files (x86)\\\\Steam"\n  }\n  "1"\n  {\n    "path"  "D:\\\\Fixture Steam Library"\n  }\n}'
 
     paths = _parse_library_paths(sample)
 

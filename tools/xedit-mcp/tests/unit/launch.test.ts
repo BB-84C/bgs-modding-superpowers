@@ -102,8 +102,8 @@ describe("launchDaemon readiness-timeout cleanup", () => {
 
     await expect(
       launchDaemon({
-        clientScript: "D:/awesome-bgs-mod-master/tools/mo2-vfs-launcher/xedit-client.ps1",
-        launcherPath: "D:/Starfield MO2/tools/xEdit/SF1Edit64.exe",
+        clientScript: "D:/Fixture Repo Root/tools/mo2-vfs-launcher/xedit-client.ps1",
+        launcherPath: "D:/Fixture Mo2 Root/tools/xEdit/SF1Edit64.exe",
         gameMode: "Starfield",
         moProfile: "Default",
         readyTimeoutMs: 0,
@@ -126,8 +126,8 @@ describe("launchDaemon readiness-timeout cleanup", () => {
     // invocation). The stop spawn afterwards is exercised by the test above.
     await expect(
       launchDaemon({
-        clientScript: "D:/awesome-bgs-mod-master/tools/mo2-vfs-launcher/xedit-client.ps1",
-        launcherPath: "D:/awesome-bgs-mod-master/.artifacts/mo2/Stock Game/Fallout 4/Tools/OpenCodeXEdit/xEdit.exe",
+        clientScript: "D:/Fixture Repo Root/tools/mo2-vfs-launcher/xedit-client.ps1",
+        launcherPath: "D:/Fixture Repo Root/.artifacts/mo2/Stock Game/Fallout 4/Tools/OpenCodeXEdit/xEdit.exe",
         gameMode: "Fallout4",
         moProfile: "Default",
         iKnowWhatImDoing: true,
@@ -150,8 +150,8 @@ describe("launchDaemon readiness-timeout cleanup", () => {
 
     await expect(
       launchDaemon({
-        clientScript: "D:/awesome-bgs-mod-master/tools/mo2-vfs-launcher/xedit-client.ps1",
-        launcherPath: "D:/awesome-bgs-mod-master/.artifacts/mo2/Stock Game/Fallout 4/Tools/OpenCodeXEdit/xEdit.exe",
+        clientScript: "D:/Fixture Repo Root/tools/mo2-vfs-launcher/xedit-client.ps1",
+        launcherPath: "D:/Fixture Repo Root/.artifacts/mo2/Stock Game/Fallout 4/Tools/OpenCodeXEdit/xEdit.exe",
         gameMode: "Fallout4",
         moProfile: "Default",
         // iKnowWhatImDoing intentionally omitted
@@ -169,8 +169,8 @@ describe("launchDaemon readiness-timeout cleanup", () => {
 
     await expect(
       launchDaemon({
-        clientScript: "D:/awesome-bgs-mod-master/tools/mo2-vfs-launcher/xedit-client.ps1",
-        launcherPath: "D:/Starfield MO2/tools/xEdit/SF1Edit64.exe",
+        clientScript: "D:/Fixture Repo Root/tools/mo2-vfs-launcher/xedit-client.ps1",
+        launcherPath: "D:/Fixture Mo2 Root/tools/xEdit/SF1Edit64.exe",
         gameMode: "Starfield",
         moProfile: "Default",
         readyTimeoutMs: 0,
@@ -187,8 +187,8 @@ describe("launchDaemon readiness-timeout cleanup", () => {
 
     await expect(
       launchDaemon({
-        clientScript: "D:/awesome-bgs-mod-master/tools/mo2-vfs-launcher/xedit-client.ps1",
-        launcherPath: "D:/Starfield MO2/tools/xEdit/SF1Edit64.exe",
+        clientScript: "D:/Fixture Repo Root/tools/mo2-vfs-launcher/xedit-client.ps1",
+        launcherPath: "D:/Fixture Mo2 Root/tools/xEdit/SF1Edit64.exe",
         gameMode: "Starfield",
         moProfile: "Default",
         starfieldRedPill: false,
@@ -206,8 +206,8 @@ describe("launchDaemon readiness-timeout cleanup", () => {
   it("waitForExit uses canonical process wait and confirms only exited status", async () => {
     const { launchDaemon } = await import("../../src/launch.js");
     const daemon = await launchDaemon({
-      clientScript: "D:/awesome-bgs-mod-master/tools/mo2-vfs-launcher/xedit-client.ps1",
-      launcherPath: "D:/Starfield MO2/tools/xEdit/SF1Edit64.exe",
+      clientScript: "D:/Fixture Repo Root/tools/mo2-vfs-launcher/xedit-client.ps1",
+      launcherPath: "D:/Fixture Mo2 Root/tools/xEdit/SF1Edit64.exe",
       gameMode: "Starfield",
       moProfile: "Default",
       readyTimeoutMs: 10_000,

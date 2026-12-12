@@ -9,7 +9,7 @@ It does not ship Bethesda tools. The official Creation Kit and `PapyrusCompiler.
 Development checkout:
 
 ```powershell
-cd D:\awesome-bgs-mod-master\tools\bgs-papyrus
+cd <REPO_ROOT>\tools\bgs-papyrus
 pipx install -e .
 bgs-papyrus capabilities --json
 ```
@@ -17,7 +17,7 @@ bgs-papyrus capabilities --json
 If you run from source without installing:
 
 ```powershell
-cd D:\awesome-bgs-mod-master\tools\bgs-papyrus
+cd <REPO_ROOT>\tools\bgs-papyrus
 python -m bgs_papyrus.cli --json capabilities
 ```
 
@@ -44,7 +44,7 @@ bgs-papyrus detect-toolchain --json --game starfield
 Example JSON shape:
 
 ```json
-{"ok":true,"tool":"bgs-papyrus","command":"detect-toolchain","data":{"game":"Starfield","compiler":{"found":true,"path":"D:\\SteamLibrary\\steamapps\\common\\Starfield\\Tools\\Papyrus Compiler\\PapyrusCompiler.exe"}},"error":null}
+{"ok":true,"tool":"bgs-papyrus","command":"detect-toolchain","data":{"game":"Starfield","compiler":{"found":true,"path":"<STARFIELD_ROOT>\\Tools\\Papyrus Compiler\\PapyrusCompiler.exe"}},"error":null}
 ```
 
 If detection cannot find the Creation Kit compiler, install the relevant Creation Kit from Steam or pass explicit paths where the CLI supports them. Do not copy Bethesda compiler files into this repository or into the plugin tree.

@@ -10,8 +10,8 @@ from bgs_papyrus import compile as compile_mod, decompile as decompile_mod, dete
 from bgs_papyrus.games import Game
 
 
-STARFIELD_ROOT = Path(r"D:\SteamLibrary\steamapps\common\Starfield")
-FALLOUT4_ROOT = Path(r"B:\SteamLibrary\steamapps\common\Fallout 4")
+STARFIELD_ROOT = Path(os.environ.get("BGS_PAPYRUS_TEST_STARFIELD_ROOT", str(Path(__file__).parent / "fixtures" / "starfield")))
+FALLOUT4_ROOT = Path(os.environ.get("BGS_PAPYRUS_TEST_FALLOUT4_ROOT", str(Path(__file__).parent / "fixtures" / "fallout4")))
 FALLOUT4_BASE_ZIP = FALLOUT4_ROOT / "Data" / "Scripts" / "Source" / "Base" / "Base.zip"
 FALLOUT4_COMPILE_SOURCE = "BoSResQuestScript.psc"
 CHRONOMARK_FIXTURE = (

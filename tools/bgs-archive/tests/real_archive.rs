@@ -8,9 +8,11 @@ use assert_cmd::Command;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const FO4_BA2: &str = r"D:\awesome-bgs-mod-master\.opencode\artifacts\archive-papyrus-tools\fixtures\fo4-ba2\ccbgsfo4008-pipgrn - main.ba2";
-const SKYRIM_BSA: &str = r"D:\awesome-bgs-mod-master\.opencode\artifacts\archive-papyrus-tools\fixtures\skyrim-bsa\SofiaHideTrackingMarker.bsa";
-const STARFIELD_V3_DX10_BA2: &str = r"D:\awesome-bgs-mod-master\.opencode\artifacts\archive-papyrus-tools\fixtures\starfield-ba2\Starfield - LODTextures02.ba2";
+fn configured_path(key: &str) -> PathBuf {
+    let path = PathBuf::from(std::env::var_os(key).unwrap_or_else(|| panic!("Set {key} to an absolute fixture path")));
+    assert!(path.is_absolute(), "{key} must be absolute");
+    path
+}
 
 #[test]
 #[ignore = "Task A11 uses staged real archives; run explicitly on machines with fixtures"]
@@ -25,7 +27,7 @@ fn real_archive_structural_and_self_consistency_acceptance_cli_only() {
     let fixtures = [
         Fixture {
             name: "FO4 BA2",
-            path: PathBuf::from(FO4_BA2),
+            path: configured_path("BGS_ARCHIVE_TEST_FO4_BA2"),
             expected_family: "fo4",
             expected_version: 1,
             game: "fallout4",
@@ -33,7 +35,7 @@ fn real_archive_structural_and_self_consistency_acceptance_cli_only() {
         },
         Fixture {
             name: "Skyrim SE BSA",
-            path: PathBuf::from(SKYRIM_BSA),
+            path: configured_path("BGS_ARCHIVE_TEST_SKYRIM_BSA"),
             expected_family: "tes4",
             expected_version: 105,
             game: "skyrimse",
@@ -63,7 +65,7 @@ fn real_archive_structural_and_self_consistency_acceptance_cli_only() {
 #[test]
 #[ignore = "Task Q2 uses a staged real Starfield v3 DX10/LZ4 archive; run explicitly on machines with fixture"]
 fn real_starfield_v3_dx10_lz4_extracts_dds_magic() {
-    let archive = PathBuf::from(STARFIELD_V3_DX10_BA2);
+    let archive = configured_path("BGS_ARCHIVE_TEST_STARFIELD_V3_DX10_BA2");
     assert!(archive.exists(), "fixture missing: {}", archive.display());
 
     let repo_root = repo_root();
