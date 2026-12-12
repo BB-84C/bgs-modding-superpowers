@@ -25,11 +25,7 @@ if _spec is None or _spec.loader is None:
 sources = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(sources)
 
-PRODUCT_FILES = ('godot/project.godot', 'godot/scene_import.gd',
-                 'godot/scene_package_validation.gd', 'godot/scene_json_admission.gd',
-                 'godot/bgs_preview.gdshader', 'godot/scene_capture_config.gd',
-                 'godot/scene_runtime.gd', 'godot/scene_control.gd',
-                 'godot/scene_worker.gd', 'godot/scene_session_io.gd')
+PRODUCT_FILES = sources.GODOT_FILES
 GDSCRIPT_TEST_FILES = ('tests/godot/package_fixture.gd', 'tests/godot/test_admission.gd',
                       'tests/godot/test_filesystem.gd', 'tests/godot/test_capture_config.gd',
                       'tests/godot/test_control.gd', 'tests/godot/test_session_admission.gd',
