@@ -266,11 +266,7 @@ def starfield_planes(locations, heights, grid, material):
     x0,y0,x1,y1 = grid
     rows = []
     seen = set()
-    for location,height in zip(locations, heights):
-        match = re.fullmatch(r'\(X: (-?\d+), Y: (-?\d+)\)', location.get('summary', ''))
-        if not match:
-            raise ValueError('Malformed Starfield XCLW location')
-        x,y = map(int,match.groups())
+    for (x,y),height in zip(locations, heights):
         value = float(height['value'])
         if (x,y) in seen or not math.isfinite(value) or abs(value)>ALLOWED_ABS_BU:
             raise ValueError('Duplicate or invalid Starfield WHGT')
@@ -291,6 +287,25 @@ def _paged_fields(pipe, loc, path):
             return out
         if not rows or len(out)>16384:
             raise ValueError('Incomplete Starfield water data: '+path)
+
+
+def _starfield_water_locations(pipe, loc):
+    """Use the serialized XCLW children; xEdit's caption swaps X and Y."""
+    locations = []
+    for row in _paged_fields(pipe, loc, r'Water Height Data\XCLW'):
+        fields = _paged_fields(pipe, loc, row['path'])
+        coordinates = {}
+        for field in fields:
+            name = field.get('name')
+            if name in ('Cell X', 'Cell Y'):
+                value = field.get('value')
+                if name in coordinates or not re.fullmatch(r'-?\d+', str(value)):
+                    raise ValueError('Malformed Starfield XCLW location')
+                coordinates[name] = int(value)
+        if len(coordinates) != 2:
+            raise ValueError('Incomplete Starfield XCLW location')
+        locations.append((coordinates['Cell X'], coordinates['Cell Y']))
+    return locations
 
 
 def _sf_surface_material(pipe, watr):
@@ -348,7 +363,7 @@ def starfield_water_sources(pipe, file, worldspace, grid, rows, file_for_id, *, 
     water = _sf_watr(_field(world,'NAM2'),file_for_id)
     planes = []
     if include_planes:
-        locations = _paged_fields(pipe,wrld,r'Water Height Data\XCLW')
+        locations = _starfield_water_locations(pipe, wrld)
         heights = _paged_fields(pipe,wrld,r'Water Height Data\WHGT')
         planes = starfield_planes(locations,heights,grid,'world')
     palette = {'world':_sf_surface_material(pipe,water)} if planes else {}

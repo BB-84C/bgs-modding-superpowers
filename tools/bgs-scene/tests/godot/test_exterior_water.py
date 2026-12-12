@@ -45,15 +45,24 @@ class WaterTests(unittest.TestCase):
         self.assertEqual(tes5['reflection_rgb'], [0, 0, 0])
 
     def test_starfield_paired_heights_use_100m_cells_and_keep_zero(self):
-        cells=[{'summary': '(X: 0, Y: -1)'}, {'summary': '(X: -1, Y: 2)'}]
+        cells=[(-1,0), (2,-1)]
         heights=[{'value': '0'}, {'value': '20.000000'}]
-        self.assertEqual(water.starfield_planes(cells, heights, (0,-1,0,-1), 'world'),
-            [dict(bounds_bu=[0,100,-100,0], height_bu=0, scope='near', material='world',
+        self.assertEqual(water.starfield_planes(cells, heights, (-1,0,-1,0), 'world'),
+            [dict(bounds_bu=[-100,0,0,100], height_bu=0, scope='near', material='world',
                   source='WRLD.Water Height Data')])
         with self.assertRaisesRegex(ValueError, 'count mismatch'):
-            water.starfield_planes(cells, heights[:1], (0,-1,0,-1), 'world')
+            water.starfield_planes(cells, heights[:1], (-1,0,-1,0), 'world')
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
-            water.starfield_planes(cells[:1]*2, heights, (0,-1,0,-1), 'world')
+            water.starfield_planes(cells[:1]*2, heights, (-1,0,-1,0), 'world')
+
+    def test_starfield_water_reads_named_children_not_swapped_summary(self):
+        from unittest.mock import patch
+        routes = {
+            'Water Height Data\\XCLW': [{'path': '[18]\\[0]\\[1]', 'summary': '(X: 0, Y: -1)'}],
+            '[18]\\[0]\\[1]': [{'name': 'Cell Y', 'value': '0'}, {'name': 'Cell X', 'value': '-1'}],
+        }
+        with patch.object(water, '_paged_fields', side_effect=lambda _pipe,_loc,path: routes[path]):
+            self.assertEqual(water._starfield_water_locations(None,{}), [(-1,0)])
 
     def test_lod_border_around_block_has_no_duplicate_or_near_cell(self):
         near = {(x,y) for x in range(4,7) for y in range(-12,-9)}
