@@ -312,6 +312,14 @@ def build_lod_level(args, out, root, index, level, margin, *, materialize=None, 
     if materialize is None:
         for archive in GAMES[args.game]["textures"]:
             argv.extend(["--archive", str(args.data_dir / archive)])
+    if materialize is not None:
+        # Resolve the page named by the *winning* BTR, not just the stock naming convention.
+        parsed = W.build_parser().parse_args(argv[5:])
+        def page_from_profile(path):
+            _, missing = materialize([path])
+            return str(root / path.replace('\\', '/').lower()) if not missing else None
+        W.command_lod_tiles(parsed, extract_page=page_from_profile)
+        return json.loads((target / 'lod-tiles.json').read_text(encoding='utf-8'))
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise SystemExit("lod-tiles level %d failed:\n%s\n%s"
@@ -340,7 +348,12 @@ def parse_levels(value):
     return levels
 
 
-def terrain_pages(args, out, pages_dir, page_table):
+def terrain_pages(args, out, pages_dir, page_table, *, assets=None):
+    if assets is not None:
+        result = W.command_terrain_pages(argparse.Namespace(land=out/'land.json', out=page_table,
+            assets_out=pages_dir, file=args.file, xedit_pid=args.xedit_pid, asset_archive=None,
+            data_dir=None), extract_page=assets.extract)
+        return result['archive_members']
     argv = [sys.executable, "-X", "utf8", "-B", str(HERE / "bgs_scene_worker.py"),
             "terrain-pages", "--land", str(out / "land.json"), "--out", str(page_table),
             "--assets-out", str(pages_dir), "--file", args.file,
@@ -373,6 +386,9 @@ def freeze_paths(args, index, root, paths):
     be lifted out of the stock archives either); that reason is recorded, not retried forever.
     """
     created, stuck, archived = [], [], []
+    profile_assets = getattr(args, 'profile_assets', None)
+    if profile_assets is not None:
+        return profile_assets.freeze(paths)
     if index is None:
         raise ValueError("classic archive freeze requires an index")
     cache = getattr(args, 'frozen_members', None)
@@ -1126,6 +1142,7 @@ def main(argv=None):
     parser.add_argument("--roster-json", type=Path, default=None)
     parser.add_argument("--game", default="skyrim-se-classic", choices=sorted(GAMES))
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--asset-source", help="MO2 source: mo2:<instance-root>:<profile>")
     parser.add_argument("--frozen-members", type=Path)
     parser.add_argument("--package-stream", type=Path)
     parser.add_argument("--stream-timeout", type=float, default=180.0)
@@ -1150,6 +1167,10 @@ def main(argv=None):
     parser.add_argument("--eye", type=float, nargs=3, default=None)
     parser.add_argument("--look-at", type=float, nargs=3, default=None)
     args = parser.parse_args(argv)
+    if args.asset_source:
+        if not args.asset_source.startswith('mo2:'):
+            parser.error('--asset-source requires an identified MO2 profile')
+        args.frozen_members = None  # never read or publish to Stock caches
     if args.object_lod and args.no_ring:
         parser.error("--object-lod requires native terrain rings")
     if args.game == "starfield":
@@ -1235,6 +1256,13 @@ def main(argv=None):
     print("roster: rows=%d models=%d instances=%d markers=%d effects=%d"
           % (len(rows), len(models), len(instances), markers, effects), flush=True)
 
+    # All MO2 batches, pages and LOD packets share this frozen namespace.
+    root = out / 'root'
+    root.mkdir(exist_ok=True)
+    args.profile_assets = W.ExteriorProfileAssets(args.asset_source, root, args.bgs_archive) if args.asset_source else None
+    profile_freeze = args.profile_assets.freeze if args.profile_assets else None
+    summary['asset_source'] = args.asset_source or 'stock'
+
     # 2. Layered ground pages.
     pages_dir = out / "pages"
     pages_dir.mkdir(exist_ok=True)
@@ -1242,7 +1270,7 @@ def main(argv=None):
     if page_table.exists():
         page_table.unlink()
     t = stamp()
-    page_reuse = terrain_pages(args, out, pages_dir, page_table)
+    page_reuse = terrain_pages(args, out, pages_dir, page_table, assets=args.profile_assets)
     args.cache_stats["near_pages_archive"] = page_reuse
     timings["near_pages_ms"] = 1000*(stamp()-t)
     pages = json.loads(page_table.read_text(encoding="utf-8"))
@@ -1251,17 +1279,17 @@ def main(argv=None):
     print("pages: resolved=%d of %d" % (resolved, len(pages.get("pages") or {})), flush=True)
 
     # 3. Frozen asset root and the object package.
-    root = out / "root"
-    root.mkdir(exist_ok=True)
-    archives = [args.data_dir / name
-                for name in list(GAMES[args.game]["meshes"]) + list(GAMES[args.game]["textures"])]
-    missing_archives = [str(path) for path in archives if not path.is_file()]
-    if missing_archives:
-        raise SystemExit("missing archives: %s" % ", ".join(missing_archives))
     global FREEZE_INDEX
-    FREEZE_INDEX = FREEZE.ArchiveIndex(args.bgs_archive, archives)
+    FREEZE_INDEX = None
     t = stamp()
-    FREEZE_INDEX.prefill()
+    if args.profile_assets is None:
+        archives = [args.data_dir / name
+                    for name in list(GAMES[args.game]['meshes']) + list(GAMES[args.game]['textures'])]
+        missing_archives = [str(path) for path in archives if not path.is_file()]
+        if missing_archives:
+            raise SystemExit('missing archives: %s' % ', '.join(missing_archives))
+        FREEZE_INDEX = FREEZE.ArchiveIndex(args.bgs_archive, archives)
+        FREEZE_INDEX.prefill()
     timings["archive_index_ms"] = 1000*(stamp()-t)
     t = stamp()
     args.package_loose = set()
@@ -1281,7 +1309,7 @@ def main(argv=None):
     manifest_value = {"schema": W.SCHEMA_VIEW_MANIFEST, "game": args.game,
                       "view": {"session_id": "%s-exterior" % args.worldspace_name,
                                "camera": {"frame": "exterior"}, "root": str(root),
-                               "asset_source": ""},
+                               "asset_source": args.asset_source or ""},
                       "xedit": {"pid": int(args.xedit_pid or 0), "files": [args.file],
                                 "identity": {"formId": args.worldspace}},
                       "records": [],
@@ -1329,7 +1357,7 @@ def main(argv=None):
         unmatched = set(block_grids(map_bounds[:2], map_bounds[2:])) - {tuple(c['grid']) for c in land['cells']}
         for level in reversed(args.ring_levels):
             requested = set(tile_plan[level]) | {(x//level*level,y//level*level) for x,y in unmatched}
-            manifest = build_lod_level(args,out,root,FREEZE_INDEX,level,1,coords=sorted(requested))
+            manifest = build_lod_level(args,out,root,FREEZE_INDEX,level,1,coords=sorted(requested),materialize=profile_freeze)
             have = {tuple(map(int,row['tile'].split('.')[-2:])) for row in manifest.get('tiles',[])}
             unmatched = {(x,y) for x,y in unmatched if (x//level*level,y//level*level) not in have}
             overview_manifests[level] = manifest
@@ -1339,7 +1367,7 @@ def main(argv=None):
         # Every band keeps a one-tile margin: its tiles must extend past the footprint they are
         # cut outside of, or a band whose tiles exactly fill their own footprint clips away
         # entirely and draws nothing.
-        manifest = overview_manifests.get(level) or build_lod_level(args, out, root, FREEZE_INDEX, level, 1)
+        manifest = overview_manifests.get(level) or build_lod_level(args, out, root, FREEZE_INDEX, level, 1, materialize=profile_freeze)
         rectangle = manifest.get("world_rect") or []
         if map_bounds:
             coords = tile_plan[level]
@@ -1401,10 +1429,16 @@ def main(argv=None):
             selection = BTO.local_plan([b['world_rect'] for b in bands],
                 [*args.grid_min,*args.grid_max], tuple(b['level'] for b in bands))
             bounds = BTO.inclusive_bounds(outer_rect)
-        job['object_lod'] = BTO.build(args,out,root,FREEZE_INDEX,selection,bounds,local=not map_bounds)
+        job['object_lod'] = BTO.build(args,out,root,FREEZE_INDEX,selection,bounds,local=not map_bounds,materialize=profile_freeze)
         summary['object_lod'] = job['object_lod']
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
+    if args.profile_assets:
+        rows = args.profile_assets.rows
+        summary['asset_resolutions'] = dict(requested=len(rows),
+            materialized=sum(bool(r.get('materialized')) for r in rows.values()),
+            mod_winners=sum(bool(r.get('winner')) and r['winner']['mod'] != '<game data>' for r in rows.values()))
+        W.write_atomic_json(out / 'asset-winners.json', {'source': args.asset_source, 'sources': list(rows.values())})
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     print(json.dumps(summary, indent=1))
     return 0

@@ -767,8 +767,10 @@ async function main(): Promise<void> {
         if (grid.length !== 4 || grid.some((value) => !Number.isInteger(value))) {
           return jsonResult({ ok: false, tool: name, code: "invalid_request", summary: "worldspace needs grid [x0, y0, x1, y1] (inclusive cell grid)" }, true);
         }
-        // The exterior chain freezes assets straight out of the game's archives, so the one fact
-        // it needs from the session is the Data directory the daemon loaded.
+        const profileSource = xsession.launchMode === "mo2" ? cellAssetSource(xsession) : undefined;
+        if (xsession.launchMode === "mo2" && !profileSource) {
+          return jsonResult({ ok: false, tool: name, code: "assets", summary: "MO2 exterior requires an identified instance and profile" }, true);
+        }
         if (!xsession.dataPath) {
           return jsonResult({ ok: false, tool: name, code: "assets", summary: `Session ${xeditSelector} records no Data directory to freeze exterior assets from.` }, true);
         }
@@ -855,6 +857,7 @@ async function main(): Promise<void> {
         const outcome = await runCapture(config, "view", {
           game, xeditPid: xsession.daemonPid, worldspace: String(args.worldspace).trim(), grid,
           ring: typeof args.ring === "string" ? args.ring : undefined, dataDir: xsession.dataPath,
+          assetSource: profileSource, bgsArchive: settings.bgsArchive,
           exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
           camera: exteriorCamera(args), jobTimeout: settings.jobTimeoutSeconds, ...overviewKnobs(args), ...(game === "starfield" ? {} : lodKnobs(args)),
         });
@@ -1118,11 +1121,16 @@ async function main(): Promise<void> {
           }, true);
         }
         resolvedPid = resolvedPid ?? sessionRecord.daemonPid;
+        if (wantsWorldspace && sessionRecord.launchMode === "mo2") {
+          assetSource = cellAssetSource(sessionRecord);
+          if (!assetSource) return jsonResult({ ok: false, tool: name, code: "assets", summary: "MO2 exterior requires an identified instance and profile" }, true);
+        }
         derived = { session: xeditSessionId, pid: resolvedPid, game: resolvedGame, launchMode: sessionRecord.launchMode };
         const stockStarfieldCell = resolvedGame === "starfield" && wantsCell && !wantsWorldspace
           && !resolvedRoot && cellAssetSource(sessionRecord)?.startsWith("data:");
         try {
-          cdb = await resolveViewCdb({ game: resolvedGame, explicit: explicitCdb, dataPath: sessionRecord.dataPath,
+          // The exterior builder resolves its CDB from the same frozen source as BTD and models.
+          if (!wantsWorldspace) cdb = await resolveViewCdb({ game: resolvedGame, explicit: explicitCdb, dataPath: sessionRecord.dataPath,
             workRoot: settings.workRoot, archiveTool: settings.bgsArchive });
           if (stockStarfieldCell && sessionRecord.dataPath) {
             assetArchives = stockStarfieldCellArchives(sessionRecord.dataPath);
@@ -1182,7 +1190,7 @@ async function main(): Promise<void> {
         return jsonResult({ ok: false, tool: name, code: "worldspace_lod", summary: "BTO and overview require a FO4 or Skyrim exterior" }, true);
       }
       const exteriorGame = exteriorSession ? resolveViewGame(exteriorSession) : undefined;
-      const exteriorMembers = exteriorSession && exteriorGame && exteriorGame === resolvedGame
+      const exteriorMembers = exteriorSession && exteriorGame && exteriorGame === resolvedGame && !assetSource
         ? leaseExteriorMembers(settings.workRoot, exteriorGame, exteriorSession) : undefined;
       if (exteriorMembers) scratch.releaseAssets = exteriorMembers.release;
       const config: WorkerConfig = {
@@ -1202,7 +1210,7 @@ async function main(): Promise<void> {
         root: resolvedRoot,
         assetSource,
         assetArchives,
-        bgsArchive: assetArchives?.length ? settings.bgsArchive : undefined,
+        bgsArchive: wantsWorldspace || assetArchives?.length ? settings.bgsArchive : undefined,
         cdb: cdb?.path ?? explicitCdb,
         exporter: resolvedExporter,
         out: typeof args.out === "string" ? args.out : undefined,

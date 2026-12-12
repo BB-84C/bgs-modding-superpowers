@@ -144,8 +144,8 @@ class StockBuilder:
         if not args.asset_source:
             self.index = classic.FREEZE.ArchiveIndex(args.bgs_archive, archive_paths)
             self.index.prefill()
-        self.asset_cache = directory / 'mo2-index'
-        self.unavailable = set()
+        self.profile_assets = (worker.ExteriorProfileAssets(args.asset_source, self.root, args.bgs_archive)
+                               if args.asset_source else None)
         self.page_rows = {}
         self.input_lock = threading.Lock()  # xEdit and freeze mutation; native reads run outside
         self.aliases = {}
@@ -177,15 +177,7 @@ class StockBuilder:
     def freeze(self, paths):
         if not self.args.asset_source:
             return self.classic.freeze_paths(self.args, self.index, self.root, sorted(paths))
-        # Every stream asset originates in the same MO2 profile. Missing files do not silently
-        # fall back to the stock archive, which could resurrect a masked or optional mod asset.
-        missing = [p for p in sorted(set(paths)) if not (self.root/p).is_file() and p not in self.unavailable]
-        if missing:
-            self.worker.materialize_mo2_paths(self.args.asset_source, missing, self.root, cache_dir=self.asset_cache)
-        created = [p for p in missing if (self.root/p).is_file()]
-        blocked = [p for p in missing if p not in created]
-        self.unavailable.update(blocked)
-        return created, blocked
+        return self.profile_assets.freeze(paths)
 
     def extend_mirror(self, paths):
         for path in paths:

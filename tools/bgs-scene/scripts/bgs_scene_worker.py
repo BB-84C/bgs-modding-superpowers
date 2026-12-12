@@ -1936,6 +1936,42 @@ def asset_resolver_source_args(source):
     return ["--root", root or raw, "--profile", profile or "Default"]
 
 
+class ExteriorProfileAssets:
+    """One resolver and winner ledger per exterior job, including derived dependencies."""
+
+    def __init__(self, source, destination, archive_tool, *, resolver=None):
+        self.root = Path(destination)
+        if resolver is None:
+            engine = Path(os.environ.get('BGS_MO2_ASSETS_ENGINE', str(MO2_ASSETS_ENGINE)))
+            if engine.is_dir() and str(engine) not in sys.path:
+                sys.path.insert(0, str(engine))
+            from mo2_assets_engine.asset_resolver import AssetResolver
+            from mo2_assets_engine.bgs_archive import BgsArchiveReader
+            opts = asset_resolver_source_args(source)
+            require(len(opts) == 4 and opts[0] == '--root', 'asset_source', 'an identified MO2 profile is required')
+            resolver = AssetResolver.from_instance(root=opts[1], profile=opts[3], reader=BgsArchiveReader(archive_tool))
+        self.resolver = resolver
+        self.rows = {}
+
+    def freeze(self, paths):
+        from mo2_assets_engine.bgs_archive import normalize_logical_path
+        names = sorted({normalize_logical_path(p) for p in paths if isinstance(p, str)})
+        pending = [p for p in names if p not in self.rows and '/' in p and not any(
+            c in p for c in ':\x00\n\r') and not {'', '.', '..'}.intersection(p.split('/'))]
+        created = []
+        if pending:
+            for item in self.resolver.materialize(self.resolver.resolve(pending), self.root):
+                self.rows[item.logical] = item.to_wire()
+                if item.materialized:
+                    created.append(item.logical)
+        return created, [p for p in names if not self.rows.get(p, {}).get('materialized')]
+
+    def extract(self, path):
+        from mo2_assets_engine.bgs_archive import normalize_logical_path
+        self.freeze([path])
+        return self.rows.get(normalize_logical_path(path), {}).get('materialized')
+
+
 def materialize_mo2_paths(source, paths, destination, *, cache_dir=None):
     """Materialize explicit virtual paths through MO2 priority into an existing virtual Data root.
 
@@ -2879,6 +2915,9 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
             "--grid-max", str(args.grid[2]), str(args.grid[3]),
             "--fov", str(getattr(args, "fov", None) or WORLDSPACE_DEFAULT_FOV)]
     ring = getattr(args, "ring", None) or []
+    asset_source = getattr(args, 'asset_source', None)
+    if asset_source:
+        argv.extend(['--asset-source', asset_source])
     if ring:
         argv.append("--no-ring")
     else:
@@ -3850,7 +3889,7 @@ def _terrain_cli(explicit=None):
     require(False, "lod_tiles", "no bgs-scene-terrain executable; pass --terrain or set BGS_SCENE_TERRAIN")
 
 
-def command_lod_tiles(args):
+def command_lod_tiles(args, *, extract_page=None):
     """BTR -> flagged LOD ring tile envelopes (`bgs-scene-lod-tiles/v1`) plus their pages.
 
     One subcommand covers every game and level: TES5 levels 4/8/16/32 and the FO4 rings all read
@@ -3947,6 +3986,10 @@ def command_lod_tiles(args):
             continue
         source = root / page
         page_format = "dds"
+        if not source.is_file() and extract_page:
+            materialized = extract_page(page)
+            if materialized:
+                source = Path(materialized)
         if not source.is_file() and page.lower().endswith(".dds"):
             # A page that Godot cannot decode straight from DDS (uncompressed surfaces) is
             # shipped as its PNG sibling by the terrain-pages step; accept either form.
@@ -4024,7 +4067,7 @@ def command_lod_tiles(args):
             "manifest": str(manifest_path), "pin": pin(manifest_path)}
 
 
-def command_terrain_pages(args):
+def command_terrain_pages(args, *, extract_page=None):
     """Resolve the document's LTEX ids to pinned DDS pages (the exterior job's page pin)."""
     import terrain_pages
     document = read_json(Path(godot_session.ordinary_path(args.land)))
@@ -4093,7 +4136,7 @@ def command_terrain_pages(args):
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         _xedit_call(pipe, "system.ping", {}, "xEdit session")
         table = terrain_pages.resolve_pages(caller=_xedit_call, pipe=pipe, file_name=file_name,
-                                            document=document, extract=extract, assets_root=assets)
+                                            document=document, extract=extract_page or extract, assets_root=assets)
     out = Path(godot_session.ordinary_path(args.out))
     out.parent.mkdir(parents=True, exist_ok=True)
     write_new_json(out, table)
