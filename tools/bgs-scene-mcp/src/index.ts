@@ -1131,8 +1131,9 @@ async function main(): Promise<void> {
       if (resolvedGame === "starfield" && args.overview !== undefined) {
         return jsonResult({ ok: false, tool: name, code: "worldspace_lod", summary: "Overview requires a FO4 or Skyrim exterior" }, true);
       }
-      const exteriorMembers = exteriorSession && resolvedGame === "starfield"
-        ? leaseExteriorMembers(settings.workRoot, resolvedGame, exteriorSession) : undefined;
+      const exteriorGame = exteriorSession ? resolveViewGame(exteriorSession) : undefined;
+      const exteriorMembers = exteriorSession && exteriorGame && exteriorGame === resolvedGame
+        ? leaseExteriorMembers(settings.workRoot, exteriorGame, exteriorSession) : undefined;
       if (exteriorMembers) scratch.releaseAssets = exteriorMembers.release;
       const config: WorkerConfig = {
         python: settings.python, script: settings.script, godot: settings.godot, productRoot: settings.productRoot,

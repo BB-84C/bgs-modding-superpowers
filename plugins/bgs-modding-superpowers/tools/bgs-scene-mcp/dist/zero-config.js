@@ -200,7 +200,7 @@ export function stockArchiveSourceId(game, session) {
 const CONTENT_ENTRY = /^(stock-[0-9a-f]{64}|snapshot-[0-9a-f]{20})$/;
 export function leaseExteriorMembers(workRoot, game, session) {
     const key = stockArchiveSourceId(game, session);
-    if (!key || game !== "starfield")
+    if (!key || !["starfield", "fallout4", "skyrim-se-classic", "skyrim-ng"].includes(game))
         return undefined;
     const shared = frozenCacheRoot(workRoot);
     mkdirSync(shared, { recursive: true });

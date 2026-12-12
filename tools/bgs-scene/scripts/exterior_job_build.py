@@ -337,6 +337,9 @@ def build_lod_level(args, out, root, index, level, margin, *, materialize=None, 
             "--game", args.game, "--worldspace", args.worldspace_name, "--level", str(level),
             "--root", str(root), "--out", str(target), "--terrain", str(args.terrain),
             "--bgs-archive", str(args.bgs_archive), "--json"]
+    member_cache = getattr(args,'frozen_members',None)
+    if member_cache and materialize is None:
+        argv.extend(['--decoded-cache',str(member_cache/'decoded-lod')])
     for gx, gy in coords:
         # `--tile=X:Y`, not `--tile X:Y`: a negative cell coordinate ("-16:-16") would
         # otherwise be parsed as another option.
@@ -348,7 +351,10 @@ def build_lod_level(args, out, root, index, level, margin, *, materialize=None, 
     if done.returncode != 0:
         raise SystemExit("lod-tiles level %d failed:\n%s\n%s"
                          % (level, done.stdout[-2000:], done.stderr[-2000:]))
-    return json.loads((target / "lod-tiles.json").read_text(encoding="utf-8"))
+    result = json.loads((target / "lod-tiles.json").read_text(encoding="utf-8"))
+    if getattr(args,'cache_stats',None) is not None:
+        args.cache_stats['lod_tile_hits'] += int(result.pop('cache_hits',0))
+    return result
 
 
 def rect_contains(outer, inner):
@@ -385,9 +391,12 @@ def terrain_pages(args, out, pages_dir, page_table):
         path = args.data_dir / archive
         if path.is_file():
             argv.extend(["--asset-archive", str(path)])
+    if getattr(args,'frozen_members',None):
+        argv.extend(['--archive-member-cache',str(args.frozen_members/'near-pages-assets')])
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise SystemExit("terrain-pages failed:\n%s\n%s" % (done.stdout[-2000:], done.stderr[-2000:]))
+    return json.loads(done.stdout.strip().splitlines()[-1]).get('archive_members',{})
 
 
 def freeze_paths(args, index, root, paths):
@@ -398,24 +407,58 @@ def freeze_paths(args, index, root, paths):
     models stay skipped (a NIF that names an absolute texture path from a replacer mod can never
     be lifted out of the stock archives either); that reason is recorded, not retried forever.
     """
-    created, stuck = [], []
-    for logical in paths:
-        target = root / logical.replace("\\", "/")
+    created, stuck, archived = [], [], []
+    if index is None:
+        raise ValueError("classic archive freeze requires an index")
+    cache = getattr(args, 'frozen_members', None)
+    reuse = getattr(args, 'cache_stats', None)
+    for logical in sorted(set(paths)):
+        logical = logical.replace("\\", "/").lower()
+        if not re.fullmatch(r"(?:[a-z0-9 ._()-]+/)+[a-z0-9 ._()-]+", logical) or any(
+                segment in (".", "..") for segment in logical.split("/")):
+            stuck.append(logical)
+            continue
+        target = root / logical
         if target.is_file():
             continue
-        try:
-            index.extract(root, logical)
-            created.append(logical)
-            continue
-        except Exception:
-            pass
-        loose = args.data_dir / logical.replace("\\", "/")
-        if loose.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(loose, target)
-            created.append(logical)
+        if logical in index.found:
+            cached = cache / logical if cache else None
+            if cached is not None and cached.is_file() and not cached.is_symlink():
+                target.parent.mkdir(parents=True,exist_ok=True)
+                try:
+                    os.link(cached,target)
+                    created.append(logical)
+                    if reuse is not None: reuse['asset_hits'] += 1
+                    continue
+                except OSError:
+                    pass
+            archived.append(logical)
         else:
-            stuck.append(logical)
+            if hasattr(args,'package_loose'): args.package_loose.add(logical)
+            loose = args.data_dir / logical
+            if not loose.is_file():
+                stuck.append(logical)
+            else:
+                target.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(loose,target)
+                created.append(logical)
+    if archived:
+        tick = time.perf_counter()
+        index.ensure_grouped(root,archived,workers=6)
+        if reuse is not None:
+            reuse['ba2_ms'] += (time.perf_counter()-tick)*1000
+        for logical in archived:
+            target = root / logical
+            if not target.is_file():
+                stuck.append(logical)
+                continue
+            created.append(logical)
+            if reuse is not None: reuse['extracted'] += 1
+            if cache:
+                cached = cache / logical
+                cached.parent.mkdir(parents=True,exist_ok=True)
+                try: os.link(target,cached)
+                except OSError: pass
     return created, stuck
 
 
@@ -444,6 +487,69 @@ def partition_classic_placements(instances):
     return batches
 
 
+
+def _loose_pin(data, logical):
+    path = data/logical
+    if not path.is_file():
+        return None
+    with path.open('rb') as handle:
+        return hashlib.file_digest(handle,'sha256').hexdigest()
+
+
+def _package_link(source, target):
+    """Clone native payload only, all paths below one ordinary package directory."""
+    for child in sorted(source.rglob('*')):
+        relative = child.relative_to(source)
+        if child.is_symlink() or not child.resolve().is_relative_to(source.resolve()):
+            raise ValueError('unexpected link in frozen package')
+        dest = target/relative
+        if child.is_file():
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            os.link(child,dest)
+
+
+def restore_stock_package(args, roster, directory):
+    cache = getattr(args,'frozen_members',None)
+    if not cache or not hasattr(args,'cache_stats'):
+        return None, None
+    key=hashlib.sha256(args.exporter.read_bytes()+Path(__file__).read_bytes()+roster.read_bytes()).hexdigest()
+    entry=cache/'classic-packages'/key
+    marker=entry/'complete.json'
+    if marker.is_file():
+        metadata=json.loads(marker.read_bytes())
+        if all(_loose_pin(args.data_dir,k)==v for k,v in metadata['loose'].items()):
+            try:
+                _package_link(entry/'payload',directory)
+                data=pin(directory/'scene.json')
+                if data['sha256'] != metadata['scene_sha']:
+                    raise ValueError('cached scene pin mismatch')
+            except (OSError,ValueError):
+                shutil.rmtree(directory,ignore_errors=True)
+            else:
+                args.cache_stats['package_hits']+=1
+                return entry, (directory/'scene.json',metadata['skipped'])
+    return entry, None
+
+
+def publish_stock_package(args, entry, directory, skipped):
+    if entry is None or entry.exists():
+        return
+    # The enclosing MCP lease serializes all readers/publishers of this root.
+    entry.parent.mkdir(parents=True,exist_ok=True)
+    temp=entry.with_name(entry.name+'.staging')
+    if temp.exists():
+        return
+    temp.mkdir()
+    try:
+        _package_link(directory,temp/'payload')
+        W.write_new_json(temp/'complete.json',dict(scene_sha=pin(directory/'scene.json')['sha256'],
+            skipped=skipped,loose={k:_loose_pin(args.data_dir,k) for k in sorted(args.package_loose)}))
+        temp.rename(entry)
+    except (OSError,ValueError):
+        pass
+    finally:
+        if temp.exists(): shutil.rmtree(temp)
+
 def export_package(args, out, work, root, mirror, refr_list, manifest, timings=None):
     """Export the block, widening the frozen root until the export stops asking for new files.
 
@@ -451,6 +557,10 @@ def export_package(args, out, work, root, mirror, refr_list, manifest, timings=N
     skipped` and lists what each model is missing, so a refusal is a freeze request, not the end.
     """
     package_dir = work / "package"
+    entry, cached = restore_stock_package(args,refr_list,package_dir)
+    if cached:
+        return cached
+    args.package_loose = set(getattr(args,'package_loose',set()))
     frozen = set()
     stuck = set()
     skipped = []
@@ -463,28 +573,42 @@ def export_package(args, out, work, root, mirror, refr_list, manifest, timings=N
             "--refr-list", str(refr_list),
             "--max-scene-models", "512", "--max-scene-instances", "4096",
             "--max-scene-draws", "8192"]
-    if getattr(args, 'world_overview', False):
-        support = W._exporter_payload(args.exporter, ['--help'], timeout=15)
-        if args.game in (support.get('data') or {}).get('collect_missing_games', []):
-            scan_argv = argv[2:]
-            output_flag = scan_argv.index('--out')
-            del scan_argv[output_flag:output_flag+2]
-            seq = 0
-            def scan():
-                nonlocal seq
-                seq += 1
-                report = work / ('overview-missing-%d.json' % seq)
-                payload = W._exporter_payload(args.exporter, ['export-scene-package', *scan_argv, '--collect-missing', str(report)])
-                return W._checked_missing_report(payload, W.read_json(report) if report.is_file() else None)
-            def freeze_extra(paths):
-                created, _ = freeze_paths(args, FREEZE_INDEX, root, paths)
-                if created:
-                    W.cell_asset_mirror(root,mirror)
-            W.materialize_until_complete(scan, mirror, freeze_extra, attempts=5)
-            payload = W._exporter_payload(args.exporter, argv[1:])
-            scene = package_dir / 'scene.json'
-            W.require(payload.get('ok') and scene.is_file(), 'overview_export', json.dumps(payload.get('error') or {})[:600])
-            return scene, W._skipped_ledger(payload)
+    if getattr(args,'can_scan',False):
+        scan_argv = argv[2:]
+        output_flag = scan_argv.index('--out')
+        del scan_argv[output_flag:output_flag+2]
+        seq = 0
+        def scan():
+            nonlocal seq
+            seq += 1
+            report = work / ('overview-missing-%d.json' % seq)
+            tick=time.perf_counter()
+            payload = W._exporter_payload(args.exporter, ['export-scene-package', *scan_argv, '--collect-missing', str(report)])
+            if timings is not None:
+                timings['asset_scan_ms'] += (time.perf_counter()-tick)*1000
+                timings['asset_scans'] += 1
+            return W._checked_missing_report(payload, W.read_json(report) if report.is_file() else None)
+        def freeze_extra(paths):
+            tick=time.perf_counter()
+            created, _ = freeze_paths(args, FREEZE_INDEX, root, paths)
+            if timings is not None:
+                timings['dependency_freeze_ms'] += (time.perf_counter()-tick)*1000
+                timings['dependency_files'] += len(created)
+            if created:
+                tick=time.perf_counter()
+                W.cell_asset_mirror(root,mirror)
+                if timings is not None: timings['mirror_ms'] += (time.perf_counter()-tick)*1000
+        W.materialize_until_complete(scan, mirror, freeze_extra, attempts=5)
+        tick=time.perf_counter()
+        payload = W._exporter_payload(args.exporter, argv[1:])
+        if timings is not None:
+            timings['exporter_ms'] += (time.perf_counter()-tick)*1000
+            timings['exporter_calls'] += 1
+        scene = package_dir / 'scene.json'
+        W.require(payload.get('ok') and scene.is_file(), 'overview_export', json.dumps(payload.get('error') or {})[:600])
+        skipped = W._skipped_ledger(payload)
+        publish_stock_package(args,entry,package_dir,skipped)
+        return scene, skipped
     for attempt in range(24):
         shutil.rmtree(package_dir, ignore_errors=True)
         started = time.perf_counter()
@@ -1085,7 +1209,12 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     work = out / "work"
     work.mkdir(exist_ok=True)
-    summary = {}
+    timings = dict(exporter_ms=0.,exporter_calls=0,dependency_freeze_ms=0.,dependency_files=0,mirror_ms=0.)
+    timings.update(asset_scan_ms=0.,asset_scans=0)
+    args.cache_stats = dict(asset_hits=0,extracted=0,ba2_ms=0.,lod_tile_hits=0,package_hits=0)
+    summary = {"timings":timings,"frozen_cache":args.cache_stats}
+    stamp = time.perf_counter
+    t = stamp()
 
     # 1. Ground document, water and roster.
     water_pin = None
@@ -1115,7 +1244,9 @@ def main(argv=None):
                 "maxCells": len(block_grids(args.grid_min, args.grid_max)), "includeHeight": True}
             if (capabilities.get("supports") or {}).get("cellWaterMetadata"):
                 query["includeWater"] = True
+            land_started = stamp()
             reply = pipe.call("terrain.land_layers", query)
+            timings["xedit_land_ms"] = 1000*(stamp()-land_started)
             if reply.get("ok") is not True:
                 raise SystemExit("terrain.land_layers failed: %s" % json.dumps(reply.get("error"))[:300])
             land = reply["result"]
@@ -1127,9 +1258,12 @@ def main(argv=None):
             summary["water"] = {"planes": len(water["planes"]), "lod_planes": sum(p["scope"] == "lod" for p in water["planes"])}
             land["cells"] = [cell for cell in land["cells"] if cell.get("landPresent", True)]
             land["cellCount"] = len(land["cells"])
+            roster_started = stamp()
             rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
+            timings["xedit_roster_ms"] = 1000*(stamp()-roster_started)
     else:
         raise SystemExit("give --xedit-pid, or --land-json together with --roster-json")
+    timings["xedit_total_ms"] = 1000*(stamp()-t)
     (out / "land.json").write_text(json.dumps(land), encoding="utf-8")
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     summary["land"] = {"cells": land.get("cellCount"), "missing": land.get("missingCount"),
@@ -1148,7 +1282,10 @@ def main(argv=None):
     page_table = out / "pages.json"
     if page_table.exists():
         page_table.unlink()
-    terrain_pages(args, out, pages_dir, page_table)
+    t = stamp()
+    page_reuse = terrain_pages(args, out, pages_dir, page_table)
+    args.cache_stats["near_pages_archive"] = page_reuse
+    timings["near_pages_ms"] = 1000*(stamp()-t)
     pages = json.loads(page_table.read_text(encoding="utf-8"))
     resolved = sum(1 for row in (pages.get("pages") or {}).values() if row.get("status") == "resolved")
     summary["pages"] = {"resolved": resolved, "total": len(pages.get("pages") or {})}
@@ -1164,13 +1301,21 @@ def main(argv=None):
         raise SystemExit("missing archives: %s" % ", ".join(missing_archives))
     global FREEZE_INDEX
     FREEZE_INDEX = FREEZE.ArchiveIndex(args.bgs_archive, archives)
+    t = stamp()
     FREEZE_INDEX.prefill()
+    timings["archive_index_ms"] = 1000*(stamp()-t)
+    t = stamp()
+    args.package_loose = set()
     created, stuck_models = freeze_paths(args, FREEZE_INDEX, root, sorted(models))
     if stuck_models:
         print("models no source carries (%d): %s"
               % (len(stuck_models), json.dumps(stuck_models[:5])), flush=True)
+    timings["seed_freeze_ms"] = 1000*(stamp()-t)
+    timings["seed_files"] = len(created)
+    t = stamp()
     mirror = out / "root-mirror"
     aliases = W.cell_asset_mirror(root, mirror)
+    timings["mirror_ms"] += 1000*(stamp()-t)
     refr_list = out / "refr-list.txt"
     W.write_cell_refr_list(refr_list, instances, aliases, "radians")
     manifest = out / "source-manifest.json"
@@ -1186,6 +1331,8 @@ def main(argv=None):
                                "gridMin": list(args.grid_min), "gridMax": list(args.grid_max),
                                "rows": len(rows), "rosterSource": "cell.references"}}
     manifest.write_text(json.dumps(manifest_value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    help_reply = W._exporter_payload(args.exporter, ['--help'], timeout=15)
+    args.can_scan = args.game in (help_reply.get('data') or {}).get('collect_missing_games', [])
     batches = partition_classic_placements(instances)
     scene_pins, skipped = [], []
     counts = dict(models=0, instances=0, bytes=0, skipped=0, batches=len(batches))
@@ -1196,7 +1343,7 @@ def main(argv=None):
         batch_roster = refr_list if len(batches) == 1 else batch_out / "refr-list.txt"
         if len(batches) > 1:
             W.write_cell_refr_list(batch_roster, batch, aliases, "radians")
-        scene_json, batch_skipped = export_package(args, batch_out, batch_work, root, mirror, batch_roster, manifest)
+        scene_json, batch_skipped = export_package(args, batch_out, batch_work, root, mirror, batch_roster, manifest, timings)
         native_counts = json.loads(scene_json.read_text(encoding="utf-8"))["counts"]
         scene_pins.append(pin(scene_json))
         for key in ("models", "instances"):
@@ -1213,6 +1360,7 @@ def main(argv=None):
     # borders the near block, so its footprint must be exactly the block's own bbox; every outer
     # band is cut outside the previous level's tile rectangle (`world_rect`), which is why the
     # bands are built in ascending level order.
+    t = stamp()
     near_footprint = [args.grid_min[0] * 4096.0, (args.grid_max[0] + 1) * 4096.0,
                       args.grid_min[1] * 4096.0, (args.grid_max[1] + 1) * 4096.0]
     bands, outer_rect, ring_summary = [], near_footprint, []
@@ -1251,6 +1399,7 @@ def main(argv=None):
         if map_bounds:
             cover_levels.append(dict(level=level, coords=[list(map(int,x['tile'].split('.')[-2:])) for x in bands[-1]['tiles']]))
         outer_rect = [float(value) for value in rectangle]
+    timings["lod_ring_ms"] = 1000*(stamp()-t)
     summary["lod_ring"] = ring_summary
     print("lod ring: %s" % json.dumps(ring_summary), flush=True)
 
