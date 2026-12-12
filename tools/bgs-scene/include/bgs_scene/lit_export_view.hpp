@@ -2,6 +2,7 @@
 #include "bgs_scene/lit_scene.hpp"
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <set>
 #include <tuple>
 
@@ -98,6 +99,10 @@ struct LitExportBudgetState {
     // Set only on the native Starfield export path. Admission before the
     // draw roster is fixed lets a bad surface be removed transactionally.
     uint64_t (*admit_surface)(const Surface&,const LitSurfaceInputs&,const LitExportSurfaceRetention&,bool){};
+    // Same immutable CDB per export request. Only complete, qualified attributes
+    // may share a projection; actual mesh counts are validated for each surface.
+    using MaterialKey=std::tuple<std::string,bool,bool,bool>;
+    std::map<MaterialKey,StarfieldLitMaterial> wire_materials;
     void observe() {
         auto n=export_add(unique_input_bytes,export_product(4,export_add(committed_geometry_bytes,pending_geometry_bytes)));
         n=export_add(n,export_product(2,stats.max_source_file_bytes));

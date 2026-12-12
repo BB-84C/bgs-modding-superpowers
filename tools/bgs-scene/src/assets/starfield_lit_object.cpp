@@ -257,7 +257,33 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
         // state; the projector's error cause carries its request ordinal, mapped
         // to the complete typed request roster below without decoding that Json.
         export_profile::Scope phase(export_profile::Phase::material);
-        projections=budget?detail::project_starfield_object_surface_materials_cached(cdb,requests,budget->material_database):
+        if(budget&&budget->admit_surface) {
+            // The wire consumes typed bindings, not the inspection replay trees.
+            // Never retain a copy of that tree per instance/surface; ordinary
+            // inspect and render keep their full material evidence as before.
+            projections.reserve(requests.size());
+            for(const auto& request:requests) {
+                const auto& c=request.context;
+                const bool share=c.vertex_count>0&&c.uv1_count==c.vertex_count&&
+                    (!c.uv2_count||c.uv2_count==c.vertex_count)&&(!c.color_count||c.color_count==c.vertex_count);
+                const detail::LitExportBudgetState::MaterialKey key{request.logical_material,
+                    c.uv2_count!=0,c.color_count!=0,c.static_lighting_property};
+                if(share) {
+                    auto hit=budget->wire_materials.find(key);
+                    if(hit!=budget->wire_materials.end()) {projections.emplace_back(hit->second);continue;}
+                }
+                auto projected=detail::project_starfield_object_surface_materials_cached(cdb,
+                    std::span(&request,1),budget->material_database);
+                if(projected.size()!=1)throw Error("invalid_lit_binding","Missing surface material projection");
+                if(auto* one=std::get_if<StarfieldLitMaterial>(&projected.front())) {
+                    one->base.metadata=Json::Object{};one->evidence=Json::Object{};
+                    one->color_transform.evidence=Json::Object{};
+                    for(auto& binding:one->bindings)binding.evidence=Json::Object{};
+                    if(share&&budget->wire_materials.size()<8192)budget->wire_materials.emplace(key,*one);
+                }
+                projections.push_back(std::move(projected.front()));
+            }
+        } else projections=budget?detail::project_starfield_object_surface_materials_cached(cdb,requests,budget->material_database):
             project_starfield_object_surface_materials(cdb,requests);
         if(projections.size()!=ordinals.size())throw Error("invalid_lit_binding","Batch projection must match drawable members one-to-one");
     }catch(const Error& error) {
