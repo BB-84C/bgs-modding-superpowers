@@ -78,9 +78,15 @@ def _element(pipe, locator, path):
     return _get(pipe, 'elements.get', {**locator, 'path': path, 'includeValueDetails': True}, optional=True)
 
 
-def _plane_height(metadata):
+def _plane_height(metadata, *, lod=False, prefer_world_lod=True):
     if metadata.get('has') is not True:
         return None, 'dry_or_unknown'
+    if lod:
+        if metadata.get('noLodWater') is True:
+            return None, 'no_lod_water'
+        value = (metadata.get('lodHeight') or {}).get('value') if prefer_world_lod else None
+        if type(value) in (int,float) and math.isfinite(value) and abs(value) <= ALLOWED_ABS_BU:
+            return value, 'WRLD.NAM4'
     local = metadata.get('height') or {}
     if local.get('state') == 'explicit':
         value, reason = local.get('value'), 'CELL.XCLW'
@@ -166,7 +172,7 @@ def _read_watr(pipe, game, form_id, files):
     return None if material is None else dict(material, record=locator, editor_id=obj.get('editorId'))
 
 
-def collect_water(pipe, land, extent_min, extent_max, lod, game):
+def collect_water(pipe, land, extent_min, extent_max, lod, game, *, lod_extent=None):
     world = land['worldspace']
     locator = {k:world[k] for k in ('file','formId')}
     wrld = _winner(pipe, locator)
@@ -177,7 +183,22 @@ def collect_water(pipe, land, extent_min, extent_max, lod, game):
     far_default = read_height(_element(pipe, wrld, 'LOD Data\\NAM4'))[0]
     near = {tuple(c['grid']): c for c in land.get('cells', []) if c.get('cell')}
     halo = {}
-    if lod and 'No LOD Water' not in flags.split(', '):
+    if lod_extent is not None:
+        if not modern:
+            raise ValueError('full map water needs xEdit includeWater metadata')
+        if 'No LOD Water' not in flags.split(', '):
+            x0,y0,x1,y1 = lod_extent
+            for y in range(y0,y1+1,8):
+                for x in range(x0,x1+1,8):
+                    end_x,end_y = min(x+7,x1),min(y+7,y1)
+                    ext = _get(pipe, 'terrain.land_layers', dict(file=world['file'], formId=world['formId'],
+                        gridMin=[x,y], gridMax=[end_x,end_y], maxCells=(end_x-x+1)*(end_y-y+1),
+                        alpha='none', includeWater=True))
+                    for row in ext['cells']:
+                        grid = tuple(row['grid'])
+                        if grid not in near and row.get('cell') and (row.get('water') or {}).get('has') is True:
+                            halo[grid] = row
+    elif lod and 'No LOD Water' not in flags.split(', '):
         # Query a one-cell border, not the whole ring: don't flood unmapped/dry cells at DNAM.
         x0,y0 = extent_min
         x1,y1 = extent_max
@@ -205,9 +226,7 @@ def collect_water(pipe, land, extent_min, extent_max, lod, game):
             metadata = row.get('water')
             if isinstance(metadata, dict):
                 source = cell
-                height, reason = _plane_height(metadata)
-                if scope == 'lod' and metadata.get('noLodWater') is True:
-                    height, reason = None, 'no_lod_water'
+                height, reason = _plane_height(metadata, lod=scope == 'lod', prefer_world_lod=game == 'fallout4')
                 state = (metadata.get('height') or {}).get('state')
                 cell_type = metadata.get('waterType')
             else:
@@ -235,7 +254,7 @@ def collect_water(pipe, land, extent_min, extent_max, lod, game):
                 observations[-1].update(water_type=selected, water_type_source=('CELL.XCWT' if selected and selected==cell_type else 'WRLD.NAM2' if selected else 'default'))
                 planes.append(dict(cell=[x,y], bounds_bu=[x*CELL_BU,(x+1)*CELL_BU,y*CELL_BU,(y+1)*CELL_BU],
                                    height_bu=height, scope=scope, source=reason, material=selected))
-    return dict(schema=SCHEMA, planes=planes, worldspace=wrld, default_water_bu=default,
+    return dict(schema=SCHEMA, planes=planes, worldspace=wrld, game=game, default_water_bu=default,
                 recorded_lod_water_bu=far_default, observations=observations,
                 materials={key:value for key,value in materials.items() if value is not None})
 

@@ -113,7 +113,8 @@ void terrain(){
     for(auto k:{Knobs{.land_name="LAND"},Knobs{.land_name="Water"},Knobs{.subtype=0,.land_name="Land"},Knobs{.water_ordinary=true,.water_shape_name=1,.land_name="Land"}}){
         Memory m(k);refuses("unsupported_feature",[&]{load_skyrim_terrain_land(m,"skyrim-ng",m.file->source.logical_path);});
     }
-    refuses("unsupported_feature",[&]{load_skyrim_terrain_land(capital,"skyrim-se-classic",capital.file->source.logical_path);});
+    const auto classic_upper=load_skyrim_terrain_land(capital,"skyrim-se-classic",capital.file->source.logical_path);
+    check(classic_upper.indices==upper.indices&&classic_upper.texture_slots==upper.texture_slots&&classic_upper.water_shapes==upper.water_shapes,"Classic stock capital Land keeps the same checked geometry and WATER binding");
     Memory invalid(Knobs{.diffuse="Data\\Textures\\..\\out.dds"});
     refuses("unsafe_path",[&]{load_skyrim_terrain_land(invalid,"skyrim-ng",invalid.file->source.logical_path);});
 }

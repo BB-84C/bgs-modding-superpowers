@@ -11,6 +11,9 @@ const SignedNormalTexture = preload("res://signed_normal_texture.gd")
 const JsonAdmission = preload("res://scene_json_admission.gd")
 const LodRingLayer = preload("res://lod_ring_layer.gd")
 const WaterLayer = preload("res://exterior_water_layer.gd")
+const OverviewColor = preload("res://exterior_overview_color.gd")
+const ObjectLOD = preload("res://exterior_object_lod.gd")
+const TextureUpload = preload("res://scene_texture_upload.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
 const RECEIPT_SCHEMA := "bgs-scene-exterior-view-result/v1"
@@ -96,6 +99,7 @@ var _ready_ms: float = 0.0
 var _applied_camera: Dictionary = {}
 var _pose_ground: Dictionary = {}
 var _ground_meshes: Array[MeshInstance3D] = []
+var _stream_object_lod: Dictionary = {}
 var _stream_directory := ""
 var _stream_cell_roots: Dictionary = {}
 var _stream_pending: Dictionary = {}
@@ -176,7 +180,11 @@ func _initialize() -> void:
 func _build_environment() -> void:
 	var world_env := WorldEnvironment.new()
 	var env := Environment.new()
-	env.background_mode = Environment.BG_SKY
+	if _config.has("world_overview"):
+		env.background_mode = Environment.BG_COLOR
+		env.background_color = Color(0.10,0.16,0.24)
+	else:
+		env.background_mode = Environment.BG_SKY
 	var sky := Sky.new()
 	var material := ProceduralSkyMaterial.new()
 	material.sky_top_color = Color(0.29, 0.47, 0.74)
@@ -339,6 +347,15 @@ func _load() -> void:
 	var ring := _load_lod_ring(cells)
 	if not ring.is_empty():
 		_terrain["ring"] = ring
+	if _config.has("object_lod"):
+		var object_lod := _pinned(_config.object_lod,"object_lod")
+		if _fail_code != 0:
+			return
+		_terrain["object_lod"] = ObjectLOD.attach(_world,object_lod,_stream_object_lod,not _stream_directory.is_empty())
+		if not _terrain["object_lod"].ok:
+			_fail_detail = _terrain["object_lod"]
+			_fail("object_lod",65)
+			return
 	_apply_debug_colors()
 	_load_water()
 	if _fail_code != 0:
@@ -486,6 +503,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 	var previous_rect: Array = []
 	var previous_native: Array = []
 	var occupied: Array = []
+	var color_bands: Array = []
 	var drawn := 0
 	var triangles_in := 0
 	var inside := 0
@@ -535,6 +553,7 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 			profiles if stitch_here else [], feather_bu if stitch_here else 0.0,
 			256.0, LodRingLayer.LOD_SKIRT_DEPTH_BU if index == 0 else 0.0, occupied if index > 0 else [])
 		occupied.append_array(LodRingLayer.tile_rectangles(tiles))
+		color_bands.append(tiles)
 		var level_drawn := 0
 		var level_in := 0
 		var level_inside := 0
@@ -551,7 +570,10 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		level_reports.append({"level": int(level_cfg.get("level", 0)),
 			"tiles": tiles.size(), "triangles_in": level_in,
 			"triangles_drawn": level_drawn, "triangles_inside": level_inside,
-			"skirt_triangles": level_skirts, "unified_page": str(level_cfg.get("unified_page", "")),
+			"skirt_triangles": level_skirts,
+			"pages": level_cfg.get("textures", []).size(),
+			"page_gaps": _ring_page_gaps.filter(func(gap): return int(gap.get("level", -1)) == int(level_cfg.get("level", 0))),
+			"unified_page": str(level_cfg.get("unified_page", "")),
 			"footprint": footprint})
 		var world_rect: Array = level_cfg.get("world_rect", [])
 		if world_rect.size() == 4:
@@ -566,6 +588,12 @@ func _load_lod_ring_levels(near_cells: Dictionary) -> Dictionary:
 		_fail_detail = {"triangles_inside": inside}
 		_fail("lod_ring_inside_near_block", 65)
 		return {}
+	if _config.has("world_overview"):
+		_terrain["overview_color"] = OverviewColor.attach(_world,color_bands,_images)
+		if not _terrain["overview_color"].ok:
+			_fail_detail = _terrain["overview_color"]
+			_fail("world_overview_color",65)
+			return {}
 	var first_footprint: Array = levels[0].get("footprint", []) if not levels.is_empty() else []
 	return {"levels": level_reports, "page_gaps": _ring_page_gaps,
 		"tiles": int(_peek_ring_tile_count(levels)), "tiles_loaded": int(_peek_ring_tile_count(levels)),
@@ -1053,8 +1081,25 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 	var files: Dictionary = {}
 	for row in scene.get("files", []):
 		files[str(row.file_id)] = {"path": str(row.path), "bytes": int(row.get("bytes", 0))}
+	var alpha_images := {}
+	for surface in scene.get("surfaces", []):
+		var material: Dictionary = surface.get("material", {})
+		var raster: Dictionary = material.get("raster", {})
+		if not bool(raster.get("alpha_test", false)) and not bool(raster.get("alpha_blend", false)):
+			continue
+		var color := ""
+		var independent_opacity := false
+		for binding in material.get("bindings", []):
+			if binding.get("texture_id") == null:
+				continue
+			if binding.get("role") == "color":
+				color = str(binding.texture_id)
+			elif binding.get("role") == "opacity":
+				independent_opacity = true
+		if not independent_opacity and not color.is_empty():
+			alpha_images[color] = true
 	for row in scene.get("textures", []):
-		_load_package_texture(row, files)
+		_load_package_texture(row, files, alpha_images.has(str(row.get("texture_id", ""))))
 	var local_instances: Dictionary = {}
 	for draw in scene.get("draws", []):
 		var identity := str(draw.instance_id).to_lower()
@@ -1394,7 +1439,7 @@ func _read_whole(relative: String) -> PackedByteArray:
 	return bytes
 
 
-func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
+func _load_package_texture(row: Dictionary, files: Dictionary, needs_alpha: bool) -> void:
 	var key := str(row.get("texture_id", ""))
 	if key.is_empty() or _package_images.has(key):
 		return
@@ -1423,7 +1468,9 @@ func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
 		bytes.slice(0, level_zero))
 	if image == null or image.is_empty():
 		return
-	_package_images[key] = ImageTexture.create_from_image(image)
+	var uploaded := TextureUpload.create(image, needs_alpha)
+	if uploaded != null:
+		_package_images[key] = uploaded
 
 
 func _transform(matrix: Array, point: Vector3) -> Vector3:
@@ -1514,9 +1561,18 @@ func _stream_load() -> void:
 	for node in _world.get_children():
 		if node is MeshInstance3D and str(node.name).begins_with("LOD"):
 			_stream_ring_materials.append(node.material_override)
+	if _config.has("object_lod"):
+		var bytes := _pinned(_config.object_lod,"object_lod")
+		if _fail_code != 0:
+			return
+		_terrain["object_lod"] = ObjectLOD.attach(_world,bytes,_stream_object_lod,true)
+		if not _terrain["object_lod"].ok:
+			_fail_detail = _terrain["object_lod"]
+			_fail("object_lod",65)
+			return
 	_loaded = true
 	_stream_publish("ready.json", {"pid": OS.get_process_id(), "adapter": RenderingServer.get_video_adapter_name(),
-		"viewport": _viewport.get_instance_id(), "ring": _terrain.ring})
+		"viewport": _viewport.get_instance_id(), "ring": _terrain.ring,"object_lod":_terrain.get("object_lod",{})})
 
 
 func _stream_mount(key: String, spec: Dictionary) -> void:
@@ -1615,6 +1671,8 @@ func _stream_apply(message: Dictionary) -> void:
 			_stream_mount(str(key), entries[key])
 			if _fail_code != 0:
 				return
+	if not entries.is_empty() or not message.get("drop", []).is_empty():
+		ObjectLOD.update_resident(_stream_object_lod,_stream_cell_roots)
 	_ground_meshes.clear()
 	if _stream_skirts == null or not entries.is_empty() or not message.get("drop", []).is_empty():
 		if _stream_skirts != null:
@@ -1731,7 +1789,11 @@ func _begin_pose() -> void:
 	elif _config.has("overview_clearance"):
 		var aspect := float(_viewport.size.x) / float(_viewport.size.y)
 		_applied_camera = CameraClearance.choose(_applied_camera, _config.overview_clearance.get("alternate", {}), _occluder_bounds, aspect)
-	_camera.fov = float(_applied_camera.fov)
+	if _applied_camera.has("span"):
+		_camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+		_camera.size = float(_applied_camera.span)
+	else:
+		_camera.fov = float(_applied_camera.fov)
 	_camera.look_at_from_position(_vec(_applied_camera.eye), _vec(_applied_camera.look_at), _vec(_applied_camera.up))
 	_wait = int(_config.get("frames_per_pose", 4))
 

@@ -290,6 +290,8 @@ const TOOL_DEFINITIONS = [
                 ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document; the chain builds LOD 4 and 16 bands itself when omitted." },
                 cameraHeight: { type: "number", description: "Exterior overview eye height above the ground in game units (default 750)." },
                 cameraDistance: { type: "number", description: "Exterior overview aim distance in game units (default 2600)." },
+                overview: { type: "boolean", description: "Finite FO4/Skyrim exterior only: frame the authored world map. grid still selects the near LAND window (up to 5x5)." },
+                objectLod: { type: "boolean", description: "Opt in to the bounded FO4/Skyrim exterior object LOD layer. Enabled by default with overview only; false disables only distant objects." },
                 cameraYaw: { type: "number", description: "Exterior overview bearing in degrees. Default: the least occluded of 0/90/180/270, scored with the room camera view hint." },
                 fov: { type: "number", description: "Exterior camera field of view in degrees (default 70)." },
             },
@@ -377,6 +379,8 @@ const TOOL_DEFINITIONS = [
                 ring: { type: "string", description: "Absolute path to a pinned bgs-scene-lod-tiles/v1 document for the far ring." },
                 cameraHeight: { type: "number", description: "Exterior overview eye height above the ground in game units (default 750)." },
                 cameraDistance: { type: "number", description: "Exterior overview aim distance in game units (default 2600)." },
+                overview: { type: "boolean", description: "Finite FO4/Skyrim exterior only: frame the authored world map. grid still selects the near LAND window (up to 5x5)." },
+                objectLod: { type: "boolean", description: "Opt in to the bounded FO4/Skyrim exterior object LOD layer. Enabled by default with overview only; false disables only distant objects." },
                 cameraYaw: { type: "number", description: "Exterior overview bearing in degrees; default picks the least occluded of 0/90/180/270." },
                 fov: { type: "number", description: "Exterior camera field of view in degrees (default 70)." },
                 rootBlock: { type: "number", description: "Explicit NIF footer root block (omitted = auto)." },
@@ -425,6 +429,9 @@ function cellAssetSource(record) {
     if (!record.dataPath || !["stock-read-only", "stock-owned-edit"].includes(record.launchMode))
         return undefined;
     return `data:${record.dataPath}${record.pluginsFile ? `|${record.pluginsFile}` : ""}`;
+}
+function lodKnobs(args) {
+    return { overview: args.overview === true, objectLod: args.objectLod };
 }
 function overviewKnobs(args) {
     const number = (name) => {
@@ -622,6 +629,9 @@ async function main() {
                     return jsonResult({ ok: false, tool: name, code: "session_dead", summary: `xEdit session ${xeditSelector} daemon pid ${xsession.daemonPid} is gone.` }, true);
                 }
                 const game = (typeof args.game === "string" ? args.game : resolveViewGame(xsession));
+                if (game === "starfield" && (args.overview !== undefined || args.objectLod !== undefined)) {
+                    return jsonResult({ ok: false, tool: name, code: "worldspace_lod", summary: "BTO and overview require a FO4 or Skyrim exterior" }, true);
+                }
                 if (!game)
                     return jsonResult({ ok: false, tool: name, code: "unsupported_game", summary: `gameMode "${xsession.gameMode}" has no scene product profile.` }, true);
                 const grid = Array.isArray(args.grid) ? args.grid.map((value) => Number(value)) : [];
@@ -692,7 +702,7 @@ async function main() {
                         }
                         if (game === "starfield")
                             memberLease = leaseExteriorMembers(settings.workRoot, game, xsession);
-                        stream = new ExteriorStream(config, { worldspace, game, assetSource, grid, size, camera, dataDir: xsession.dataPath,
+                        stream = new ExteriorStream(config, { worldspace, game, assetSource, grid, size, camera, ...(game === "starfield" ? {} : lodKnobs(args)), dataDir: xsession.dataPath,
                             xeditPid: xsession.daemonPid, exporter: settings.exporter,
                             terrain: game === "starfield" ? process.env.BGS_SCENE_BTD : process.env.BGS_SCENE_TERRAIN,
                             frozenMembers: memberLease?.root,
@@ -739,7 +749,7 @@ async function main() {
                     game, xeditPid: xsession.daemonPid, worldspace: String(args.worldspace).trim(), grid,
                     ring: typeof args.ring === "string" ? args.ring : undefined, dataDir: xsession.dataPath,
                     exporter: settings.exporter, out: outDir ?? join(workRoot, "out"), inlineReceipt,
-                    camera: exteriorCamera(args), jobTimeout: settings.jobTimeoutSeconds, ...overviewKnobs(args),
+                    camera: exteriorCamera(args), jobTimeout: settings.jobTimeoutSeconds, ...overviewKnobs(args), ...(game === "starfield" ? {} : lodKnobs(args)),
                 });
                 if (!outcome.ok)
                     return failure(name, outcome);
@@ -1095,6 +1105,9 @@ async function main() {
                 }
             }
             const exteriorSession = wantsWorldspace ? readXeditSession(xeditSessionId) : undefined;
+            if (resolvedGame === "starfield" && (args.overview !== undefined || args.objectLod !== undefined)) {
+                return jsonResult({ ok: false, tool: name, code: "worldspace_lod", summary: "BTO and overview require a FO4 or Skyrim exterior" }, true);
+            }
             const exteriorMembers = exteriorSession && resolvedGame === "starfield"
                 ? leaseExteriorMembers(settings.workRoot, resolvedGame, exteriorSession) : undefined;
             if (exteriorMembers)
@@ -1129,7 +1142,7 @@ async function main() {
                 ring: typeof args.ring === "string" ? args.ring : undefined,
                 dataDir: exteriorSession?.dataPath,
                 frozenMembers: exteriorMembers?.root,
-                ...(wantsWorldspace ? { ...overviewKnobs(args), jobTimeout: settings.jobTimeoutSeconds } : {}),
+                ...(wantsWorldspace ? { ...overviewKnobs(args), ...(resolvedGame === "starfield" ? {} : lodKnobs(args)), jobTimeout: settings.jobTimeoutSeconds } : {}),
                 keepSession,
                 keepPackage: args.keepPackage === true,
             });
@@ -1531,6 +1544,16 @@ async function main() {
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const { name } = request.params;
         const args = (request.params.arguments ?? {});
+        if (name === "scene_view" || name === "scene_start") {
+            const supplied = args.overview !== undefined || args.objectLod !== undefined;
+            if ((args.overview !== undefined && typeof args.overview !== "boolean") ||
+                (args.objectLod !== undefined && typeof args.objectLod !== "boolean") ||
+                (supplied && (typeof args.worldspace !== "string" || !args.worldspace.trim() || args.cell || args.record)) ||
+                (args.overview === true && args.stream === true)) {
+                return jsonResult({ ok: false, tool: name, code: "worldspace_lod",
+                    summary: "overview and objectLod are boolean exterior-only options; overview cannot stream" }, true);
+            }
+        }
         if (name === "scene_view")
             return captureTool(name, args);
         if (name !== "scene_status" && name !== "scene_start")

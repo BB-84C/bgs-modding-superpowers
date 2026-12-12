@@ -80,8 +80,9 @@ CLOSURE = (
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
-                    "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd",
-                    "signed_normal_texture.gd")
+                    "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd", "signed_normal_texture.gd", "exterior_overview_color.gd",
+                    "exterior_object_lod.gd", "fo4_object_lod_import.gd", "skyrim_object_lod_import.gd",
+                    "skyrim_terrain_import.gd", "scene_texture_upload.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -2603,8 +2604,70 @@ def _instances_ahead(camera, instances):
     return ahead
 
 
+
+def _water_overview(decoded, water, grid_min, grid_max, framed):
+    """Preview visible wet LAND before selecting a shoreline camera; no per-game positions."""
+    planes = {tuple(p['cell']): p['height_bu'] for p in water.get('planes', []) if p.get('scope') == 'near'}
+    if not planes:
+        return None
+    unit = WORLDSPACE_CELL_UNITS
+    def sample(x, y):
+        land = land_height_at(decoded,x,y)
+        level = planes.get((math.floor(x/unit),math.floor(y/unit)))
+        return land, level
+    x0,y0 = (v*unit for v in grid_min)
+    x1,y1 = ((v+1)*unit for v in grid_max)
+    # Sample the world independently of any object metadata or map name.
+    targets = []
+    for (gx,gy),level in sorted(planes.items()):
+        for j in range(1,8,2):
+            for i in range(1,8,2):
+                point = ((gx+i/8)*unit,(gy+j/8)*unit)
+                land,_ = sample(*point)
+                if land is not None and land < level-22:
+                    targets.append((*point,level))
+    if len(targets) < 4:
+        return None
+    options = []
+    for iy in range(1,12,2):
+        for ix in range(1,12,2):
+            x,y = x0+(x1-x0)*ix/12,y0+(y1-y0)*iy/12
+            ground, wet = sample(x,y)
+            if ground is None:
+                continue
+            for bearing in range(0,360,45):
+                dx,dy = math.cos(math.radians(bearing)),math.sin(math.radians(bearing))
+                neighbors = []
+                for px,py,level in targets:
+                    forward=(px-x)*dx+(py-y)*dy
+                    lateral=abs((px-x)*dy-(py-y)*dx)
+                    if 750 < forward < 5500 and lateral < 0.69*forward:
+                        neighbors.append((px,py,level))
+                if len(neighbors) < 3:
+                    continue
+                water_top = max(level for _,_,level in neighbors)
+                eye = max(ground,wet if wet is not None else ground,water_top)+1050
+                clear = []
+                for px,py,level in neighbors:
+                    ray = ((x+(px-x)*t,y+(py-y)*t,eye+(level-eye)*t) for t in (.16,.32,.48,.64,.8,.92))
+                    if all((h := land_height_at(decoded,rx,ry)) is not None and h < rz-15 for rx,ry,rz in ray):
+                        clear.append((px,py,level))
+                if len(clear) < 3:
+                    continue
+                look = [sum(q[i] for q in clear)/len(clear) for i in range(3)]
+                camera=dict(eye=[x,eye,-y],look_at=[look[0],look[2],-look[1]],up=[0.,1.,0.],fov=WORLDSPACE_DEFAULT_FOV)
+                # Cap the water bonus so a broad river doesn't always beat populated shoreline.
+                ahead = _instances_ahead(camera,framed)
+                score = min(len(clear),36)+min(ahead,2000)/100
+                options.append((score,len(clear),ahead,camera,ground,water_top,bearing))
+    if not options:
+        return None
+    _,visible,ahead,camera,ground,level,bearing = max(options,key=lambda row:row[:3])
+    return dict(camera,source='shoreline-overview',ground=round(ground,3),water_height=level,
+                visible_wet_samples=visible,instances_ahead=ahead,yaw=bearing)
+
 def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
-                      height=None, distance=None, yaw=None):
+                      height=None, distance=None, yaw=None, water=None):
     """The default exterior frame: grid centre, `height` up, aimed down the busiest side.
 
     A user-facing exterior shot is not an eye-level walk-through: the eye sits several hundred
@@ -2617,7 +2680,8 @@ def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
     """
     center_x = (grid_min[0] + grid_max[0] + 1) * WORLDSPACE_CELL_UNITS / 2.0
     center_y = (grid_min[1] + grid_max[1] + 1) * WORLDSPACE_CELL_UNITS / 2.0
-    ground = land_height_at(land_heights(document), center_x, center_y)
+    decoded = land_heights(document)
+    ground = land_height_at(decoded, center_x, center_y)
     if ground is None:
         ground = 0.0
     if camera is not None:
@@ -2639,6 +2703,10 @@ def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
     else:
         bearings = [0.0, 90.0, 180.0, 270.0]
     framed = _job_frame_instances(instances)
+    if water and height is None and distance is None and yaw is None:
+        selected = _water_overview(decoded,water,grid_min,grid_max,framed)
+        if selected is not None:
+            return selected
     bounds = instance_bounds(framed) if framed else None
     if bounds is not None:
         bounds = dict(bounds, size=[bounds["max"][axis] - bounds["min"][axis] for axis in range(3)])
@@ -2720,6 +2788,12 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
         argv.append("--no-ring")
     else:
         argv.extend(["--ring-levels", str(getattr(args, "ring_levels", None) or "4,16")])
+    if game != "starfield" and not ring:
+        if getattr(args,"overview",False):
+            argv.append("--world-overview")
+        object_lod = getattr(args,"object_lod",None)
+        if object_lod is True or (object_lod is None and getattr(args,"overview",False)):
+            argv.append("--object-lod")
     if game == "starfield":
         members = getattr(args, "frozen_members", None)
         if members:
@@ -2923,6 +2997,14 @@ def command_worldspace_view(args):
                                {"file": worldspace_file, "formId": worldspace_id},
                                "worldspace identity")
     ring = getattr(args, "ring", None) or []
+    overview = getattr(args,"overview",False)
+    object_lod_requested = getattr(args,"object_lod",None)
+    require(not (starfield or ring) or (not overview and object_lod_requested is None),
+            "worldspace_lod", "Object LOD and overview require the native Fallout 4/Skyrim terrain rings")
+    if overview:
+        require(all(grid_max[i]-grid_min[i]<5 for i in (0,1)),"worldspace_grid","Overview near grid must fit 5x5 cells")
+        require(not any(getattr(args,k,None) is not None for k in ("camera_height","camera_distance","camera_yaw")),
+                "worldspace_lod","Overview accepts an explicit camera, not the local camera knobs")
     if starfield:
         require(not ring, "worldspace_ring", "Starfield BTD has no classic LOD ring")
         terrain = Path(getattr(args, "terrain", None) or os.environ.get("BGS_SCENE_BTD")
@@ -2984,12 +3066,19 @@ def command_worldspace_view(args):
             require(bool(land.get("cells")), "worldspace_terrain",
                     "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
             page_summary = fill_unresolved_pages(build_dir / "pages.json")
+            water = read_json(build_dir / "water-planes.json") if job.get("water_planes") else None
             camera = worldspace_camera(land, grid_min, grid_max,
                                        [row for row in rows if row.get("model")], override,
                                        height=getattr(args, "camera_height", None),
                                        distance=getattr(args, "camera_distance", None),
-                                       yaw=getattr(args, "camera_yaw", None))
-            if override is None and all(getattr(args, key, None) is None
+                                       yaw=getattr(args, "camera_yaw", None), water=water)
+            if overview and override is None:
+                camera = dict(job["poses"][-1]["camera"], source="worldspace-overview")
+                if args.width and args.height:
+                    bounds = job["world_overview"]["render_cell_bounds"]
+                    camera["span"] = 1.08*WORLDSPACE_CELL_UNITS*max(bounds[3]-bounds[1]+1,
+                        (bounds[2]-bounds[0]+1)*args.height/args.width)
+            if override is None and camera.get("bearing_candidates") and all(getattr(args, key, None) is None
                                         for key in ("camera_height", "camera_distance", "camera_yaw")):
                 # The worker can test the actual staged geometry after renderer transforms
                 # and ground contact have been applied. Explicit caller poses stay fixed.
@@ -3029,6 +3118,9 @@ def command_worldspace_view(args):
                        "grid": {"min": grid_min, "max": grid_max},
                        "identity": identity.get("object")},
         "camera": camera,
+        "overview": job.get("world_overview"),
+        "object_lod": {"requested":object_lod_requested,"enabled":bool(job.get("object_lod")),
+                        **((result.get("terrain") or {}).get("object_lod") or {})},
         "roster": built.get("roster") or {},
         "land": built.get("land") or {},
         "pages": dict(built.get("pages") or {}, **({"fallback": page_summary}
@@ -3616,6 +3708,7 @@ def _png_from_uncompressed_dds(raw):
     rgb_bits = struct.unpack_from("<I", raw, 88)[0]
     if height == 0 or width == 0 or fourcc != b"\x00\x00\x00\x00" or rgb_bits != 32:
         return None
+    alpha_mask = struct.unpack_from("<I", raw, 104)[0]
     payload = raw[128:]
     stride = width * 4
     if len(payload) < stride * height:
@@ -3629,7 +3722,7 @@ def _png_from_uncompressed_dds(raw):
             row[offset] = red
             row[offset + 1] = green
             row[offset + 2] = blue
-            row[offset + 3] = alpha
+            row[offset + 3] = alpha if alpha_mask else 255
         rows.append(bytes([0]) + bytes(row))
     def chunk(tag, data):
         body = tag + data
@@ -4023,7 +4116,8 @@ def validate_exterior_poses(job):
             normalized = world_contract.normalize_camera(pose.get("camera"))
         except world_contract.ContractError as error:
             raise WorkerError("exterior_poses", f"{pose_id}: {error}") from None
-        require(normalized["projection"] == "perspective", "exterior_poses", f"{pose_id}: provide fov")
+        require(normalized["projection"] == "perspective" or isinstance(job.get("world_overview"), dict),
+                "exterior_poses", f"{pose_id}: provide fov (orthographic is for world_overview jobs)")
         offset = pose.get("ground_offset_bu")
         if "ground_offset_bu" in pose:
             require(isinstance(offset, (int, float)) and not isinstance(offset, bool) and 5 < offset <= 5000,
@@ -4152,7 +4246,7 @@ def command_exterior_view(args, job=None):
         require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
                 "exterior_pin", f"{label} pin does not match the file bytes")
 
-    for key in ("land", "terrain_page", "terrain_pages", "water_planes"):
+    for key in ("land", "terrain_page", "terrain_pages", "water_planes", "object_lod"):
         pin = job.get(key)
         if pin is not None:
             check_pin(key, pin)
@@ -4290,6 +4384,7 @@ def build_parser():
     world.add_argument("--dry-run", action="store_true", help="validate config/world/stage only; launch nothing")
 
     stream = commands.add_parser("stream-exterior", help="capture from one resident native exterior with a moving near window")
+    stream.add_argument("--object-lod", action=argparse.BooleanOptionalAction, default=None)
     _add_session_arguments(stream)
     stream.add_argument("--config", type=Path, required=True)
     stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")
@@ -4341,6 +4436,8 @@ def build_parser():
                            "first; repeat for several levels (default: the chain builds levels 4,16)")
     view.add_argument("--ring-levels", default="4,16",
                       help="far-LOD levels the chain builds when --ring is not given (default 4,16)")
+    view.add_argument("--overview", action="store_true", help="Expand the native terrain to the WRLD map bounds")
+    view.add_argument("--object-lod", action=argparse.BooleanOptionalAction, default=None)
     view.add_argument("--camera-height", type=float,
                       help="exterior overview eye height above the sampled ground (default 750)")
     view.add_argument("--camera-distance", type=float,

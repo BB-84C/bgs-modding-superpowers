@@ -533,7 +533,7 @@ static func edge_profiles(tiles: Dictionary, rect: Array) -> Array:
 			for entry in [a, b, c]:
 				var point: Vector3 = entry
 				for plane in 4:
-					if absf(_plane_value(point, plane, rect)) > 1.0:
+					if not _on_finite_edge(point, plane, rect, 1.0):
 						continue
 					# Project along, not across, the edge; include each corner on both sides.
 					var param := point.z if plane < 2 else point.x
@@ -583,6 +583,8 @@ static func _nearest_plane(point: Vector3, bounds: Array) -> Array:
 	var best := -1
 	var best_distance := INF
 	for plane in 4:
+		if not _within_edge_span(point, plane, bounds, 0.5):
+			continue
 		var distance := 0.0
 		match plane:
 			0: distance = absf(point.x - float(bounds[0]))
@@ -657,8 +659,12 @@ static func _densify_boundary(vertices: PackedVector3Array, uvs: PackedVector2Ar
 		for edge in 3:
 			var a: int = int(tri[edge])
 			var b: int = int(tri[(edge + 1) % 3])
-			var plane := _boundary_plane(out_vertices[a], bounds)
-			if plane < 0 or plane != _boundary_plane(out_vertices[b], bounds):
+			var on_join := false
+			for plane in 4:
+				if _on_finite_edge(out_vertices[a], plane, bounds, 1.0) and _on_finite_edge(out_vertices[b], plane, bounds, 1.0):
+					on_join = true
+					break
+			if not on_join:
 				continue
 			var length := out_vertices[a].distance_to(out_vertices[b])
 			if length > step_bu and length > best_length:
@@ -692,15 +698,20 @@ static func _densify_boundary(vertices: PackedVector3Array, uvs: PackedVector2Ar
 	return [out_vertices, out_uvs, out_kept]
 
 
+static func _within_edge_span(point: Vector3, plane: int, bounds: Array, tolerance: float) -> bool:
+	var axis := 2 if plane < 2 else 0
+	var t := point[axis]
+	return t >= float(bounds[axis]) - tolerance and t <= float(bounds[axis + 1]) + tolerance
+
+
+static func _on_finite_edge(point: Vector3, plane: int, bounds: Array, tolerance: float) -> bool:
+	return _within_edge_span(point, plane, bounds, tolerance) and absf(_plane_value(point, plane, bounds)) <= tolerance
+
+
 static func _boundary_plane(point: Vector3, bounds: Array, tolerance: float = 1.0) -> int:
-	if absf(point.x - float(bounds[0])) <= tolerance:
-		return 0
-	if absf(point.x - float(bounds[1])) <= tolerance:
-		return 1
-	if absf(point.z - float(bounds[2])) <= tolerance:
-		return 2
-	if absf(point.z - float(bounds[3])) <= tolerance:
-		return 3
+	for plane in 4:
+		if _on_finite_edge(point, plane, bounds, tolerance):
+			return plane
 	return -1
 
 
@@ -800,6 +811,52 @@ static func _subtract_rect(poly: Array, rect: Array) -> Array:
 	return result
 
 
+# A decimated shoreline can fold a genuine triangle below the winding threshold.
+# Keep that face only when all three of its edges border existing surface triangles.
+# The terrain export expands corners into distinct indices. Rebuild only exact
+# positional adjacency; never weld nearby coordinates or change the source mesh.
+static func _triangle_edge(a: int, b: int) -> Vector2i:
+	return Vector2i(mini(a,b), maxi(a,b))
+
+
+static func _land_triangles(positions: Array, indices: Array, bounds: Array) -> PackedByteArray:
+	var upward_edges := {}
+	var position_ids := {}
+	var keep := PackedByteArray()
+	keep.resize(indices.size()/3)
+	var candidates := []
+	for i in range(0, indices.size(), 3):
+		var ai := int(indices[i])
+		var bi := int(indices[i+1])
+		var ci := int(indices[i+2])
+		var a := Vector3(float(positions[ai][0]), float(positions[ai][1]), float(positions[ai][2]))
+		var b := Vector3(float(positions[bi][0]), float(positions[bi][1]), float(positions[bi][2]))
+		var c := Vector3(float(positions[ci][0]), float(positions[ci][1]), float(positions[ci][2]))
+		if native_tile_skirt(a,b,c,bounds):
+			continue
+		var normal := (b-a).cross(c-a)
+		if normal.length_squared() <= 0.0:
+			continue
+		for point in [a,b,c]:
+			if not position_ids.has(point):
+				position_ids[point] = position_ids.size()
+		var ia: int = position_ids[a]
+		var ib: int = position_ids[b]
+		var ic: int = position_ids[c]
+		var edges := [_triangle_edge(ia,ib),_triangle_edge(ib,ic),_triangle_edge(ic,ia)]
+		if normal.normalized().y < -SKIRT_NORMAL_Y:
+			candidates.append([i/3,edges])
+			continue
+		keep[i/3] = 1
+		if normal.y > 0.0:
+			for edge in edges:
+				upward_edges[edge] = int(upward_edges.get(edge,0))+1
+	for candidate in candidates:
+		if candidate[1].all(func(edge): return upward_edges.get(edge,0) == 1):
+			keep[candidate[0]] = 1
+	return keep
+
+
 ## LOD4 ring: exact cut against the near footprint, skirt strips dropped, border stitched onto
 ## the near heights (bilinear sample of the 33x33 grids).
 static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictionary = {},
@@ -812,7 +869,10 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 	var vertices := PackedVector3Array()
 	var uvs := PackedVector2Array()
 	var kept := PackedInt32Array()
+	var admitted := _land_triangles(positions,indices,tile.get("bounds",[]))
 	for i in range(0, indices.size(), 3):
+		if not admitted[i/3]:
+			continue
 		var poly: Array = []
 		for k in 3:
 			var index := int(indices[i + k])
@@ -820,10 +880,6 @@ static func ring_mesh(tile: Dictionary, footprint: Array, near_heights: Dictiona
 			var u: Array = tile_uvs[index]
 			poly.append({"pos": Vector3(float(p[0]), float(p[1]), float(p[2])),
 				"uv": Vector2(float(u[0]), float(u[1]))})
-		var normal: Vector3 = (poly[1].pos - poly[0].pos).cross(poly[2].pos - poly[0].pos)
-		if native_tile_skirt(poly[0].pos, poly[1].pos, poly[2].pos, tile.get("bounds", [])) \
-				or (normal.length() > 0.0 and normal.normalized().y < -SKIRT_NORMAL_Y):
-			continue
 		var parts := [poly]
 		# For coarse fallback subtract the actual finer tiles, not their bounding box.
 		if not occupied.is_empty():

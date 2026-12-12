@@ -901,7 +901,7 @@ struct Parser {
             table.push_back(std::move(entry));
         }
     }
-    template<class Land, bool ng_land_spelling=false>
+    template<class Land, bool alternate_land_spelling=false>
     Land terrain(std::optional<Fo4TerrainWaterShape>* water_output=nullptr,
                  SkyrimTerrainWater* bs100_water_output=nullptr) {
         constexpr bool fo4=std::is_same_v<Land,Fo4TerrainLand>;
@@ -1109,10 +1109,10 @@ struct Parser {
         }
         if(land==no_ref)fail("unsupported_feature","BTR land",blocks[result.root_block].offset,"Missing land BSTriShape under chunk");
         auto geometry=claim(land,"BSTriShape");auto av_json=terrain_av(geometry,land);
-        // Some stock NG BS100 tiles spell this direct chunk child "Land".
-        // Admit only that spelling, without relaxing the shader/WATER checks.
+        // Stock BS100 tiles in both editions spell this direct chunk child "Land" or "land".
+        // Admit only those exact spellings, without relaxing geometry or WATER checks.
         const auto& authored_land_name=objects[land].name;
-        if(authored_land_name!=(fo4?"Land":"land")&&!(ng_land_spelling&&authored_land_name=="Land"))
+        if(authored_land_name!=(fo4?"Land":"land")&&!(alternate_land_spelling&&authored_land_name=="Land"))
             fail("unsupported_feature","BTR land name",blocks[land].offset,"Selected shape is not authored land");
         shape(geometry,blocks[land],objects[land],land,std::move(av_json),true);end(geometry,land);
         if(!out.unsupported.empty())fail("unsupported_feature","BTR land dependencies",blocks[land].offset,"Land has unsupported active geometry dependencies");
@@ -1965,7 +1965,8 @@ SkyrimTerrainLand load_skyrim_terrain_land(ResourceProvider& provider,std::strin
     if(!file)throw Error("missing_asset","Resource provider returned no BTR",Json::Object{{"logical_path",logical}});
     try {
         assets::Parser parser(*file,assets::NifDialect::SkyrimSeClassicBs100);
-        auto land=game=="skyrim-ng"?parser.terrain<SkyrimTerrainLand,true>():parser.terrain<SkyrimTerrainLand>();
+        // Both editions ship the direct LAND child as either `land` or `Land`.
+        auto land=parser.terrain<SkyrimTerrainLand,true>();
         land.source=file->source;land.game=game;land.provider_scope=provider.scope();return land;
     }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"logical_path",logical},{"detail",e.context()}});}
 }
@@ -2056,8 +2057,7 @@ SkyrimTerrainWater load_skyrim_terrain_water(ResourceProvider& provider,std::str
         assets::Parser parser(*file,assets::NifDialect::SkyrimSeClassicBs100);
         SkyrimTerrainWater result;
         // Finish land and block-closure validation before publishing any water.
-        if(game=="skyrim-ng")parser.terrain<SkyrimTerrainLand,true>(nullptr,&result);
-        else parser.terrain<SkyrimTerrainLand>(nullptr,&result);
+        parser.terrain<SkyrimTerrainLand,true>(nullptr,&result);
         result.source=file->source;result.game=game;result.provider_scope=provider.scope();return result;
     }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"logical_path",logical},{"detail",e.context()}});}
 }

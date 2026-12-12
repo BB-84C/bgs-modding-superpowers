@@ -745,6 +745,19 @@ class WorldspaceViewTests(unittest.TestCase):
         self.assertGreater(camera["look_at"][0], camera["eye"][0])
         self.assertEqual(camera["instances_ahead"], 12)
 
+    def test_default_shoreline_camera_uses_visible_wet_samples_and_clears_water(self):
+        doc = self._land_document(grid=(0, 0))
+        water = {'planes':[{'scope':'near','cell':[0,0],'height_bu':450.0}]}
+        result = worker.worldspace_camera(doc, [0,0], [0,0], [], water=water)
+        self.assertEqual(result['source'], 'shoreline-overview')
+        self.assertGreater(result['eye'][1], max(result['ground'], 450.0))
+        self.assertEqual(result['look_at'][1], 450.0)
+        self.assertGreaterEqual(result['visible_wet_samples'], 3)
+        dry = worker.worldspace_camera(doc, [0,0], [0,0], [], water={'planes':[{'scope':'near','cell':[0,0],'height_bu':-450.0}]})
+        self.assertEqual(dry['source'], 'grid-centre-overview')
+        manual = worker.worldspace_camera(doc, [0,0], [0,0], [], height=900.0, water=water)
+        self.assertEqual(manual['source'], 'grid-centre-overview')
+
     def test_overview_knobs_override_height_distance_and_bearing(self):
         camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [],
                                           height=900.0, distance=3000.0, yaw=270.0)

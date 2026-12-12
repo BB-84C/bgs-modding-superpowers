@@ -74,6 +74,7 @@ export class ExteriorStream {
                 "--config", path, "--work-root", config.workRoot, "--session-id", config.sessionId, "--game", input.game,
                 ...(input.assetSource ? ["--asset-source", input.assetSource] : []),
                 ...(input.frozenMembers ? ["--frozen-members", input.frozenMembers] : []),
+                ...(input.objectLod === undefined ? [] : [input.objectLod ? "--object-lod" : "--no-object-lod"]),
                 "--xedit-pid", String(input.xeditPid), "--worldspace", input.worldspace, "--data-dir", input.dataDir,
                 "--exporter", input.exporter, "--terrain", input.terrain || join(dirname(input.exporter), input.game === "starfield" ? "bgs-scene-btd.exe" : "bgs-scene-terrain.exe"),
                 "--bgs-archive", input.archive, "--godot", config.godot, "--product-root", config.productRoot,
