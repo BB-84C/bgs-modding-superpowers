@@ -1242,6 +1242,11 @@ def main(argv=None):
             bounds = BTO.inclusive_bounds(outer_rect)
         job['object_lod'] = BTO.build(args,out,root,FREEZE_INDEX,selection,bounds,local=not map_bounds)
         summary['object_lod'] = job['object_lod']
+        import exterior_tree_lod as trees
+        tree = trees.build(args,out,root,bounds,[*args.grid_min,*args.grid_max],
+                           lambda paths: freeze_paths(args,FREEZE_INDEX,root,paths),overview=bool(map_bounds))
+        if tree:
+            job['tree_lod'] = tree
     (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
     summary["job"] = str(out / "job.json")
     (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")

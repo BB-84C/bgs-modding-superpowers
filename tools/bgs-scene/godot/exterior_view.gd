@@ -12,6 +12,7 @@ const LodRingLayer = preload("res://lod_ring_layer.gd")
 const WaterLayer = preload("res://exterior_water_layer.gd")
 const OverviewColor = preload("res://exterior_overview_color.gd")
 const ObjectLOD = preload("res://exterior_object_lod.gd")
+const TreeLOD=preload("res://exterior_tree_lod.gd")
 const TextureUpload = preload("res://scene_texture_upload.gd")
 
 const SCHEMA := "bgs-scene-exterior-view/v1"
@@ -96,6 +97,7 @@ var _applied_camera: Dictionary = {}
 var _pose_ground: Dictionary = {}
 var _ground_meshes: Array[MeshInstance3D] = []
 var _stream_object_lod: Dictionary = {}
+var _stream_tree_lod: Dictionary = {}
 var _stream_grass: Dictionary = {}
 var _stream_grass_frame: Dictionary = {}
 var _grass_settings: Dictionary = {}
@@ -345,6 +347,7 @@ func _load() -> void:
 			_fail_detail = _terrain["object_lod"]
 			_fail("object_lod",65)
 			return
+	_mount_tree_lod()
 	_apply_debug_colors()
 	_load_water()
 	if _fail_code != 0:
@@ -1530,6 +1533,13 @@ func _stream_publish(name: String, payload: Dictionary) -> void:
 		_fail("stream_publish", 73)
 
 
+func _mount_tree_lod() -> void:
+	if _config.has("tree_lod"):
+		var raw := _pinned(_config.tree_lod,"tree_lod")
+		if _fail_code == 0:
+			_terrain["tree_lod"] = TreeLOD.attach(_world,raw,_pinned,_stream_tree_lod)
+
+
 func _stream_load() -> void:
 	_terrain = {"ring": _load_lod_ring_levels({})}
 	if _fail_code != 0:
@@ -1546,9 +1556,12 @@ func _stream_load() -> void:
 			_fail_detail = _terrain["object_lod"]
 			_fail("object_lod",65)
 			return
+	_mount_tree_lod()
+	if _fail_code != 0:
+		return
 	_loaded = true
 	_stream_publish("ready.json", {"pid": OS.get_process_id(), "adapter": RenderingServer.get_video_adapter_name(),
-		"viewport": _viewport.get_instance_id(), "ring": _terrain.ring,"object_lod":_terrain.get("object_lod",{})})
+		"viewport": _viewport.get_instance_id(), "ring": _terrain.ring,"object_lod":_terrain.get("object_lod",{}),"tree_lod":_terrain.get("tree_lod",{})})
 
 
 func _stream_mount(key: String, spec: Dictionary) -> void:
@@ -1635,6 +1648,7 @@ func _stream_apply(message: Dictionary) -> void:
 		if c.x >= 0 and c.y >= 0 and c.x < size and c.y < size:
 			mask.set_pixel(c.x, c.y, Color.WHITE)
 	_stream_mask = ImageTexture.create_from_image(mask)
+	TreeLOD.update_resident(_stream_tree_lod,_stream_mask,origin)
 	for material in _stream_ring_materials:
 		material.set_shader_parameter("resident_land", _stream_mask)
 		material.set_shader_parameter("resident_rect", Vector3(origin.x, origin.y, size))
