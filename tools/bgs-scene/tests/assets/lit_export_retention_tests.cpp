@@ -189,6 +189,25 @@ void missing_second_layer_dependency_keeps_geometry() {
     check(std::any_of(asset.export_retention->unsupported_features.begin(),asset.export_retention->unsupported_features.end(),[](const auto& s){return s.starts_with("layered_dependency_missing:block 4:");}),
         "fallback reports the missing upper-layer dependency against its original block");
 }
+void missing_third_layer_mask_keeps_geometry() {
+    auto p=mixed_fixture();
+    surface_batch_fixture=[](const FileData& cdb,std::span<const StarfieldLitMaterialRequest>) {
+        ++batches;
+        auto q=projected_two(cdb);auto& third=q.third_layer.emplace();
+        third.layer=q.layers[1];third.blender=q.blender;third.mask=q.blender_mask;
+        third.mask.logical_path="textures/third-stage-missing.dds";
+        StarfieldLitMaterial single;single.base.source=cdb.source;
+        single.bindings[0]={LitBindingKind::authored_constant,"",{.3f,.2f,.1f,1},{}};
+        return std::vector<StarfieldSurfaceProjection>{q,single};
+    };
+    const auto cdb=file("materials/export.cdb");const auto out=export_load(p,*cdb);
+    const auto& asset=*out.scene.models.at(0).asset;
+    check(out.scene.draw_sources.size()==4&&asset.base.surfaces.size()==2&&!asset.inputs[0].two_layer,
+        "a missing third-layer stage mask must keep the source geometry and sibling surface");
+    const auto& notes=asset.export_retention->unsupported_features;
+    check(std::any_of(notes.begin(),notes.end(),[](const auto& s){return s.starts_with("material_semantics_degraded:three_layer->layer0:block 4:");}),
+        "three-layer fallback must name the correct source expression");
+}
 void model_local_admission_controls() {
     const auto cdb=file("materials/export.cdb");
     for(std::string_view failure:{"rgba","uv","layer","dds","index"}) {
@@ -279,7 +298,7 @@ int main(int argc,char** argv) {
     try {
         degraded_tangent_controls();
         if(argc!=2||std::string_view(argv[1])!="--tangent-only") {
-            retention_controls();budget_and_absent_controls();missing_second_layer_dependency_keeps_geometry();model_local_admission_controls();
+            retention_controls();budget_and_absent_controls();missing_second_layer_dependency_keeps_geometry();missing_third_layer_mask_keeps_geometry();model_local_admission_controls();
             model_preflight_controls();cached_draw_bounds_controls();shared_single_controls();
         }
         std::cout<<"PASS "<<checks<<" export retention controls\n";return 0;

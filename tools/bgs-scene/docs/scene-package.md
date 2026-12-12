@@ -289,14 +289,26 @@ ordered `PositionContrast` stages; four or more retain the prior fallback,
 not a conjectured three-layer prefix. It has `raster`, `layers[]`, `blends[]`
 (each `{blender, blender_mask}`), `detail_mask`, and `detail_enabled`.
 Stage `j` mixes the accumulated result with layer `j+1` in order. IDs and UV
-owners use the same format as the two-layer arm. A mask's effective input is
-its linear red (or constant) multiplied by its enabled authored RGBA channel,
-qualified detail mask, and intensity. The [pinned reference shader](https://github.com/fo76utils/nifskope/blob/380631a408c54f82bfbd70786c75e8bfa4945ecb/res/shaders/stf_default.frag)
+owners use the same format as the two-layer arm. A channel disabled in a stage
+keeps the accumulated result. For normals pass the accumulated tangent normal
+into the next stage's existing additive-XY or normalized-lerp rule. If a declared
+layer or mask page is missing, preserve the surface as single Layer0 with
+`three_layer->layer0` and `layered_dependency_missing`; Layer0 still must bind.
+
+Both stages call the same [PositionContrast helper](../godot/position_contrast.gdshaderinc).
+Its input is the blender's linear red (or constant), multiplied by the active
+source RGBA channel (or 1), detail red only when both `use_detail_mask` and
+`detail_enabled` are true (otherwise 1), then `mask_intensity`. The
+[pinned reference shader](https://github.com/fo76utils/nifskope/blob/380631a408c54f82bfbd70786c75e8bfa4945ecb/res/shaders/stf_default.frag)
 defines `k=max(contrast*min(position,1-position),0.001)`,
 `q=(position-0.5)*3.17`, `c=(q*q+1)*q+0.5`, and
-`w=clamp((mask-(c-k))/(2*k),0,1)`; no second contrast inversion. Active
-height/parallax and unknown mixing are not admitted. Consumer sampler budget
-and end-to-end GPU acceptance are separate release prerequisites.
+`w=clamp((mask-(c-k))/(2*k),0,1)`; no second contrast inversion. The
+[shared conformance vectors](position-contrast-v1-vectors.json) cover gates,
+channel selection, intensity, the nonlinear ramp, saturation, and ordered
+accumulation. Active height/parallax and unknown mixing are not admitted.
+Three layers can declare up to 18 material page bindings (15 PBR, two blender,
+one detail); this is not an approved device sampler limit. Consumer sampler
+budget and end-to-end GPU acceptance are separate release prerequisites.
 Raster admission is opaque alpha=1, no blending/test, single-sided, z-test/write
 enabled. Single-layer keeps independent wrap-U/wrap-V, UV1, normal strength and
 typed identity/multiply/lerp color transform. Two-layer keeps both layers, four
