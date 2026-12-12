@@ -1,5 +1,6 @@
 shader_type spatial;
 render_mode cull_back, depth_draw_opaque;
+#include "res://position_contrast.gdshaderinc"
 
 // Fixed typed opaque expression; Godot owns PBR lighting, not a native BRDF port.
 uniform sampler2D l0_color : filter_nearest, repeat_disable;
@@ -48,6 +49,37 @@ uniform bool diagnostic_normals = false;
 uniform bool two_sided_normals = false;
 // Exterior uses the face orientation shared by its single-layer path.
 uniform bool exterior_geometry = false;
+uniform bool sampled_normal_debug = false;
+uniform int biased_normal_layers = 0;
+
+uniform int exterior_layer_limit = 3;
+// Keep the six third-stage samplers out of the existing room variant.
+#ifdef BGS_EXTERIOR_THREE_LAYER
+uniform bool three_layer = false;
+uniform sampler2D l2_color : filter_nearest, repeat_disable;
+uniform sampler2D l2_normal : filter_nearest, repeat_disable;
+uniform sampler2D l2_roughness : filter_nearest, repeat_disable;
+uniform sampler2D l2_metalness : filter_nearest, repeat_disable;
+uniform sampler2D l2_occlusion : filter_nearest, repeat_disable;
+uniform sampler2D blender2_tex : filter_nearest, repeat_disable;
+uniform vec4 layer2_constants[5];
+uniform int layer2_texture_bits = 0;
+uniform vec4 layer2_uv;
+uniform vec4 layer2_uv_modes;
+uniform vec4 layer2_tint;
+uniform int layer2_color_op = 0;
+uniform float layer2_normal_strength = 1.0;
+uniform vec4 blender2_uv;
+uniform vec4 blender2_uv_modes;
+uniform vec3 blender2_parameters;
+uniform int blender2_vertex_channel = 0;
+uniform int blender2_normal_mode = 0;
+uniform int blender2_channel_bits = 0;
+uniform bool blender2_use_vertex_mask = false;
+uniform bool blender2_use_detail_mask = false;
+uniform bool blender2_is_texture = false;
+uniform float blender2_constant = 1.0;
+#endif
 
 bool enabled(int bits, int i) { return (bits & (1 << i)) != 0; }
 int address_index(int x, int size, bool wrap_axis) {
@@ -90,6 +122,12 @@ vec3 color_op(vec3 rgb, int layer) {
     if (op == 2) { return mix(rgb, tints[layer].rgb, tints[layer].a); }
     return rgb;
 }
+#ifdef BGS_EXTERIOR_THREE_LAYER
+vec4 layer2_value(sampler2D tex, int index, vec2 uv) {
+    if (enabled(layer2_texture_bits,index)) { return sample_float(tex,1,uv,layer2_uv_modes.yz); }
+    return layer2_constants[index];
+}
+#endif
 vec3 rebuild(vec2 xy) { return vec3(xy, sqrt(max(1.0 - dot(xy,xy), 0.0))); }
 bool valid_vector(vec3 v) { return !any(isnan(v)) && !any(isinf(v)) && dot(v,v) > 0.0; }
 bool finite_rgb(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
@@ -105,6 +143,7 @@ void fragment() {
     float r0 = binding_value(l0_roughness,l0_roughness_mips,2,u0,uv_modes[0].yz).r;
     float m0 = binding_value(l0_metalness,l0_metalness_mips,3,u0,uv_modes[0].yz).r;
     float a0 = binding_value(l0_occlusion,l0_occlusion_mips,4,u0,uv_modes[0].yz).r;
+    if (enabled(biased_normal_layers,0)) { xy0 = xy0 * 2.0 - 1.0; }
     vec3 n0 = rebuild(xy0 * layer_parameters[0].x);
     vec3 ts = n0;
     bool valid = valid_vector(n0) && finite_rgb(c0) && finite_scalar(r0) && finite_scalar(m0) && finite_scalar(a0);
@@ -112,25 +151,20 @@ void fragment() {
     float roughness = r0;
     float metalness = m0;
     float occlusion = a0;
-    if (two_layer) {
+    if (two_layer && exterior_layer_limit >= 2) {
         vec3 c1 = color_op(binding_value(l1_color,l1_color_mips,5,u1,uv_modes[1].yz).rgb,1);
         vec2 xy1 = binding_value(l1_normal,l1_normal_mips,6,u1,uv_modes[1].yz).xy;
         float r1 = binding_value(l1_roughness,l1_roughness_mips,7,u1,uv_modes[1].yz).r;
         float m1 = binding_value(l1_metalness,l1_metalness_mips,8,u1,uv_modes[1].yz).r;
         float a1 = binding_value(l1_occlusion,l1_occlusion_mips,9,u1,uv_modes[1].yz).r;
+        if (enabled(biased_normal_layers,1)) { xy1 = xy1 * 2.0 - 1.0; }
         vec3 n1 = rebuild(xy1 * layer_parameters[1].x);
         float b = mask_constants.x;
         float d = mask_constants.y;
         if (blender_is_texture) { b = sample_float(blender_tex,blender_mips,ub,uv_modes[2].yz).r; }
         if (detail_is_texture) { d = sample_float(detail_tex,detail_mips,ud,uv_modes[3].yz).r; }
-        float r = b * (use_vertex_mask ? COLOR[vertex_channel] : 1.0);
-        if (use_detail_mask && detail_enabled) { r *= d; }
-        r *= blend_position_contrast_intensity.z;
-        float position = blend_position_contrast_intensity.x;
-        float c = max(blend_position_contrast_intensity.y * min(position,1.0-position), 0.001);
-        float q = (position-0.5)*3.17;
-        float p = (q*q+1.0)*q+0.5;
-        float w = clamp((r-(p-c))/(2.0*c),0.0,1.0);
+        float w = bgs_position_contrast_weight(b, use_vertex_mask ? COLOR[vertex_channel] : 1.0,
+            use_detail_mask && detail_enabled ? d : 1.0, blend_position_contrast_intensity);
         if (enabled(channel_bits,0)) { albedo = min(mix(c0,c1,w),vec3(1.0)); }
         if (enabled(channel_bits,1)) { roughness = min(mix(r0,r1,w),1.0); }
         if (enabled(channel_bits,2)) { metalness = min(mix(m0,m1,w),1.0); }
@@ -145,6 +179,35 @@ void fragment() {
     } else {
         if (valid) { ts = normalize(n0); }
     }
+#ifdef BGS_EXTERIOR_THREE_LAYER
+    if (two_layer && three_layer && exterior_layer_limit >= 3) {
+        vec2 u2 = (layer2_uv_modes.x < 0.5 ? UV : UV2) * layer2_uv.xy + layer2_uv.zw;
+        vec2 ub2 = (blender2_uv_modes.x < 0.5 ? UV : UV2) * blender2_uv.xy + blender2_uv.zw;
+        float b2 = blender2_is_texture ? sample_float(blender2_tex,1,ub2,blender2_uv_modes.yz).r : blender2_constant;
+        float detail2 = mask_constants.y;
+        if (detail_is_texture && blender2_use_detail_mask && detail_enabled) {
+            detail2 = sample_float(detail_tex,detail_mips,ud,uv_modes[3].yz).r;
+        }
+        float w2 = bgs_position_contrast_weight(b2, blender2_use_vertex_mask ? COLOR[blender2_vertex_channel] : 1.0,
+            blender2_use_detail_mask && detail_enabled ? detail2 : 1.0, blender2_parameters);
+        vec3 c2 = layer2_value(l2_color,0,u2).rgb;
+        if (layer2_color_op == 1) { c2 *= layer2_tint.rgb; }
+        if (layer2_color_op == 2) { c2 = mix(c2,layer2_tint.rgb,layer2_tint.a); }
+        if (enabled(blender2_channel_bits,0)) { albedo = min(mix(albedo,c2,w2),vec3(1.0)); }
+        if (enabled(blender2_channel_bits,1)) { roughness = min(mix(roughness,layer2_value(l2_roughness,2,u2).r,w2),1.0); }
+        if (enabled(blender2_channel_bits,2)) { metalness = min(mix(metalness,layer2_value(l2_metalness,3,u2).r,w2),1.0); }
+        if (enabled(blender2_channel_bits,3)) { occlusion = min(mix(occlusion,layer2_value(l2_occlusion,4,u2).r,w2),1.0); }
+        if (enabled(blender2_channel_bits,4)) {
+            vec2 xy2 = layer2_value(l2_normal,1,u2).xy;
+            if (enabled(biased_normal_layers,2)) { xy2 = xy2 * 2.0 - 1.0; }
+            vec3 n2 = rebuild(xy2 * layer2_normal_strength);
+            if (blender2_normal_mode == 0) { ts = rebuild(ts.xy + n2.xy * w2); }
+            else { ts = mix(ts,n2,w2); if (valid_vector(ts)) { ts = normalize(ts); } }
+        }
+        valid = valid && finite_scalar(w2) && valid_vector(ts) && finite_rgb(albedo)
+            && finite_scalar(roughness) && finite_scalar(metalness) && finite_scalar(occlusion);
+    }
+#endif
     vec3 n = NORMAL;
     if (exterior_geometry) {
         n = cross(dFdx(VERTEX), dFdy(VERTEX));
@@ -164,6 +227,12 @@ void fragment() {
     ROUGHNESS = roughness;
     METALLIC = metalness;
     AO = occlusion;
+    if (sampled_normal_debug) {
+        ALBEDO = vec3(0.0);
+        EMISSION = clamp(ts * 0.5 + 0.5, 0.0, 1.0);
+        METALLIC = 0.0;
+        SPECULAR = 0.0;
+    }
     if (diagnostic_normals) {
         ALBEDO = vec3(0.0);
         EMISSION = valid ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0);

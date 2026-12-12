@@ -8,9 +8,11 @@ static func shader_variant() -> Shader:
 	var result := Shader.new()
 	# Use the exterior path's two-sided geometry and colour-texture views while sharing
 	# the room shader's typed blend/mask/UV expression (scalars remain linear).
-	result.code = PREVIEW.code.replace("render_mode cull_back,", "render_mode cull_disabled,") \
+	result.code = PREVIEW.code.replace("shader_type spatial;", "shader_type spatial;\n#define BGS_EXTERIOR_THREE_LAYER 1") \
+		.replace("render_mode cull_back,", "render_mode cull_disabled,") \
 		.replace("l0_color : filter_nearest", "l0_color : source_color, filter_nearest") \
-		.replace("l1_color : filter_nearest", "l1_color : source_color, filter_nearest")
+		.replace("l1_color : filter_nearest", "l1_color : source_color, filter_nearest") \
+		.replace("l2_color : filter_nearest", "l2_color : source_color, filter_nearest")
 	return result
 
 static func _uv(uv: Dictionary, transforms: PackedVector4Array, modes: PackedVector4Array, i: int) -> void:
@@ -33,6 +35,7 @@ static func bind(shader: Shader, row: Dictionary, textures: Dictionary, normals:
 	var tints := PackedVector4Array(); tints.resize(2)
 	var parameters := PackedVector4Array(); parameters.resize(2)
 	var bits := 0
+	var biased := 0
 	for i in range(2):
 		var layer: Dictionary = row.layers[i]
 		_uv(layer.uv, transforms, modes, i)
@@ -48,10 +51,12 @@ static func bind(shader: Shader, row: Dictionary, textures: Dictionary, normals:
 			var tex: Texture2D = (normals.get(key) if normals_enabled else null) if role == 1 else textures.get(key)
 			if binding.kind == "texture" and tex != null:
 				bits |= 1 << index
+				if role == 1: biased |= 1 << i
 				material.set_shader_parameter("l%d_%s" % [i, ROLES[role]], tex)
 	var scalar_values := Vector2.ZERO
 	for i in range(2):
-		var mask: Dictionary = row.blender_mask if i == 0 else row.detail_mask
+		var first_mask: Dictionary = row.blends[0].blender_mask if row.get("kind") == "fixed-opaque-n-layer-v1" else row.blender_mask
+		var mask: Dictionary = first_mask if i == 0 else row.detail_mask
 		var name := "blender" if i == 0 else "detail"
 		_uv(mask.uv, transforms, modes, i+2)
 		scalar_values[i] = float(mask.linear_r)
@@ -59,7 +64,7 @@ static func bind(shader: Shader, row: Dictionary, textures: Dictionary, normals:
 		material.set_shader_parameter(name + "_is_texture", tex != null)
 		if tex != null:
 			material.set_shader_parameter(name + "_tex", tex)
-	var b: Dictionary = row.blender
+	var b: Dictionary = row.blends[0].blender if row.get("kind") == "fixed-opaque-n-layer-v1" else row.blender
 	var channel_bits := 0
 	for i in range(CHANNELS.size()):
 		if b.channels[CHANNELS[i]]:
@@ -76,4 +81,48 @@ static func bind(shader: Shader, row: Dictionary, textures: Dictionary, normals:
 	material.set_shader_parameter("tints", tints)
 	material.set_shader_parameter("layer_parameters", parameters)
 	material.set_shader_parameter("texture_bits", bits)
+	if row.get("kind") == "fixed-opaque-n-layer-v1":
+		_bind_third(material,row.layers[2],row.blends[1],textures,normals,normals_enabled)
+		if (int(material.get_shader_parameter("layer2_texture_bits")) & 2) != 0: biased |= 4
+	material.set_shader_parameter("biased_normal_layers",biased)
 	return material
+
+static func _bind_third(material: ShaderMaterial, layer: Dictionary, stage: Dictionary,
+		textures: Dictionary, normals: Dictionary, normals_enabled: bool) -> void:
+	material.set_shader_parameter("three_layer", true)
+	var constants := PackedVector4Array(); constants.resize(5)
+	var bits := 0
+	for binding in layer.bindings:
+		var i := ROLES.find(binding.role)
+		if i < 0:
+			continue
+		constants[i] = _vec4(binding.constant)
+		var key := str(binding.get("texture_id"))
+		var tex: Texture2D = (normals.get(key) if normals_enabled else null) if i == 1 else textures.get(key)
+		if binding.kind == "texture" and tex != null:
+			bits |= 1 << i
+			material.set_shader_parameter("l2_" + ROLES[i], tex)
+	material.set_shader_parameter("layer2_constants",constants)
+	material.set_shader_parameter("layer2_texture_bits",bits)
+	material.set_shader_parameter("layer2_tint",_vec4(layer.color_transform.linear_tint))
+	material.set_shader_parameter("layer2_color_op",int(layer.color_transform.operation))
+	material.set_shader_parameter("layer2_normal_strength",float(layer.normal_strength))
+	var mask: Dictionary = stage.blender_mask
+	var xf := PackedVector4Array([Vector4.ZERO,Vector4.ZERO])
+	var modes := PackedVector4Array([Vector4.ZERO,Vector4.ZERO])
+	_uv(layer.uv,xf,modes,0); _uv(mask.uv,xf,modes,1)
+	material.set_shader_parameter("layer2_uv",xf[0]); material.set_shader_parameter("layer2_uv_modes",modes[0])
+	material.set_shader_parameter("blender2_uv",xf[1]); material.set_shader_parameter("blender2_uv_modes",modes[1])
+	var tex: Texture2D = textures.get(str(mask.get("texture_id"))) if mask.kind == "texture" else null
+	material.set_shader_parameter("blender2_constant",float(mask.linear_r))
+	material.set_shader_parameter("blender2_is_texture",tex != null)
+	if tex != null:
+		material.set_shader_parameter("blender2_tex",tex)
+	var b: Dictionary = stage.blender
+	var channels := 0
+	for i in range(CHANNELS.size()):
+		if b.channels[CHANNELS[i]]: channels |= 1 << i
+	material.set_shader_parameter("blender2_channel_bits",channels)
+	material.set_shader_parameter("blender2_parameters",Vector3(b.position,b.effective_contrast_uniform,b.mask_intensity))
+	for key in ["vertex_channel", "normal_mode"]: material.set_shader_parameter("blender2_" + key,int(b[key]))
+	for key in ["use_vertex_mask", "use_detail_mask"]: material.set_shader_parameter("blender2_" + key,b[key])

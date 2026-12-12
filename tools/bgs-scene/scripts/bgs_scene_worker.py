@@ -74,13 +74,14 @@ CLOSURE = (
     "scene_residency_package.gd",
     "scene_cell_residency.gd",
     "bgs_preview.gdshader",
+    "position_contrast.gdshaderinc",
 )
 
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
                     "scene_json_admission.gd", "signed_normal_texture.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd",
-                    "exterior_two_layer.gd", "bgs_preview.gdshader")
+                    "exterior_two_layer.gd", "bgs_preview.gdshader", "position_contrast.gdshaderinc")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -3983,6 +3984,8 @@ def validate_exterior_poses(job):
         except world_contract.ContractError as error:
             raise WorkerError("exterior_poses", f"{pose_id}: {error}") from None
         require(normalized["projection"] == "perspective", "exterior_poses", f"{pose_id}: provide fov")
+        limit = pose.get("object_layer_limit", 3)
+        require(type(limit) is int and 1 <= limit <= 3, "exterior_poses", f"{pose_id}: object_layer_limit must be in 1..3")
         offset = pose.get("ground_offset_bu")
         if "ground_offset_bu" in pose:
             require(isinstance(offset, (int, float)) and not isinstance(offset, bool) and 5 < offset <= 5000,

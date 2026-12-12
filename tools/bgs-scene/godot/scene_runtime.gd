@@ -15,6 +15,7 @@ var _scene_pin: Dictionary = {}
 var _budget_report: Dictionary = {}
 var _textures: Dictionary = {}
 var _uploaded_mips: Dictionary = {}
+var _biased_normal_textures: Dictionary = {}
 var _owned_texture_rids: Array[RID] = []
 # Compressed payload formats the package may carry. Payload bytes are the
 # authored source slices, so the upload hands them to Godot unchanged.
@@ -390,12 +391,14 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	var texture: Texture2D
 	var rid: RID
 	if signed_bc5:
-		# Image.FORMAT_RGTC_RG creates a BC5 UNORM view. Signed endpoints must
-		# reach the tangent-space shader through an SNORM view, not a remap.
+		# Retain the exact source RD audit separately from the portable sampled view.
 		rid = SignedNormalTexture.create(_rd,w,h,levels,upload)
 		if rid.is_valid():
 			_owned_texture_rids.append(rid)
-			texture = SignedNormalTexture.wrap(rid)
+			var preview := SignedNormalTexture.preview_image(w,h,upload,levels)
+			if preview == null: return _v.fail(t.texture_id,"preview_normal_decode","signed BC5 preview view could not be decoded")
+			texture = ImageTexture.create_from_image(preview)
+			_biased_normal_textures[t.texture_id] = true
 	else:
 		var image := Image.create_from_data(w,h,levels>1,image_format,upload)
 		if image==null or image.is_empty() or image.get_format()!=image_format or image.get_width()!=w or image.get_height()!=h or image.get_data()!=upload:
@@ -413,7 +416,8 @@ func _upload_texture_bc(t: Dictionary, data: PackedByteArray) -> bool:
 	_uploaded_mips[t.texture_id] = levels
 	_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
 		"rd_format_enum":actual.format,"mips":levels,"bytes":upload.size(),"source_format":t.source_format,
-		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes)})
+		"mip_source":mip_source,"rd_readback_sha256":_v.sha(uploaded_bytes),
+		"preview_sampling":"biased-rgba8" if signed_bc5 else "source-rd"})
 	if int(_uploads[-1].mips) != (declared_mips if full_chain else 1):
 		return _v.fail(t.texture_id,"mip_chain","Uploaded mip levels disagree with the declared chain")
 	return true
@@ -515,6 +519,7 @@ func _material(s: Dictionary) -> ShaderMaterial:
 	var parameters = PackedVector4Array([Vector4(1,0,0,0),Vector4(1,0,0,0)])
 	var layers = src.layers if two else [src]
 	var bits = 0
+	var biased = 0
 	for i in range(layers.size()):
 		var layer = layers[i]
 		var uv = _uv_parameters(layer.uv,not two)
@@ -526,6 +531,7 @@ func _material(s: Dictionary) -> ShaderMaterial:
 			constants[i*5+role]=_vec4(b.constant)
 			if b.kind=="texture":
 				bits |= 1 << (i*5+role)
+				if ROLES[role] == "normal" and _biased_normal_textures.has(b.texture_id): biased |= 1 << i
 				var name = "l%d_%s"%[i,ROLES[role]]
 				mat.set_shader_parameter(name,_textures[b.texture_id])
 				mat.set_shader_parameter(name+"_mips",int(_uploaded_mips.get(b.texture_id,_tables.textures[b.texture_id].mip_count)))
@@ -555,6 +561,7 @@ func _material(s: Dictionary) -> ShaderMaterial:
 	mat.set_shader_parameter("uv_transform",transforms); mat.set_shader_parameter("uv_modes",modes)
 	mat.set_shader_parameter("tints",tints); mat.set_shader_parameter("layer_parameters",parameters)
 	mat.set_shader_parameter("texture_bits",bits)
+	mat.set_shader_parameter("biased_normal_layers",biased)
 	return mat
 
 

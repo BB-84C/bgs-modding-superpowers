@@ -282,8 +282,9 @@ Instance parents remain identity. Indices, tangent sign, colors and UVs are not
 flipped. This is preview-space data, not a claim of meters or game-world/REFR
 coordinates. Absolute replacements recompute from immutable source matrices.
 
-Material kind is `single-layer-v1`, `fixed-opaque-two-layer-v1`, or the
-export-only `fixed-opaque-n-layer-v1` arm. The N-layer arm currently accepts
+Material kind is `single-layer-v1`, `fixed-opaque-two-layer-v1`, or
+`fixed-opaque-n-layer-v1`. The exterior viewer consumes the three-layer arm;
+room preview admission remains unchanged. The N-layer arm currently accepts
 **exactly three** contiguous `3LayerStandard` layers and **two** qualified
 ordered `PositionContrast` stages; four or more retain the prior fallback,
 not a conjectured three-layer prefix. It has `raster`, `layers[]`, `blends[]`

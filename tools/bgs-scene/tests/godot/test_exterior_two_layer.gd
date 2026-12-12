@@ -23,8 +23,27 @@ func _initialize() -> void:
 		and int(mat.get_shader_parameter("texture_bits")) == 33 and bool(mat.get_shader_parameter("blender_is_texture")) \
 		and not bool(mat.get_shader_parameter("detail_is_texture")) and modes[2] == Vector4(1,0,0,0) \
 		and xf[1] == Vector4(4,5,1,2)
+	var n_layer := row.duplicate(true)
+	n_layer.kind = "fixed-opaque-n-layer-v1"
+	n_layer.layers.append(other)
+	var stage2 := b.duplicate(true)
+	stage2.vertex_channel = 1
+	stage2.normal_mode = 0
+	stage2.channels.color = false
+	n_layer.blends = [{"blender":b,"blender_mask":row.blender_mask},
+		{"blender":stage2,"blender_mask":{"uv":uv0,"kind":"authored_constant","linear_r":0.4}}]
+	n_layer.erase("blender")
+	n_layer.erase("blender_mask")
+	var n_mat := Layered.bind(shader,n_layer,{"a":tex,"b":tex},{},false,true)
+	ok = ok and bool(n_mat.get_shader_parameter("three_layer")) \
+		and int(n_mat.get_shader_parameter("layer2_texture_bits")) == 1 \
+		and int(n_mat.get_shader_parameter("blender2_vertex_channel")) == 1 \
+		and int(n_mat.get_shader_parameter("blender2_normal_mode")) == 0 \
+		and int(n_mat.get_shader_parameter("blender2_channel_bits")) == 16 \
+		and n_mat.get_shader_parameter("blender2_uv") == Vector4(2,3,0,1) \
+		and is_equal_approx(float(n_mat.get_shader_parameter("blender2_constant")), 0.4)
 	if not ok:
-		printerr("layer/mask parameter binding lost UV or vertex semantics")
+		printerr("ordered layer/mask parameter binding lost UV or vertex semantics")
 		quit(1)
 		return
 	print("PASS exterior layered UV ownership, opaque channel selection, vertex alpha and independent mask bindings")

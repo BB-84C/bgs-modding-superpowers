@@ -32,6 +32,7 @@ uniform bool alpha_cut = false;
 uniform float alpha_threshold = 0.5;
 uniform bool has_opacity = false;
 uniform bool has_normal = false;
+uniform bool sampled_normal_debug = false;
 uniform vec2 normal_uv_scale = vec2(1.0);
 uniform vec2 normal_uv_offset = vec2(0.0);
 uniform bool normal_uv2 = false;
@@ -62,10 +63,12 @@ void fragment() {
 		face = -face;
 	}
 	NORMAL = normalize((VIEW_MATRIX * vec4(face, 0.0)).xyz);
+	vec3 debug_ts = vec3(0.0,0.0,1.0);
 	if (has_normal) {
 		vec2 normal_uv = (normal_uv2 ? UV2 : UV) * normal_uv_scale + normal_uv_offset;
-		vec2 xy = texture(normal_tex, normal_uv).rg * normal_strength;
+		vec2 xy = (texture(normal_tex, normal_uv).rg * 2.0 - 1.0) * normal_strength;
 		float z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+		debug_ts = vec3(xy,z);
 		vec3 base_n = normalize(NORMAL);
 		vec3 t = TANGENT - base_n * dot(TANGENT, base_n);
 		if (dot(t,t) > 0.000001) {
@@ -76,6 +79,7 @@ void fragment() {
 		}
 	}
 	ALBEDO = sampled.rgb * tint;
+	if (sampled_normal_debug) { ALBEDO = vec3(0.0); EMISSION = clamp(debug_ts * 0.5 + 0.5,0.0,1.0); }
 	ROUGHNESS = 1.0;
 	SPECULAR = 0.0;
 }
@@ -108,6 +112,8 @@ var _terrain: Dictionary = {}
 var _terrain_source: String = "land_layers"
 var _object_shader: Shader
 var _two_layer_shader: Shader
+var _layered_for_poses: Array[ShaderMaterial] = []
+var _debug_normals_for_poses: Array[ShaderMaterial] = []
 var _surface_cache: Dictionary = {}
 var _material_cache: Dictionary = {}
 var _terrain_cells: Dictionary = {}
@@ -947,7 +953,7 @@ var _package_stream_seq := 0
 var _package_stream_seen: Dictionary = {}
 var _package_stream_parts: Array = []
 var _package_stream_total := {"instances": 0, "grounded": 0, "alpha_cut": 0,
-	"missing": 0, "texture_count": 0, "normal_mapped_draws": 0, "two_layer_draws": 0}
+	"missing": 0, "texture_count": 0, "normal_mapped_draws": 0, "two_layer_draws": 0, "three_layer_draws": 0}
 
 func _package_ack(fields: Dictionary) -> bool:
 	var path := _package_stream.path_join("%d.json" % _package_stream_seq)
@@ -1024,7 +1030,7 @@ func _load_object_packages() -> Dictionary:
 	if pins.is_empty():
 		return {"instances": 0}
 	var seen_instances: Dictionary = {}
-	var total := {"instances": 0, "grounded": 0, "alpha_cut": 0, "missing": 0, "texture_count": 0, "normal_mapped_draws": 0, "two_layer_draws": 0}
+	var total := {"instances": 0, "grounded": 0, "alpha_cut": 0, "missing": 0, "texture_count": 0, "normal_mapped_draws": 0, "two_layer_draws": 0, "three_layer_draws": 0}
 	var parts: Array = []
 	for pin in pins:
 		var part := _attach_object_package(pin, seen_instances)
@@ -1076,6 +1082,7 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 	var alpha_cut := 0
 	var normal_mapped := 0
 	var two_layer := 0
+	var three_layer := 0
 	var missing := 0
 	var instance_min: Dictionary = {}
 	var draw_rows: Array = []
@@ -1166,6 +1173,8 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 		if object_material.shader == _two_layer_shader:
 			if bool(object_material.get_shader_parameter("two_layer")):
 				two_layer += 1
+			if object_material.get_shader_parameter("three_layer") == true:
+				three_layer += 1
 			if (int(object_material.get_shader_parameter("texture_bits")) & 66) != 0:
 				normal_mapped += 1
 		elif bool(object_material.get_shader_parameter("has_normal")):
@@ -1178,7 +1187,7 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 		if bool(material_row.raster.get("alpha_test", false)):
 			alpha_cut += 1
 	return {"instances": drawn, "grounded": grounded, "alpha_cut": alpha_cut,
-		"missing": missing, "normal_mapped_draws": normal_mapped, "two_layer_draws": two_layer, "texture_count": _package_images.size() + _package_signed_normals.size(),
+		"missing": missing, "normal_mapped_draws": normal_mapped, "two_layer_draws": two_layer, "three_layer_draws": three_layer, "texture_count": _package_images.size() + _package_signed_normals.size(),
 		"unique_placements": local_instances.size()}
 
 
@@ -1249,7 +1258,7 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 	if not uv2s.is_empty():
 		arrays[Mesh.ARRAY_TEX_UV2] = uv2s
 	var rgba: Dictionary = geometry.get("rgba8", {})
-	if material_row.get("kind") == "fixed-opaque-two-layer-v1" and int(rgba.get("count", 0)) == vertex_count and rgba.get("file_id") != null:
+	if material_row.get("kind") in ["fixed-opaque-two-layer-v1","fixed-opaque-n-layer-v1"] and int(rgba.get("count", 0)) == vertex_count and rgba.get("file_id") != null:
 		var bytes := _read_stream(files, str(rgba.file_id), vertex_count*4)
 		if not bytes.is_empty():
 			var colors := PackedColorArray()
@@ -1267,7 +1276,9 @@ func _surface_mesh(surface: Dictionary, files: Dictionary, material_row: Diction
 ## One shader and one material per (texture, alpha-cut) pair, shared by every instance: a
 ## 15k-draw exterior exhausts the renderer's RID pool when each draw owns its own mesh/shader.
 func _object_material(material_row: Dictionary, has_frames: bool = false, has_uv2: bool = false) -> ShaderMaterial:
-	if material_row.get("kind") == "fixed-opaque-two-layer-v1" and material_row.get("layers", []).size() == 2:
+	var kind: String = material_row.get("kind", "")
+	if (kind == "fixed-opaque-two-layer-v1" and material_row.get("layers", []).size() == 2) \
+			or (kind == "fixed-opaque-n-layer-v1" and material_row.get("layers", []).size() == 3 and material_row.get("blends", []).size() == 2):
 		if _two_layer_shader == null:
 			_two_layer_shader = ExteriorTwoLayer.shader_variant()
 		var enabled := bool(_config.get("object_two_layer", true))
@@ -1276,6 +1287,10 @@ func _object_material(material_row: Dictionary, has_frames: bool = false, has_uv
 		if not _material_cache.has(layer_key):
 			_material_cache[layer_key] = ExteriorTwoLayer.bind(_two_layer_shader, material_row, _package_images,
 				_package_signed_normals, normals_ok, enabled)
+			if _config.get("poses", []).any(func(p):return p.has("object_layer_limit")):
+				_layered_for_poses.append(_material_cache[layer_key])
+			if _config.get("poses", []).any(func(p):return p.has("sampled_normal_debug")):
+				_debug_normals_for_poses.append(_material_cache[layer_key])
 		return _material_cache[layer_key]
 	var alpha_cut := bool(material_row.raster.get("alpha_test", false))
 	var texture := _diffuse_texture(material_row)
@@ -1339,6 +1354,8 @@ func _object_material(material_row: Dictionary, has_frames: bool = false, has_uv
 	material.set_shader_parameter("alpha_cut", alpha_cut)
 	material.set_shader_parameter("alpha_threshold", threshold)
 	_material_cache[key] = material
+	if _config.get("poses", []).any(func(p):return p.has("sampled_normal_debug")):
+		_debug_normals_for_poses.append(material)
 	return material
 
 
@@ -1441,11 +1458,9 @@ func _load_package_texture(row: Dictionary, files: Dictionary) -> void:
 		level_zero = bytes.size()
 	if str(row.get("source_format", "")) == "BC5_SNORM" and format == Image.FORMAT_RGTC_RG:
 		if _enable_starfield_normals:
-			var rid := SignedNormalTexture.create(RenderingServer.get_rendering_device(),
-				int(row.width), int(row.height), 1, bytes.slice(0, level_zero))
-			if rid.is_valid():
-				_owned_normal_rids.append(rid)
-				_package_signed_normals[key] = SignedNormalTexture.wrap(rid)
+			var preview := SignedNormalTexture.preview_image(int(row.width),int(row.height),bytes.slice(0,level_zero))
+			if preview != null:
+				_package_signed_normals[key] = ImageTexture.create_from_image(preview)
 		return
 	var image := Image.create_from_data(int(row.width), int(row.height), false, format,
 		bytes.slice(0, level_zero))
@@ -1735,6 +1750,10 @@ func _begin_pose() -> void:
 	if _pose_index == 0:
 		_ready_ms = (_pose_started_us - _started) / 1000.0
 	var pose: Dictionary = _poses[_pose_index]
+	for material in _layered_for_poses:
+		material.set_shader_parameter("exterior_layer_limit", int(pose.get("object_layer_limit",3)))
+	for material in _debug_normals_for_poses:
+		material.set_shader_parameter("sampled_normal_debug",pose.get("sampled_normal_debug",false))
 	var eye := _vec(pose.camera.eye)
 	var look := _vec(pose.camera.look_at)
 	var up := _vec(pose.camera.up)
@@ -1811,7 +1830,7 @@ func _shoot() -> void:
 	_frames.append({"id": str(pose.id), "path": path, "bytes": png.size(),
 		"sha256": digest, "width": image.get_width(), "height": image.get_height(),
 		"camera": _applied_camera, "ground": _pose_ground,
-		"elapsed_ms": (Time.get_ticks_usec() - _pose_started_us) / 1000.0})
+		"object_layer_limit": int(pose.get("object_layer_limit",3)), "elapsed_ms": (Time.get_ticks_usec() - _pose_started_us) / 1000.0})
 
 
 ## ---- Starfield BTD terrain source -------------------------------------------
