@@ -45,8 +45,10 @@ WORKER_SOURCE = 'godot/scene_worker.gd'
 GODOT_FILES = ('godot/project.godot', 'godot/scene_import.gd',
                'godot/scene_package_validation.gd', 'godot/scene_json_admission.gd',
                'godot/bgs_preview.gdshader', 'godot/scene_capture_config.gd',
-               'godot/scene_runtime.gd', 'godot/scene_control.gd', 'godot/signed_normal_texture.gd',
-               'godot/scene_worker.gd', 'godot/scene_session_io.gd')
+               'godot/scene_runtime.gd', 'godot/scene_control.gd',
+               'godot/scene_worker.gd', 'godot/scene_session_io.gd',
+               'godot/scene_residency_capture.gd', 'godot/scene_residency_package.gd',
+               'godot/scene_cell_residency.gd', 'godot/signed_normal_texture.gd')
 # Six ordinary product host/client modules plus the frozen runtime registry.
 PRODUCT_SCRIPT_MODULES = ('scripts/godot_sources.py', 'scripts/godot_win32.py',
                           'scripts/godot_witness.py', 'scripts/godot_managed.py',
@@ -61,6 +63,9 @@ PRODUCT_DECLARED_DEPENDENCIES = {
     'godot/scene_import.gd': ('godot/bgs_preview.gdshader',),
     'godot/scene_runtime.gd': ('godot/bgs_preview.gdshader',),
 }
+# The worker writes this optional view preference into the staged project.
+# It is neither a checked-in SOURCE dependency nor a loadable Godot resource.
+PRODUCT_GENERATED_PATHS = {'godot/scene_runtime.gd': frozenset({'godot/preview.json'})}
 MAX_SOURCE_BYTES = 256 * 1024
 PROTECTED_PATH_NAMES = frozenset({'stock game', 'steamapps', 'my drive', 'dropbox',
                                   'onedrive', 'windows', 'program files', 'program files (x86)'})
@@ -158,6 +163,10 @@ def resource_dependencies(data, source_name=None, *, allowed, declared_dynamic_l
             continue
         source = _map_literal(value)
         if source is None:
+            continue
+        if (source in PRODUCT_GENERATED_PATHS.get(source_name, ()) and i >= 2 and
+                tokens[i-2:i] == [('id', 'globalize_path'), ('punct', '(')] and
+                tokens[i+1:i+2] == [('punct', ')')]):
             continue
         require(source in allowed, 'unrostered literal resource dependency: ' + value)
         if source not in found: found.append(source)

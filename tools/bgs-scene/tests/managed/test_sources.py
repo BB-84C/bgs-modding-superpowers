@@ -2,12 +2,8 @@
 
 No Godot, native target, MCP, build, Git or supervised OS process is started.
 Synthetic products match the producer shape (literal ``const DEPENDENCIES`` +
-``res://`` preloads) and live only under the lane-owned scratch root:
-
-    D:/RE/.opencode/artifacts/bgs-scene-managed-entry-20261117/lane-D/tmp
-
-The real product SOURCE is read only for the actual worker-constant coverage
-test and for old/new stager closure equivalence.
+``res://`` preloads) and live only under the caller-owned scratch root.
+The real product is also staged to check its actual transitive SOURCE pins.
 """
 import importlib.util
 import json
@@ -21,9 +17,6 @@ HERE = Path(__file__).resolve().parent
 PRODUCT = HERE.parents[1]
 SHARED_PATH = PRODUCT / 'scripts' / 'godot_sources.py'
 PREPARE_PATH = PRODUCT / 'tests' / 'godot' / 'prepare_tests.py'
-N2 = Path('D:/RE/.opencode/artifacts/bgs-scene-managed-entry-20261117')
-OLD_STAGER_PATH = N2 / 'source-before' / 'tests' / 'godot' / 'prepare_tests.py'
-MARKER_PARTS = ('lane-d', 'bgs-scene-managed-entry-20261117')
 
 
 def _load(name, path):
@@ -44,13 +37,12 @@ prepare = _load('bgs_scene_prepare_tests', PREPARE_PATH)
 def scratch_base():
     """Owned lane scratch only; no system temp, drive root or cloud root."""
     value = os.environ.get('BGS_SCENE_OWNED_SCRATCH')
-    base = Path(value) if value else N2 / 'lane-D' / 'tmp'
+    if not value:
+        raise unittest.SkipTest('set BGS_SCENE_OWNED_SCRATCH to a private directory')
+    base = Path(value)
     if not base.is_absolute() or base == Path(base.anchor):
         raise SystemExit('absolute non-drive-root scratch required')
     resolved = base.resolve()
-    folded = {part.casefold() for part in resolved.parts}
-    if not all(marker in folded for marker in MARKER_PARTS):
-        raise SystemExit('scratch must stay under N2/lane-D: ' + str(resolved))
     for key in ('TEMP', 'TMP'):
         configured = os.environ.get(key)
         if configured and resolved.is_relative_to(Path(configured).resolve()):
@@ -101,6 +93,7 @@ WORKER_CONST = (b'const Validation = preload("res://scene_package_validation.gd"
                 b'const Runtime = preload("res://scene_runtime.gd")\n'
                 b'const SceneControl = preload("res://scene_control.gd")\n'
                 b'const SessionIO = preload("res://scene_session_io.gd")\n'
+                b'const Residency = preload("res://scene_residency_capture.gd")\n'
                 b'const DEPENDENCIES = ["scene_worker.gd","scene_session_io.gd","scene_control.gd",\n'
                 b'\t"scene_runtime.gd","scene_capture_config.gd","scene_package_validation.gd",\n'
                 b'\t"scene_json_admission.gd","bgs_preview.gdshader","project.godot"]\n')
@@ -113,6 +106,9 @@ GODOT = {
     'godot/scene_runtime.gd': b'const V = preload("res://scene_package_validation.gd")\n',
     'godot/scene_control.gd': b'const A = preload("res://scene_json_admission.gd")\n',
     'godot/scene_session_io.gd': b'const V = preload("res://scene_package_validation.gd")\n',
+    'godot/scene_residency_capture.gd': b'const P = preload("res://scene_residency_package.gd")\n',
+    'godot/scene_residency_package.gd': b'const C = preload("res://scene_cell_residency.gd")\n',
+    'godot/scene_cell_residency.gd': b'extends RefCounted\n',
     'godot/bgs_preview.gdshader': b'shader_type spatial;\n',
 }
 SCRIPTS = {
@@ -194,8 +190,12 @@ class SourceStageTests(unittest.TestCase):
         for name in sorted(required):
             self.assertIn(name, closure['blobs'], 'actual declared read not staged: ' + name)
             self.assertEqual(closure['pins'][name], sources.source_pin((PRODUCT / name).read_bytes()))
+        residency = 'godot/scene_residency_capture.gd'
         self.assertEqual(set(closure['dependencies'][sources.WORKER_SOURCE]),
-                         required - {sources.WORKER_SOURCE})
+                         (required - {sources.WORKER_SOURCE}) | {residency})
+        for name in (residency, 'godot/scene_residency_package.gd', 'godot/scene_cell_residency.gd'):
+            self.assertEqual(closure['pins'][name], sources.source_pin((PRODUCT / name).read_bytes()))
+        self.assertNotIn('godot/preview.json', closure['blobs'])
         self.assertEqual(independent_const_names(WORKER_CONST), names)
 
     def test_removing_each_actual_declared_dependency_fails_before_allocation(self):
@@ -238,6 +238,17 @@ class SourceStageTests(unittest.TestCase):
         self.assertIn('godot/bgs_preview.gdshader', closure['blobs'])
         self.assertIn('godot/bgs_preview.gdshader',
                       closure['dependencies']['godot/scene_runtime.gd'])
+
+    def test_runtime_preview_path_is_not_a_source_read_or_a_general_exemption(self):
+        path_lookup = b'var path = ProjectSettings.globalize_path("res://preview.json")'
+        self.assertEqual(sources.resource_dependencies(
+            path_lookup, 'godot/scene_runtime.gd', allowed=sources.PRODUCT_ALLOWED), [])
+        for data, source_name in (
+            (path_lookup, 'godot/scene_worker.gd'),
+            (b'var asset = preload("res://preview.json")', 'godot/scene_runtime.gd'),
+        ):
+            with self.assertRaisesRegex(ValueError, 'unrostered literal resource'):
+                sources.resource_dependencies(data, source_name, allowed=sources.PRODUCT_ALLOWED)
 
     def test_accepted_exact_dynamic_load_rule_is_retained(self):
         expression = ('get_script().resource_path.get_base_dir().path_join('
@@ -327,35 +338,21 @@ class SourceStageTests(unittest.TestCase):
         self.assertEqual(first['pins'], second['pins'])
         self.assertEqual(Path(first['manifest']).name, Path(second['manifest']).name)
 
-    @unittest.skipUnless(OLD_STAGER_PATH.is_file(), 'saved old stager not available')
-    def test_old_and_new_test_stager_have_equivalent_closure(self):
-        old = _load('bgs_scene_old_prepare_tests', OLD_STAGER_PATH)
-        suites = ('legacy', 'admission', 'capture_config')
-        new_owner = self.owner / 'new-owner'; new_owner.mkdir()
-        old_owner = self.owner / 'old-owner'; old_owner.mkdir()
-        new_result = prepare.stage_tests(PRODUCT, new_owner, 'legacy', suites=suites)
-        old_result = old.stage_tests(PRODUCT, old_owner, 'legacy', suites=suites)
-        self.assertEqual(new_result['selected_suites'], old_result['selected_suites'])
-
-        def rows(result):
-            return [(row['source'], row['path'], row['bytes'], row['sha256'])
-                    for row in result['source_pins']]
-        self.assertEqual(rows(new_result), rows(old_result))
-        self.assertEqual(new_result['source_roster'], old_result['source_roster'])
-        self.assertEqual(new_result['declared_dependencies'], old_result['declared_dependencies'])
-        self.assertEqual(new_result['declared_dynamic_loads'], old_result['declared_dynamic_loads'])
-        self.assertEqual(new_result['source_dependencies'], old_result['source_dependencies'])
-        for suite in suites:
-            self.assertEqual(
-                [(row['source'], row['path'], row['bytes'], row['sha256'])
-                 for row in new_result['consumer_source_pins'][suite]],
-                [(row['source'], row['path'], row['bytes'], row['sha256'])
-                 for row in old_result['consumer_source_pins'][suite]])
-        self.assertEqual(set(new_result['headless_suites']), set(old_result['headless_suites']))
-        for suite, argv in new_result['headless_suites'].items():
-            self.assertEqual(argv[argv.index('--script'):], old_result['headless_suites'][suite][
-                old_result['headless_suites'][suite].index('--script'):])
-        self.assertFalse(new_result['launch_performed'])
+    def test_both_stagers_pin_the_current_worker_and_its_residency_sources(self):
+        # The pre-residency stager is not a valid oracle for the current product.
+        # Compare today's two consumers and verify against actual source bytes.
+        owned = self.owner / 'tests'; owned.mkdir()
+        test_stage = prepare.stage_tests(PRODUCT, owned, 'worker', suites=('worker_source',))
+        managed = sources.stage_product(PRODUCT, self.instance('managed'))
+        test_pins = {row['source']: row for row in test_stage['consumer_source_pins']['worker_source']}
+        for name in ('scene_residency_capture.gd', 'scene_residency_package.gd', 'scene_cell_residency.gd'):
+            key = 'godot/' + name
+            expected = sources.source_pin((PRODUCT / key).read_bytes())
+            for pin in (test_pins[key], managed['pins'][key]):
+                self.assertEqual({k: pin[k] for k in expected}, expected)
+        self.assertNotIn('godot/preview.json', test_pins)
+        self.assertNotIn('godot/preview.json', managed['pins'])
+        self.assertFalse(test_stage['launch_performed'])
 
 
 if __name__ == '__main__':
