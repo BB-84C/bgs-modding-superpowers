@@ -3065,7 +3065,9 @@ def command_worldspace_view(args):
         "timings": {**built.get("timings", {}), "build_s": built_seconds,
                     "render_s": result.get("elapsed_s"),
                      "godot_ready_ms":result.get("ready_ms"),
-                     "first_frame_ms":result["frames"][0].get("elapsed_ms")},
+                     "first_frame_ms":result["frames"][0].get("elapsed_ms"),
+                     "gpu_viewport_ms":result["frames"][0].get("gpu_viewport_ms"),
+                     "cpu_viewport_ms":result["frames"][0].get("cpu_viewport_ms")},
         "btd": built.get("btd"),
         "frozen_cache":built.get("frozen_cache"),
         "terrain": result.get("terrain"), "objects": result.get("objects"),
@@ -4350,6 +4352,7 @@ def build_parser():
 
     stream = commands.add_parser("stream-exterior", help="capture from one resident native exterior with a moving near window")
     stream.add_argument("--object-lod", action=argparse.BooleanOptionalAction, default=None)
+    stream.add_argument("--grass", action="store_true")
     _add_session_arguments(stream)
     stream.add_argument("--config", type=Path, required=True)
     stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")

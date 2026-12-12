@@ -30,6 +30,15 @@ class GrassTests(unittest.TestCase):
         self.assertGreater(len(a['00000003']),100)
         self.assertTrue(all(p[0] < 1160 and p[1] < 2048 and p[2]==80.0 for p in a['00000003']))
 
+    def test_stock_spacing_densifies_the_same_weighted_patch(self):
+        doc=example()
+        doc['grass']['gras']['00000003']['density']=16
+        sparse=scatter(doc,{},spacing=64)
+        dense=scatter(doc,{},spacing=20)
+        self.assertGreater(len(dense['00000003']),5*len(sparse['00000003']))
+        self.assertEqual(dense,scatter(doc,{},spacing=20))
+        self.assertEqual(len(scatter(example(),{},spacing=20)['00000003']),2700)
+
     def test_native_vtxt_hex_matches_expanded_entries(self):
         doc=example()
         expected=scatter(doc,{})

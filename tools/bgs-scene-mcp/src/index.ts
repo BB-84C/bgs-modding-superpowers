@@ -372,7 +372,7 @@ const TOOL_DEFINITIONS = [
         cameraHeight: { type: "number", description: "Exterior overview eye height above the ground in game units (default 750)." },
         cameraDistance: { type: "number", description: "Exterior overview aim distance in game units (default 2600)." },
         overview: { type: "boolean", description: "Finite FO4/Skyrim exterior only: frame the authored world map. grid still selects the near LAND window (up to 5x5)." },
-        grass: { type: "boolean", description: "Opt in to authored near LAND grass in a finite Fallout 4 or Skyrim exterior (up to 3x3 cells)." },
+        grass: { type: "boolean", description: "Opt in to authored near LAND grass in a Fallout 4 or Skyrim exterior (up to 3x3 cells)." },
         objectLod: { type: "boolean", description: "Opt in to the bounded FO4/Skyrim exterior object LOD layer. Enabled by default with overview only; false disables only distant objects." },
         cameraYaw: { type: "number", description: "Exterior overview bearing in degrees. Default: the least occluded of 0/90/180/270, scored with the room camera view hint." },
         fov: { type: "number", description: "Exterior camera field of view in degrees (default 70)." },
@@ -463,7 +463,7 @@ const TOOL_DEFINITIONS = [
         cameraHeight: { type: "number", description: "Exterior overview eye height above the ground in game units (default 750)." },
         cameraDistance: { type: "number", description: "Exterior overview aim distance in game units (default 2600)." },
         overview: { type: "boolean", description: "Finite FO4/Skyrim exterior only: frame the authored world map. grid still selects the near LAND window (up to 5x5)." },
-        grass: { type: "boolean", description: "Opt in to authored near LAND grass in a finite Fallout 4 or Skyrim exterior (up to 3x3 cells)." },
+        grass: { type: "boolean", description: "Opt in to authored near LAND grass in a Fallout 4 or Skyrim exterior (up to 3x3 cells)." },
         objectLod: { type: "boolean", description: "Opt in to the bounded FO4/Skyrim exterior object LOD layer. Enabled by default with overview only; false disables only distant objects." },
         cameraYaw: { type: "number", description: "Exterior overview bearing in degrees; default picks the least occluded of 0/90/180/270." },
         fov: { type: "number", description: "Exterior camera field of view in degrees (default 70)." },
@@ -1525,9 +1525,9 @@ async function main(): Promise<void> {
     if (name === "scene_view" || name === "scene_start") {
       const supplied = args.overview !== undefined || args.objectLod !== undefined;
       if ((args.grass !== undefined && typeof args.grass !== "boolean") ||
-          (args.grass === true && (typeof args.worldspace !== "string" || !args.worldspace.trim() || args.stream || args.overview || args.ring || args.cell || args.record))) {
+          (args.grass === true && (typeof args.worldspace !== "string" || !args.worldspace.trim() || args.overview || args.ring || args.cell || args.record))) {
         return jsonResult({ ok: false, tool: name, code: "worldspace_grass",
-          summary: "grass is a boolean option for finite native Fallout 4/Skyrim exteriors only" }, true);
+          summary: "grass is a boolean option for native Fallout 4/Skyrim exteriors only" }, true);
       }
       if ((args.overview !== undefined && typeof args.overview !== "boolean") ||
           (args.objectLod !== undefined && typeof args.objectLod !== "boolean") ||

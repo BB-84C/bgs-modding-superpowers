@@ -34,6 +34,7 @@ uniform float alpha_threshold = 0.5;
 uniform bool has_opacity = false;
 uniform bool has_normal = false;
 uniform bool use_clump_tint = false;
+uniform vec2 grass_fade = vec2(7000.0,8750.0);
 varying vec3 clump_tint;
 uniform float normal_strength = 1.0;
 uniform vec3 tint = vec3(1.0);
@@ -43,6 +44,11 @@ void vertex() {
 	clump_tint = COLOR.rgb;
 }
 void fragment() {
+	if (use_clump_tint) {
+		float dist = distance(world_pos.xz, CAMERA_POSITION_WORLD.xz);
+		float dither = fract(sin(dot(floor(FRAGCOORD.xy),vec2(12.9898,78.233)))*43758.5453);
+		if (dist >= grass_fade.y || (dist>grass_fade.x && dither < smoothstep(grass_fade.x,grass_fade.y,dist))) discard;
+	}
 	vec2 uv = vec2(UV) * uv_scale + uv_offset;
 	vec4 sampled = texture(diffuse_tex, uv);
 	if (alpha_cut) {
@@ -90,6 +96,9 @@ var _applied_camera: Dictionary = {}
 var _pose_ground: Dictionary = {}
 var _ground_meshes: Array[MeshInstance3D] = []
 var _stream_object_lod: Dictionary = {}
+var _stream_grass: Dictionary = {}
+var _stream_grass_frame: Dictionary = {}
+var _grass_settings: Dictionary = {}
 var _stream_directory := ""
 var _stream_cell_roots: Dictionary = {}
 var _stream_pending: Dictionary = {}
@@ -153,6 +162,7 @@ func _initialize() -> void:
 	_viewport.own_world_3d = true
 	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	root.add_child(_viewport)
+	RenderingServer.viewport_set_measure_render_time(_viewport.get_viewport_rid(), true)
 	_world = Node3D.new()
 	_viewport.add_child(_world)
 	_build_environment()
@@ -1024,7 +1034,7 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 		surfaces[str(row.surface_id)] = row
 
 	if not grass_rows.is_empty():
-		return _grass_meshes(scene, surfaces, files, grass_rows)
+		return _grass_meshes(scene, surfaces, files, grass_rows, parent)
 	var drawn := 0
 	var grounded := 0
 	var alpha_cut := 0
@@ -1124,7 +1134,7 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 		"unique_placements": local_instances.size()}
 
 
-func _load_grass(config: Dictionary) -> Dictionary:
+func _load_grass(config: Dictionary, parent: Node3D = null) -> Dictionary:
 	var tick := Time.get_ticks_usec()
 	var raw := _pinned(config,"grass")
 	if _fail_code != 0:
@@ -1135,7 +1145,7 @@ func _load_grass(config: Dictionary) -> Dictionary:
 		return {}
 	var doc: Dictionary = decoded.value
 	var report := {"availability":doc.availability,"planned":doc.planned,"instances":0,"meshes":0,
-		"skipped":doc.skipped,"build_ms":doc.build_ms,"attach_ms":0.0}
+		"skipped":doc.skipped,"build_ms":doc.build_ms,"attach_ms":0.0,"settings":doc.get("settings",{})}
 	if doc.package == null or doc.rows.is_empty():
 		return report
 	var rows := {}
@@ -1143,18 +1153,19 @@ func _load_grass(config: Dictionary) -> Dictionary:
 	for row in doc.rows:
 		count += row.points.size()
 		rows[str(row.gras).to_upper()] = row.points
-	if count>12000 or rows.size()>48:
+	if count>24300 or rows.size()>48:
 		_fail("grass_budget",65)
 		return {}
 	_surface_cache.clear()
 	_material_cache.clear()
 	_package_images.clear()
-	report.merge(_load_objects(doc.package,{},null,rows),true)
+	_grass_settings = doc.get("settings",{})
+	report.merge(_load_objects(doc.package,{},parent,rows),true)
 	report.attach_ms = (Time.get_ticks_usec()-tick)/1000.0
 	return report
 
 
-func _grass_meshes(scene: Dictionary, surfaces: Dictionary, files: Dictionary, rows: Dictionary) -> Dictionary:
+func _grass_meshes(scene: Dictionary, surfaces: Dictionary, files: Dictionary, rows: Dictionary, parent: Node3D) -> Dictionary:
 	var frame := Node3D.new()
 	frame.name = "near_grass"
 	frame.rotation.x = -PI / 2.0
@@ -1177,34 +1188,48 @@ func _grass_meshes(scene: Dictionary, surfaces: Dictionary, files: Dictionary, r
 			continue
 		var grass_material: ShaderMaterial = _object_material(surface.material).duplicate()
 		grass_material.set_shader_parameter("use_clump_tint",true)
+		var fade := Vector2(float(_grass_settings.get("fade_start",7000)),float(_grass_settings.get("fade_end",8750)))
+		grass_material.set_shader_parameter("grass_fade",fade)
 		var local := _basis(draw.effective_world_source)
-		var batch := MultiMesh.new()
-		batch.transform_format = MultiMesh.TRANSFORM_3D
-		batch.use_colors = true
-		batch.mesh = mesh
-		batch.instance_count = points.size()
-		for index in points.size():
-			var p: Array = points[index]
-			if p.size()!=10:
+		var chunks := {}
+		for point in points:
+			if not point is Array or point.size()!=10:
 				_fail("grass_point",65)
 				return {}
-			var n := Vector3(float(p[7]),float(p[8]),float(p[9])).normalized()
-			var align := Basis(Quaternion(Vector3(0,0,1),n))
-			var turn := Basis(Vector3(0,0,1),float(p[3]))
-			var scale := Vector3(float(p[4]),float(p[4]),float(p[5]))
-			var matrix := Transform3D((align*turn).scaled_local(scale),Vector3(float(p[0]),float(p[1]),float(p[2])))
-			batch.set_instance_transform(index,matrix*local)
-			batch.set_instance_color(index, Color(float(p[6]),float(p[6]),float(p[6]),1.0))
-		var node := MultiMeshInstance3D.new()
-		node.multimesh = batch
-		node.material_override = grass_material
-		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		frame.add_child(node)
+			var key_chunk := Vector2i(floori(float(point[0])/2048.0),floori(float(point[1])/2048.0))
+			if not chunks.has(key_chunk): chunks[key_chunk] = []
+			chunks[key_chunk].append(point)
+		for key_chunk in chunks:
+			var clumps: Array = chunks[key_chunk]
+			var origin := Vector3((float(key_chunk.x)+0.5)*2048.0,(float(key_chunk.y)+0.5)*2048.0,float(clumps[0][2]))
+			var batch := MultiMesh.new()
+			batch.transform_format = MultiMesh.TRANSFORM_3D
+			batch.use_colors = true
+			batch.mesh = mesh
+			batch.instance_count = clumps.size()
+			for index in clumps.size():
+				var p: Array = clumps[index]
+				var n := Vector3(float(p[7]),float(p[8]),float(p[9])).normalized()
+				var align := Basis(Quaternion(Vector3(0,0,1),n))
+				var turn := Basis(Vector3(0,0,1),float(p[3]))
+				var scale := Vector3(float(p[4]),float(p[4]),float(p[5]))
+				var matrix := Transform3D((align*turn).scaled_local(scale),Vector3(float(p[0]),float(p[1]),float(p[2]))-origin)
+				batch.set_instance_transform(index,matrix*local)
+				batch.set_instance_color(index, Color(float(p[6]),float(p[6]),float(p[6]),1.0))
+			var node := MultiMeshInstance3D.new()
+			node.position = origin
+			node.multimesh = batch
+			node.material_override = grass_material
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			# Distance fading is per fragment; the culling range conservatively
+			# encloses the whole 2048 BU batch and ignores height via generous slack.
+			node.visibility_range_end = fade.y+2100.0
+			frame.add_child(node)
+			meshes += 1
 		triangles += count*points.size()
-		meshes += 1
 		used[key] = points.size()
 	if meshes>0:
-		_world.add_child(frame)
+		(parent if parent != null else _world).add_child(frame)
 	else:
 		frame.free()
 	var missing := []
@@ -1555,6 +1580,10 @@ func _stream_mount(key: String, spec: Dictionary) -> void:
 		_load_objects(pin, seen, holder)
 		if _fail_code != 0:
 			return
+	if spec.has("grass"):
+		_stream_grass[key] = _load_grass(spec.grass,holder)
+		if _fail_code != 0:
+			return
 	_stream_cell_roots[key] = holder
 
 
@@ -1565,6 +1594,7 @@ func _stream_apply(message: Dictionary) -> void:
 			_world.remove_child(holder)
 			holder.queue_free()
 			_stream_cell_roots.erase(key)
+			_stream_grass.erase(key)
 			_terrain_cells.erase(key)
 	var entries: Dictionary = message.get("mount", {})
 	for key in entries:
@@ -1587,6 +1617,14 @@ func _stream_apply(message: Dictionary) -> void:
 		LodRingLayer.add_near_skirt(_stream_skirts, _terrain_cells, skirt_page, 1500.0, 0.0)
 		for node in _stream_skirts.get_children():
 			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_stream_grass_frame = {}
+	var center: Array = message.center
+	for key in _stream_grass:
+		var parts := str(key).split(",")
+		var in_near := absi(int(parts[0])-int(center[0]))<=1 and absi(int(parts[1])-int(center[1]))<=1
+		var node := (_stream_cell_roots[key] as Node3D).get_node_or_null("near_grass") as Node3D
+		if node != null: node.visible = in_near
+		if in_near: _stream_grass_frame[key] = _stream_grass[key]
 	var size := int(message.size)
 	var radius := size >> 1
 	var origin := Vector2i(int(message.center[0]) - radius, int(message.center[1]) - radius)
@@ -1612,7 +1650,7 @@ func _stream_process() -> void:
 		_shoot()
 		if _fail_code == 0:
 			_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq,
-				"frame": _frames.pop_back(), "resident_keys": _stream_cell_roots.keys()})
+				"frame": _frames.pop_back(), "resident_keys": _stream_cell_roots.keys(),"grass_cells":_stream_grass_frame})
 		_stream_pending = {}
 		return
 	var request := _stream_directory.path_join("request-%d.json" % (_stream_seq + 1))
@@ -1646,7 +1684,7 @@ func _stream_process() -> void:
 		_stream_pending = message
 	else:
 		_stream_publish("%d.json" % _stream_seq, {"ok": true, "seq": _stream_seq,
-			"camera": _applied_camera, "ground": _pose_ground, "resident_keys": _stream_cell_roots.keys()})
+			"camera": _applied_camera, "ground": _pose_ground, "resident_keys": _stream_cell_roots.keys(),"grass_cells":_stream_grass_frame})
 
 
 func _begin_pose() -> void:
@@ -1734,7 +1772,9 @@ func _shoot() -> void:
 	_frames.append({"id": str(pose.id), "path": path, "bytes": png.size(),
 		"sha256": digest, "width": image.get_width(), "height": image.get_height(),
 		"camera": _applied_camera, "ground": _pose_ground,
-		"elapsed_ms": (Time.get_ticks_usec() - _pose_started_us) / 1000.0})
+		"elapsed_ms": (Time.get_ticks_usec() - _pose_started_us) / 1000.0,
+		"gpu_viewport_ms":RenderingServer.viewport_get_measured_render_time_gpu(_viewport.get_viewport_rid()),
+		"cpu_viewport_ms":RenderingServer.viewport_get_measured_render_time_cpu(_viewport.get_viewport_rid())})
 
 
 ## ---- Starfield BTD terrain source -------------------------------------------

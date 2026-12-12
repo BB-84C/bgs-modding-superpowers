@@ -1072,8 +1072,10 @@ def main(argv=None):
     # 3. Frozen asset root and the object package.
     root = out / "root"
     root.mkdir(exist_ok=True)
-    archives = [args.data_dir / name
-                for name in list(GAMES[args.game]["meshes"]) + list(GAMES[args.game]["textures"])]
+    sources = list(GAMES[args.game]["meshes"]) + list(GAMES[args.game]["textures"])
+    if args.grass and args.game == "fallout4":
+        sources.append("Fallout4 - Materials.ba2")
+    archives = [args.data_dir / name for name in sources]
     missing_archives = [str(path) for path in archives if not path.is_file()]
     if missing_archives:
         raise SystemExit("missing archives: %s" % ", ".join(missing_archives))

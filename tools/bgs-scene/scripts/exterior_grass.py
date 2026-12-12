@@ -1,4 +1,5 @@
 """Deterministic near LAND grass preview using the daemon's authored LTEX/GRAS data."""
+import configparser
 import hashlib
 import math
 import random
@@ -7,9 +8,40 @@ import struct
 import time
 from pathlib import Path
 
-MAX_INSTANCES = 12_000
+MAX_INSTANCES = 24_300
+MAX_CELL_INSTANCES = 2700
 MAX_SHAPES = 48
-SPACING = 64
+DEFAULT_SPACING = 20
+
+
+def settings(game, data_dir):
+    """Read only shipped defaults and High quality presets, not player configuration."""
+    stock = Path(data_dir).parent
+    game_ini='Fallout4_Default.ini' if game=='fallout4' else 'Skyrim_Default.ini'
+    config=configparser.ConfigParser(interpolation=None,strict=False)
+    for file in (stock/game_ini,stock/'High.ini'):
+        if file.is_file():
+            try:
+                config.read(file,encoding='utf-8-sig')
+            except (configparser.Error,UnicodeError):
+                pass
+    def f(name,fallback):
+        try:
+            value=config.getfloat('Grass',name,fallback=fallback)
+            return value if math.isfinite(value) else fallback
+        except ValueError:
+            return fallback
+    maximum=f('fGrassMaxStartFadeDistance',7000.)
+    minimum=f('fGrassMinStartFadeDistance',400. if game=='fallout4' else 0.)
+    start=max(256.,min(32000.,max(minimum,min(maximum,f('fGrassStartFadeDistance',4000. if game=='fallout4' else 7000.)))))
+    band=max(128.,min(8192.,f('fGrassFadeRange',start/4)))
+    return dict(spacing=max(12,min(128,round(f('iMinGrassSize',DEFAULT_SPACING)))),fade_start=start,fade_end=start+band,
+                defaults=game_ini,preset='High.ini')
+
+
+def archive_names(game, assets):
+    """Classic object dependency archives; FO4 ships grass BGSMs separately."""
+    return [*assets['meshes'],*assets['textures'],*(['Fallout4 - Materials.ba2'] if game=='fallout4' else [])]
 
 
 def _tri(a,b,c,d,x,y):
@@ -65,7 +97,7 @@ def _water_ok(spec, water, height):
     return True
 
 
-def scatter(doc, water, *, cap=MAX_INSTANCES):
+def scatter(doc, water, *, cap=MAX_INSTANCES, spacing=DEFAULT_SPACING):
     """Return native XYZ, yaw radians, two scales, tint and native normal per clump."""
     import bgs_scene_worker as W
     data=doc.get('grass') or {}
@@ -77,7 +109,7 @@ def scatter(doc, water, *, cap=MAX_INSTANCES):
     world=doc.get('worldspace') or {}
     seed_base=f"{world.get('file','')}:{world.get('formId','')}".casefold()
     budget=min(MAX_INSTANCES,cap)
-    cell_budget=(budget+max(1,len(cells))-1)//max(1,len(cells))
+    cell_budget=MAX_CELL_INSTANCES
     for cell in cells:
         cell_placed=0
         gx,gy=cell['grid']; rows=heights.get((gx,gy))
@@ -102,7 +134,7 @@ def scatter(doc, water, *, cap=MAX_INSTANCES):
             dense[row.get('layerIndex')]=row_weights
         quadrants={q:[l for l in cell.get('layers',[]) if l.get('quadrant')==q] for q in range(4)}
         rng=random.Random(int.from_bytes(hashlib.sha256(f'{seed_base}:{gx}:{gy}'.encode()).digest()[:8],'big'))
-        candidates=[(x+SPACING/2,y+SPACING/2) for y in range(0,4096,SPACING) for x in range(0,4096,SPACING)]
+        candidates=[(x+spacing/2,y+spacing/2) for y in range(0,4096-spacing+1,spacing) for x in range(0,4096-spacing+1,spacing)]
         rng.shuffle(candidates)
         for x,y in candidates:
             q=(x>=2048)+2*(y>=2048)
@@ -123,7 +155,7 @@ def scatter(doc, water, *, cap=MAX_INSTANCES):
             key,spec=choices[rng.randrange(len(choices))]
             if rng.random()>=_bounded(spec.get('density'),100.)/100:
                 continue
-            jitter=_bounded(spec.get('positionRange'),SPACING/2-1)
+            jitter=_bounded(spec.get('positionRange'),spacing/2-1)
             x+=rng.uniform(-jitter,jitter); y+=rng.uniform(-jitter,jitter)
             z,dx,dy=_sample(h,33,x/128,y/128)
             slope=math.degrees(math.atan(math.hypot(dx,dy)/128))
@@ -156,7 +188,8 @@ def build(args,out,land,water,freeze,export):
     data=land.get('grass') or {}; specs=data.get('gras') or {}
     heights={tuple(row['cell']):row['height_bu'] for row in (water or {}).get('planes',[])
              if row.get('scope')=='near' and len(row.get('cell',[]))==2}
-    placed=scatter(land,heights); ready=[]; skipped=[]
+    config=settings(args.game,args.data_dir)
+    placed=scatter(land,heights,spacing=config["spacing"]); ready=[]; skipped=[]
     for key,points in sorted(placed.items()):
         model=specs[key]['modelLogical'].replace('\\','/').casefold()
         if not re.fullmatch(r'meshes/(?:[a-z0-9 ._()-]+/)+[a-z0-9 ._()-]+\.nif',model) or '..' in model.split('/'):
@@ -171,7 +204,7 @@ def build(args,out,land,water,freeze,export):
             package=None
     rows=[dict(gras=key,model=model,points=points) for key,model,points in ready]
     pin_path=Path(out)/'grass.json'
-    W.write_new_json(pin_path,dict(schema='bgs-scene-near-grass/v1',package=package,rows=rows,skipped=skipped,
+    W.write_new_json(pin_path,dict(schema='bgs-scene-near-grass/v1',settings=config,package=package,rows=rows,skipped=skipped,
         availability='authored' if land.get('grass') is not None else 'daemon_grass_metadata_unavailable',
         planned=sum(len(row['points']) for row in rows),build_ms=round((time.perf_counter()-started)*1000,2)))
     return W.pin(pin_path)
