@@ -135,6 +135,67 @@ def roster_from_pipe(pipe, file_name, worldspace, grid_min, grid_max, max_refs=1
     return rows
 
 
+def _large_ref_children(pipe, location, path, *, optional=False):
+    result = []
+    while True:
+        reply = pipe.call('elements.children', {**location, 'path': path, 'limit': 512, 'offset': len(result)})
+        if not reply.get('ok'):
+            error = reply.get('error') or {}
+            if optional and error.get('code') in ('element_not_found', 'path_not_found'):
+                return []
+            raise ValueError('Cannot read Starfield large-reference index: %s' % error)
+        data = reply['result']
+        rows = data.get('children', [])
+        result.extend(rows)
+        if not data.get('truncated'):
+            return result
+        if not rows:
+            raise ValueError('Empty continuation in Starfield large-reference index')
+
+
+def starfield_large_refs(pipe, file_name, worldspace, grid, existing):
+    """RNAM buckets describe occupied cells; each entry points to the REFR's source cell."""
+    base = {'file': file_name, 'formId': worldspace}
+    winning = SF.call(pipe, 'records.winning_override', base)['locator']
+    winner = {'file': winning['file'], 'formId': winning['formId']}
+    locations = [base] if winner == base else [winner, base]
+    x0,y0,x1,y1 = grid
+    already = {row['refr'] for row in existing}
+    targets = {}
+    index_cells = 0
+    for location in locations:
+        for row in _large_ref_children(pipe, location, 'Large References', optional=True):
+            match = re.fullmatch(r'X: (-?\d+), Y: (-?\d+)', row['object'].get('summary', ''))
+            if not match:
+                raise ValueError('Malformed Starfield RNAM coverage cell')
+            x, y = map(int, match.groups())
+            if not (x0 <= x <= x1 and y0 <= y <= y1):
+                continue
+            index_cells += 1
+            path = row['locator']['path'] + '\\References'
+            for item in _large_ref_children(pipe, location, path):
+                ref = re.fullmatch(r'\[REFR:([0-9A-Fa-f]{8})\]', item['object'].get('summary', ''))
+                if ref is None:
+                    continue
+                identifier = ref[1].upper()
+                if identifier in already or identifier in targets:
+                    continue
+                fields = {child['object']['name']: child['object'].get('value') for child in
+                          _large_ref_children(pipe, location, item['locator']['path'])}
+                targets[identifier] = int(fields['X']), int(fields['Y'])
+    cells = {}
+    for identifier, coord in targets.items():
+        cells.setdefault(coord, set()).add(identifier)
+    added = {}
+    for coord, identifiers in sorted(cells.items()):
+        for row in roster_from_pipe(pipe, file_name, worldspace, coord, coord):
+            if row['refr'] in identifiers and row.get('model'):
+                added[row['refr']] = row
+    return list(added.values()), {'indexCells': index_cells, 'sourceCells': len(cells),
+        'candidates': len(targets), 'added': len(added), 'addedRefs': sorted(added),
+        'unresolvedRefs': sorted(targets.keys() - added.keys())}
+
+
 def ring_rect(grid_min, grid_max, level, margin):
     """The tile-aligned cell rectangle of one LOD level, `margin` tiles around the block."""
     x0 = (min(grid_min[0], grid_max[0]) // level - margin) * level
@@ -400,6 +461,35 @@ def partition_starfield_placements(instances, limit=STARFIELD_PACKAGE_PLACEMENTS
     return batches
 
 
+STARFIELD_PACKAGE_INPUT_BYTES = 512 * 1024 * 1024
+
+
+def plan_starfield_byte_batches(instances, model_assets, sizes, *, cdb_bytes,
+                                byte_limit=STARFIELD_PACKAGE_INPUT_BYTES):
+    """Cut existing spatial batches at actual file-union byte boundaries."""
+    result, estimates = [], []
+    for initial in partition_starfield_placements(instances):
+        groups = {}
+        for row in initial:
+            groups.setdefault(row['logical'], []).append(row)
+        current, seen, used = [], set(), cdb_bytes
+        for logical, rows in groups.items():
+            # Native reads remain authoritative: an unavailable file has no TOC
+            # bytes, and over-limit single models still reach native admission.
+            edges = model_assets[logical]
+            added = sum(sizes.get(path, 0) for path in edges - seen)
+            if current and added + used > byte_limit:
+                result.append(current); estimates.append(used)
+                current, seen, used = [], set(), cdb_bytes
+                added = sum(sizes.get(path, 0) for path in edges)
+            current.extend(rows)
+            seen.update(edges)
+            used += added
+        if current:
+            result.append(current); estimates.append(used)
+    return result, estimates
+
+
 STARFIELD_INPUT_SPILL = "resource_limit:Scene distinct actual input byte budget exceeded"
 
 
@@ -449,7 +539,8 @@ def scan_starfield_dependencies(args, out, root, freeze, models, instances):
 
     def scan():
         nonlocal scan_s, invocation_count
-        missing, skipped = set(), []
+        missing, skipped, inventory = set(), [], {}
+        have_inventory = True
         started = time.monotonic()
         for i, placements in enumerate(lists, start=1):
             invocation_count += 1
@@ -462,8 +553,14 @@ def scan_starfield_dependencies(args, out, root, freeze, models, instances):
             validated = W._checked_missing_report(payload, evidence)['data']
             missing.update(validated['missing_assets'])
             skipped.extend(validated['skipped'])
+            if 'model_assets' in validated:
+                for model, paths in validated['model_assets'].items():
+                    inventory.setdefault(model, set()).update(paths)
+            else:
+                have_inventory = False
         scan_s += time.monotonic() - started
-        return {'ok': True, 'data': {'missing_assets': sorted(missing), 'skipped': skipped}}
+        return {'ok': True, 'data': {'missing_assets': sorted(missing), 'skipped': skipped},
+                'model_assets': inventory if have_inventory else None}
 
     def materialize(paths):
         nonlocal freeze_s
@@ -474,10 +571,10 @@ def scan_starfield_dependencies(args, out, root, freeze, models, instances):
     report, _, files = W.materialize_until_complete(scan, root, materialize)
     return {'scannerInvocations': invocation_count, 'modelLists': len(lists),
             'materializedDependencies': len(files), 'scan_s': round(scan_s, 2),
-            'freeze_s': round(freeze_s, 2), 'convergence': report.get('asset_convergence')}
+            'freeze_s': round(freeze_s, 2), 'convergence': report.get('asset_convergence')}, report.get('model_assets')
 
 
-def export_starfield_chains(batches, export, *, workers):
+def export_starfield_chains(batches, export, *, workers, consumer=None):
     """Distinct primary chains can export concurrently; committed draw order must not change."""
     def chain(item):
         primary, batch = item
@@ -486,12 +583,17 @@ def export_starfield_chains(batches, export, *, workers):
         while batch:
             label = first if not outputs else '%s-spill-%03d' % (first, len(outputs))
             package, info, batch = export(batch, label)
+            if consumer is not None:
+                info["handoff"] = consumer(package)
             outputs.append((package, info))
         return outputs
 
     tasks = list(enumerate(batches, start=1))
     if not tasks:
         return [], []
+    if consumer is not None:
+        done = [part for task in tasks for part in chain(task)]
+        return [], [item[1] for item in done]
     with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
         done = [part for group in pool.map(chain, tasks) for part in group]
     return [item[0] for item in done], [item[1] for item in done]
@@ -517,15 +619,17 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
             "--max-scene-models", str(STARFIELD_PACKAGE_PLACEMENTS),
             "--max-scene-instances", str(STARFIELD_PACKAGE_PLACEMENTS), "--max-scene-draws", "65536"]
 
+    native_collect = b"--collect-missing" in args.exporter.read_bytes()
+
     def run_export():
         nonlocal attempt, native_s
         attempt += 1
         # Keep the last usable output until native publication of its replacement.
-        candidate = out / (label + "-candidate")
+        candidate = package if native_collect else out / (label + "-candidate")
         tick = time.monotonic()
         payload = W._exporter_payload(args.exporter, argv + ["--out", str(candidate)])
         native_s += time.monotonic() - tick
-        if payload.get("ok") is True:
+        if payload.get("ok") is True and not native_collect:
             if package.exists():
                 shutil.rmtree(package)
             candidate.rename(package)
@@ -586,25 +690,29 @@ def export_starfield_batch(args, out, root, freeze, unavailable, models, batch, 
     return pin(package / "scene.json"), info, carry
 
 
-def build_starfield(args):
-    """Same exterior job shape; BTD replaces LAND, not the roster or renderer."""
-    started = time.monotonic()
-    out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    root = out / "root"
-    root.mkdir()
-    args.file = args.file or GAMES[args.game]["master"]
-    if not args.xedit_pid:
-        raise ValueError("Starfield worldspace build needs the live WRLD and LTEX records")
-    grid = (*args.grid_min, *args.grid_max)
+def starfield_frozen_assets(args, root, *, atomic_members=False):
+    """One archive index and frozen root for every request of one Starfield world."""
     # Stock BA2s are the same archive/loose source used by the shared worldspace path.
     archives = sorted((p for p in args.data_dir.glob("*.ba2")
                        if not p.name.lower().startswith("starfield - voices")),
                       key=lambda p: ("patch" not in p.name.lower(), p.name.lower()))
     index = FREEZE.ArchiveIndex(args.bgs_archive, archives)
     index.prefill()
-    index_s = round(time.monotonic() - started, 2)
     unavailable = set()
+    member_cache = args.frozen_members
+    reuse = dict(hits=0, published=0, bypassed=0, extraction_s=0.0)
+
+    def publish(source, target):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if atomic_members:
+            tmp = target.with_name(target.name + ".freeze-tmp")
+            try:
+                W._link_or_copy(source, tmp)
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
+        else:
+            W._link_or_copy(source, target)
 
     def freeze(paths, *, required=False):
         archived = []
@@ -618,27 +726,98 @@ def build_starfield(args):
                 continue
             loose = args.data_dir / path
             if loose.is_file():
-                (root / path).parent.mkdir(parents=True, exist_ok=True)
-                W._link_or_copy(loose, root / path)
+                publish(loose, root / path)
             elif path in index.found:
+                cached = member_cache / path if member_cache else None
+                if cached is not None and cached.is_file():
+                    target = root / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.link(cached, target)
+                        reuse["hits"] += 1
+                        continue
+                    except OSError:
+                        reuse["bypassed"] += 1
                 archived.append(path)
             else:
                 unavailable.add(path)
-        index.ensure_grouped(root, archived,
-                             workers=max(1, min(12, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "6")))))
+        if archived:
+            tick = time.monotonic()
+            workers = max(1, min(12, int(os.environ.get("BGS_SCENE_FREEZE_WORKERS", "6"))))
+            if atomic_members:
+                staging = root / ".member-stage"
+                staging.mkdir()
+                try:
+                    index.ensure_grouped(staging, archived, workers=workers)
+                    for member in dict.fromkeys(archived):
+                        destination = root / member
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(staging / member, destination)
+                finally:
+                    shutil.rmtree(staging)
+            else:
+                index.ensure_grouped(root, archived, workers=workers)
+            reuse["extraction_s"] += time.monotonic() - tick
+        if member_cache:
+            # Only fully extracted files enter the leased sibling cache. A
+            # cross-volume setup bypasses the cache, never copies twice.
+            for path in archived:
+                target = member_cache / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(root / path, target)
+                    reuse["published"] += 1
+                except FileExistsError:
+                    pass
+                except OSError:
+                    reuse["bypassed"] += 1
         if required and any(not (root / path).is_file() for path in paths):
             raise ValueError("Required Starfield terrain assets are missing: %s" %
                              [path for path in paths if not (root / path).is_file()])
+
+    return freeze, unavailable, reuse
+
+
+def build_starfield(args):
+    """Same exterior job shape; BTD replaces LAND, not the roster or renderer."""
+    started = time.monotonic()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    root = out / "root"
+    root.mkdir()
+    args.file = args.file or GAMES[args.game]["master"]
+    if not args.xedit_pid:
+        raise ValueError("Starfield worldspace build needs the live WRLD and LTEX records")
+    grid = (*args.grid_min, *args.grid_max)
+    freeze, unavailable, reuse = starfield_frozen_assets(args, root)
+    index_s = round(time.monotonic() - started, 2)
 
     t = time.monotonic()
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         files = SF.call(pipe, "files.list", {}).get("files", [])
         rows = roster_from_pipe(pipe, args.file, args.worldspace, args.grid_min, args.grid_max)
+        additions, large_refs = starfield_large_refs(pipe, args.file, args.worldspace, grid, rows)
+        rows.extend(additions)
         roster_s = round(time.monotonic() - t, 2)
         diagnostic = args.diagnostic or args.exporter.with_name("bgs-scene.exe")
         terrain, terrain_receipt = SF.build(
             pipe, args.file, args.worldspace, lambda form: W._file_for_form_id(files, form),
             args.terrain, diagnostic, root, out, grid, lambda paths: freeze(paths, required=True))
+        from exterior_water import starfield_water_sources, starfield_persistent_water
+        persistent = starfield_persistent_water(pipe,args.file,args.worldspace,roster_row)
+        x0,y0,x1,y1 = grid
+        candidates = list({row['refr']:row for row in rows if abs(row['translation'][2]) <= 5000}.values())
+        extra = [row for row in persistent if x0 <= math.floor(row['translation'][0]/100) <= x1
+                 and y0 <= math.floor(row['translation'][1]/100) <= y1 and abs(row['translation'][2])<=5000]
+        candidates = list({row['refr']:row for row in (*candidates,*extra)}.values())
+        # The finite view already meshes the entire authored BTD. Keep water visible in
+        # that same footprint without expanding the expensive placed-object roster.
+        water, water_refs = starfield_water_sources(pipe, args.file, args.worldspace,
+                                                   terrain_receipt['authoredCellGrid'], candidates,
+                                                   lambda form: W._file_for_form_id(files, form))
+    from exterior_water import starfield_water_meshes
+    starfield_water_meshes(water, water_refs, freeze, diagnostic, root)
+    water_pin = W.write_new_json(out/'water.json', water) if water['planes'] or water['meshes'] else None
     (out / "roster.json").write_text(json.dumps(rows), encoding="utf-8")
     # GRID queries may return the same persistent placement in more than one cell.
     rows = list({row["refr"]: row for row in rows if abs(row["translation"][2]) <= 5000}.values())
@@ -646,6 +825,11 @@ def build_starfield(args):
     models, instances, markers, effects = W.build_cell_scene(rows, full_form_ids=True, water_deferred=deferred)
     roster = {"rows": len(rows), "models": len(models), "instances": len(instances),
               "markers": markers, "effects": effects, "water_surface_deferred": len(deferred)}
+    accepted = {e["refr"] for e in water["water_projected_approx"] if e["status"] == "water_projected_approx"}
+    deferred = [row for row in deferred if row["refr"] not in accepted]
+    roster["water_surface_deferred"] = len(deferred)
+    roster["water_projected_approx"] = len(accepted)
+    roster["largeReferences"] = large_refs
     if deferred:
         (out / "water_surface_deferred.json").write_text(json.dumps(deferred, indent=1), encoding="utf-8")
     batches = partition_starfield_placements(instances)
@@ -654,20 +838,24 @@ def build_starfield(args):
     model_freeze_s = round(time.monotonic() - t, 2)
     t = time.monotonic()
     shared_scan = bool(batches and b"--collect-missing" in args.exporter.read_bytes())
-    discovery = scan_starfield_dependencies(args, out, root, freeze, models, instances) if shared_scan else {}
+    discovery, inventory = scan_starfield_dependencies(args, out, root, freeze, models, instances) if shared_scan else ({}, None)
+    estimates = None
+    if inventory is not None and set(inventory) == set(models):
+        paths = {path for assets in inventory.values() for path in assets}
+        sizes = {}
+        for name in paths:
+            path = root / name
+            if path.is_file():
+                sizes[name] = path.stat().st_size
+        cdb = args.cdb or root / SF.CDB
+        batches, estimates = plan_starfield_byte_batches(instances, inventory, sizes,
+                                                         cdb_bytes=cdb.stat().st_size if cdb.is_file() else 0)
     parallel = max(1, min(3, int(os.environ.get("BGS_SCENE_STARFIELD_EXPORT_WORKERS", "3")))) if shared_scan else 1
 
     def export(batch, label):
         return export_starfield_batch(args, out, root, freeze, unavailable, models, batch, label, grid,
                                       scan=not shared_scan)
 
-    export_tick = time.monotonic()
-    package_pins, parts = export_starfield_chains(batches, export, workers=parallel)
-    export_wall_s = round(time.monotonic() - export_tick, 2)
-    package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
-    package_info["dependencyClosure"] = discovery
-    package_info["exportWorkers"] = min(parallel, len(batches))
-    export_s = round(time.monotonic() - t, 2)
     # Preview registration follows the centered BTDB v6 calibration, not engine overlay simulation.
     x0, y0, x1, y1 = grid
     cx = (x0 + x1 + 1) * 50.0
@@ -680,18 +868,44 @@ def build_starfield(args):
            "poses": [{"id": "starfield-exterior", "camera": {
                "eye": args.eye or [cx - span * .35, z + span * .35, -cy + span * .45],
                "look_at": args.look_at or [cx, z, -cy], "up": [0, 1, 0], "fov": args.fov}}]}
+    if water_pin:
+        job['water_planes'] = water_pin
+    consume = None
+    if args.package_stream:
+        from exterior_stream_control import PackageDelivery
+        job["package_stream"] = str(args.package_stream)
+        W.write_atomic_json(out / "job.json", job)
+        delivery = PackageDelivery(args.package_stream, out, args.stream_timeout)
+        consume = delivery.mount
+        parallel = 1
+
+    export_tick = time.monotonic()
+    package_pins, parts = export_starfield_chains(batches, export, workers=parallel, consumer=consume)
+    export_wall_s = round(time.monotonic() - export_tick, 2)
+    package_info = parts[0] if len(parts) == 1 else {"parts": parts} if parts else {}
+    package_info["dependencyClosure"] = discovery
+    reuse["extraction_s"] = round(reuse["extraction_s"], 3)
+    package_info["frozenMembers"] = reuse
+    package_info["exportWorkers"] = min(parallel, len(batches))
+    package_info["bytePlan"] = {"estimatedBytes": estimates, "initialPackages": len(batches),
+                                "nativeSpillPackages": len(parts) - len(batches)}
+    export_s = round(time.monotonic() - t, 2)
     if len(package_pins) == 1:
         job["package"] = package_pins[0]
     elif package_pins:
         job["packages"] = package_pins
-    (out / "job.json").write_text(json.dumps(job, indent=1), encoding="utf-8")
+    if not args.package_stream:
+        W.write_atomic_json(out / "job.json", job)
     summary = {"job": str(out / "job.json"), "roster": roster, "btd": terrain_receipt,
+               "water": {"planes": len(water["planes"]),"meshes":water["water_projected_approx"]},
                "package": package_info, "timings": {"archive_index_s": index_s, "roster_s": roster_s,
                "btd_s": terrain_receipt["elapsed_s"], "model_freeze_s": model_freeze_s,
                 "dependency_scan_s": discovery.get("scan_s", 0), "dependency_freeze_s": discovery.get("freeze_s", 0),
                 "export_only_wall_s": export_wall_s,
                 "native_export_sum_s": round(sum(p["native_export_s"] for p in parts), 2), "export_s": export_s}}
-    (out / "build.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    W.write_atomic_json(out / "build.json", summary)
+    if consume is not None:
+        delivery.finish()
     return 0
 
 
@@ -702,6 +916,9 @@ def main(argv=None):
     parser.add_argument("--roster-json", type=Path, default=None)
     parser.add_argument("--game", default="skyrim-se-classic", choices=sorted(GAMES))
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--frozen-members", type=Path)
+    parser.add_argument("--package-stream", type=Path)
+    parser.add_argument("--stream-timeout", type=float, default=180.0)
     parser.add_argument("--bgs-archive", type=Path, required=True)
     parser.add_argument("--exporter", type=Path, required=True)
     parser.add_argument("--terrain", type=Path, required=True)

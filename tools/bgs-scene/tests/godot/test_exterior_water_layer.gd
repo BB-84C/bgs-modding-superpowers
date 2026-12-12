@@ -17,6 +17,21 @@ func _initialize() -> void:
 		and a.material_override == b.material_override \
 		and a.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF \
 		and not malformed.ok and malformed.code == "duplicate_plane" and parent.get_child_count() == 1
+	var water_cell := Node3D.new()
+	parent.add_child(water_cell)
+	var triangle := {"positions": [[1,2,3], [5,2,3], [3,8,3]], "indices": [0,1,2], "material": "sf"}
+	var palette := {"sf": {"shallow_rgb":[80,88,78], "deep_rgb":[80,88,78], "shallow_alpha":0.43,
+		"reflectivity": 0.7, "fresnel":0.16, "depth_bu":5, "depth_units":"starfield-meters"}}
+	var mesh_layer := {"schema": Water.SCHEMA, "planes":[], "meshes":[triangle], "materials":palette}
+	var mesh_report := Water.attach(water_cell,mesh_layer)
+	var authored := water_cell.get_node("water_planes").get_child(0) as MeshInstance3D
+	var arrays: Array = authored.mesh.surface_get_arrays(0)
+	ok = ok and mesh_report.meshes == 1 and arrays[Mesh.ARRAY_VERTEX][0] == Vector3(1,3,-2) \
+		and arrays[Mesh.ARRAY_INDEX] == PackedInt32Array([0,1,2]) \
+		and authored.material_override.get_shader_parameter("depth_bu") == 5.0
+	triangle.indices = [0,1,3]
+	ok = ok and Water.attach(water_cell,mesh_layer).get("code") == "water_mesh_index"
+	water_cell.free()
 	parent.free()
 	if not ok:
 		printerr("water planes: extent, native height, optional LOD, or atomic rejection mismatch")

@@ -58,21 +58,24 @@ export class ExteriorStream {
     inflight = new Map();
     tail = Promise.resolve();
     child;
+    requestTimeoutMs;
     ready;
     exited;
     constructor(config, input) {
+        this.requestTimeoutMs = input.game === "starfield" ? Math.max(50_000, config.jobTimeoutSeconds * 1_000) : 50_000;
         if (!config.godot)
             throw new Error("streaming requires BGS_SCENE_GODOT");
         const path = join(config.workRoot, "stream.json");
         writeFileSync(path, JSON.stringify({ schema: "bgs-scene-exterior-stream/v1", grid: input.grid,
-            window_size: input.size, poses: [{ id: "initial", camera: input.camera, ground_offset_bu: 180 }] }), { flag: "wx" });
+            window_size: input.size, poses: [{ id: "initial", camera: input.camera, ...(input.game === "starfield" ? {} : { ground_offset_bu: 180 }) }] }), { flag: "wx" });
         const err = openSync(join(config.workRoot, "stream.stderr.log"), "wx");
         try {
             this.child = spawn(config.python, ["-X", "utf8", "-B", config.script, "stream-exterior", "--interactive",
                 "--config", path, "--work-root", config.workRoot, "--session-id", config.sessionId, "--game", input.game,
                 ...(input.assetSource ? ["--asset-source", input.assetSource] : []),
+                ...(input.frozenMembers ? ["--frozen-members", input.frozenMembers] : []),
                 "--xedit-pid", String(input.xeditPid), "--worldspace", input.worldspace, "--data-dir", input.dataDir,
-                "--exporter", input.exporter, "--terrain", input.terrain || join(dirname(input.exporter), "bgs-scene-terrain.exe"),
+                "--exporter", input.exporter, "--terrain", input.terrain || join(dirname(input.exporter), input.game === "starfield" ? "bgs-scene-btd.exe" : "bgs-scene-terrain.exe"),
                 "--bgs-archive", input.archive, "--godot", config.godot, "--product-root", config.productRoot,
                 "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex),
                 "--width", String(config.width ?? 1280), "--height", String(config.height ?? 720)], { cwd: config.workRoot, windowsHide: true, stdio: ["pipe", "pipe", err] });
@@ -127,7 +130,7 @@ export class ExteriorStream {
             const reply = new Promise((resolve, reject) => this.inflight.set(seq, { resolve, reject }));
             this.child.stdin.write(JSON.stringify({ ...fields, seq, op }) + "\n");
             try {
-                return await waitFor(reply, 50_000, `exterior stream ${op} timed out`);
+                return await waitFor(reply, this.requestTimeoutMs, `exterior stream ${op} timed out`);
             }
             finally {
                 this.inflight.delete(seq);

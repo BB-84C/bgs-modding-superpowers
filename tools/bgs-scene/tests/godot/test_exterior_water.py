@@ -36,6 +36,17 @@ class WaterTests(unittest.TestCase):
         self.assertEqual(tes5['deep_alpha'], .75)
         self.assertEqual(tes5['reflection_rgb'], [0, 0, 0])
 
+    def test_starfield_paired_heights_use_100m_cells_and_keep_zero(self):
+        cells=[{'summary': '(X: 0, Y: -1)'}, {'summary': '(X: -1, Y: 2)'}]
+        heights=[{'value': '0'}, {'value': '20.000000'}]
+        self.assertEqual(water.starfield_planes(cells, heights, (0,-1,0,-1), 'world'),
+            [dict(bounds_bu=[0,100,-100,0], height_bu=0, scope='near', material='world',
+                  source='WRLD.Water Height Data')])
+        with self.assertRaisesRegex(ValueError, 'count mismatch'):
+            water.starfield_planes(cells, heights[:1], (0,-1,0,-1), 'world')
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            water.starfield_planes(cells[:1]*2, heights, (0,-1,0,-1), 'world')
+
     def test_lod_border_around_block_has_no_duplicate_or_near_cell(self):
         near = {(x,y) for x in range(4,7) for y in range(-12,-9)}
         spill = water.border_cells((4,-12),(6,-10))

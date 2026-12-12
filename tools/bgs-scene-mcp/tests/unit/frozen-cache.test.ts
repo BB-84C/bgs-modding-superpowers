@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, existsSync }
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import { frozenCacheKey, frozenCacheRoot, materializeAssetRoot, pruneFrozenCache, tryLeaseCacheEntry } from "../../src/zero-config.js";
+import { frozenCacheKey, frozenCacheRoot, leaseExteriorMembers, materializeAssetRoot, pruneFrozenCache, tryLeaseCacheEntry } from "../../src/zero-config.js";
 
 const sessionRecord = (overrides: Record<string, unknown> = {}) => ({
   schema: "xedit-session-registry/v1",
@@ -94,6 +94,30 @@ describe("frozen asset cache", () => {
       expect(existsSync(path)).toBe(true);
     } finally { release?.(); }
     expect(pruneFrozenCache(work, new Set(), { maxBytes: 0, now })).toEqual([oldest]);
+  });
+
+  it("reuses stock members across xEdit sessions and invalidates when an archive changes", () => {
+    const work = setup();
+    const dataPath = join(work, "Data");
+    mkdirSync(dataPath);
+    const archive = join(dataPath, "Test.ba2");
+    writeFileSync(archive, "first");
+    const first = sessionRecord({ dataPath });
+    const second = sessionRecord({ dataPath, sessionId: "xs_ccccccc3" });
+    const original = leaseExteriorMembers(work, "starfield", first)!;
+    writeFileSync(join(original.root, "member"), "authored");
+    expect(leaseExteriorMembers(work, "starfield", second)).toBeUndefined();
+    expect(pruneFrozenCache(work, new Set(), { maxBytes: 0 })).not.toContain(original.root);
+    original.release();
+    const warm = leaseExteriorMembers(work, "starfield", second)!;
+    expect(warm.root).toBe(original.root);
+    expect(existsSync(join(warm.root, "member"))).toBe(true);
+    warm.release();
+    writeFileSync(archive, "a different revision and size");
+    const changed = leaseExteriorMembers(work, "starfield", first)!;
+    expect(changed.root).not.toBe(original.root);
+    expect(existsSync(join(changed.root, "member"))).toBe(false);
+    changed.release();
   });
 
   it("is a no-op when no cache directory exists yet", () => {

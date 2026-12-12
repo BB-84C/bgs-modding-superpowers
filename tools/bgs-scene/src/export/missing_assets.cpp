@@ -33,9 +33,11 @@ MissingAssetReport collect(ResourceProvider& provider,const FileData* cdb,
     std::map<std::string,MaterialFiles,std::less<>> materials;
     std::shared_ptr<sfmat::Database> database;
     Json::Array skipped;
-    size_t reference_count=0;
+    std::map<std::string,std::set<std::string>,std::less<>> per_model;
+    size_t reference_count=0, observed_edges=0;
     for(const auto& model:models) {
         const auto nif_path=normalize_logical_path(model.logical_nif);
+        auto& model_paths=per_model[nif_path];
         auto record=[&](const std::string& path,std::string_view type,std::string_view material={}) {
             auto& record=missing[path];record.type=type;
             if(record.references.emplace(nif_path,model.id,std::string(material)).second&&++reference_count>262144)
@@ -43,6 +45,8 @@ MissingAssetReport collect(ResourceProvider& provider,const FileData* cdb,
         };
         auto probe=[&](std::string_view path,std::string_view type,std::string_view material={}) {
             auto logical=normalize_logical_path(path);
+            if(model_paths.insert(logical).second&&++observed_edges>262144)
+                throw Error("resource_limit","Model dependency inventory exceeds discovery budget");
             auto found=presence.find(logical);
             if(found==presence.end()) {
                 if(presence.size()>=262144)throw Error("resource_limit","Dependency count exceeds discovery budget");
@@ -146,8 +150,15 @@ MissingAssetReport collect(ResourceProvider& provider,const FileData* cdb,
         }
         details.emplace_back(Json::Object{{"logical_path",path},{"type",entry.type},{"references",std::move(refs)}});
     }
+    Json::Object model_assets;
+    for(const auto& [model,observed]:per_model) {
+        Json::Array paths;
+        for(const auto& path:observed) paths.emplace_back(path);
+        model_assets.emplace(model,std::move(paths));
+    }
     return {missing.empty(),Json::Object{{"schema","bgs-scene-missing-assets/v1"},{"complete",missing.empty()},
-        {"missing_assets",std::move(paths)},{"missing_details",std::move(details)},{"skipped",std::move(skipped)}}};
+        {"missing_assets",std::move(paths)},{"missing_details",std::move(details)},{"skipped",std::move(skipped)},
+        {"model_assets",std::move(model_assets)}}};
 }
 } // namespace
 MissingAssetReport collect_starfield_missing_assets(ResourceProvider& provider,const FileData* cdb,

@@ -1,4 +1,12 @@
-# Fallout 4 and Skyrim SE exterior stream
+# Resident exterior streaming
+
+## Starfield fixed-world BTD
+
+Use `scene_start {session, worldspace, grid, stream: true, windowSize}` with a stock read-only xEdit session. Starfield uses the same perspective `scene_camera`, `scene_capture`, `scene_status` and `scene_close` calls. Coordinates are native Starfield units with 100 units per cell (Godot Z = −native Y); the camera stays within the authored BTD footprint. The odd window has the same meaning as for LAND, clipped to that footprint. Starfield defaults to 3×3; `windowSize: 1` measures one cell, and `windowSize: 5` requests a 5×5 object window.
+
+The resident Godot worker loads BTD terrain once. Two background producers prioritize the camera cell and then the next two cells in the last movement direction (the initial heading comes from the camera). A prefetched cell is attached but hidden outside the visible window; crossing into it reveals the completed cell and does not repeat the export. Other cells in the window fill in the background. Mount ACK verifies the manifest SHA before deleting each on-disk package, and leaving a cell releases its object nodes and signed normal texture handles. Returning to a dropped cell re-exports its objects from the shared frozen cache. The camera reply lists entered cells, per-cell export/ready elapsed times, remaining pending cells, and the renderer PID. Fixed BTD terrain stays visible while object cells change. Stock fixed-world support only; MO2 and unattended CLI routes are still classic-only.
+
+## Fallout 4 and Skyrim SE exterior stream
 
 `bgs_scene_worker.py stream-exterior` runs an ordered route, or serves an interactive camera session, in one persistent Godot viewport. From MCP, start with `scene_start {session: "xs_…", worldspace: "0000003C", grid: [6,6,10,8], stream: true, windowSize: 5}`. Then drive `scene_camera {session: "sc_…", camera: {eye, look_at, up, fov}}`, `scene_capture`, `scene_status` and `scene_close`. Keep a live Fallout 4 or Skyrim SE (Classic or NG) xEdit session until scene close. Stock uses its approved game Data; MO2 uses the instance and profile recorded by xEdit, including winning plugin/VFS assets for LOD, LAND pages and objects. A missing MO2 asset does not trigger a stock fallback. The grid defines the fixed LOD envelope; requests outside the resulting coverage are refused. The MCP owns this streaming controller via stdin (EOF ends the session); it does not adopt streams from a previous MCP process. The CLI caller owns xEdit and the work root.
 

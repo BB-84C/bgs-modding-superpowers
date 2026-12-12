@@ -67,6 +67,7 @@ CLOSURE = (
     "scene_session_io.gd",
     "scene_control.gd",
     "scene_runtime.gd",
+    "signed_normal_texture.gd",
     "scene_capture_config.gd",
     "scene_package_validation.gd",
     "scene_json_admission.gd",
@@ -79,7 +80,8 @@ CLOSURE = (
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
 EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
-                    "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd")
+                    "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd",
+                    "signed_normal_texture.gd")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -2695,7 +2697,7 @@ def worldspace_terrain(exporter, explicit=None):
     return _terrain_cli(None)
 
 
-def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace_id, build_dir):
+def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace_id, build_dir, consume=None):
     """Run `exterior_job_build.py` for this grid and return its build summary.
 
     The builder is the chain's owner: this call passes the daemon, the game, the archive set and
@@ -2719,11 +2721,40 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
     else:
         argv.extend(["--ring-levels", str(getattr(args, "ring_levels", None) or "4,16")])
     if game == "starfield":
+        members = getattr(args, "frozen_members", None)
+        if members:
+            argv.extend(["--frozen-members", str(ordinary_directory(members))])
         if getattr(args, "diagnostic", None):
             argv.extend(["--diagnostic", str(args.diagnostic)])
         if args.cdb:
             argv.extend(["--cdb", str(args.cdb)])
     budget = args.job_timeout if game == "starfield" else args.job_timeout + 600
+    if consume is not None:
+        control = build_dir.parent / "package-control"
+        control.mkdir()
+        argv.extend(["--package-stream", str(control), "--stream-timeout", str(budget)])
+        log = build_dir.parent / "package-builder.log"
+        deadline = time.monotonic() + budget
+        with log.open("wb") as output:
+            producer = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                plan = build_dir / "job.json"
+                while not plan.is_file() and producer.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.05)
+                require(plan.is_file() and producer.poll() is None, "worldspace_build",
+                        "package producer did not publish a render plan: " + "\n".join(_last_lines(log)))
+                result = consume(read_json(plan), producer, deadline, log)
+                code = producer.wait(timeout=max(0, deadline - time.monotonic()))
+                require(code == 0, "worldspace_build", "package producer failed: " + "\n".join(_last_lines(log)))
+                return read_json(build_dir / "build.json"), result
+            except subprocess.TimeoutExpired as error:
+                raise WorkerError("worldspace_build_timeout", "Package handoff exceeded job budget") from error
+            finally:
+                if producer.poll() is None:
+                    producer.kill()
+                    producer.wait()
+
     try:
         completed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
                                    errors="replace", timeout=budget)
@@ -2907,58 +2938,86 @@ def command_worldspace_view(args):
     require(not build_dir.exists(), "worldspace_build",
             "this session already holds a build; use a new session id")
     clock0 = time.time()
-    built = run_worldspace_build(args, data_dir=data_dir, terrain=terrain, game=game,
-                                 file_name=worldspace_file, worldspace_id=worldspace_id,
-                                 build_dir=build_dir)
-    built_seconds = round(time.time() - clock0, 2)
-    job = read_json(build_dir / "job.json")
     override = exterior_camera_argument(getattr(args, "camera", None))
-    page_summary = None
-    if starfield:
-        camera = override or job["poses"][0]["camera"]
-        camera["fov"] = camera.get("fov") or args.fov or WORLDSPACE_DEFAULT_FOV
-    else:
-        land = read_json(build_dir / "land.json")
-        rows = read_json(build_dir / "roster.json")
-        require(bool(land.get("cells")), "worldspace_terrain",
-                "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
-        page_summary = fill_unresolved_pages(build_dir / "pages.json")
-        camera = worldspace_camera(land, grid_min, grid_max,
-                                   [row for row in rows if row.get("model")], override,
-                                   height=getattr(args, "camera_height", None),
-                                   distance=getattr(args, "camera_distance", None),
-                                   yaw=getattr(args, "camera_yaw", None))
-        if override is None and all(getattr(args, key, None) is None
-                                    for key in ("camera_height", "camera_distance", "camera_yaw")):
-            # The worker can test the actual staged geometry after renderer transforms
-            # and ground contact have been applied. Explicit caller poses stay fixed.
-            bearing = sorted(camera["bearing_candidates"], key=lambda row: (
-                row["near_ratio"] > WORLDSPACE_NEAR_SHARE_LIMIT, -row["ahead"], row["near_ratio"]))[1]
-            eye = camera["eye"]
-            alternate = dict(camera, **_overview_candidate(
-                eye[0], -eye[2], eye[1] - camera["height"], camera["height"],
-                camera["distance"], camera["pitch"], bearing["yaw"]))
-            alternate.update(yaw=bearing["yaw"], near_ratio=bearing["near_ratio"], instances_ahead=bearing["ahead"])
-            job["overview_clearance"] = {"alternate": alternate}
-    job["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
-    job["device"] = {"kind": args.device}
-    job["device_name"] = args.device_name
-    job["poses"] = [{"id": args.session_id, "camera": camera}]
-    if page_summary and page_summary.get("filled"):
-        # The table was rewritten after the chain pinned it: re-pin, or the job's own pin check
-        # (and the renderer) would read a stale byte count.
-        job["terrain_pages"] = pin(build_dir / "pages.json")
-    ring = getattr(args, "ring", None) or []
-    if ring:
-        job["lod_ring"] = ring_bands_from_documents(ring, grid_min, grid_max)
-    job_path = session_dir / "worldspace-job.json"
-    write_new_json(job_path, job)
     godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
     require(str(godot) not in ("", ".") and godot.is_file(), "godot",
             "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
     product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
-    runner = argparse.Namespace(**{**vars(args), "config": job_path, "dry_run": False})
-    result = run_exterior_job(runner, job, layout, godot, product_root)
+    stream = starfield and not args.keep_package
+    if stream:
+        page_summary = None
+        def consume(plan, producer, deadline, log):
+            camera = dict(override or plan["poses"][0]["camera"])
+            camera["fov"] = camera.get("fov") or args.fov or WORLDSPACE_DEFAULT_FOV
+            plan["poses"] = [{"id": args.session_id, "camera": camera}]
+            plan["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
+            plan["device"] = {"kind": args.device}
+            plan["device_name"] = args.device_name
+            runner = argparse.Namespace(**{**vars(args), "dry_run": False})
+            return run_exterior_job(runner, plan, layout, godot, product_root,
+                                    producer=(producer, deadline, log))
+        built, result = run_worldspace_build(args, data_dir=data_dir, terrain=terrain, game=game,
+            file_name=worldspace_file, worldspace_id=worldspace_id, build_dir=build_dir, consume=consume)
+        job = read_json(build_dir / "job.json")
+        camera = dict(override or job["poses"][0]["camera"])
+        camera["fov"] = camera.get("fov") or args.fov or WORLDSPACE_DEFAULT_FOV
+        built_seconds = round(time.time() - clock0, 2)
+        package = built.get("package") or {}
+        parts = package.get("parts", [package] if package.get("part") else [])
+        require(result["objects"]["package_count"] == len(parts) and
+                all(part.get("handoff", {}).get("released") is True for part in parts),
+                "exterior_stream_receipt", "Capture and producer package receipts disagree")
+        result["released_packages"] = len(parts)
+    else:
+        built = run_worldspace_build(args, data_dir=data_dir, terrain=terrain, game=game,
+                                     file_name=worldspace_file, worldspace_id=worldspace_id,
+                                     build_dir=build_dir)
+        built_seconds = round(time.time() - clock0, 2)
+        job = read_json(build_dir / "job.json")
+        page_summary = None
+        if starfield:
+            camera = override or job["poses"][0]["camera"]
+            camera["fov"] = camera.get("fov") or args.fov or WORLDSPACE_DEFAULT_FOV
+        else:
+            land = read_json(build_dir / "land.json")
+            rows = read_json(build_dir / "roster.json")
+            require(bool(land.get("cells")), "worldspace_terrain",
+                    "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
+            page_summary = fill_unresolved_pages(build_dir / "pages.json")
+            camera = worldspace_camera(land, grid_min, grid_max,
+                                       [row for row in rows if row.get("model")], override,
+                                       height=getattr(args, "camera_height", None),
+                                       distance=getattr(args, "camera_distance", None),
+                                       yaw=getattr(args, "camera_yaw", None))
+            if override is None and all(getattr(args, key, None) is None
+                                        for key in ("camera_height", "camera_distance", "camera_yaw")):
+                # The worker can test the actual staged geometry after renderer transforms
+                # and ground contact have been applied. Explicit caller poses stay fixed.
+                bearing = sorted(camera["bearing_candidates"], key=lambda row: (
+                    row["near_ratio"] > WORLDSPACE_NEAR_SHARE_LIMIT, -row["ahead"], row["near_ratio"]))[1]
+                eye = camera["eye"]
+                alternate = dict(camera, **_overview_candidate(
+                    eye[0], -eye[2], eye[1] - camera["height"], camera["height"],
+                    camera["distance"], camera["pitch"], bearing["yaw"]))
+                alternate.update(yaw=bearing["yaw"], near_ratio=bearing["near_ratio"], instances_ahead=bearing["ahead"])
+                job["overview_clearance"] = {"alternate": alternate}
+        job["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
+        job["device"] = {"kind": args.device}
+        job["device_name"] = args.device_name
+        job["poses"] = [{"id": args.session_id, "camera": camera}]
+        if starfield and not args.keep_package:
+            job["release_packages_on_load"] = True
+        if page_summary and page_summary.get("filled"):
+            # The table was rewritten after the chain pinned it: re-pin, or the job's own pin check
+            # (and the renderer) would read a stale byte count.
+            job["terrain_pages"] = pin(build_dir / "pages.json")
+        ring = getattr(args, "ring", None) or []
+        if ring:
+            job["lod_ring"] = ring_bands_from_documents(ring, grid_min, grid_max)
+        job_path = session_dir / "worldspace-job.json"
+        write_new_json(job_path, job)
+        runner = argparse.Namespace(**{**vars(args), "config": job_path, "dry_run": False})
+        result = run_exterior_job(runner, job, layout, godot, product_root)
     camera = result["frames"][0].get("camera", camera)
     out = Path(godot_session.ordinary_path(str(args.out)))
     out.mkdir(parents=True, exist_ok=True)
@@ -2974,14 +3033,14 @@ def command_worldspace_view(args):
         "land": built.get("land") or {},
         "pages": dict(built.get("pages") or {}, **({"fallback": page_summary}
                                                     if page_summary else {})),
-        "package": built.get("package") or {},
+        "package": {**(built.get("package") or {}), "releasedAfterLoad": result.get("released_packages", 0)},
         "ring": built.get("lod_ring") or job.get("lod_ring") or {},
         "png": {"path": str(png), "bytes": png.stat().st_size},
         "frames": [{"id": frame["id"], "path": frame["path"], "bytes": frame["bytes"]}
                    for frame in result["frames"]],
         "timings": {**built.get("timings", {}), "build_s": built_seconds,
                     "render_s": result.get("elapsed_s")},
-        "btd": built.get("btd"),
+        "btd": built.get("btd"), "water": built.get("water"),
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),
     }
@@ -3971,7 +4030,7 @@ def validate_exterior_poses(job):
                     "exterior_poses", f"{pose_id}: ground_offset_bu must be in (5, 5000]")
 
 
-def run_exterior_job(args, job, layout, godot, product_root):
+def run_exterior_job(args, job, layout, godot, product_root, *, producer=None):
     """Stage and launch one exterior job shared by exterior-view, view and world-capture."""
     validate_exterior_poses(job)
     exterior_package_pins(job)
@@ -3991,16 +4050,51 @@ def run_exterior_job(args, job, layout, godot, product_root):
         return {"ok": True, "status": "validated", "dry_run": True,
                 "poses": [pose["id"] for pose in job.get("poses", [])],
                 "resolution": job.get("resolution"), "argv": argv, "stage_pins": stage_pins}
+    release_after_load = bool(job.get("release_packages_on_load"))
+    owned = []
+    require(producer is not None or not job.get("package_stream"), "exterior_stream", "Package stream requires an owned producer")
+    if release_after_load:
+        pinned = exterior_package_pins(job)
+        build = (layout["session_dir"] / "build").resolve()
+        owned = [Path(pin["path"]).resolve() for pin in pinned]
+        require(all(p.name == "scene.json" and p.parent.parent == build and
+                    re.fullmatch(r"package-[0-9]+(?:-spill-[0-9]+)?", p.parent.name) for p in owned),
+                "exterior_package_owner", "Refusing to release packages outside the owned build")
     started = time.time()
     process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
     hide_process_windows(process.pid)
+    released = 0
     try:
-        exit_code = process.wait(timeout=args.job_timeout)
+        if producer is not None:
+            building, deadline, build_log = producer
+            while process.poll() is None and time.monotonic() < deadline:
+                code = building.poll()
+                if code not in (None, 0):
+                    raise WorkerError("worldspace_build", "package producer failed: " + "\n".join(_last_lines(build_log)))
+                time.sleep(.05)
+            exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        elif release_after_load:
+            deadline = time.monotonic() + args.job_timeout
+            while (not (output / "packages-loaded").is_file() and process.poll() is None
+                   and time.monotonic() < deadline):
+                time.sleep(0.1)
+            if (output / "packages-loaded").is_file():
+                for pin in owned:
+                    shutil.rmtree(pin.parent)
+                    released += 1
+            exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        else:
+            exit_code = process.wait(timeout=args.job_timeout)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
         raise WorkerError("timeout", f"exterior job still running after {args.job_timeout:.0f}s; "
                                      f"log tail: {_last_lines(layout['log'])}", exit_code=EXIT_TIMEOUT)
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
     elapsed = time.time() - started
     if exit_code != 0:
         failed_path = output / "failed.json"
@@ -4034,7 +4128,7 @@ def run_exterior_job(args, job, layout, godot, product_root):
             "worker_pid": process.pid, "worker_exit_code": exit_code,
             "ready_ms": receipt.get("ready_ms"), "viewport": receipt.get("viewport"), "device": receipt.get("device"),
             "receipt": str(receipt_path), "frames": frames,
-            "terrain": receipt.get("terrain"), "objects": receipt.get("objects")}
+            "terrain": receipt.get("terrain"), "objects": receipt.get("objects"), "released_packages": released}
 
 def command_exterior_view(args, job=None):
     """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
@@ -4199,7 +4293,8 @@ def build_parser():
     _add_session_arguments(stream)
     stream.add_argument("--config", type=Path, required=True)
     stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")
-    stream.add_argument("--game", choices=("fallout4", "skyrim-se-classic", "skyrim-ng"), default="fallout4")
+    stream.add_argument("--game", choices=("fallout4", "skyrim-se-classic", "skyrim-ng", "starfield"), default="fallout4")
+    stream.add_argument("--frozen-members", type=Path, help=argparse.SUPPRESS)
     stream.add_argument("--file")
     stream.add_argument("--worldspace", default="0000003C", help="WRLD FormID, optionally FILE:FORMID")
     stream.add_argument("--worldspace-name", help="BTR asset stem; defaults to the WRLD EditorID")
@@ -4256,6 +4351,7 @@ def build_parser():
     view.add_argument("--data-dir", type=Path,
                       help="game Data directory the exterior chain freezes assets from "
                            "(the MCP session supplies it; --asset-source data:<Data> also works)")
+    view.add_argument("--frozen-members", type=Path, help=argparse.SUPPRESS)
     view.add_argument("--terrain", type=Path,
                       help="bgs-scene-terrain executable (else next to --exporter)")
     view.add_argument("--max-models", type=int, default=512,

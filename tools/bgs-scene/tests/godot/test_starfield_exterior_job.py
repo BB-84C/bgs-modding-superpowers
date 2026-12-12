@@ -18,6 +18,28 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         with self.assertRaises(worker.WorkerError):
             worker.worldspace_selector('Starfield.esm:not-a-form')
 
+    def test_large_refs_use_coverage_buckets_not_anchor_grid(self):
+        def row(path, summary='', name='', value=''):
+            return {'locator': {'path': path}, 'object': {'summary': summary, 'name': name, 'value': value}}
+        refs = {
+            'Large References': [row('near', 'X: 1, Y: 2'), row('far', 'X: 2, Y: 2')],
+            'near\\References': [row('a', '[REFR:00000011]'), row('b', '[REFR:00000022]'), row('c', '[REFR:00000022]')],
+            'b': [row('', name='X', value='2'), row('', name='Y', value='2')],
+        }
+        pipe = Mock()
+        def request(command, args):
+            if command == 'records.winning_override':
+                return {'ok': True, 'result': {'locator': {'file': 'Master.esm', 'formId': '00000001'}}}
+            return {'ok': True, 'result': {'children': refs[args['path']], 'truncated': False}}
+        pipe.call.side_effect = request
+        existing = [{'refr': '00000011'}]
+        add = {'refr': '00000022', 'model': 'mesh'}
+        with patch.object(builder, 'roster_from_pipe', return_value=[add, {'refr': '00000033'}]) as roster:
+            added, stats = builder.starfield_large_refs(pipe, 'Master.esm', '00000001', (1,2,1,2), existing)
+        self.assertEqual(added, [add])
+        self.assertEqual(stats['added'], 1)
+        roster.assert_called_once_with(pipe, 'Master.esm', '00000001', (2,2), (2,2))
+
     def test_surface_indices_retain_discrete_ids_and_alpha(self):
         # Two palette slots; the other two codes are base-only and out of table.
         raw, unresolved = sf.surface_texels([100, 200], [0, (2048 << 3) | 1, 1, (1024 << 3) | 7],
@@ -97,6 +119,16 @@ class StarfieldExteriorJobTests(unittest.TestCase):
         self.assertEqual(spill, [])
         freeze.assert_not_called()
 
+    def test_byte_plan_counts_shared_sources_and_keeps_models_together(self):
+        def place(ref, model):
+            return {'refr': ref, 'logical': model, 'translation': [0, 0, 0]}
+        rows = [place('1', 'a'), place('2', 'b'), place('3', 'a'), place('4', 'c'), place('5', 'large')]
+        sources = {'a': {'a.nif', 'shared.dds'}, 'b': {'b.nif', 'shared.dds'}, 'c': {'c.nif'}, 'large': {'large.nif'}}
+        sizes = {'a.nif': 7, 'b.nif': 7, 'c.nif': 9, 'shared.dds': 21, 'large.nif': 80}
+        batches, estimates = builder.plan_starfield_byte_batches(rows, sources, sizes, cdb_bytes=5, byte_limit=40)
+        self.assertEqual([[r['refr'] for r in b] for b in batches], [['1', '3', '2'], ['4'], ['5']])
+        self.assertEqual(estimates, [40, 14, 85])
+
     def test_global_scanner_uses_one_row_per_model(self):
         rows = [{'refr': '1', 'logical': 'meshes/a.nif'},
                 {'refr': '2', 'logical': 'meshes/b.nif'},
@@ -104,6 +136,43 @@ class StarfieldExteriorJobTests(unittest.TestCase):
                 {'refr': '4', 'logical': 'meshes/c.nif'}]
         groups = builder.starfield_scan_rows(rows, limit=2)
         self.assertEqual([[item['refr'] for item in group] for group in groups], [['1', '2'], ['4']])
+
+    def test_package_is_removed_only_after_exact_ack(self):
+        import tempfile
+        from exterior_stream_control import PackageDelivery
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / 'package-001'
+            folder.mkdir()
+            manifest = folder / 'scene.json'
+            manifest.write_bytes(b'package')
+            channel = PackageDelivery(root, root, 1)
+            pin = {'path': str(manifest), 'sha256': 'a' * 64}
+            with patch.object(channel, 'request', return_value={'mounted': 'package-001', 'sha256': 'bad'}):
+                with self.assertRaisesRegex(ValueError, 'acknowledge exact package'):
+                    channel.mount(pin)
+            self.assertTrue(manifest.is_file())
+            def accept(**msg):
+                self.assertTrue(manifest.is_file())
+                self.assertEqual(msg, {'op': 'update', 'mount': {'package-001': {'packages': [pin]}}})
+                return {'mounted': 'package-001', 'sha256': pin['sha256'], 'placements': 2}
+            with patch.object(channel, 'request', side_effect=accept):
+                self.assertEqual(channel.mount(pin)['packageBytes'], len(b'package'))
+            self.assertFalse(folder.exists())
+
+    def test_serial_package_handoff_completes_before_next_export(self):
+        events = []
+        rows = [[{'refr': 'a'}, {'refr': 'b'}], [{'refr': 'c'}]]
+        def export(batch, label):
+            events.append(('export', label))
+            return {'path': label}, {'part': label}, batch[1:]
+        def mount(pin):
+            events.append(('ack-and-release', pin['path']))
+        pins, parts = builder.export_starfield_chains(rows, export, workers=3, consumer=mount)
+        self.assertEqual(pins, [])
+        labels = ['package-001', 'package-001-spill-001', 'package-002']
+        self.assertEqual([p['part'] for p in parts], labels)
+        self.assertEqual(events, [(step, label) for label in labels for step in ('export', 'ack-and-release')])
 
     def test_parallel_batch_output_order_matches_sequential_with_spills(self):
         from threading import Barrier
