@@ -1346,6 +1346,12 @@ def _xedit_model_path(pipe, base_file, base_form):
 def _logical_nif(value):
     text = value.replace("\\", "/").strip().lstrip("/").lower()
     text = re.sub(r"/+", "/", text)
+    # The game sometimes serializes a Data-relative path under MODL. The
+    # daemon may already have prepended the virtual meshes/ prefix to it.
+    if text.startswith("meshes/data/meshes/"):
+        text = text[len("meshes/data/"):]
+    elif text.startswith("data/meshes/"):
+        text = text[len("data/"):]
     if not text.startswith("meshes/"):
         text = "meshes/" + text
     if not text.endswith(".nif"):

@@ -217,6 +217,13 @@ class AssetConvergenceTests(unittest.TestCase):
             self.assertEqual(result, good)
 
 
+class CellModelPathTests(unittest.TestCase):
+    def test_qualified_data_mesh_prefix_is_canonical(self):
+        for raw in (r"Data\Meshes\flora\deposit.nif", "meshes/data/meshes/flora/deposit.nif"):
+            self.assertEqual(worker._logical_nif(raw), "meshes/flora/deposit.nif")
+        self.assertEqual(worker._logical_nif("kit/data/meshes/a.nif"), "meshes/kit/data/meshes/a.nif")
+
+
 class StarfieldCellBudgetTests(unittest.TestCase):
     def test_starfield_cell_camera_uses_walkable_storey_and_faces_objects(self):
         room = [{"logical": "meshes/items/chair.nif", "translation": [0, y, 2.1]} for y in (1, 2, 3)]

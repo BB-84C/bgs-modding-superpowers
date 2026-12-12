@@ -196,6 +196,11 @@ LitAsset load_object_impl(ResourceProvider& provider,std::string_view logical_ni
     std::vector<StarfieldLitMaterialRequest> requests;requests.reserve(bindings.size());
     std::vector<size_t> ordinals;ordinals.reserve(bindings.size());
     std::vector<std::string> unsupported_features;
+    if(budget)for(const auto id:retained.membership.retained_blocks) {
+        const auto& type=retained.raw_graph.blocks.at(id).type;
+        if(type=="BSBlastNode")unsupported_features.push_back("empty_blast_node_ignored:block "+std::to_string(id));
+        if(type=="NiSwitchNode")unsupported_features.push_back("static_switch_selected:block "+std::to_string(id));
+    }
     for(const auto extra:retained.membership.ignored_root_extras)
         unsupported_features.push_back("unknown_extra_ignored:block "+std::to_string(extra)+":"+retained.raw_graph.blocks.at(extra).type);
     uint64_t actual_bytes=0,mesh_decodes=0;

@@ -184,7 +184,24 @@ struct Node {
     size_t flags_offset{}, transform_offset{}, collision_offset{}, children_offset{};
 };
 
-Node read_node(Reader& reader, size_t base, const Block& block, const Header& header) {
+// Only the export preview accepts these NiNode-derived bodies. Decode their
+// declared child roster before projecting the static state; never infer tree
+// membership from names or from the position of a following geometry block.
+bool preview_node(std::string_view type) { return type=="NiSwitchNode" || type=="BSBlastNode"; }
+void static_node_tail(Reader& r, const Block& block, std::vector<uint32_t>& children) {
+    if(block.type=="BSBlastNode") {
+        if(!children.empty() || r.remaining()!=3)
+            fail("unsupported_membership","Only an empty BSBlastNode with its three-byte metadata tail is covered");
+        r.skip(3);
+    } else if(block.type=="NiSwitchNode") {
+        if(r.remaining()!=6)fail("malformed_input","NiSwitchNode needs flags and an active-child index");
+        (void)r.u16();const auto selected=r.u32();
+        if(selected>=children.size()||children[selected]==kNoRef)
+            fail("unsupported_membership","NiSwitchNode does not select a live child");
+        for(size_t i=0;i<children.size();++i)if(i!=selected)children[i]=kNoRef;
+    }
+}
+Node read_node(Reader& reader, size_t base, const Block& block, const Header& header, bool preview) {
     Node node;
     node.index = block.index;
     node.net = read_net(reader, base, header);
@@ -210,8 +227,9 @@ Node read_node(Reader& reader, size_t base, const Block& block, const Header& he
     node.children_offset = base + reader.offset();
     node.children.reserve(child_count);
     for (uint32_t i = 0; i < child_count; ++i) {
-        node.children.push_back(read_ref(reader, base, header.block_count, "child", false).value);
+        node.children.push_back(read_ref(reader, base, header.block_count, "child", preview).value);
     }
+    if(preview)static_node_tail(reader,block,node.children);
     if (reader.remaining() != 0) {
         fail("malformed_input", "NiNode does not consume its declared block size",
              Json::Object{{"section", "NiNode"}, {"block", block.index},
@@ -637,8 +655,8 @@ StarfieldGraphObject read_graph_object(Reader& reader, const Block& block, const
                                       uint64_t& reference_count) {
     StarfieldGraphObject object;
     object.block = block.index;
-    object.kind = block.type == "NiNode" ? StarfieldGraphObjectKind::NiNode
-                                        : StarfieldGraphObjectKind::BSGeometry;
+    object.kind = block.type == "BSGeometry" ? StarfieldGraphObjectKind::BSGeometry
+                                            : StarfieldGraphObjectKind::NiNode;
     Net net = read_net(reader, block.offset, header, &reference_count);
     object.name_index = net.name_index;
     object.extra_refs = std::move(net.extras);
@@ -661,6 +679,7 @@ StarfieldGraphObject read_graph_object(Reader& reader, const Block& block, const
         object.child_slots.reserve(count);
         for (uint32_t i = 0; i < count; ++i)
             object.child_slots.push_back(read_ref(reader, block.offset, header.block_count, "child").value);
+        static_node_tail(reader,block,object.child_slots);
         if (reader.remaining() != 0) {
             fail("malformed_input", "NiNode does not consume its declared block size",
                  Json::Object{{"section", "NiNode"}, {"block", block.index},
@@ -673,7 +692,7 @@ StarfieldGraphObject read_graph_object(Reader& reader, const Block& block, const
 }
 } // namespace
 
-StarfieldRawGraph read_starfield_raw_graph(const FileData& nif) {
+static StarfieldRawGraph decode_graph(const FileData& nif, bool preview) {
     Header header = read_header(nif, HeaderUse::GraphPrefix);
     StarfieldRawGraph graph;
     graph.source = nif.source;
@@ -689,10 +708,11 @@ StarfieldRawGraph read_starfield_raw_graph(const FileData& nif) {
     uint64_t reference_count = 0;
     for (const Block& block : header.blocks) {
         graph.blocks.push_back({block.index, block.type, {block.offset, block.size}});
-        if (block.type != "NiNode" && block.type != "BSGeometry" &&
+        const bool node=block.type=="NiNode" || (preview && preview_node(block.type));
+        if (!node && block.type != "BSGeometry" &&
             block.type != "BSXFlags" && block.type != "NiIntegerExtraData") continue;
         Reader reader(std::span<const uint8_t>(nif.bytes).subspan(block.offset, block.size), block.type);
-        if (block.type == "NiNode" || block.type == "BSGeometry") {
+        if (node || block.type == "BSGeometry") {
             graph.objects.push_back(read_graph_object(reader, block, header, reference_count));
         } else {
             if (block.size != 8) {
@@ -711,6 +731,8 @@ StarfieldRawGraph read_starfield_raw_graph(const FileData& nif) {
     }
     return graph;
 }
+
+StarfieldRawGraph read_starfield_raw_graph(const FileData& nif) { return decode_graph(nif,false); }
 
 StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
                                                         uint32_t geometry_block,
@@ -738,10 +760,9 @@ StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
     std::vector<Node> nodes(header.block_count);
     std::vector<uint8_t> is_node(header.block_count, 0);
     for (const Block& block : header.blocks) {
-        if (block.type != "NiNode") continue;
-        Reader block_reader(std::span<const uint8_t>(nif.bytes).subspan(block.offset, block.size),
-                            "NiNode");
-        nodes[block.index] = read_node(block_reader, block.offset, block, header);
+        if (block.type != "NiNode" && !(preview_allow_unnamed_material&&preview_node(block.type))) continue;
+        Reader block_reader(std::span<const uint8_t>(nif.bytes).subspan(block.offset, block.size),block.type);
+        nodes[block.index] = read_node(block_reader, block.offset, block, header,preview_allow_unnamed_material);
         is_node[block.index] = 1;
     }
 
@@ -803,6 +824,7 @@ StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
                 continue;
             }
             const uint32_t child = children[stack_next.back()++];
+            if(child==kNoRef)continue;
             if (++expansions > kMaxPathExpansions) {
                 fail("resource_limit", "NIF parent-path search exceeded the traversal budget");
             }
@@ -1266,7 +1288,7 @@ StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif
     StarfieldDiagnosticBinding binding;
     binding.source = nif.source; binding.root_block = root_block;
     try {
-        binding.raw_graph = read_starfield_raw_graph(nif);
+        binding.raw_graph = decode_graph(nif,preview_ignore_root_extras);
         binding.membership = build_starfield_normal_membership(binding.raw_graph, root_block, preview_ignore_root_extras);
     } catch (const Error& error) {
         diagnostic_error(error, nif, root_block, kNoRef, 0, "structure-membership");

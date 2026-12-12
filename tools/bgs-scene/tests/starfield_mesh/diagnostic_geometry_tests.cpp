@@ -138,7 +138,21 @@ NifBuilder fixture() {
     return b;
 }
 
+void static_preview_nodes() {
+    NifBuilder b;b.bs=175;
+    b.strings={"root","a","b","switch","meta","materials/synthetic/one.mat"};
+    b.add("NiNode",node(0,{3,none,4}));b.add("BSGeometry",geom(1));b.add("BSGeometry",geom(2));
+    auto sw=node(3,{1,2});sw.u16(3);sw.u32(1);b.add("NiSwitchNode",sw);
+    auto empty=node(4,{});empty.u8(1);empty.u8(1);empty.u8(0);b.add("BSBlastNode",empty);
+    b.add("BSLightingShaderProperty",net(5));const auto f=file(b.build());
+    const auto draw=read_starfield_diagnostic_binding(f,0,true);
+    check(draw.geometries.size()==1&&draw.geometries[0].block==2,"active switch keeps exactly its authored geometry");
+    check(read_starfield_geometry_binding(f,2,0,true).geometry_block==2,"selected and retained node walks agree");
+    rejects("unsupported_membership",[&]{read_starfield_diagnostic_binding(f,0);});
+    b.blocks[4].bytes.pop_back();rejects("unsupported_membership",[&]{read_starfield_diagnostic_binding(file(b.build()),0,true);});
+}
 void retained_batch_and_old_control() {
+    static_preview_nodes();
     ++cases; auto b = fixture(); const auto f = file(b.build()); const auto bytes = f.bytes;
     const auto old = read_starfield_geometry_binding(f, 1, 0);
     const Json old_json = starfield_geometry_binding_to_json(old);

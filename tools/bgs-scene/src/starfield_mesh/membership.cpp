@@ -24,7 +24,7 @@ struct GraphIndex {
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> parents;
 };
 
-GraphIndex index_graph(const StarfieldRawGraph& graph) {
+GraphIndex index_graph(const StarfieldRawGraph& graph, bool export_preview) {
     GraphIndex index;
     for (size_t i = 0; i < graph.blocks.size(); ++i) {
         const auto id = graph.blocks[i].index;
@@ -45,7 +45,8 @@ GraphIndex index_graph(const StarfieldRawGraph& graph) {
         if (block == index.blocks.end()) malformed("decoded object has no block");
         if (!index.objects.emplace(object.block, i).second) malformed("duplicate decoded object block");
         const auto& type = graph.blocks[block->second].type;
-        if ((object.kind == StarfieldGraphObjectKind::NiNode && type != "NiNode") ||
+        const bool preview_node=export_preview && (type=="BSBlastNode"||type=="NiSwitchNode");
+        if ((object.kind == StarfieldGraphObjectKind::NiNode && type != "NiNode" && !preview_node) ||
             (object.kind == StarfieldGraphObjectKind::BSGeometry && type != "BSGeometry") ||
             (object.kind != StarfieldGraphObjectKind::NiNode && object.kind != StarfieldGraphObjectKind::BSGeometry))
             malformed("object kind disagrees with its raw block type");
@@ -167,7 +168,7 @@ Json uint_array(const std::vector<uint32_t>& values) {
 
 StarfieldMembershipView build_starfield_normal_membership(const StarfieldRawGraph& graph,
     uint32_t root_block, bool preview_ignore_root_extras) {
-    const GraphIndex index = index_graph(graph);
+    const GraphIndex index = index_graph(graph,preview_ignore_root_extras);
     if (std::find(graph.footer_roots.begin(), graph.footer_roots.end(), root_block) == graph.footer_roots.end())
         malformed("selected block is not an explicit footer root");
     const size_t root_position = required_object(index, root_block);
