@@ -1086,8 +1086,9 @@ async function main() {
                 }
             }
             const exteriorSession = wantsWorldspace ? readXeditSession(xeditSessionId) : undefined;
-            const exteriorMembers = exteriorSession && resolvedGame === "starfield"
-                ? leaseExteriorMembers(settings.workRoot, resolvedGame, exteriorSession) : undefined;
+            const exteriorGame = exteriorSession ? resolveViewGame(exteriorSession) : undefined;
+            const exteriorMembers = exteriorSession && exteriorGame && exteriorGame === resolvedGame
+                ? leaseExteriorMembers(settings.workRoot, exteriorGame, exteriorSession) : undefined;
             if (exteriorMembers)
                 scratch.releaseAssets = exteriorMembers.release;
             const config = {

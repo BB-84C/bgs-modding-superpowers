@@ -2774,10 +2774,10 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
         object_lod = getattr(args,"object_lod",None)
         if object_lod is True or (object_lod is None and getattr(args,"overview",False)):
             argv.append("--object-lod")
+    members = getattr(args, "frozen_members", None)
+    if members:
+        argv.extend(["--frozen-members", str(ordinary_directory(members))])
     if game == "starfield":
-        members = getattr(args, "frozen_members", None)
-        if members:
-            argv.extend(["--frozen-members", str(ordinary_directory(members))])
         if getattr(args, "diagnostic", None):
             argv.extend(["--diagnostic", str(args.diagnostic)])
         if args.cdb:
@@ -3061,8 +3061,9 @@ def command_worldspace_view(args):
         "timings": {**built.get("timings", {}), "build_s": built_seconds,
                     "render_s": result.get("elapsed_s"),
                      "godot_ready_ms":result.get("ready_ms"),
-                     "first_frame_ms":result["frames"][0].get("draw_to_capture_us",0)/1000.0},
+                     "first_frame_ms":result["frames"][0].get("elapsed_ms")},
         "btd": built.get("btd"),
+        "frozen_cache":built.get("frozen_cache"),
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),
     }
@@ -3713,9 +3714,33 @@ def command_lod_tiles(args):
     textures = {}
     skipped = []
     page_index = None
+    cache = getattr(args,'decoded_cache',None)
+    decoder = None
+    cache_hits = 0
+    if cache:
+        cache.mkdir(parents=True,exist_ok=True)
+        # Native decoder and this file jointly define the wire/output conversion.
+        decoder = hashlib.sha256(terrain.read_bytes()+Path(__file__).read_bytes()).hexdigest()[:24]
     for gx, gy in coords:
         name = "%s.%d.%d.%d" % (args.worldspace, level, gx, gy)
         logical = "meshes/terrain/%s/%s.btr" % (args.worldspace, name)
+        target = tiles_dir / (name + ".json")
+        entry = cache/args.game/decoder/name if cache else None
+        cached_tile = entry/'tile.json' if entry else None
+        cached_meta = entry/'page.json' if entry else None
+        if cached_tile is not None and cached_tile.is_file() and cached_meta.is_file():
+            stored = read_json(cached_meta)
+            src = entry/('diffuse.'+stored['format'])
+            if stored['format'] in ('dds','png') and src.is_file():
+                os.link(cached_tile,target)
+                tiles.append({"tile":name,"logical_path":logical,**pin(target)})
+                page = stored['page']
+                if page not in textures:
+                    target_page = pages_dir / (Path(page).stem+'.'+stored['format'])
+                    os.link(src,target_page)
+                    textures[page] = {"page":page,"format":stored['format'],**pin(target_page)}
+                cache_hits += 1
+                continue
         proc = subprocess.run([str(terrain), "inspect-land", "--game", args.game,
                                "--root", str(root), "--input", logical],
                               capture_output=True, timeout=1800)
@@ -3729,7 +3754,6 @@ def command_lod_tiles(args):
             skipped.append({"tile": name, "logical_path": logical, "reason": "inspect_failed",
                             "detail": text[-300:]})
             continue
-        target = tiles_dir / (name + ".json")
         target.write_text(json.dumps(document, separators=(",", ":")) + "\n", encoding="utf-8")
         tiles.append({"tile": name, "logical_path": logical, **pin(target)})
         data = document.get("data") or {}
@@ -3786,6 +3810,16 @@ def command_lod_tiles(args):
             target_page = pages_dir / (Path(page).stem + Path(source).suffix)
             shutil.copyfile(source, target_page)
         textures[page] = {"page": page, "format": page_format, **pin(target_page)}
+        if entry is not None and not cached_meta.exists():
+            entry.mkdir(parents=True,exist_ok=True)
+            try:
+                if not cached_tile.exists(): os.link(target,cached_tile)
+                saved_page = entry/('diffuse.'+page_format)
+                if not saved_page.exists(): os.link(target_page,saved_page)
+                write_new_json(cached_meta,dict(page=page,format=page_format))
+            except OSError:
+                pass  # Cross-volume is a cold path, not permission to duplicate the cache.
+
     require(tiles, "lod_tiles", "no tile could be produced; the frozen root has no matching BTRs",
             {"skipped": skipped[:5]})
     manifest = {
@@ -3798,6 +3832,7 @@ def command_lod_tiles(args):
         "tiles": tiles,
         "textures": [textures[key] for key in sorted(textures)],
         "skipped": skipped,
+        "cache_hits":cache_hits,
     }
     manifest_path = out / "lod-tiles.json"
     write_new_json(manifest_path, manifest)
@@ -3831,6 +3866,9 @@ def command_terrain_pages(args):
         freezer.prefill()
     loose_root = Path(godot_session.ordinary_path(str(args.data_dir))) if args.data_dir else None
 
+    cache = getattr(args,'archive_member_cache',None)
+    metrics = dict(hits=0,extracted=0)
+
     def extract(logical):
         """A material/texture the layer needs: the archives first, then the game's loose files.
 
@@ -3839,10 +3877,29 @@ def command_terrain_pages(args):
         leaves most Commonwealth layers unresolved.
         """
         if freezer is not None:
-            try:
-                return str(freezer.extract(assets, logical))
-            except RuntimeError:
-                pass
+            path = logical.replace('\\','/').lower()
+            if path in freezer.found:
+                cached = cache/path if cache is not None else None
+                target = assets/path
+                if not target.is_file() and cached is not None and cached.is_file():
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    try:
+                        os.link(cached,target)
+                        metrics['hits'] += 1
+                    except OSError:
+                        pass
+                if target.is_file():
+                    return str(target)
+                try:
+                    actual = freezer.extract(assets,path)
+                    metrics['extracted'] += 1
+                    if cached is not None:
+                        cached.parent.mkdir(parents=True,exist_ok=True)
+                        try: os.link(actual,cached)
+                        except OSError: pass
+                    return str(actual)
+                except RuntimeError:
+                    pass
         if loose_root is not None:
             source = loose_root / logical.replace("\\", "/")
             if source.is_file():
@@ -3863,7 +3920,7 @@ def command_terrain_pages(args):
     resolved = [row for row in rows.values() if row.get("status") == "resolved"]
     unresolved = {key: row.get("status") for key, row in rows.items() if row.get("status") != "resolved"}
     return {"ok": True, "status": "resolved", "file": file_name, "pages": len(rows),
-            "resolved": len(resolved), "unresolved": unresolved, "out": str(out),
+            "resolved": len(resolved), "unresolved": unresolved, "out": str(out), "archive_members":metrics,
             "pin": pin(out)}
 
 
@@ -4239,12 +4296,14 @@ def build_parser():
     pages.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
     pages.add_argument("--data-dir", type=Path,
                        help="game Data directory: loose materials (FO4 .bgsm) the archives do not hold")
+    pages.add_argument("--archive-member-cache",type=Path)
     pages.add_argument("--asset-archive", action="append", type=Path,
                        help="archive searched for the resolved DDS pages (repeatable)")
 
     lod_tiles = commands.add_parser(
         "lod-tiles",
         help="turn BTR tiles into flagged LOD ring tile envelopes plus their pinned pages")
+    lod_tiles.add_argument("--decoded-cache",type=Path)
     lod_tiles.add_argument("--game", required=True,
                            choices=["fallout4", "skyrim-se-classic", "skyrim-ng"])
     lod_tiles.add_argument("--worldspace", required=True,
