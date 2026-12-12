@@ -1,6 +1,7 @@
 #include "bgs_scene/scene_package.hpp"
 #include "export_profile.hpp"
 #include "bgs_scene/instances.hpp"
+#include "bgs_scene/starfield_geometry.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -445,15 +446,29 @@ public:
             return result;
         }
         const auto& p=*i.two_layer;auto layers=Json::array();
-        for(const auto& layer:p.layers){const auto& l=layer.projection;unit(l.normal_strength);auto bindings=Json::array();
+        auto layer_json=[&](const PbrLayerInputs& layer) {
+            const auto& l=layer.projection;unit(l.normal_strength);auto bindings=Json::array();
             for(size_t r=0;r<5;++r)bindings.push_back(binding(l.bindings[r],layer.textures[r],r));
-            layers.push_back(Json::Object{{"bindings",bindings},{"uv",uv(l.uv,s)},{"normal_strength",l.normal_strength},{"color_transform",transform(l.color_transform)}});}
-        const auto& b=p.blender;unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
-        require(uint32_t(b.vertex_channel)<=3&&uint32_t(b.normal_mode)<=1,"Unknown blend mode/channel","invalid_lit_binding");
-        require(!b.use_vertex_mask||!s.retained->streams->rgba8.empty(),"Vertex mask selects absent RGBA","invalid_lit_binding");
-        Json blender=Json::Object{{"position",b.position},{"effective_contrast_uniform",b.effective_contrast_uniform},{"mask_intensity",b.mask_intensity},
-            {"vertex_channel",uint32_t(b.vertex_channel)},{"use_vertex_mask",b.use_vertex_mask},{"use_detail_mask",b.use_detail_mask},{"normal_mode",uint32_t(b.normal_mode)},
-            {"channels",Json::Object{{"color",b.channels.color},{"normal",b.channels.normal},{"roughness",b.channels.roughness},{"metalness",b.channels.metalness},{"occlusion",b.channels.occlusion}}}};
+            return Json::Object{{"bindings",bindings},{"uv",uv(l.uv,s)},{"normal_strength",l.normal_strength},{"color_transform",transform(l.color_transform)}};
+        };
+        for(const auto& layer:p.layers)layers.push_back(layer_json(layer));
+        auto blender_json=[&](const PositionContrastProjection& b) {
+            unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
+            require(uint32_t(b.vertex_channel)<=3&&uint32_t(b.normal_mode)<=1,"Unknown blend mode/channel","invalid_lit_binding");
+            require(!b.use_vertex_mask||!s.retained->streams->rgba8.empty(),"Vertex mask selects absent RGBA","invalid_lit_binding");
+            return Json::Object{{"position",b.position},{"effective_contrast_uniform",b.effective_contrast_uniform},{"mask_intensity",b.mask_intensity},
+                {"vertex_channel",uint32_t(b.vertex_channel)},{"use_vertex_mask",b.use_vertex_mask},{"use_detail_mask",b.use_detail_mask},{"normal_mode",uint32_t(b.normal_mode)},
+                {"channels",Json::Object{{"color",b.channels.color},{"normal",b.channels.normal},{"roughness",b.channels.roughness},{"metalness",b.channels.metalness},{"occlusion",b.channels.occlusion}}}};
+        };
+        Json blender=blender_json(p.blender);
+        if(const auto& third=p.third_layer) {
+            layers.push_back(layer_json(third->layer));
+            return Json::Object{{"kind","fixed-opaque-n-layer-v1"},{"raster",raster},{"layers",layers},
+                {"blends",Json::Array{
+                    Json::Object{{"blender",blender},{"blender_mask",mask(p.blender_mask,ScalarMaskPurpose::blender,s)}},
+                    Json::Object{{"blender",blender_json(third->blender)},{"blender_mask",mask(third->mask,ScalarMaskPurpose::blender,s)}}}},
+                {"detail_mask",mask(p.detail_mask,ScalarMaskPurpose::global_detail,s)},{"detail_enabled",p.detail_enabled}};
+        }
         return Json::Object{{"kind","fixed-opaque-two-layer-v1"},{"raster",raster},{"layers",layers},{"blender",blender},
             {"blender_mask",mask(p.blender_mask,ScalarMaskPurpose::blender,s)},{"detail_mask",mask(p.detail_mask,ScalarMaskPurpose::global_detail,s)},{"detail_enabled",p.detail_enabled}};
     }
@@ -534,7 +549,8 @@ void Package::prepare() {
             // Starfield material data lives in the explicit CDB; every other
             // adapter's surface material is the same NIF that carries geometry.
             if(loaded.explicit_cdb)
-                require(mat==cdb_id,"Surface material does not originate in explicit CDB","invalid_lit_binding");
+                require(mat==(r.logical_material==starfield_unnamed_preview_material?nif:cdb_id),
+                    "Surface material does not originate in its qualified NIF or CDB","invalid_lit_binding");
             else if(mat!=nif) {
                 // Fallout 4 is the native adapter whose material is a separate local BGSM
                 // resolved beside the NIF. That file is one of this asset's own required

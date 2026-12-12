@@ -382,7 +382,8 @@ struct Shader {
     size_t opaque_start{}, opaque_bytes{};
 };
 
-Shader read_shader(Reader& reader, size_t base, const Block& block, const Header& header) {
+Shader read_shader(Reader& reader, size_t base, const Block& block, const Header& header,
+                   bool preview_allow_unnamed_material) {
     Shader shader;
     shader.block = block.index;
     shader.net = read_net(reader, base, header);
@@ -391,10 +392,10 @@ Shader read_shader(Reader& reader, size_t base, const Block& block, const Header
              Json::Object{{"shader_block", block.index}, {"controller", shader.net.controller}});
     }
     if (shader.net.name_index == kNoRef || shader.net.name.empty()) {
-        fail("missing_material", "Selected BSLightingShaderProperty has no material Name",
-             Json::Object{{"shader_block", block.index}});
-    }
-    shader.material = normalize_authored_material_path(shader.net.name);
+        if(!preview_allow_unnamed_material)
+            fail("missing_material", "Selected BSLightingShaderProperty has no material Name",
+                 Json::Object{{"shader_block", block.index}});
+    } else shader.material = normalize_authored_material_path(shader.net.name);
     shader.opaque_start = base + reader.offset();
     shader.opaque_bytes = block.size - reader.offset();
     return shader;
@@ -713,7 +714,8 @@ StarfieldRawGraph read_starfield_raw_graph(const FileData& nif) {
 
 StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
                                                         uint32_t geometry_block,
-                                                        uint32_t mesh_slot) {
+                                                        uint32_t mesh_slot,
+                                                        bool preview_allow_unnamed_material) {
     const Header header = read_header(nif);
     if (header.roots.empty()) {
         fail("unreachable_geometry", "NIF has no roots");
@@ -755,7 +757,8 @@ StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
              Json::Object{{"geometry_block", geometry_block},
                           {"controller", geometry.net.controller}});
     }
-    if (geometry.skin != kNoRef) {
+    if (geometry.skin != kNoRef && (!preview_allow_unnamed_material||
+        header.blocks[geometry.skin].type!="BSSkin::Instance")) {
         fail("unsupported_skin", "Selected geometry has a skin reference",
              Json::Object{{"geometry_block", geometry_block}, {"skin", geometry.skin}});
     }
@@ -892,7 +895,8 @@ StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
         std::span<const uint8_t>(nif.bytes).subspan(shader_block_data.offset,
                                                     shader_block_data.size),
         "BSLightingShaderProperty");
-    Shader shader = read_shader(shader_reader, shader_block_data.offset, shader_block_data, header);
+    Shader shader = read_shader(shader_reader, shader_block_data.offset, shader_block_data, header,
+        preview_allow_unnamed_material);
 
     if (!geometry.slots[mesh_slot].present) {
         fail("missing_geometry_slot", "Selected mesh slot is absent",
@@ -914,6 +918,56 @@ StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
                                                   slot.logical_mesh};
     }
     binding.static_lighting_property = true;
+    if(geometry.skin!=kNoRef) {
+        // BSSkin::Instance / BoneData local form: file-order bone refs,
+        // each with a NiBound and skin-to-bone transform. Scope the palette
+        // to the same decoded footer hierarchy as the mesh. External/partial
+        // rigs keep authored positions and never guess a bone mapping.
+        try {
+            auto reader_for=[&](const Block& b){return Reader(std::span(nif.bytes).subspan(b.offset,b.size),b.type);};
+            const auto nr=header.block_count;
+            const auto& instance=header.blocks[geometry.skin];auto sr=reader_for(instance);
+            const auto skeleton=read_ref(sr,instance.offset,nr,"skeleton root").value;
+            const auto data=read_ref(sr,instance.offset,nr,"bone data").value;
+            const auto count=sr.u32();
+            if(skeleton==kNoRef||data==kNoRef||!is_node[skeleton]||
+               header.blocks[data].type!="BSSkin::BoneData"||!count||count>4096)throw Error("unsupported_skin","unresolved local skeleton");
+            std::vector<uint32_t> bones;bones.reserve(count);
+            for(uint32_t k=0;k<count;++k)bones.push_back(read_ref(sr,instance.offset,nr,"bone").value);
+            if(sr.u32()!=0||sr.remaining()!=0)throw Error("unsupported_skin","separate bone scales unsupported");
+            auto br=reader_for(header.blocks[data]);
+            if(br.u32()!=count||br.remaining()!=uint64_t(count)*68)throw Error("unsupported_skin","bone transform extent unknown");
+            std::vector<uint32_t> parent(nr,kNoRef);
+            for(const auto& node:nodes)for(auto child:node.children)if(child!=kNoRef) {
+                if(parent[child]!=kNoRef)throw Error("unsupported_skin","ambiguous local bone hierarchy");
+                parent[child]=node.index;
+            }
+            const auto& m=root_transform.m;const double det=determinant3(root_transform);
+            Mat4 inv;
+            for(unsigned row=0;row<3;++row)for(unsigned col=0;col<3;++col) {
+                const unsigned a=(col+1)%3,b=(col+2)%3,c=(row+1)%3,d=(row+2)%3;
+                inv.m[4*row+col]=float((double(m[4*a+c])*m[4*b+d]-double(m[4*a+d])*m[4*b+c])/det);
+            }
+            for(unsigned k=0;k<3;++k)inv.m[4*k+3]=-(inv.m[4*k]*m[3]+inv.m[4*k+1]*m[7]+inv.m[4*k+2]*m[11]);
+            std::vector<Mat4> palette;palette.reserve(count);
+            for(auto bone:bones) {
+                std::vector<uint32_t> turns;bool under_skeleton=false;
+                for(auto node=bone;node!=kNoRef;node=parent[node]) {
+                    if(!is_node[node]||turns.size()>=256)throw Error("unsupported_skin","local bone path not resolved");
+                    under_skeleton|=node==skeleton;turns.push_back(node);
+                }
+                if(!under_skeleton||turns.back()!=path.front())throw Error("unsupported_skin","bone uses an external root");
+                Mat4 bone_world;for(auto i=turns.rbegin();i!=turns.rend();++i)bone_world=multiply(bone_world,nodes[*i].local);
+                br.skip(16);std::array<float,9> rotation;for(float& f:rotation)f=br.f32();
+                const Vec3 translation{br.f32(),br.f32(),br.f32()};const float scale=br.f32();
+                if(!std::isfinite(scale)||scale<=0)throw Error("unsupported_skin","invalid bind scale");
+                auto remap=multiply(multiply(inv,bone_world),make_nif_transform(translation,rotation,scale));
+                if(determinant3(remap)<=0)throw Error("unsupported_skin","invalid bind transform");
+                palette.push_back(remap);
+            }
+            binding.bind_skin_transforms=std::move(palette);
+        } catch(const Error&) { /* no partial palette escapes */ }
+    }
 
     Json blocks_json = Json::array();
     for (const Block& block : header.blocks) {
@@ -1102,7 +1156,7 @@ void validate_diagnostic_transform(const Mat4& matrix) {
 // its raw string table is not the legacy selected Header::strings container.
 Geometry read_diagnostic_tail(const FileData& nif, const StarfieldRawGraph& graph,
                                const StarfieldGraphBlock& block, const StarfieldGraphObject& object,
-                               uint32_t& error_slot) {
+                               uint32_t& error_slot,bool export_preview) {
     const auto& range = block.range;
     if (range.offset > nif.bytes.size() || range.bytes > nif.bytes.size() - range.offset ||
         object.prefix.offset != range.offset || object.prefix.bytes > range.bytes ||
@@ -1139,7 +1193,7 @@ Geometry read_diagnostic_tail(const FileData& nif, const StarfieldRawGraph& grap
     geometry.shader = read_ref(reader, base, count, "shader").value;
     geometry.alpha_offset = base + reader.offset();
     geometry.alpha = read_ref(reader, base, count, "alpha").value;
-    if (geometry.skin != kNoRef)
+    if (geometry.skin != kNoRef && (!export_preview||graph.blocks[geometry.skin].type!="BSSkin::Instance"))
         fail("unsupported_skin", "Retained diagnostic geometry has a skin reference");
     geometry.slots_offset = base + reader.offset();
     for (uint32_t slot = 0; slot < geometry.slots.size(); ++slot) {
@@ -1207,12 +1261,13 @@ Json diagnostic_tail_facts(const FileData& nif, const StarfieldGraphBlock& block
 }
 } // namespace
 
-StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif, uint32_t root_block) {
+StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif, uint32_t root_block,
+    bool preview_ignore_root_extras) {
     StarfieldDiagnosticBinding binding;
     binding.source = nif.source; binding.root_block = root_block;
     try {
         binding.raw_graph = read_starfield_raw_graph(nif);
-        binding.membership = build_starfield_normal_membership(binding.raw_graph, root_block);
+        binding.membership = build_starfield_normal_membership(binding.raw_graph, root_block, preview_ignore_root_extras);
     } catch (const Error& error) {
         diagnostic_error(error, nif, root_block, kNoRef, 0, "structure-membership");
     }
@@ -1256,7 +1311,7 @@ StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif
                 composed[current] = 1;
             }
             validate_diagnostic_transform(matrices[block.index]);
-            const Geometry tail = read_diagnostic_tail(nif, graph, block, object, error_slot);
+            const Geometry tail = read_diagnostic_tail(nif, graph, block, object, error_slot, preview_ignore_root_extras);
             StarfieldDiagnosticGeometry geometry;
             geometry.block = block.index; geometry.mesh_slot = 0;
             geometry.serialized_transform = matrices[block.index];

@@ -82,7 +82,22 @@ std::shared_ptr<const DdsTexture> bind_channel(Resources& resources,LitBinding& 
             auto decoded=read_lit_dds(*file,key.second);decoded.file=file;
             found=resources.textures.emplace(key,std::make_shared<const DdsTexture>(std::move(decoded))).first;
             ++resources.dds_decodes;
-        }catch(const Error& e) {throw Error(e.code(),e.what(),Json::Object{{"required_dependency",key.first},{"role",role_names[role]},{"cause",e.context()}});}
+        }catch(const Error& e) {
+            if(!resources.texture_degradations||e.code()!="unsupported_format"||
+                std::string_view(e.what())!="DDS format does not match the lit channel role")
+                throw Error(e.code(),e.what(),Json::Object{{"required_dependency",key.first},{"role",role_names[role]},{"cause",e.context()}});
+            const auto rgb=channel.preview_base_color.value_or(std::array{.7f,.7f,.7f});
+            const char* policy=role==0?(channel.preview_base_color?"authored_cdb_rgb":"neutral_light_gray"):
+                role==1?"unbind_normal":"reference_scalar";
+            resources.texture_degradations->push_back("texture_role_format_degraded:block "+
+                std::to_string(resources.texture_geometry_block)+":"+std::string(role_names[role])+":"+key.first+":"+policy+":"+e.context().dump());
+            channel.kind=role==0?LitBindingKind::authored_constant:LitBindingKind::reference_default;
+            channel.logical_path.clear();channel.constant=role==0?std::array<float,4>{rgb[0],rgb[1],rgb[2],1}:
+                role==1?std::array<float,4>{0,0,1,1}:std::array<float,4>{role==4?1.f:0.f,0,0,1};
+            channel.evidence=Json::Object{{"binding_verified",true},{"file_loaded",false},
+                {"degradation",policy},{"source",assets::source_json(file->source)},{"cause",e.context()}};
+            return {};
+        }
     }
     channel.evidence["binding_verified"]=true;channel.evidence["file_loaded"]=true;
     channel.evidence["bound_source"]=assets::source_json(found->second->file->source);
@@ -136,8 +151,9 @@ void append_two_layer_surface(LitAsset& result,Resources& resources,const Starfi
     unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
     admit(uint32_t(b.vertex_channel)<=3&&(b.normal_mode==TwoLayerNormalMode::additive_xy||b.normal_mode==TwoLayerNormalMode::normalized_lerp),"Unknown two-layer blend control");
     admit(projection.blender_mask.purpose==ScalarMaskPurpose::blender&&projection.detail_mask.purpose==ScalarMaskPurpose::global_detail,"Scalar mask purpose swap");
-    for(size_t layer=0;layer<2;++layer)try {
-        auto& p=projection.layers[layer];unit(p.normal_strength);validate_uv_stream(p.uv,shading);
+    const auto layer_count=projection.third_layer?starfield_preview_layer_cap:2u;
+    for(size_t layer=0;layer<layer_count;++layer)try {
+        auto& p=layer<2?projection.layers[layer]:projection.third_layer->layer;unit(p.normal_strength);validate_uv_stream(p.uv,shading);
         admit(p.color_transform.operation==LitColorOperation::identity||p.color_transform.operation==LitColorOperation::multiply||p.color_transform.operation==LitColorOperation::lerp,"Unknown color operation");
         for(float f:p.color_transform.linear_tint)unit(f);
         for(size_t role=0;role<5;++role)validate_channel(p.bindings[role],role);
@@ -145,12 +161,23 @@ void append_two_layer_surface(LitAsset& result,Resources& resources,const Starfi
     for(auto* mask:{&projection.blender_mask,&projection.detail_mask}) {
         validate_mask(*mask);validate_uv_stream(mask->uv,shading);
     }
+    if(const auto& third=projection.third_layer) {
+        admit(resources.texture_degradations!=nullptr,"Third layer is export-preview only");
+        const auto& blend=third->blender;
+        unit(blend.position);unit(blend.effective_contrast_uniform);unit(blend.mask_intensity);
+        admit(uint32_t(blend.vertex_channel)<=3&&uint32_t(blend.normal_mode)<=1,"Unknown third-layer blend controls");
+        admit(!blend.use_vertex_mask||streams.rgba8.size()==count,"Third layer requires authored vertex colors");
+        admit(third->mask.purpose==ScalarMaskPurpose::blender,"Third layer requires a blender-purpose mask");
+        validate_mask(third->mask);validate_uv_stream(third->mask.uv,shading);
+    }
     const auto bytes=surface_stream_bytes(streams);
     uint64_t total=geometry_bytes(count,shading.frames.size(),shading.mesh.indices.size());
     charge(total,bytes,resources.limits?resources.limits->max_geometry_bytes:std::numeric_limits<uint64_t>::max(),"Two-layer saved payload exceeds object budget");
     auto inputs=std::make_shared<OpaqueTwoLayerInputs>();
-    for(size_t layer=0;layer<2;++layer) {
-        auto& out=inputs->layers[layer];out.projection=std::move(projection.layers[layer]);
+    if(projection.third_layer)inputs->third_layer.emplace();
+    for(size_t layer=0;layer<layer_count;++layer) {
+        auto& out=layer<2?inputs->layers[layer]:inputs->third_layer->layer;
+        out.projection=std::move(layer<2?projection.layers[layer]:projection.third_layer->layer);
         for(size_t role=0;role<5;++role)try {out.textures[role]=bind_channel(resources,out.projection.bindings[role],role);}
         catch(const Error& e) {throw Error(e.code(),e.what(),Json::Object{{"layer_index",layer},{"role",role_names[role]},{"cause",e.context()}});}
         out.projection.evidence["all_required_channel_bindings_verified"]=true;
@@ -161,6 +188,11 @@ void append_two_layer_surface(LitAsset& result,Resources& resources,const Starfi
     inputs->blender_mask.projection=std::move(projection.blender_mask);
     inputs->detail_mask.texture=bind_scalar_mask(resources,projection.detail_mask);
     inputs->detail_mask.projection=std::move(projection.detail_mask);
+    if(inputs->third_layer) {
+        auto& t=*inputs->third_layer;auto& p=*projection.third_layer;
+        t.blender=std::move(p.blender);
+        t.mask.texture=bind_scalar_mask(resources,p.mask);t.mask.projection=std::move(p.mask);
+    }
     projection.evidence["all_required_channel_bindings_verified"]=true;
     projection.evidence["both_scalar_mask_purposes_verified"]=true;
     inputs->evidence=std::move(projection.evidence);
@@ -242,26 +274,14 @@ void append_surface(LitAsset& result,Resources& resources,const StarfieldGeometr
     const auto context=mesh_context(shading,binding,mesh_slot);
     LitSurfaceInputs inputs;inputs.frames=std::move(shading.frames);
     for(size_t i=0;i<projection.bindings.size();++i) {
-        auto& channel=projection.bindings[i];const auto role=LitRole(i);
-        if(channel.kind!=LitBindingKind::texture) {
-            if(!channel.logical_path.empty())throw Error("invalid_lit_binding","A constant cannot carry a file path");
-            channel.evidence["binding_verified"]=true;channel.evidence["file_loaded"]=false;continue;
-        }
-        if(channel.logical_path.empty())throw Error("invalid_lit_binding","A texture binding requires an actual path");
-        const auto key=std::make_pair(normalize_logical_path(channel.logical_path),role);
-        auto found=resources.textures.find(key);
-        if(found==resources.textures.end()) {
-            const auto actual=resources.required(key.first);
-            try {
-                auto decoded=read_lit_dds(*actual,role);decoded.file=actual;
-                found=resources.textures.emplace(key,std::make_shared<const DdsTexture>(std::move(decoded))).first;
-                ++resources.dds_decodes;
-            }catch(const Error& e) {throw Error(e.code(),e.what(),Json::Object{{"required_dependency",key.first},{"role",role_names[i]},{"detail",e.context()}});}
-        }
-        inputs.textures[i]=found->second;
-        channel.evidence["binding_verified"]=true;channel.evidence["file_loaded"]=true;
-        channel.evidence["bound_source"]=source_json(found->second->file->source);
-        channel.evidence["binding_authority"]="actual role-qualified DDS load; no failure fallback to replacement or default";
+        auto& channel=projection.bindings[i];
+        if(channel.kind!=LitBindingKind::texture&&!channel.logical_path.empty())
+            throw Error("invalid_lit_binding","A constant cannot carry a file path");
+        if(channel.kind==LitBindingKind::texture&&channel.logical_path.empty())
+            throw Error("invalid_lit_binding","A texture binding requires an actual path");
+        const bool was_file=channel.kind==LitBindingKind::texture;
+        inputs.textures[i]=bind_channel(resources,channel,i);
+        if(i==0&&was_file&&!inputs.textures[i])projection.base.diffuse_logical.clear();
     }
     const auto& color=projection.bindings[0];
     if(color.kind==LitBindingKind::texture) {

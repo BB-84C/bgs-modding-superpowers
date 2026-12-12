@@ -466,7 +466,16 @@ func _cdb_ok(a: Dictionary, path: String) -> bool:
 func _surface_sources_ok(s: Dictionary, a: Dictionary, path: String) -> bool:
 	if _native_dialect():
 		return s.material_source_id == null and s.mesh_source_id == a.nif_source_id
-	return s.material_source_id == a.cdb_source_id and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",path)
+	var material_source: Variant = a.cdb_source_id
+	if s.logical_material == "materials/__bgs_preview__/unnamed.mat":
+		material_source = a.nif_source_id
+		# A fileless neutral preview is not an alternate material-source route.
+		if not s.material is Dictionary or s.material.get("kind") != "single-layer-v1" or not s.material.get("bindings") is Array:
+			return false
+		for binding in s.material.bindings:
+			if not binding is Dictionary or binding.get("kind") == "texture":
+				return false
+	return s.material_source_id == material_source and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",path)
 
 
 func _geometry_schema() -> bool:
@@ -754,7 +763,7 @@ func _graph() -> bool:
 			if not sid is String or not tables.surfaces.has(sid) or surface_owner.has(sid):
 				return fail(p,"surface_membership","Missing/duplicate surface membership")
 			var s = tables.surfaces[sid]
-			var surface_material_ok = (s.material_source_id == null and s.mesh_source_id == a.nif_source_id) if embedded else (s.material_source_id == a.cdb_source_id and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",p))
+			var surface_material_ok = _surface_sources_ok(s,a,p)
 			if s.asset_id!=a.asset_id or not eq_u(s.source_surface_index,i,p) or not surface_material_ok:
 				return fail(p,"surface_membership","Surface source/asset/order mismatch")
 			surface_owner[sid] = a.asset_id

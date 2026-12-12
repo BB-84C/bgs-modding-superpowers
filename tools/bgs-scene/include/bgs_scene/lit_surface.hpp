@@ -14,6 +14,8 @@ struct LitBinding {
     // Shader-domain values: linear RGB, signed tangent normal XYZ, or linear R.
     std::array<float,4> constant{0,0,0,1};
     Json evidence;
+    // Source-qualified standalone RGB for an export-only failed texture role.
+    std::optional<std::array<float,3>> preview_base_color;
 };
 enum class LitColorOperation : uint32_t { identity=0, multiply=1, lerp=2 };
 struct LitColorTransform {
@@ -83,6 +85,13 @@ struct PositionContrastProjection {
     TwoLayerNormalMode normal_mode{TwoLayerNormalMode::additive_xy};
     Json evidence;
 };
+// Export-only suffix; the fixed two-layer arm remains byte-compatible.
+inline constexpr unsigned starfield_preview_layer_cap=3;
+template<class Layer,class Mask> struct ThirdLayer {
+    Layer layer;
+    PositionContrastProjection blender;
+    Mask mask;
+};
 struct OpaqueTwoLayerProjection {
     LocalMaterial raster; // Source/raster/depth only; never a composite diffuse.
     std::array<PbrLayerProjection,2> layers;
@@ -91,6 +100,7 @@ struct OpaqueTwoLayerProjection {
     ScalarMaskProjection detail_mask;
     bool detail_enabled{false}; // Requires root constructor/handler qualification.
     Json evidence;
+    std::optional<ThirdLayer<PbrLayerProjection,ScalarMaskProjection>> third_layer;
 };
 struct OpaqueTwoLayerInputs {
     std::array<PbrLayerInputs,2> layers;
@@ -99,6 +109,7 @@ struct OpaqueTwoLayerInputs {
     ScalarMaskInputs detail_mask;
     bool detail_enabled{false};
     Json evidence;
+    std::optional<ThirdLayer<PbrLayerInputs,ScalarMaskInputs>> third_layer;
 };
 using StarfieldSurfaceProjection =
     std::variant<StarfieldLitMaterial, OpaqueTwoLayerProjection>;

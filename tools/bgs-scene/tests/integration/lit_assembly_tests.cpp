@@ -59,7 +59,7 @@ void error(std::string_view code,const std::function<void()>& fn) {
 }
 }
 namespace bgs::scene {
-StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& input,uint32_t block,uint32_t slot) {
+StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& input,uint32_t block,uint32_t slot,bool) {
     check(block==12&&slot==0,"explicit selector lost");auto out=binding;out.source=input.source;return out;
 }
 Json starfield_geometry_binding_to_json(const StarfieldGeometryBinding& b) {return Json::Object{{"geometry_block",b.geometry_block},{"mesh_slot",b.mesh_slot}};}
@@ -67,6 +67,9 @@ StarfieldShadingMesh read_starfield_shading_mesh(const FileData& input) {auto ou
 StarfieldLitMaterial project_starfield_lit_material(const FileData& cdb,std::string_view name,const StarfieldBaseMapContext& context) {
     ++projections;seen_cdb=&cdb;seen_context=context;check(name==binding.logical_material,"wrong selected material");
     auto out=material;out.base.source=cdb.source;return out;
+}
+std::array<float,4> probe_lit_texel(const DdsTexture&,LitRole,uint32_t,uint32_t,uint32_t) {
+    throw std::runtime_error("strict fixture must not use scalar-color fallback");
 }
 DdsTexture read_lit_dds(const FileData& input,LitRole role) {
     roles.push_back(role);

@@ -191,7 +191,7 @@ LitAsset load(Provider& p,const FileData& cdb,LitObjectLimits limits={}) {
 }
 }
 namespace bgs::scene {
-StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif,uint32_t root) {
+StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif,uint32_t root,bool) {
     ++diagnostic_reads;check(root==2,"explicit footer root lost");nif_seen=&nif;
     if(per_object_projection_proof) {
         object_proof={};object_proof.nif=&nif;object_proof.object_ordinal=diagnostic_reads;
@@ -202,7 +202,7 @@ StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData& nif
 Json starfield_diagnostic_binding_to_json(const StarfieldDiagnosticBinding& b) {
     return Json::Object{{"root_block",b.root_block},{"retained_count",b.geometries.size()}};
 }
-StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,uint32_t block,uint32_t slot) {
+StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,uint32_t block,uint32_t slot,bool) {
     check(&nif==nif_seen&&slot==0,"qualification must use original NIF and slot zero");
     if(!rejected_selection.empty()&&block==7)throw Error(rejected_selection,"selected qualification failed");
     auto out=selected.at(block);out.source=nif.source;return out;
@@ -226,6 +226,9 @@ StarfieldShadingMesh read_starfield_surface_mesh_admitted(const FileData& f,cons
         out.mesh.uv1_count,out.mesh.uv2_count,out.mesh.color_count,
         static_cast<uint32_t>(out.frames.size()),static_cast<uint32_t>(out.frames.size())});
     return out;
+}
+StarfieldShadingMesh read_starfield_bind_pose_mesh(const FileData&,const StarfieldSurfaceMeshAdmission&,std::span<const Mat4>) {
+    throw std::runtime_error("no bind-pose wire fixture in the object wiring double");
 }
 StarfieldLitMaterial project_starfield_lit_material(const FileData&,std::string_view,const StarfieldBaseMapContext&) {
     throw std::runtime_error("object must never call legacy single-material projector");
@@ -270,6 +273,15 @@ std::vector<StarfieldSurfaceProjection> project_starfield_object_surface_materia
 std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface_materials_cached(
     const FileData& cdb,std::span<const StarfieldLitMaterialRequest> requests,std::shared_ptr<sfmat::Database>&) {
     return project_starfield_object_surface_materials(cdb,requests);
+}
+std::array<float,4> probe_lit_texel(const DdsTexture&,LitRole,uint32_t,uint32_t,uint32_t) {
+    return {.4f,0,0,1}; // test double only; real scalar codec has its own native suite
+}
+StarfieldLitMaterial detail::project_starfield_layer0_for_export(const FileData& cdb,const StarfieldLitMaterialRequest&,
+    const std::shared_ptr<sfmat::Database>&) {
+    StarfieldLitMaterial flat;flat.base.source=cdb.source;
+    flat.bindings[0]={LitBindingKind::authored_constant,"",{.2f,.3f,.4f,1},{}};
+    return flat;
 }
 DdsTexture read_lit_dds(const FileData& f,LitRole role) {
     if(per_object_projection_proof) {

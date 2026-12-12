@@ -404,19 +404,30 @@ BlenderState blender(Projection& p,uint32_t id) {
 }
 } // namespace
 
-Selection select(Database& db,const StarfieldLitMaterialRequest& request) {
+static Selection select_impl(Database& db,const StarfieldLitMaterialRequest& request,bool export_preview) {
     Projection p(db,request);const auto root=p.object(p.root,"LayeredMaterial",true);const auto state=classify(p,root);
     if(mask(state)==1)return {Route::legacy_single,p.root,{},0};
+    if(export_preview&&mask(state)==7&&state.shader=="3LayerStandard") {
+        p.need(state.blenders[0]&&state.blenders[1]&&std::all_of(state.blenders.begin()+2,state.blenders.end(),[](auto id){return id==0;}),
+            "three-layer preview requires exactly two ordered Blender links",p.root);
+        return {Route::opaque_two_layer,p.root,{state.layers[0],state.layers[1]},state.blenders[0],state.layers[2],state.blenders[1]};
+    }
     p.need(mask(state)==3&&state.shader=="2LayerStandard","new surface route requires exact 2LayerStandard/mask3",p.root);
     p.need(state.blenders[0]!=0&&std::all_of(state.blenders.begin()+1,state.blenders.end(),[](uint32_t id){return id==0;}),"new surface requires one ordered Blender",p.root);
     return {Route::opaque_two_layer,p.root,{state.layers[0],state.layers[1]},state.blenders[0]};
 }
+Selection select(Database& db,const StarfieldLitMaterialRequest& request) {
+    return select_impl(db,request,false);
+}
 OpaqueTwoLayerProjection project_two_layer(Database& db,const StarfieldLitMaterialRequest& request,const Selection& selection) {
     Projection p(db,request);p.context();const auto root=p.object(p.root,"LayeredMaterial");const auto selected=classify(p,root);
-    p.need(selection.route==Route::opaque_two_layer&&selection.root==p.root&&mask(selected)==3&&selected.shader=="2LayerStandard"&&
-        selection.layers==std::array<uint32_t,2>{selected.layers[0],selected.layers[1]}&&selection.blender==selected.blenders[0]&&selection.blender,
-        "stale/incorrect typed two-layer selection",p.root);
-    p.need(std::all_of(selected.blenders.begin()+1,selected.blenders.end(),[](uint32_t id){return id==0;}),"extra active Blender is unsupported",p.root);
+    const bool three=selection.layer2!=0;
+    p.need(selection.route==Route::opaque_two_layer&&selection.root==p.root&&mask(selected)==(three?7u:3u)&&
+        selected.shader==(three?"3LayerStandard":"2LayerStandard")&&selection.layer2==selected.layers[2]&&
+        selection.layers==std::array<uint32_t,2>{selected.layers[0],selected.layers[1]}&&selection.blender==selected.blenders[0]&&selection.blender&&
+        selection.blender1==selected.blenders[1]&&bool(selection.blender1)==three,
+        "stale/incorrect typed layered selection",p.root);
+    p.need(std::all_of(selected.blenders.begin()+(three?2:1),selected.blenders.end(),[](uint32_t id){return id==0;}),"extra active Blender is unsupported",p.root);
     const auto flags=root_flags(p,root);OpaqueTwoLayerProjection out;
     for(size_t i=0;i<out.layers.size();++i) {
         try {out.layers[i]=layer(p,selection.layers[i],i==1?&out.layers[0]:nullptr);out.layers[i].evidence["layer_ordinal"]=i;}
@@ -424,13 +435,24 @@ OpaqueTwoLayerProjection project_two_layer(Database& db,const StarfieldLitMateri
             {"logical_material",request.logical_material},{"cause_code",error.code()},{"cause",error.context()}});}
     }
     const auto blend=blender(p,selection.blender);out.blender=blend.projection;
+    p.need(!out.blender.use_vertex_mask||request.context.color_count==request.context.vertex_count,
+        "two-layer vertex mask needs a complete authored RGBA stream",p.root);
     out.blender_mask=scalar_mask(p,blend.mask,blend.uv_id,ScalarMaskPurpose::blender);
+    if(three) {
+        auto& step=out.third_layer.emplace();
+        step.layer=layer(p,selection.layer2,&out.layers[0]);step.layer.evidence["layer_ordinal"]=2;
+        const auto next=blender(p,selection.blender1);
+        step.blender=next.projection;
+        p.need(!step.blender.use_vertex_mask||request.context.color_count==request.context.vertex_count,
+            "third-layer vertex mask needs a complete authored RGBA stream",p.root);
+        step.mask=scalar_mask(p,next.mask,next.uv_id,ScalarMaskPurpose::blender);
+    }
     out.detail_mask=scalar_mask(p,flags.detail,flags.detail_uv,ScalarMaskPurpose::global_detail);
     out.detail_enabled=flags.detail_flag&&flags.detail_settings_enabled;
     out.raster.source=db.input.source;out.raster.root_template="reference-opaque-two-layer-v1";out.raster.two_sided=flags.two_sided;
     // LocalMaterial UV remains canonical/unused; four projections are the sole
     // UV authorities. No Layer0 diffuse/texture is mirrored into this raster.
-    out.evidence=p.audit();out.evidence["shader_model"]="2LayerStandard";out.evidence["layer_mask"]=3;
+    out.evidence=p.audit();out.evidence["shader_model"]=selected.shader;out.evidence["layer_mask"]=mask(selected);
     out.evidence["detail_flag"]=flags.detail_flag;out.evidence["detail_settings_enabled"]=flags.detail_settings_enabled;
     out.evidence["detail_enabled"]=out.detail_enabled;out.evidence["normal_domain"]="finite constants/UV/parameters; texture-sampled degeneracy must reject in renderer before publish, never flat fallback";
     out.raster.metadata=out.evidence;return out;
@@ -588,6 +610,8 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
                 else if(c.name=="BSMaterial::Color"&&child(c.value,0)) {
                     std::array<float,4> raw{1,1,1,1};color_vector(p,c.value,raw,"fallback.tint");
                     out.bindings[0].constant={linear_color(raw[0]),linear_color(raw[1]),linear_color(raw[2]),1};
+                    if(raw[3]>0||raw[0]!=1||raw[1]!=1||raw[2]!=1)
+                        out.bindings[0].preview_base_color=std::array{out.bindings[0].constant[0],out.bindings[0].constant[1],out.bindings[0].constant[2]};
                     color_source="material_tint";
                 }
             }
@@ -602,6 +626,7 @@ StarfieldLitMaterial project_export_fallback(Database& db,const StarfieldLitMate
             if(textures[0].enabled) {
                 const auto packed=textures[0].packed;
                 for(unsigned i=0;i<3;++i)out.bindings[0].constant[i]=linear_color(float((packed>>(8*i))&255)*packed_byte_reciprocal);
+                out.bindings[0].preview_base_color=std::array{out.bindings[0].constant[0],out.bindings[0].constant[1],out.bindings[0].constant[2]};
                 color_source="texture_replacement";
             }
             auto color=textures[0].path;
@@ -664,16 +689,30 @@ std::vector<StarfieldSurfaceProjection> project_surface_batch(sfmat::Database& d
     std::vector<StarfieldSurfaceProjection> results;results.reserve(requests.size());
     for(size_t i=0;i<requests.size();++i) {
         const auto& request=requests[i];
+        // Only the export reader can supply an observed absent shader Name.
+        // No fabricated CDB identity, no texture IO, no reason to reject mesh.
+        if(export_degrade&&request.logical_material.empty()) {
+            StarfieldLitMaterial flat;
+            flat.base.root_template="reference-studio-ggx-v1";
+            flat.bindings[0].kind=LitBindingKind::authored_constant;
+            flat.bindings[0].constant={.7f,.7f,.7f,1};
+            flat.bindings[1].constant={0,0,1,1};flat.bindings[4].constant={1,0,0,1};
+            flat.degradation_reason="missing_material_name_projected_neutral";
+            flat.evidence=Json::Object{{"projection",flat.degradation_reason},{"authority","preview-neutral; no authored CDB binding"}};
+            results.emplace_back(std::move(flat));continue;
+        }
+        bool selected_two=false;
         try {
-            const auto selection=sfmat::lit_surface::select(db,request);
+            const auto selection=sfmat::lit_surface::select_impl(db,request,export_degrade);
+            selected_two=selection.route==sfmat::lit_surface::Route::opaque_two_layer;
             if(selection.route==sfmat::lit_surface::Route::legacy_single)results.emplace_back(sfmat::lit_surface::project_legacy_object_request(db,request));
-            else if(export_degrade)results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,"two_layer->layer0",true));
-            else if(selection.route==sfmat::lit_surface::Route::opaque_two_layer)results.emplace_back(sfmat::lit_surface::project_two_layer(db,request,selection));
+            else if(selected_two)results.emplace_back(sfmat::lit_surface::project_two_layer(db,request,selection));
             else throw Error("unsupported_starfield_two_layer_material","unknown typed surface route");
         } catch(const Error& error) {
             if(export_degrade&&error.code()!="resource_limit"&&error.code()!="cdb_budget"&&error.code()!="invalid_arguments") {
-                results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,error.code(),
-                    error.code()=="unsupported_starfield_two_layer_material"));
+                results.emplace_back(sfmat::lit_surface::project_export_fallback(db,request,
+                    selected_two?std::string_view("two_layer->layer0"):std::string_view(error.code()),
+                    selected_two||error.code()=="unsupported_starfield_two_layer_material"));
             } else throw Error(error.code(),error.what(),Json::Object{{"request_ordinal",i},{"logical_material",request.logical_material},{"cause_code",error.code()},{"cause",error.context()}});
         }
     }
@@ -691,8 +730,14 @@ std::vector<StarfieldSurfaceProjection> detail::project_starfield_object_surface
     if(!db) {
         export_profile::Scope phase(export_profile::Phase::cdb);
         db=std::make_shared<sfmat::Database>(file);
+        db->index_material_identities();
     }
     sfmat::check(&db->input==&file,"invalid_arguments","CDB cache is bound to a different source");
     return project_surface_batch(*db,requests,true);
+}
+StarfieldLitMaterial detail::project_starfield_layer0_for_export(const FileData& file,
+    const StarfieldLitMaterialRequest& request,const std::shared_ptr<sfmat::Database>& db) {
+    sfmat::check(db && &db->input==&file,"invalid_arguments","Layer0 fallback requires the request's immutable CDB");
+    return sfmat::lit_surface::project_export_fallback(*db,request,"two_layer->layer0",true);
 }
 } // namespace bgs::scene

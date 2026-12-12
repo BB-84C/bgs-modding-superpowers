@@ -51,6 +51,9 @@ namespace detail {
 // The export request owns this cache and the immutable source outlives it.
 std::vector<StarfieldSurfaceProjection> project_starfield_object_surface_materials_cached(
     const FileData&,std::span<const StarfieldLitMaterialRequest>,std::shared_ptr<sfmat::Database>&);
+// Exact retained Layer0 preview used before enabling the richer material arm.
+StarfieldLitMaterial project_starfield_layer0_for_export(const FileData&,const StarfieldLitMaterialRequest&,
+    const std::shared_ptr<sfmat::Database>&);
 }
 StarfieldShadingMesh read_starfield_surface_mesh(const FileData&);
 // Optional export-only admission from the EXISTING wire pass. Counts describe
@@ -66,6 +69,10 @@ struct StarfieldSurfaceMeshCounts {
 using StarfieldSurfaceMeshAdmission=std::function<void(const StarfieldSurfaceMeshCounts&)>;
 // Distinct name preserves decltype(&read_starfield_surface_mesh) for old users.
 StarfieldShadingMesh read_starfield_surface_mesh_admitted(const FileData&,const StarfieldSurfaceMeshAdmission&);
+// Export preview. Exact wire weights are checked; without a locally resolvable
+// palette they are not applied and authored positions remain unchanged.
+StarfieldShadingMesh read_starfield_bind_pose_mesh(const FileData&,const StarfieldSurfaceMeshAdmission&,
+    std::span<const Mat4> palette);
 DdsTexture read_scalar_mask_dds(std::shared_ptr<const FileData>,ScalarMaskPurpose);
 // CPU nearest mip linear-R probe; does not establish GPU filtering equivalence.
 float probe_scalar_mask_texel(const DdsTexture&,ScalarMaskPurpose,

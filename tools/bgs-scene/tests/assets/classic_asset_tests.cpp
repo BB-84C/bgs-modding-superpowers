@@ -210,7 +210,39 @@ void refraction_projection() {
               "distortion texture is not consumed as diffuse");
     }
 }
+void pure_glass_and_color_controller() {
+    for(bool fire:{false,true}) {
+        Fixture f;
+        f.blocks[2].patch(f.blocks[2].at["flags1"],0x80000000u|(1u<<(fire?16:15)));
+        f.blocks[2].patch(f.blocks[2].at["alpha"],std::bit_cast<uint32_t>(.25f));
+        f.blocks.emplace_back();f.types.push_back(4);f.extra_types.emplace_back("BSLightingShaderPropertyColorController");f.rebuild();
+        Memory p(f);p.files.erase("textures/synthetic/classic.dds");
+        try {
+            const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");
+            check(!fire&&a.surfaces.size()==1,"only the non-fire refraction object becomes glass");
+            const auto& m=a.surfaces.at(0).material;
+            check(m.preview_alpha_blend&&m.alpha==.25f&&!m.z_write&&m.z_test&&!a.surfaces[0].diffuse,
+                  "glass keeps authored fractional alpha and never fetches the distortion page");
+            for(const auto* note:{"controller_ignored:BSLightingShaderPropertyColorController:block 4","glass_projected_approx:block 1"})
+                check(std::find(a.unconsumed_features.begin(),a.unconsumed_features.end(),note)!=a.unconsumed_features.end(),"exact projection note");
+        } catch(const Error& e){if(!fire||e.code()!="unsupported_feature")throw;++checks;}
+    }
+}
+void transmissive_vs_decal() {
+    for(bool decal:{false,true})for(bool authored_test:{false,true}) {
+        Fixture f;auto& shader=f.blocks[2];
+        shader.patch(shader.at["subtype"],1);
+        shader.patch(shader.at["flags1"],0x80000000u|(decal?(1u<<26):0));
+        f.blocks[3]=textures("textures/synthetic/glasstile.dds");
+        f.add_alpha(uint16_t(4333|(authored_test?512:0)));
+        Memory p(f);p.put("textures/synthetic/glasstile.dds",dds());
+        const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");const auto& m=a.surfaces.at(0).material;
+        check(m.preview_alpha_blend==(!decal&&!authored_test)&&m.alpha_test==(decal||authored_test),
+            "authored source-over glass uses texture alpha even at scalar alpha 1; decal/cutout stay tested");
+    }
+}
 void tests() {
+    transmissive_vs_decal();
     {
         Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags2"],1|(1<<6));
         s.patch(s.at["emissive"],std::bit_cast<uint32_t>(.5f));s.patch(s.at["emissive"]+12,std::bit_cast<uint32_t>(2.f));
@@ -230,6 +262,7 @@ void tests() {
         check(bool(surface.material.emissive)==(own||(glow&&page)),"nonzero emissive RGB alone never enables emission; glow flag needs its actual slot");
         check(bool(surface.emissive_texture)==(page&&(own||glow)),"Own_Emit must sample a real authored _g mask even when Glow_Map bit is absent");
     }
+    pure_glass_and_color_controller();
     decal_projection();
     glass_projection();
     refraction_projection();

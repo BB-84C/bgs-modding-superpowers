@@ -16,6 +16,10 @@ std::set<std::string> projected_files(const StarfieldSurfaceProjection& projecti
     else {
         const auto& two=std::get<OpaqueTwoLayerProjection>(projection);
         for(const auto& l:two.layers)layer(l.bindings);
+        if(two.third_layer) {
+            layer(two.third_layer->layer.bindings);
+            if(two.third_layer->mask.kind==ScalarMaskKind::texture)files.insert(two.third_layer->mask.logical_path);
+        }
         for(const auto* m:{&two.blender_mask,&two.detail_mask})
             if(m->kind==ScalarMaskKind::texture)files.insert(m->logical_path);
     }
@@ -98,7 +102,7 @@ MissingAssetReport collect(ResourceProvider& provider,const FileData* cdb,
                 }
                 continue;
             }
-            retained=read_starfield_diagnostic_binding(*file,model.root_block);
+            retained=read_starfield_diagnostic_binding(*file,model.root_block,true);
             if(retained.geometries.size()>limits.max_surfaces)throw Error("resource_limit","Discovery surface limit exceeded");
             // The retained graph determines which external slot-zero meshes
             // the exporter can use; no external mesh needs to be opened here.
@@ -107,7 +111,8 @@ MissingAssetReport collect(ResourceProvider& provider,const FileData* cdb,
                 if(g.mesh_slots[0].present)probe(g.mesh_slots[0].logical_mesh,"mesh");
                 if(!cdb)continue;
                 try {
-                    const auto binding=read_starfield_geometry_binding(*file,g.block,0);
+                    const auto binding=read_starfield_geometry_binding(*file,g.block,0,true);
+                    if(binding.logical_material.empty())continue; // fileless neutral preview
                     auto found=materials.find(binding.logical_material);
                     if(found==materials.end()) {
                         if(materials.size()>=262144)throw Error("resource_limit","Material count exceeds discovery budget");

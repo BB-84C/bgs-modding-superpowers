@@ -927,7 +927,8 @@ def starfield_frozen_assets(args, root, *, atomic_members=False):
         archived = []
         for path in paths:
             path = path.replace("\\", "/").lower()
-            if not re.fullmatch(r"(?:[a-z0-9 ._()-]+/)+[a-z0-9 ._()-]+", path) or any(
+            # Literal archive argv supports apostrophes, used by stock Va'ruun NIFs.
+            if not re.fullmatch(r"(?:[a-z0-9 ._'()-]+/)+[a-z0-9 ._'()-]+", path) or any(
                     part in (".", "..") for part in path.split("/")):
                 unavailable.add(path)
                 continue

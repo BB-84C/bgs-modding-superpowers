@@ -1,5 +1,6 @@
 #include "bgs_scene/lit_export_view.hpp"
 #include "../assets/lit_assembly_internal.hpp"
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
@@ -130,6 +131,17 @@ uint64_t validate_surface(const Surface& s,const LitSurfaceInputs& in,const LitE
                 export_channels(layer.projection.bindings,layer.textures);
             }
         }
+        if(const auto& third=two.third_layer) {
+            admit(explicit_cdb,"Third-layer preview requires Starfield sources");
+            const auto& b=third->blender;
+            if(b.use_vertex_mask)admit(r.color_count==n,"Third-layer mask requires authored RGBA");
+            unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
+            admit(uint32_t(b.vertex_channel)<=3&&uint32_t(b.normal_mode)<=1,"Unknown third-layer blender control");
+            uv_owner(third->mask.projection.uv,s,r);export_mask(third->mask,ScalarMaskPurpose::blender);
+            const auto& layer=third->layer;
+            uv_owner(layer.projection.uv,s,r);unit(layer.projection.normal_strength);
+            export_transform(layer.projection.color_transform);export_channels(layer.projection.bindings,layer.textures);
+        }
         // Disabled owners still carry declared source semantics.
         uv_owner(two.blender_mask.projection.uv,s,r);uv_owner(two.detail_mask.projection.uv,s,r);
         if(explicit_cdb) {
@@ -240,7 +252,12 @@ LitExportView make_lit_export_view(const LitExportScene& owner) {
                 // file is part of this asset's own required sources, so it stays a local
                 // origin and never becomes a foreign/CDB material.
                 if(owner.explicit_cdb)
-                    admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
+                    if(r.logical_material==starfield_unnamed_preview_material) {
+                        admit(same_source(s.material.source,asset.base.nif)&&!in.two_layer&&
+                            in.material.bindings[0].kind==LitBindingKind::authored_constant&&
+                            std::none_of(in.textures.begin(),in.textures.end(),[](const auto& t){return bool(t);}),
+                            "Unnamed material preview must be fileless and originate in its own NIF");
+                    } else admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
                 else
                     admit(same_source(r.mesh_source,asset.base.nif)&&
                         (same_source(s.material.source,asset.base.nif)||

@@ -55,7 +55,7 @@ that count is not the dependency count of this single-target build.
 
 ## Starfield material degradation during export
 
-The package exporter and its dependency scanner use the same retained-surface material policy. Qualified single-layer materials are unchanged. Multi-layer material export keeps Layer0's colour, normal and roughness, without the upper layer, blender or masks (`two_layer->layer0`). If a required material semantic is unsupported, the exporter replays only the selected material's supported links and colour-bearing components. It uses the first reachable `_color.dds`, an authored texture replacement or tint, or a documented name/neutral colour fallback. `material_semantics_degraded:<reason>` in the retained asset's `unsupported_features` identifies affected surfaces; these are preview approximations, not authored shader equivalents. Strict material inspection and the reference renderer retain their existing projection policies.
+The package exporter and its dependency scanner use the same retained-surface material policy. Qualified single-layer materials are unchanged. A qualified static `2LayerStandard` material with two contiguous layers and one ordered `PositionContrast` blender is exported as `fixed-opaque-two-layer-v1`, with both layers, source vertex-mask controls, and separate purpose-qualified texture masks and UV transforms. The scanner reports both layers' and both masks' texture dependencies before assembly. If that two-layer projection cannot qualify, it keeps Layer0's colour, normal and roughness without guessing the upper layer or blend (`two_layer->layer0`). If a newly requested layer or mask texture is absent at bind time, export retries the same Layer0 projection for that surface and records `layered_dependency_missing` with the original dependency failure. The scanner still names the missing resource, and missing Layer0 dependencies, malformed data and resource-limit failures are not waived. For other unsupported material semantics the exporter replays only the selected material's supported links and colour-bearing components. It uses the first reachable `_color.dds`, an authored texture replacement or tint, or a documented name/neutral colour fallback. `material_semantics_degraded:<reason>` in the retained asset's `unsupported_features` identifies affected surfaces; these are preview approximations, not authored shader equivalents. Strict material inspection and the reference renderer retain their existing projection policies.
 
 ## Single-layer source-over previews
 
@@ -337,7 +337,33 @@ Instance parents remain identity. Indices, tangent sign, colors and UVs are not
 flipped. This is preview-space data, not a claim of meters or game-world/REFR
 coordinates. Absolute replacements recompute from immutable source matrices.
 
-Material kind is exclusively `single-layer-v1` or `fixed-opaque-two-layer-v1`.
+Material kind is `single-layer-v1`, `fixed-opaque-two-layer-v1`, or the
+export-only `fixed-opaque-n-layer-v1` arm. The N-layer arm currently accepts
+**exactly three** contiguous `3LayerStandard` layers and **two** qualified
+ordered `PositionContrast` stages; four or more retain the prior fallback,
+not a conjectured three-layer prefix. It has `raster`, `layers[]`, `blends[]`
+(each `{blender, blender_mask}`), `detail_mask`, and `detail_enabled`.
+Stage `j` mixes the accumulated result with layer `j+1` in order. IDs and UV
+owners use the same format as the two-layer arm. A channel disabled in a stage
+keeps the accumulated result. For normals pass the accumulated tangent normal
+into the next stage's existing additive-XY or normalized-lerp rule. If a declared
+layer or mask page is missing, preserve the surface as single Layer0 with
+`three_layer->layer0` and `layered_dependency_missing`; Layer0 still must bind.
+
+Both stages call the same [PositionContrast helper](../godot/position_contrast.gdshaderinc).
+Its input is the blender's linear red (or constant), multiplied by the active
+source RGBA channel (or 1), detail red only when both `use_detail_mask` and
+`detail_enabled` are true (otherwise 1), then `mask_intensity`. The
+[pinned reference shader](https://github.com/fo76utils/nifskope/blob/380631a408c54f82bfbd70786c75e8bfa4945ecb/res/shaders/stf_default.frag)
+defines `k=max(contrast*min(position,1-position),0.001)`,
+`q=(position-0.5)*3.17`, `c=(q*q+1)*q+0.5`, and
+`w=clamp((mask-(c-k))/(2*k),0,1)`; no second contrast inversion. The
+[shared conformance vectors](position-contrast-v1-vectors.json) cover gates,
+channel selection, intensity, the nonlinear ramp, saturation, and ordered
+accumulation. Active height/parallax and unknown mixing are not admitted.
+Three layers can declare up to 18 material page bindings (15 PBR, two blender,
+one detail); this is not an approved device sampler limit. Consumer sampler
+budget and end-to-end GPU acceptance are separate release prerequisites.
 Raster admission is opaque alpha=1, no blending/test, single-sided, z-test/write
 enabled. Single-layer keeps independent wrap-U/wrap-V, UV1, normal strength and
 typed identity/multiply/lerp color transform. Two-layer keeps both layers, four
