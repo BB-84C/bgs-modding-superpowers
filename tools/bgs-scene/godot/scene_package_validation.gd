@@ -255,7 +255,8 @@ func load_pinned(path: String, length: int, digest: String, local_limits: Dictio
 	if not _locals_ok(): return false
 	if not hash_string(digest,"$entry/sha256") or length <= 0 or not _guard_absolute(path,"file"):
 		return false
-	if path.replace("\\","/").get_file() != "scene.json" or path.contains(".bgs-scene-stage-"):
+	var leaf: String = path.replace("\\","/").get_file()
+	if not leaf in ["scene.json","scene-set.json"] or path.contains(".bgs-scene-stage-"):
 		return fail(path,"entry_path","Only final scene.json packages are consumable")
 	_root = path.replace("\\","/").get_base_dir()
 	_memory_only = false
@@ -279,7 +280,86 @@ func load_pinned(path: String, length: int, digest: String, local_limits: Dictio
 	if bytes.size() != length or size_after!=length or sha(bytes) != digest:
 		return fail(path,"entry_pin","Entry bytes/hash mismatch")
 	scene_pin = {"path":path,"bytes":length,"sha256":digest}
-	return _validate(bytes)
+	return _validate_set(bytes) if leaf=="scene-set.json" else _validate(bytes)
+
+
+# Per-part normal admission remains authoritative. Namespacing happens only in
+# the in-memory composition and never changes the original package or REFR IDs.
+func _set_namespace(value: Variant, prefix: String, key: String = "") -> Variant:
+	if value is Dictionary:
+		var out := {}
+		for k in value: out[k]=_set_namespace(value[k],prefix,str(k))
+		return out
+	if value is Array:
+		var out: Array = []
+		for item in value: out.append(prefix+item if key=="surface_ids" else _set_namespace(item,prefix))
+		return out
+	if value is String and key in ["source_id","asset_id","model_id","surface_id","draw_id","texture_id","texture","file_id","nif_source_id","mesh_source_id","material_source_id","cdb_source_id"]:
+		return prefix+value
+	return value
+
+
+func _validate_set(bytes: PackedByteArray) -> bool:
+	const SET_TABLES = {"sources":"source_id","assets":"asset_id","models":"model_id","surfaces":"surface_id",
+		"instances":"instance_id","draws":"draw_id","textures":"texture_id","files":"file_id"}
+	var admitted = Admission.new().admit(bytes,64 * 1024)
+	if not admitted.ok:
+		error=admitted.error
+		return false
+	var entry = admitted.value
+	if not keys(entry,["schema","dataset_id","revision","game","parts"],"$set") or entry.schema!="bgs-scene-cell-parts/v1" or not entry.parts is Array or entry.parts.size()<2 or entry.parts.size()>4:
+		return fail("$set","parts","Expected a bounded set of 2..4 independently pinned packages")
+	var seen := {}
+	var part_reports: Array = []
+	var payload_total := 0
+	var working_total := 0
+	var summed_counts := {}
+	for index in range(entry.parts.size()):
+		var pin = entry.parts[index]
+		var label := "$set/parts/%d" % index
+		if not keys(pin,["bytes","sha256"],label) or not uint(pin.bytes,1,int(_local.get("manifest_bytes",DEFAULTS.manifest_bytes)),label) or not hash_string(pin.sha256,label):
+			return false
+		var part: RefCounted = get_script().new()
+		var path := _root.path_join("part-%d/scene.json" % index)
+		if not part.load_pinned(path,int(pin.bytes),pin.sha256,_local):
+			error=part.error
+			return false
+		var doc: Dictionary = part.scene
+		if doc.dataset_id!=entry.dataset_id or doc.revision!=entry.revision or doc.game!=entry.game:
+			return fail(label,"part_binding","Package disagrees with the set identity")
+		if index==0:
+			if doc.game not in ["fallout4","skyrim-ng","skyrim-se-classic"]:
+				return fail(label,"game","Cell part sets currently support FO4 and TES5")
+			scene=doc.duplicate()
+			for name in SET_TABLES:
+				scene[name]=[]
+				tables[name]={}
+		else:
+			for key in ["game","dataset_id","revision","producer","provider","coordinate_contract"]:
+				if doc[key]!=scene[key]: return fail(label,"part_binding","Package set identity differs at "+key)
+			if doc.has("lights") or doc.has("cell_lighting"):
+				return fail(label,"lighting_ownership","Only the first part may own cell lighting")
+		for row in doc.instances:
+			if seen.has(row.instance_id): return fail(label,"duplicate_instance","Placement occurs in more than one part")
+			seen[row.instance_id]=true
+		payload_total+=int(doc.counts.payload_bytes)+int(pin.bytes)
+		working_total+=maxi(int(part.budget_report.working_set_estimate_bytes.declared_observed),int(part.budget_report.working_set_estimate_bytes.consumer_observed))
+		if payload_total>int(_local.get("output_bytes",DEFAULTS.output_bytes)) or working_total>int(_local.get("working_set_estimate_bytes",DEFAULTS.working_set_estimate_bytes)):
+			return fail(label,"aggregate_budget","Composed cell exceeds aggregate payload/working-set budget")
+		var prefix := "p%d-" % index
+		for name in SET_TABLES:
+			for row in doc[name]:
+				var bound = _set_namespace(row,prefix)
+				scene[name].append(bound)
+				tables[name][bound[SET_TABLES[name]]]=bound
+		for key in part.buffers: buffers[prefix+key]=part.buffers[key]
+		for key in doc.counts: summed_counts[key]=int(summed_counts.get(key,0))+int(doc.counts[key])
+		part_reports.append({"scene":part.scene_pin,"budgets":part.budget_report,"counts":doc.counts})
+	scene.counts=summed_counts
+	budget_report={"parts":part_reports,"aggregate":{"payload_bytes":payload_total,"working_set_estimate_bytes":working_total},
+		"working_set_estimate_bytes":{"consumer_observed":working_total}}
+	scene_pin["parts"]=part_reports.map(func(row): return row.scene)
+	return true
 
 
 func validate_memory(bytes: PackedByteArray, payloads: Dictionary, local_limits: Dictionary = {}) -> bool:

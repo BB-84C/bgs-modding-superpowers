@@ -3247,7 +3247,65 @@ def command_view(args):
                  "--max-scene-instances", str(getattr(args, "max_instances", None) or 4096),
                  "--max-scene-draws", str(args.max_draws)])
     degraded = []
-    if cell_view is not None:
+    split_cell = (cell_view is not None and args.game != "starfield" and roster_pages
+                  and roster_pages[0].get("cell", {}).get("exterior") is False
+                  and len(instances) > min(4096, args.max_instances or 4096))
+    combined_document = None
+    if split_cell:
+        from exterior_job_build import partition_starfield_placements
+        max_part = min(4096, args.max_instances or 4096)
+        batches = partition_starfield_placements(instances, limit=max_part)
+        require(2 <= len(batches) <= 4, "cell_parts_limit", "An interior view accepts up to four bounded parts")
+        require("--place-matrix-file" in argv and b"--collect-missing" in exporter.read_bytes(), "cell_parts_exporter",
+                "Interior part set needs a dependency-scan-capable matrix-file exporter")
+        package_dir.mkdir()
+        part_pins, part_receipts = [], []
+        combined_document = {"counts":{},"surfaces":[]}
+        def ensure_part_dependencies(paths):
+            if freezer is not None:
+                freeze_paths(export_root, paths)
+            elif args.asset_source:
+                materialize_mo2_paths(args.asset_source, paths, export_root, cache_dir=cache_root / "dependency-index")
+        for i, batch in enumerate(batches):
+            part = package_dir / f"part-{i}"
+            path = package_dir / f"part-{i}.txt"
+            write_place_matrix_file(path, {r["logical"]:models[r["logical"]] for r in batch}, batch, model_blocks)
+            command = list(argv)
+            command[command.index("--out")+1] = str(part)
+            command[command.index("--place-matrix-file")+1] = str(path)
+            command[command.index("--max-scene-instances")+1] = str(max_part)
+            if i and "--light-list" in command:
+                at = command.index("--light-list"); del command[at:at+2]
+            sequence = 0
+            def scan_part():
+                nonlocal sequence
+                sequence += 1
+                report = package_dir / f"scan-{i}-{sequence}.json"
+                reply = run_stage("scan", _exporter_payload, exporter, command + ["--collect-missing", str(report)],
+                                  timeout=max(0.001, convergence_deadline-time.monotonic()))
+                return _checked_missing_report(reply, read_json(report) if report.is_file() else None)
+            if freezer is not None or args.asset_source:
+                materialize_until_complete(scan_part, export_root, ensure_part_dependencies,
+                                           attempts=convergence_rounds, deadline=convergence_deadline)
+            payload = run_stage("export", _exporter_payload, exporter, command,
+                                timeout=max(0.001, convergence_deadline-time.monotonic()))
+            require(payload.get("ok") is True, "cell_part_export", "Interior part %d failed: %s" % (i, json.dumps(payload.get("error"))[:900]))
+            doc_path = part / "scene.json"
+            doc = read_json(doc_path)
+            part_pins.append({"bytes":doc_path.stat().st_size,"sha256":_file_digest(doc_path)})
+            part_receipts.append({"index":i,"entered":len(batch),"manifest_sha256":part_pins[-1]["sha256"],"counts":doc["counts"]})
+            combined_document["surfaces"].extend(doc.get("surfaces") or [])
+            for k,v in doc["counts"].items():
+                combined_document["counts"][k] = combined_document["counts"].get(k,0)+v
+            if i == 0 and doc.get("cell_lighting"):
+                combined_document["cell_lighting"] = doc["cell_lighting"]
+            for line in _skipped_ledger(payload):
+                logical, code, detail = _split_skip(line)
+                degraded.append({"logical_nif":logical,"reason":code,"detail":detail[:200],"instances":sum(1 for r in batch if r["logical"]==logical)})
+        (package_dir / "scene-set.json").write_text(json.dumps({"schema":"bgs-scene-cell-parts/v1","dataset_id":args.session_id[:48],"revision":1,"game":args.game,"parts":part_pins})+"\n",encoding="utf-8")
+        cell_view["package_parts"] = part_receipts
+        cell_view["degraded"] = degraded
+    elif cell_view is not None:
         # The roster export reports every skipped model as `<nif>:<code>:<message>` and a missing
         # dependency appends its logical path, so freeze those paths and re-export until the
         # skipped set stops naming anything new.
@@ -3359,8 +3417,8 @@ def command_view(args):
     else:
         _run_exporter(exporter, argv)
     timings["export"] = round(time.time() - clock0, 2)
-    scene = package_dir / "scene.json"
-    _scene_document = json.loads(scene.read_text(encoding="utf-8"))
+    scene = package_dir / ("scene-set.json" if split_cell else "scene.json")
+    _scene_document = combined_document if split_cell else json.loads(scene.read_text(encoding="utf-8"))
     timings["scene_read"] = round(time.time() - clock0, 2)
     raster_degraded = _raster_degradations(_scene_document)
     if raster_degraded and cell_view is not None:
@@ -3386,7 +3444,7 @@ def command_view(args):
         if overview and cell_bounds is not None:
             camera = overview_camera(cell_bounds, floors, instances)
         elif bounds is None:
-            bounds = package_world_bounds(scene)
+            bounds = instance_bounds(instances) if split_cell else package_world_bounds(scene)
             camera = frame_camera(bounds) if not inside else None
         if inside and camera is None:
             camera = interior_camera(bounds, instances, room_floor_z(instances))
@@ -3399,7 +3457,7 @@ def command_view(args):
     default_fov = 90.0 if frame == "cell" else (70.0 if args.game == "starfield" else 75.0)
     fov = args.fov if args.fov is not None else (default_fov if projection == "perspective" else None)
     if cell_view is not None:
-        scene_document = read_json(scene)
+        scene_document = _scene_document
         scene_counts = scene_document.get("counts") or {}
         if scene_document.get("cell_lighting"):
             cell_view["cell_lighting"] = "package"
