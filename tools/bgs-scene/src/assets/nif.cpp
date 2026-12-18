@@ -83,7 +83,7 @@ struct Parser {
     // which can follow it, so the geometry is resolved after the block table.
     std::map<size_t,uint32_t> classic_data_ref;
     std::vector<uint32_t> pending_classic_shapes;
-    struct TextureSet { Json slots,fields;std::string diffuse,normal,glow,gradient; };
+    struct TextureSet { Json slots,fields;std::string diffuse,normal,glow,gradient,environment; };
     std::set<uint32_t> classic_glow_shaders,classic_own_emit_shaders;
     std::vector<std::optional<TextureSet>> texture_sets;
     std::vector<uint32_t> inline_texture_refs;
@@ -1064,6 +1064,13 @@ struct Parser {
         m.tes5_specular=Tes5Specular{index,specular_at,glossiness,
             {specular_color[0],specular_color[1],specular_color[2]},specular_strength};
         floats("softlighting",1);floats("rimlightPower",1);
+        // BS100 type 1 appends Environment Map Scale. An incidental slot 4
+        // on a different shader or a disabled map must not opt into reflection.
+        if(type==1&&(f1&(1u<<7))&&r.remaining()>=4) {
+            const auto scale=floats("environmentMapScale",1)[0];
+            if(scale>=0)m.tes5_environment=Tes5Environment{scale,bool(f1&1u),{}};
+            else feature(out.unconsumed,"environment_scale_unqualified:block "+std::to_string(index));
+        }
         // Fixed Skyrim flags (Shaders.hpp:49-117). Lighting-only values remain
         // raw/unconsumed; only source-defined draw state is projected here.
         m.two_sided=(f2&(1u<<4))!=0;m.z_test=(f1&(1u<<31))!=0;m.z_write=(f2&1)!=0;
@@ -1102,6 +1109,7 @@ struct Parser {
             if(k==0)set.diffuse=value;
             else {
                 if(k==2)set.glow=value;
+                if(k==4)set.environment=value;
                 if(!value.empty())feature(out.unconsumed,"classic lighting texture slot "+std::to_string(k)+": "+value);
             }
         }
@@ -1115,6 +1123,14 @@ struct Parser {
             auto& material=*out.inline_materials[index];const auto& set=*texture_sets[ref];
             if(set.diffuse.empty())fail("missing_asset","local diffuse slot0",blocks[ref].offset,"No diffuse in texture set; no white fallback");
             material.diffuse_logical=texture_path(set.diffuse);
+            if(material.tes5_environment) {
+                if(set.environment.empty())material.tes5_environment.reset();
+                else try {material.tes5_environment->logical_texture=texture_path(set.environment);}
+                catch(const Error& e) {
+                    material.tes5_environment.reset();
+                    feature(out.unconsumed,"environment_slot_unqualified:"+e.code()+":block "+std::to_string(index));
+                }
+            }
             if(!set.gradient.empty())out.hair_gradients.emplace(index,set.gradient);
             if(material.emissive) {
                 const auto id=uint32_t(index);

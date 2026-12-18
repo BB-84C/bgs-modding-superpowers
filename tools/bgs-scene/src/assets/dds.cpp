@@ -7,7 +7,7 @@ namespace bgs::scene::assets {
 namespace {
 // One header/mip/EOF parser. The legacy entry always uses its original strict
 // policy; only the opt-in lit entry recognizes these two additional fourCCs.
-std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file, bool lit = false) {
+std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file, bool lit = false, bool environment = false) {
     Reader r(file->bytes,"DDS header");r.require(128);
     if(r.string(4)!="DDS ")fail("malformed_input","DDS magic",0,"Invalid DDS signature");
     if(r.u32()!=124)fail("malformed_input","DDS header size",4,"DDS header must be 124 bytes");
@@ -124,7 +124,15 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
         r.require(size);t->mips.push_back({w,h,uint32_t(row),end,size});r.skip(size);end+=size;
         w=std::max(1u,w/2);h=std::max(1u,h/2);
     }
-    if(r.remaining())fail("malformed_input","DDS EOF",end,"Bytes remain after the declared mip chain");
+    if(environment) {
+        if(caps2!=0xfe00||!(caps&8)||caps3||caps4||reserved||width!=height||
+           t->header_bytes!=128||t->format!=TextureFormat::Bc3)
+            fail("unsupported_format","DDS environment cube",112,"Expected a complete square legacy DXT5 cube");
+        // All faces have identical layout. Validate the other five chains as a
+        // single checked interval; the ordinary 2D path still requires exact EOF.
+        r.skip(checked_multiply(end-t->header_bytes,5,"DDS environment faces"));
+    }
+    if(r.remaining())fail("malformed_input","DDS EOF",r.offset(),"Bytes remain after the declared mip chain");
     if(unsupported_auxiliary)throw Error("unsupported_format","DDS format does not match the lit channel role",
         Json::Object{{"pixel_flags",pf},{"bits",bits}});
     if(repack) {
@@ -226,6 +234,18 @@ float srgb_linear(uint32_t channel) {
 
 std::shared_ptr<const DdsTexture> read_dds(std::shared_ptr<const FileData> file) {
     return parse_dds(std::move(file));
+}
+std::shared_ptr<const Tes5Cube> read_tes5_environment(std::shared_ptr<const FileData> file) {
+    auto cube=std::make_shared<Tes5Cube>();
+    auto first=parse_dds(std::move(file),false,true);
+    const auto stride=(first->file->bytes.size()-first->header_bytes)/cube->size();
+    (*cube)[0]=first;
+    for(size_t face=1;face<cube->size();++face) {
+        auto view=std::make_shared<DdsTexture>(*first);
+        for(auto& mip:view->mips)mip.offset+=face*stride;
+        (*cube)[face]=std::move(view);
+    }
+    return cube;
 }
 Json sample_probe(const DdsTexture& t,Vec2 uv,const LocalMaterial& m) {
     const double u=double(uv.x)*m.uv_scale.x+m.uv_offset.x,v=double(uv.y)*m.uv_scale.y+m.uv_offset.y;

@@ -76,6 +76,7 @@ inline bool valid_emission(const LocalEmission& e) {
 }
 LocalMaterial read_material(const FileData&,std::vector<std::string>& unsupported,std::vector<std::string>& unconsumed);
 std::shared_ptr<const DdsTexture> read_dds(std::shared_ptr<const FileData>);
+std::shared_ptr<const Tes5Cube> read_tes5_environment(std::shared_ptr<const FileData>);
 Json sample_probe(const DdsTexture&,Vec2 source_uv,const LocalMaterial&);
 struct Shape {
     uint32_t block{},shader{no_ref},alpha{no_ref};std::string name;Mat4 local;

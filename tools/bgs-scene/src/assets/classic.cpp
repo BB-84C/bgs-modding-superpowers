@@ -15,6 +15,7 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
     auto nif=read_nif(*source,NifDialect::SkyrimSeClassicBs100,nullptr,idle);
     result.unsupported_features=std::move(nif.unsupported);result.unconsumed_features=std::move(nif.unconsumed);
     std::map<std::string,std::shared_ptr<const DdsTexture>> textures;
+    std::map<std::string,std::shared_ptr<const Tes5Cube>> environments;
     // A shape whose shader is not a BSLightingShaderProperty (effect shaders, no
     // shader ref at all) has no embedded slot-0 diffuse. The object is still a draw,
     // so it keeps a neutral authored-grey surface: the material source stays this
@@ -157,6 +158,23 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
                 if(e.code()!="missing_asset"||(material.diffuse_logical.empty()&&!material.missing_diffuse_placeholder))throw;
                 surface.material.emissive.reset();
                 feature(result.unconsumed_features,"optional_texture_missing:glow:"+key);
+            }
+        }
+        if(preview&&material.tes5_environment) {
+            const auto& key=material.tes5_environment->logical_texture;
+            try {
+                if(!environments.contains(key)) {
+                    auto file=provider.read(key);
+                    if(!file)throw Error("missing_asset","Resource provider returned no environment DDS");
+                    environments.emplace(key,read_tes5_environment(file));
+                    result.required_files.push_back(file->source);
+                }
+                surface.environment_cube=environments.at(key);
+            } catch(const Error& e) {
+                // Do not drop a drawable mesh when only its optional reflection is absent.
+                if(e.code()!="missing_asset"&&e.code()!="unsupported_format"&&e.code()!="malformed_input")throw;
+                surface.material.tes5_environment.reset();
+                feature(result.unconsumed_features,"environment_unavailable:"+e.code()+":"+key);
             }
         }
         if(!material.diffuse_logical.empty())surface.diffuse=textures.at(material.diffuse_logical);

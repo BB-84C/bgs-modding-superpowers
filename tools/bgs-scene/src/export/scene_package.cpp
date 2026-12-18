@@ -277,7 +277,7 @@ public:
     std::vector<PlannedFile> planned_files;
     std::map<std::tuple<std::string,fs::path,uint64_t,std::string>,std::string> source_ids;
     std::map<std::tuple<fs::path,uint64_t,std::string>,ScenePackageFilePin> physical;
-    std::map<std::tuple<fs::path,uint64_t,std::string,bool,uint32_t,std::string>,size_t> texture_ids;
+    std::map<std::tuple<fs::path,uint64_t,std::string,bool,uint32_t,std::string,std::optional<uint32_t>>,size_t> texture_ids;
     std::set<const FileData*> verified_texture_bytes; // borrowed from scene-owned immutable bindings
     uint64_t geometry_bytes{},texture_bytes{},vertices{},indices{},surface_count{},file_count{},input_bytes{},max_input{};
     Package(const LitExportScene& l,const ScenePackageContext& c,const ScenePackageLimits& caps):loaded(l),context(c),limits(caps),view([&]{
@@ -308,7 +308,8 @@ public:
         sources.push_back(Json::Object{{"source_id",id},{"origin",is_cdb?"explicit-cdb":"frozen-root"},
             {"logical_path",s.logical_path},{"physical_path",path_to_utf8(s.physical_path)},{"bytes",s.size},{"sha256",s.sha256}});return id;
     }
-    std::string texture(const std::shared_ptr<const DdsTexture>& t,const std::string& path,bool mask,uint32_t kind) {
+    std::string texture(const std::shared_ptr<const DdsTexture>& t,const std::string& path,bool mask,uint32_t kind,
+                        std::optional<uint32_t> cube_face={}) {
         require(t&&t->file,"Declared texture lacks immutable bytes","invalid_lit_binding");logical(path,"textures/",".dds");
         require(t->file->source.logical_path==path&&t->file->source.size==t->file->bytes.size(),
             "Texture source/retained bytes mismatch","invalid_lit_binding");
@@ -320,7 +321,7 @@ public:
         const auto src=source(t->file->source);const auto& s=t->file->source;
         // Keep logical aliases as separate rows so every binding still resolves
         // to its own SourceFile.logical_path; the physical/qualifier key remains.
-        const auto key=std::make_tuple(s.physical_path,s.size,s.sha256,mask,kind,path);
+        const auto key=std::make_tuple(s.physical_path,s.size,s.sha256,mask,kind,path,cube_face);
         if(auto it=texture_ids.find(key);it!=texture_ids.end())return texture_rows[it->second].id;
         observe(meter,"textures",add(texture_rows.size(),1));
         TextureRow row;row.texture=t.get();row.mask=mask;row.kind=kind;row.source=src;row.id="t"+std::to_string(texture_rows.size());
@@ -362,7 +363,13 @@ public:
         // missing tail level is never synthesized.
         require(t->mips.size()==1||t->mips.size()<=full,
             "Mip chain is not a contiguous prefix of the original mip chain","unsupported_mip_chain");
-        uint64_t end=t->header_bytes;uint32_t w=t->width,h=t->height;
+        uint64_t end=t->header_bytes,slice_end=s.size;uint32_t w=t->width,h=t->height;
+        if(cube_face) {
+            require(*cube_face<6&&color&&t->cube_or_volume&&t->format==TextureFormat::Bc3&&w==h&&
+                    end==128&&s.size>end&&(s.size-end)%6==0,"Invalid TES5 environment cube","invalid_lit_binding");
+            const auto face_bytes=(s.size-end)/6;
+            end=add(end,mul(*cube_face,face_bytes));slice_end=add(end,face_bytes);
+        }
         for(const auto& m:t->mips) {
             const uint64_t block=t->format==TextureFormat::Rgba8?0:(t->format==TextureFormat::Bc1||t->format==TextureFormat::Bc4Unorm?8:16);
             const auto pitch=block?mul((uint64_t(w)+3)/4,block):mul(w,4),n=mul(pitch,block?(uint64_t(h)+3)/4:h);
@@ -374,7 +381,7 @@ public:
             observe(meter,"decode_scratch_bytes",mul(mul(w,row.channels),4));
             row.payload_bytes=add(row.payload_bytes,n);w=std::max(1u,w/2);h=std::max(1u,h/2);
         }
-        require(end==s.size,"DDS mip chain does not end at source EOF");
+        require(end==slice_end,"DDS mip chain does not end at the declared source boundary");
         texture_bytes=add(texture_bytes,row.payload_bytes);observe(meter,"decoded_texture_bytes",texture_bytes);
         texture_ids.emplace(key,texture_rows.size());texture_rows.push_back(row);return row.id;
     }
@@ -481,6 +488,20 @@ public:
                 result["fo4_palette"]=Json::Object{{"texture",texture(lut,pmap.logical_texture,false,0)},
                     {"row",pmap.row},{"alpha",pmap.alpha},{"bgra",lut->swizzled}};
             }
+            if(const auto& env=m.tes5_environment) {
+                const auto& cube=s.surface->environment_cube;
+                require(cube&&m.tes5_specular&&std::isfinite(env->scale)&&env->scale>=0,
+                        "Unqualified TES5 environment binding","invalid_lit_binding");
+                auto faces=Json::array();
+                for(uint32_t face=0;face<cube->size();++face) {
+                    const auto& t=(*cube)[face];
+                    require(t&&t->file==cube->front()->file&&t->width==cube->front()->width&&t->mips.size()==cube->front()->mips.size(),
+                            "TES5 environment faces must share one DDS and mip layout","invalid_lit_binding");
+                    faces.push_back(texture(t,env->logical_texture,false,0,face));
+                }
+                result["tes5_environment"]=Json::Object{{"faces",std::move(faces)},{"scale",env->scale},
+                    {"specular_enabled",env->specular_enabled}};
+            } else require(!s.surface->environment_cube,"Unexpected TES5 environment texture","invalid_lit_binding");
             if(const auto& h=m.tes5_specular) {
                 require(context.game=="skyrim-se-classic"||context.game=="skyrim-ng",
                         "TES5 specular source on non-TES5 material","invalid_lit_binding");

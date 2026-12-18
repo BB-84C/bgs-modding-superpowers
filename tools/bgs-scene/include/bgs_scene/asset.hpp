@@ -51,6 +51,14 @@ struct Tes5Specular {
     Vec3 color;
     float strength{};
 };
+// Optional BS100 environment mapping. The six +X,-X,+Y,-Y,+Z,-Z views
+// retain one immutable DDS and point into its original face-major mip chains.
+using Tes5Cube=std::array<std::shared_ptr<const DdsTexture>,6>;
+struct Tes5Environment {
+    float scale{};
+    bool specular_enabled{};
+    std::string logical_texture;
+};
 struct LocalEmission {
     Vec3 color{1,1,1};
     float multiplier{1};
@@ -73,6 +81,7 @@ struct LocalMaterial {
     uint8_t alpha_test_ref{128};
     Json metadata;
     std::optional<Tes5Specular> tes5_specular;
+    std::optional<Tes5Environment> tes5_environment;
     // Opt-in package blend; old raster flags alone keep legacy semantics.
     bool preview_alpha_blend{};
     bool missing_diffuse_placeholder{}; // preview export only; no fabricated texture source
@@ -109,6 +118,7 @@ struct Surface {
     // stored vertex UVs are then zero, not decoded: a consumer derives its own mapping.
     bool uv_absent{};
     std::shared_ptr<const DdsTexture> emissive_texture;
+    std::shared_ptr<const Tes5Cube> environment_cube;
     std::shared_ptr<const DdsTexture> fo4_palette_texture;
     std::optional<Fo4ColorLayer> facegen;
     std::optional<std::array<float,3>> hair_rgb;
