@@ -86,6 +86,29 @@ static func _color(rows: Dictionary,key: String,fallback: Color) -> Color:
 	return Color(float(row[0])/255.,float(row[1])/255.,float(row[2])/255.)
 
 
+# Keep the same ambient/sky balance as the exterior rig without coupling
+# shadow illumination to the animated sky's sampling phase. Cloud opacity
+# is the shader's bounded layer weight, not a time-dependent texture probe.
+static func _daylight(p: Dictionary,ambient: Color,env: Environment,weights: Vector4) -> Color:
+	var weight := env.ambient_light_sky_contribution
+	var energy := env.ambient_light_energy
+	if p.get("game") not in ["skyrim-se-classic","skyrim-ng"] or weight <= 0.0 or energy <= 0.0: return ambient
+	var base := ambient.srgb_to_linear()
+	if base.get_luminance() <= 0.0: return ambient
+	var sky := Color(0,0,0,0)
+	for band in ["Sky-Upper","Sky-Lower","Horizon"]:
+		if not p.color.has(band): return ambient
+		sky += _color(p.color,band,ambient).srgb_to_linear() / 3.0
+	var clear := (1.0-weights.x)*(1.0-weights.y)*(1.0-weights.z)*(1.0-weights.w)
+	if p.color.has("Cloud LOD Ambient"):
+		sky = sky.lerp(_color(p.color,"Cloud LOD Ambient",ambient).srgb_to_linear(),1.0-clear)
+	# AMBIENT_SOURCE_COLOR scales the whole result by ambient_light_energy,
+	# whereas the sky contribution is already radiance. Undo only that scale.
+	var mixed := base.lerp(sky / energy, weight)
+	if mixed.get_luminance() <= base.get_luminance(): return ambient
+	return Color(mixed.r,mixed.g,mixed.b).linear_to_srgb()
+
+
 static func _load_texture(field: Variant,pin: Callable) -> Texture2D:
 	if not field is Dictionary or int(field.get("bytes",0))>16777216:return null
 	var raw: PackedByteArray=pin.call(field,"weather_texture")
@@ -167,7 +190,8 @@ static func apply(cfg: Dictionary,pin: Callable,env: Environment,sky: Sky,sun: D
 	# Ambient and reflected lighting must not change with the cloud offset.
 	env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
 	env.reflected_light_source=Environment.REFLECTION_SOURCE_DISABLED
-	env.ambient_light_color=_color(colors,"Ambient",env.ambient_light_color)
+	var ambient := _color(colors,"Ambient",env.ambient_light_color)
+	env.ambient_light_color = _daylight(p,ambient,env,weights) if colors.has("Ambient") else ambient
 	sun.light_color=_color(colors,"Sunlight",sun.light_color)
 	var fog: Dictionary=p.fog
 	var lo: Variant=fog.get("Day - Near")
@@ -196,6 +220,8 @@ static func apply(cfg: Dictionary,pin: Callable,env: Environment,sky: Sky,sun: D
 	# only carries the locator still yields a receipt instead of throwing here.
 	return {"availability":"authored","record":p.get("weather",{}),"editor_id":str(p.get("editor_id","")),"climate":str(p.get("climate","")),
 		"selection":p.selection,"color":p.color,"fog":p.fog,"fog_begin_bu":preview_begin,"fog_units":str(p.fog.get("units","BU")),
+		"ambient_sky_fill":not env.ambient_light_color.is_equal_approx(ambient),
+		"ambient_rgb":[env.ambient_light_color.r,env.ambient_light_color.g,env.ambient_light_color.b],
 		"degraded":p.get("degraded",{}),"atmosphere":p.get("atmosphere",{}),
 		"sky":sky_mode,"clouds":visible,"skipped_clouds":skipped,"fog_preview_factor":float(fog.get("preview_factor",1.)),
 		"cloud_time_seconds":float(seconds),"animated_clouds":animated_preview and sky_mode=="shader",

@@ -114,7 +114,7 @@ def collect(pipe,game,file,form_id):
         clouds.append(dict(layer=int(label[1]),logical=texture,alpha=min(1.,opacity.get(tag,1.)),
             color=cloud_colors.get(tag,[255,255,255]),velocity=[rates[s].get(tag,0.) for s in ('QNAM','RNAM')]))
     sun=texture_key(val(fields(cloc),'FNAM'))
-    return dict(availability='authored',world=world,climate=cloc,weather=loc,editor_id=weather['object'].get('editorId'),
+    return dict(availability='authored',game=game,world=world,climate=cloc,weather=loc,editor_id=weather['object'].get('editorId'),
                 selection='highest positive unconditional CLMT.WLST weight, first tie; daytime preview',
                 candidates=candidates, timing=timing,color=color,fog=distance,clouds=clouds,sun_texture=sun)
 

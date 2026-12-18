@@ -20,6 +20,7 @@ WTHR 的 `NAM0`、`JNAM`、`PNAM` 都是「Sunrise / Day / Sunset / Night」四�
 **取 Day（第 2 份）**；daemon 把元素值放在 `summary`（struct）或 `value`（普通元素），两种都读。
 
 - 天空：`NAM0` 的 `Sky-Upper`、`Sky-Lower`、`Horizon`（缺任一项按不可用处理）。
+- 天光：新 TES5 天气包带 `game`。对有 `Ambient` 的日间预览，在线性空间求 `Sky-Upper`、`Sky-Lower`、`Horizon` 的平均辐亮度，再按可见云层的合成不透明度混合 `Cloud LOD Ambient`。以外景原 `ambient_light_sky_contribution` 混入环境光，不读取正在滚动的云纹理；保留投影和曝光。无天光贡献、原始环境色为黑、缺失色带、旧天气包和其他游戏仍走原始环境色。回执的 `ambient_rgb`、`ambient_sky_fill` 记录实际输入和是否补天光。这是静态预览近似，未运行 ENB。
 - 太阳：`Sun`（光晕色）与 `Sunlight`（方向光颜色）；CLMT 的 `FNAM` 是太阳贴图
   （`Sky\Sun_d.dds` 一类）。`CLMT.WLST/TNAM` 只有日出日落时刻，没有绝对太阳向量，
   所以太阳方向仍由渲染端既有的确定性 rig 给，`sun_direction_source` 里写明这一点。
