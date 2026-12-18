@@ -37,6 +37,48 @@ func _test_cell_lighting() -> void:
 		check(not validator._cell_lighting() and validator.error.get("path")==location and
 			str(validator.error.get("message")).contains(JSON.stringify(item[2])),"bad lighting field: "+location)
 
+func _test_environment(fixture: RefCounted) -> void:
+	var bundle: Dictionary = fixture.make(false)
+	var scene: Dictionary = bundle.scene
+	scene.game = "skyrim-ng"
+	scene.sources.remove_at(0)
+	scene.assets[0].cdb_source_id = null
+	var surface: Dictionary = scene.surfaces[0]
+	surface.mesh_source_id = "nif0"
+	surface.material_source_id = null
+	var faces := []
+	for i in 6:
+		var tid := "cube%d" % i
+		faces.append(tid)
+		fixture.add_texture(scene,tid,"cube-src","lit-role","color","BC3",4,4,4,3,[i/6.0])
+		if i == 0: scene.sources[-1].bytes = 128 + 6*48
+		else: scene.sources.pop_back()
+		for level in scene.textures[-1].mips: level.source_offset_bytes += i*48
+	var m: Dictionary = surface.material
+	m.tes5_specular = {"glossiness":200,"specularStrength":2,"specularColor":[0.55,0.5,0.71],
+		"source":{"kind":"BSLightingShaderProperty","block":2,"offset":40}}
+	m.tes5_environment = {"faces":faces,"specular_enabled":true,"scale":1.0}
+	var v := Validation.new()
+	check(v.validate_memory(fixture.encode(bundle),bundle.payloads),"six-face original DDS "+JSON.stringify(v.error))
+	var part: Dictionary = v._set_namespace(m,"p2-")
+	check(part.tes5_environment.faces[5]=="p2-cube5", "multipart cube references")
+	for key in ["short","misordered","alias","wrong_game","untyped","negative","size","offset","missing_specular","as_colour"]:
+		var bad := bundle.duplicate(true)
+		var mat: Dictionary = bad.scene.surfaces[0].material
+		var cube: Dictionary = mat.tes5_environment
+		match key:
+			"short": cube.faces.pop_back()
+			"misordered": cube.faces.reverse()
+			"alias": cube.faces[3] = cube.faces[1]
+			"wrong_game": bad.scene.game = "fallout4"
+			"untyped": cube.specular_enabled = 1
+			"negative": cube.scale = -1.0
+			"size": bad.scene.sources[-1].bytes += 1
+			"offset": bad.scene.textures[-1].mips[0].source_offset_bytes = 128
+			"missing_specular": mat.erase("tes5_specular")
+			"as_colour": mat.bindings[0] = fixture.binding("color","cube0")
+		reject(bad, fixture, "invalid cube: "+key)
+
 func _tests() -> void:
 	_test_cell_lighting()
 	var root=ProjectSettings.globalize_path("res://").replace("\\","/").trim_suffix("/").get_base_dir()
@@ -44,6 +86,7 @@ func _tests() -> void:
 	if fixture_script==null:
 		check(false,"fixture source parse"); quit(1); return
 	var fixture=fixture_script.new()
+	_test_environment(fixture)
 	var importer_script=load("res://scene_import.gd")
 	check(importer_script!=null and importer_script.can_instantiate(),"consumer script parse only; no consumer instance or graphics")
 	for text in ['{"a":1,"a":2}','{"a":1,"\\u0061":2}','{"a":1,}','[1,]','{}x','/*x*/{}','1e309','{"x":"\\uD800"}','[01]']:

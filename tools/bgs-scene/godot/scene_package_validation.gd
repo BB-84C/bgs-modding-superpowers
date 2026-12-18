@@ -32,6 +32,7 @@ var _memory: Dictionary = {}
 var _memory_only = false
 var _file_uses: Dictionary = {}
 var _texture_uses: Dictionary = {}
+var _cube_faces: Dictionary = {}
 var _surface_geometry: Dictionary = {}
 var _manifest_bytes = 0
 var _defer_payloads := false
@@ -296,7 +297,7 @@ func _set_namespace(value: Variant, prefix: String, key: String = "") -> Variant
 		return out
 	if value is Array:
 		var out: Array = []
-		for item in value: out.append(prefix+item if key=="surface_ids" else _set_namespace(item,prefix))
+		for item in value: out.append(prefix+item if key in ["surface_ids","faces"] else _set_namespace(item,prefix))
 		return out
 	if value is String and key in ["source_id","asset_id","model_id","surface_id","draw_id","texture_id","texture","decal_opacity","file_id","nif_source_id","mesh_source_id","material_source_id","cdb_source_id"]:
 		return prefix+value
@@ -653,7 +654,36 @@ func _geometry_schema() -> bool:
 	return error.is_empty()
 
 
+# Only this owner can admit six fragments of one DDS. Ordinary 2D colour
+# uploads must still cover their entire source; never infer a cube by size.
+func _index_environment_faces() -> bool:
+	_cube_faces.clear()
+	for s in scene.surfaces:
+		var m = s.material
+		if not m is Dictionary or not m.has("tes5_environment"): continue
+		var p: String = "$/surfaces/"+s.surface_id+"/material/tes5_environment"
+		var e = m.tes5_environment
+		if scene.game not in ["skyrim-se-classic","skyrim-ng"] or m.get("kind") != "single-layer-v1" or not m.has("tes5_specular"):
+			return fail(p,"tes5_environment","Expected a TES5 single layer with specular metadata")
+		if not keys(e,["faces","scale","specular_enabled"],p) or not f(e.scale) or e.scale < 0 or not e.specular_enabled is bool or not e.faces is Array or e.faces.size()!=6:
+			return fail(p,"tes5_environment","Expected scale, specular flag and six ordered texture IDs")
+		var first: Dictionary = {}
+		for i in 6:
+			var face = e.faces[i]
+			if not face is String or not tables.textures.has(face) or _cube_faces.get(face,i)!=i:
+				return fail(p,"cube_face","Missing, repeated or reordered environment face")
+			var t: Dictionary = tables.textures[face]
+			if i==0: first=t
+			for property in ["source_id","width","height","mip_count"]:
+				if t.get(property)!=first.get(property):
+					return fail(p,"cube_face","All faces must belong to one DDS and have the same layout")
+			_cube_faces[face]=i
+			_texture_uses[face]=true
+	return true
+
+
 func _textures_schema() -> bool:
+	if not _index_environment_faces(): return false
 	for t in scene.textures:
 		var p = "$/textures/"+t.texture_id
 		if not keys(t,["texture_id","source_id","qualifier","source_format","srgb_tagged","header_bytes","dxgi_format","width","height","mip_count","domain","image_format","channels","file_id","mips"],p) or not tables.sources.has(t.source_id):
@@ -695,6 +725,14 @@ func _textures_schema() -> bool:
 		if int(t.mip_count) > maximum:
 			return fail(p,"unsupported_mip_chain","Mip chain exceeds the original chain length")
 		var decoded = 0; var source_offset = int(t.header_bytes)
+		var end_offset := int(src.bytes)
+		if _cube_faces.has(t.texture_id):
+			var payload: int = end_offset-source_offset
+			if t.qualifier.kind!="lit-role" or role!="color" or t.source_format!="BC3" or int(t.header_bytes)!=128 or w!=h or payload<=0 or payload%6!=0:
+				return fail(p,"cube_format","Expected six square legacy DXT5 faces in one source")
+			var face_bytes := int(payload/6)
+			source_offset += int(_cube_faces[t.texture_id])*face_bytes
+			end_offset = source_offset+face_bytes
 		for level in range(t.mips.size()):
 			var m = t.mips[level]
 			var q = p+"/mips/%d"%level
@@ -715,7 +753,7 @@ func _textures_schema() -> bool:
 			decoded = add(decoded,length,q)
 			source_offset = add(source_offset,source_bytes,q)
 			w = maxi(1,w >> 1); h = maxi(1,h >> 1)
-		if not eq_u(src.bytes,source_offset,p+"/source_eof") or not _use_file(t.file_id,"texture/"+t.texture_id,decoded,p,true):
+		if not eq_u(end_offset,source_offset,p+"/source_eof") or not _use_file(t.file_id,"texture/"+t.texture_id,decoded,p,true):
 			return false
 	return true
 
@@ -779,7 +817,7 @@ func _raster(r: Variant, path: String, single_layer: bool = false) -> bool:
 
 
 func _texture_reference(texture_id: Variant, kind: String, value: String, logical_path: String, path: String) -> bool:
-	if not texture_id is String or not tables.textures.has(texture_id):
+	if not texture_id is String or not tables.textures.has(texture_id) or _cube_faces.has(texture_id):
 		return fail(path,"texture_reference","Missing declared texture; no placeholder")
 	var t = tables.textures[texture_id]
 	if t.qualifier.kind != kind or t.qualifier.value != value or tables.sources[t.source_id].logical_path != logical_path:
@@ -830,8 +868,8 @@ func _emissive(value: Variant, path: String) -> bool:
 		if channel < 0: return fail(path,"emissive","Expected nonnegative linear RGB")
 	if value.has("texture"):
 		var id = value.texture
-		if not id is String or not tables.get("textures") is Dictionary or not tables.textures.has(id):
-			return fail(path,"emissive_texture","Expected packaged color texture ID")
+		if not id is String or not tables.get("textures") is Dictionary or not tables.textures.has(id) or _cube_faces.has(id):
+			return fail(path,"emissive_texture","Expected packaged 2D color texture ID")
 		var t = tables.textures[id]
 		if t.qualifier.kind != "lit-role" or t.qualifier.value != "color" or t.domain != "linear-rgba":
 			return fail(path,"emissive_texture","Expected lit-role/color in linear-rgba domain")
@@ -894,6 +932,7 @@ func _materials() -> bool:
 					return fail(q,"facegen","Expected a CLFM lookup coordinate in [0,1]")
 			if not keys(layer,face_fields,q) or not logical(layer.logical_path,q) or not _texture_reference(layer.texture,"lit-role","color",layer.logical_path,q):
 				return false
+		if m.has("tes5_environment"): fields.append("tes5_environment") # Checked before mip admission.
 		if m.has("tes5_specular"):
 			if not single or scene.game not in ["skyrim-se-classic","skyrim-ng"]:
 				return fail(p,"tes5_specular","Specular evidence requires a TES5 single layer")
