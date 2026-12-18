@@ -45,7 +45,12 @@ function readProduct(root) {
     assert(rel, `unsupported product entry path for ${server}; use a source checkout or relative-path portable build`);
     const entry = win.join(root, rel[1] ?? rel[2]);
     assert(statSync(entry).isFile(), `missing built ${server} entry`);
-    createRequire(entry).resolve('@modelcontextprotocol/sdk/server/index.js');
+    try {
+      createRequire(entry).resolve('@modelcontextprotocol/sdk/server/index.js');
+    } catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND') throw error;
+      throw new Error(`Missing MCP SDK for ${server} in ${root}. Run scripts/install-mcp-runtime-deps.ps1 -Root <productRoot> from the source checkout, then scripts/verify-plugin-bundle.ps1 -Root <productRoot>. For an incomplete portable tree, regenerate it from the same revision.`, { cause: error });
+    }
     entries[server] = entry;
   }
   assert.equal(new Set(Object.values(entries).map(file => file.toLowerCase())).size, Object.keys(servers).length, 'MCP entries must be distinct');
@@ -102,6 +107,14 @@ export function plan(input, outputDir) {
   const runtime = c.runtimeRoot;
   assert(inside(output, win.join(dsh, 'artifacts')), 'output must be a new directory below workspaceRoot/.dsh/artifacts');
   assert(inside(runtime, dsh), 'runtimeRoot must be below workspaceRoot/.dsh');
+  const runtimeParts = win.relative(dsh, runtime).toLowerCase().split('\\');
+  assert(!runtimeParts.some(part => ['artifacts', 'releases'].includes(part)) &&
+    !samePath(runtime, c.productRoot) && !inside(runtime, c.productRoot),
+    'runtimeRoot must be a stable runtime directory outside the product, artifacts and releases');
+  // Scene resolves xs_ IDs through the same registry that xEdit publishes to.
+  // Per-server TEMP directories must remain isolated, and are not the registry.
+  const registry = win.join(runtime, 'xedit-sessions');
+  const exportRoot = win.join(runtime, servers.xedit, 'exports');
   assert(!samePath(output, runtime) && !inside(runtime, output) && !inside(output, runtime), 'bundle staging and runtime directories must be independent');
   if (stockExe) {
     assert(!stockExe.toLowerCase().split('\\').includes('artifacts'), 'stockExecutable must be a stable installed tool, not a staged artifact');
@@ -120,12 +133,14 @@ export function plan(input, outputDir) {
     xedit: { BGS_XEDIT_REQUIRE_EXPLICIT_TARGET: '1', BGS_XEDIT_ACCESS_MODE: '',
       BGS_XEDIT_STOCK_EXECUTABLE: stockExe, BGS_XEDIT_ALLOWED_STOCK_ROOTS: JSON.stringify(stockRoots),
       BGS_XEDIT_STOCK_STATE_DIR: stockExe ? win.join(runtime, servers.xedit) : '',
+      BGS_XEDIT_SESSION_REGISTRY: registry, BGS_XEDIT_EXPORT_ROOT: exportRoot,
       BGS_XEDIT_CLIENT_SCRIPT: product.client, BGS_XEDIT_READY_TIMEOUT_SECONDS: '900' },
     mo2: { BGS_MO2_ROOT: '', BGS_MO2_PROFILE: '', BGS_MO2_PERMISSION_CEILING: 'read-only',
       BGS_MO2_SIDECAR_PYTHON_EXE: pythonExe, PYTHONPATH: product.pythonRoots.join(win.delimiter),
       PYTHONHOME: '', PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1', PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1' },
     bgs_kb: {},
     bgs_scene: {
+      BGS_XEDIT_SESSION_REGISTRY: registry, BGS_XEDIT_EXPORT_ROOT: exportRoot,
       BGS_SCENE_PRODUCT_ROOT: win.join(c.productRoot, 'tools', 'bgs-scene'),
       BGS_SCENE_GODOT: sceneGodot,
       BGS_SCENE_WORK_ROOT: win.join(runtime, servers.bgs_scene),
@@ -140,7 +155,7 @@ export function plan(input, outputDir) {
     return { id: `${serverName}-mcp`, name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: {
       transport: 'stdio', serverName, command: c.nodeExe, args: [entry], cwd: c.workspaceRoot,
       env: { ...extra[server], TEMP: scratch, TMP: scratch, TMPDIR: scratch },
-      startupTimeoutMs: 60_000, toolCallTimeoutMs: server === 'bgs_scene' ? 600_000 : 240_000, reconnect: { enabled: false },
+      startupTimeoutMs: 60_000, toolCallTimeoutMs: server === 'bgs_scene' ? 1_400_000 : 240_000, reconnect: { enabled: false },
     } };
   });
   rows.push({ id: 'bgs-product-skills', name: '@deepseek-ai/dsh-skill-filesystem', disabled: true, config: {
@@ -151,9 +166,9 @@ export function plan(input, outputDir) {
   return { patch: [{ insert: rows }], scope, runtime, output };
 }
 
-const manifest = { name: '@local/bgs-modding-superpowers-dsh', version: '0.1.6',
+const manifest = { name: '@local/bgs-modding-superpowers-dsh', version: '0.1.7',
   description: 'Local, default-disabled BGS configuration for DeepSeek Harness', files: ['cordis.patch.yml'],
-  engines: { dsh: '>=0.2.2-rc.2 <0.3.0' }, dsh: { bundle: { patch: './cordis.patch.yml' } } };
+  engines: { dsh: '>=0.2.2-rc.2 <0.3.0-0 || >=0.3.0-rc.3 <0.4.0-0' }, dsh: { bundle: { patch: './cordis.patch.yml' } } };
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const argv = process.argv.slice(2);
@@ -164,6 +179,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   mkdirSync(output); // Non-recursive: never adopt or overwrite old staging output.
   ensureRuntimeDir(runtime);
   for (const name of Object.values(servers)) ensureRuntimeDir(win.join(runtime, name));
+  ensureRuntimeDir(win.join(runtime, 'xedit-sessions'));
+  ensureRuntimeDir(win.join(runtime, servers.xedit, 'exports'));
   const bundle = win.join(output, 'local-bundle');
   mkdirSync(bundle);
   writeFileSync(win.join(bundle, 'package.json'), json(manifest), { flag: 'wx' });

@@ -7,6 +7,7 @@
 // it just reports an empty frame stream instead of inventing one.
 #include "bgs_scene/lit_export_view.hpp"
 #include "bgs_scene/asset.hpp"
+#include "../assets/detail.hpp"
 #include <array>
 #include <algorithm>
 #include <cmath>
@@ -32,6 +33,22 @@ std::string material_name(std::string_view nif_logical) {
 }
 void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
     auto& m=surface.material;
+    if(m.preview_alpha_blend)return; // source-over explicitly does not write depth
+    // Some FO4 effect and cutout materials store overbright multipliers in
+    // the opacity lane. Never send those outside the consumer's [0,1] range.
+    if(std::isfinite(m.alpha)&&(m.alpha<0.f||m.alpha>1.f)) {
+        base.unconsumed_features.push_back("authored_alpha_clamped:block "+std::to_string(surface.block_index)+
+            ":"+std::to_string(m.alpha));
+        m.alpha=std::clamp(m.alpha,0.f,1.f);
+    }
+    // A legacy FO4 blend fallback can synthesize a test with no source byte.
+    // Do not newly cut holes into those BC3 decals when opening the cutout
+    // path. Both native BGSM and NiAlphaProperty tests carry a reference.
+    if(game=="fallout4"&&m.alpha_test&&!m.alpha_test_ref_authored&&surface.diffuse&&
+       surface.diffuse->format==TextureFormat::Bc3) {
+        m.alpha_test=false;
+        base.unconsumed_features.push_back("blend_only_bc3_kept_opaque:block "+std::to_string(surface.block_index));
+    }
     // Alpha, alpha-test and two-sided state project through the opaque arm with the
     // authored cutout mask (the same alpha-test approximation the NiAlphaProperty
     // note records). A source that switches depth testing off is authored as a decal
@@ -55,7 +72,7 @@ void require_opaque(Surface& surface,std::string_view game,LoadedAsset& base) {
 // The projected material of this domain is the opaque NIF-embedded diffuse arm.
 // Four BS100 reader notes describe alpha/shader inputs that arm deliberately does
 // not consume, and the package states them instead of decoding them: vertex colors
-// leave the rgba8 stream empty with vertex_color_affects_material false, the
+// without a matching BS lighting flag do not affect the material, the
 // skin/vertex-alpha/colors/palette shader flags do not change this draw state (the
 // reader already refuses nonopaque/refraction/depth/animation shaders), and an
 // NiAlphaProperty is projected as alpha-test rather than as blended transparency -
@@ -95,6 +112,15 @@ constexpr std::string_view accepted_notes[]{
     // decal material is drawn as a depth-tested opaque layer. Both are recorded.
     "BGSM bAlphaTest: ",
     "BGSM bDecal: ",
+    // Actor shading terms (skin tint, hair gradient, facegen tint, eye/lash/beard blend)
+    // select how the authored cover page is modulated at run time. The still draw keeps
+    // the authored diffuse and the authored cutout reference, so they are recorded
+    // approximations rather than a source this projection cannot read.
+    "BGSM bSkinTint: ",
+    "BGSM bHair: ",
+    "BGSM bFacegen: ",
+    // BGSM bAlphaBlend is accepted only for a character mesh (see classify): a blended
+    // object elsewhere may have an unprojected blend and must stay a hard note.
     // A dissolve/fade BGSM value scales an effect the opaque single-layer arm does not
     // animate; the draw keeps the authored base colour.
     "BGSM bDissolveFade: ",
@@ -116,9 +142,12 @@ constexpr std::string_view accepted_notes[]{
     // authored bind pose; bones and weights are not evaluated.
     "NIF skin dependency on block ",
     "skinned_geometry_admitted_bind_pose:block ",
+    "skinned_bind_pose_approx:block ",
+    "NIF block type BSDecalPlacementVectorExtraData at ",
     "skinned_strip_triangle_count:block ",
     // A NiAlphaProperty cutout is projected as an alpha test instead of an opaque card.
     "alpha_test_projected_from_nif:block ",
+    "alpha_blend->alpha_test:block ",
     // Trees declare wind animation, premultiplied/screendoor alpha and projected UVs on
     // their lighting shader. A still draw keeps the authored diffuse and the alpha test;
     // the animation terms have no meaning in a bind-pose frame.
@@ -129,6 +158,10 @@ constexpr std::string_view accepted_notes[]{
     // The scene-dependent refraction layer is absent; sibling opaque draws remain.
     "refraction_not_drawn:block ",
     "material_constant_grey:block ",
+    "texture_role_format_degraded:block ",
+    "alpha_blend->alpha_test:block ",
+    "BGSM bGrayscaleToPaletteColor: ",
+    "BGEM_lit_effect_as_diffuse:",
     // A cube or volume texture is projected from its first face.
     "texture_cube_first_face:",
     // A header whose extended caps are not interpretable is read the same way, with the
@@ -156,10 +189,14 @@ constexpr std::string_view accepted_notes[]{
     "NIF block type NiFloatInterpolator at ",
     "NIF block type NiFloatData at ",
     "NIF block type NiPoint3Interpolator at ",
+    // A path interpolator follows a curve through space over time. The still draw keeps
+    // the shape where the NIF places it, exactly like the other motion interpolators.
+    "NIF block type NiPathInterpolator at ",
     "NIF block type NiPosData at ",
     "NIF block type NiTextKeyExtraData at ",
     "NIF block type NiDefaultAVObjectPalette at ",
     "NIF block type BSLightingShaderPropertyFloatController at ",
+    "NIF block type BSLightingShaderPropertyColorController at ",
     "NIF block type BSEffectShaderPropertyFloatController at ",
     "NIF block type BSEffectShaderPropertyColorController at ",
     // A node this reader does not walk. Its subtree is not drawn, which is a visible
@@ -168,15 +205,31 @@ constexpr std::string_view accepted_notes[]{
     "NIF block type BSValueNode at ",
     "NIF block type BSOrderedNode at ",
     "NIF block type NiBillboardNode at ",
+    // FO4 damage stages and visibility controllers choose a stage/animated visibility at
+    // runtime. A still draw keeps the shapes the NIF places and records the block, so the
+    // object is admitted instead of lost; the un-evaluated stage remains visible evidence.
+    "NIF block type BSDamageStage at ",
+    "NIF block type NiVisController at ",
     // Extra-data and effect-shader blocks: labels and emissive/glow layers. The draw
     // keeps the opaque single-layer material instead of the authored glow.
     "NIF block type NiStringExtraData at ",
+    "NIF block type NiStringsExtraData at ",
+    "NIF block type NiBooleanExtraData at ",
+    "static_leaf_node:block ",
+    "static_blast_node:block ",
+    // Cloth simulation data on a character mesh: it names bones and simulation weights,
+    // not geometry. A still bind-pose draw keeps the authored shape.
+    "NIF block type BSClothExtraData at ",
     "NIF block type BSEffectShaderProperty at ",
     // A glass or baked-depth shape drawn opaque: potions and hay keep their authored
     // cutout mask and lose the blended pass, which is the documented single-layer
     // degradation rather than an unread source.
     "classic nonopaque/refraction shader on block ",
     "classic nonstandard depth state on block ",
+    // Grass, other foliage, cloth and netting can all request bTree wind motion.
+    // Keep their authored still surfaces regardless of path. Alpha and cutout
+    // diagnostics are separate and must still qualify on their own.
+    "BGSM bTree: ",
     // A shape the graph does not reach is not part of the object this adapter draws.
     "Unreachable BSTriShape "};
 Json notes_json(const std::vector<std::string>& notes) {
@@ -186,10 +239,15 @@ Json notes_json(const std::vector<std::string>& notes) {
 }
 void classify(LoadedAsset& base) {
     std::vector<std::string> fatal,accepted;
+    // A character mesh's blended material is projected as the authored cutout above; the
+    // same flag on any other object may hide an unresolved blend, so it stays fatal there.
+    const auto actor_blend=[](const std::string& note) {
+        return note.starts_with("meshes/actors/")&&note.find("BGSM bAlphaBlend: ")!=std::string::npos;
+    };
     for(const auto& note:base.unsupported_features) {
         const auto matches=std::any_of(std::begin(accepted_notes),std::end(accepted_notes),
             [&](std::string_view prefix){return std::string_view(note).starts_with(prefix);});
-        (matches?accepted:fatal).push_back(note);
+        (matches||actor_blend(note)?accepted:fatal).push_back(note);
     }
     if(!fatal.empty()) {
         // The note text rides in the message as well as the context: a CELL roster
@@ -289,6 +347,27 @@ void derive_planar_uv(Surface& surface,LoadedAsset& base) {
     base.unconsumed_features.push_back(std::string("uv_derived_from_model_xz:block ")+
         std::to_string(surface.block_index));
 }
+// A single oversized object's external pages must not evict the rest of a
+// room. Only the explicit, isolated retry uses the visible NIF draw geometry
+// without DDS or BGSM resources. Preserve all author transforms and frames.
+LoadedAsset geometry_only(ResourceProvider& provider,std::string_view logical,std::string_view game) {
+    const auto file=provider.read(logical);
+    if(!file)throw Error("missing_asset","Missing oversize model geometry");
+    auto nif=assets::read_nif(*file,game=="fallout4"?assets::NifDialect::Fo4Bs130:assets::NifDialect::SkyrimSeClassicBs100);
+    LoadedAsset result;result.game=game;result.nif=file->source;result.required_files.push_back(file->source);
+    result.unconsumed_features=std::move(nif.unconsumed);
+    result.unconsumed_features.push_back("oversize_model_lod_fallback:embedded_geometry_only");
+    for(const auto& instance:nif.instances) {
+        const auto& shape=nif.shapes.at(instance.shape);
+        if(shape.effect_shader)continue;
+        auto& s=result.surfaces.emplace_back();
+        s.block_index=shape.block;s.name=shape.name;s.world=instance.world;
+        s.vertices=shape.vertices;s.indices=shape.indices;s.frames=shape.frames;s.uv_absent=shape.uv_absent;
+        s.material.source=file->source;
+        for(const auto& vertex:s.vertices)expand_bounds(result.world_bounds,transform_point(s.world,vertex.position));
+    }
+    return result;
+}
 LitAsset load_nif_object_impl(ResourceProvider& provider,LoadedAsset base,std::string_view game,
     uint32_t root_block,const LitObjectLimits& limits,detail::LitExportBudgetState& budget) {
     // The NIF-embedded asset loaders select the whole NIF; there is no footer root
@@ -330,6 +409,11 @@ LitAsset load_nif_object_impl(ResourceProvider& provider,LoadedAsset base,std::s
         // honest description of an embedded material.
         auto& material=input.material;
         material.base=surface.material; // NIF receipt, shared with the geometry source
+        if(surface.hair_rgb) {
+            const auto& rgb=*surface.hair_rgb;
+            material.color_transform.operation=LitColorOperation::multiply;
+            material.color_transform.linear_tint={rgb[0],rgb[1],rgb[2],1};
+        }
         material.normal_strength=1;
         for(size_t role=0;role<5;++role) {
             material.bindings[role].kind=LitBindingKind::authored_constant;
@@ -339,8 +423,8 @@ LitAsset load_nif_object_impl(ResourceProvider& provider,LoadedAsset base,std::s
             material.bindings[0].kind=LitBindingKind::texture;
             material.bindings[0].logical_path=surface.material.diffuse_logical;
             input.textures[0]=surface.diffuse;
-        } else {
-            material.bindings[0].constant=role_defaults[0];
+        } else if(surface.material.missing_diffuse_placeholder) {
+            material.bindings[0].constant={.5f,.5f,.5f,1};
         }
         auto& retained=retention->surfaces[i];
         retained.mesh_source=nif; // whole-NIF geometry, one implicit mesh slot
@@ -349,7 +433,15 @@ LitAsset load_nif_object_impl(ResourceProvider& provider,LoadedAsset base,std::s
         retained.uv1_count=uint32_t(surface.vertices.size());
         retained.uv2_count=0;
         retained.color_count=0;
-        retained.streams=std::make_shared<const LitVertexStreams>(); // both streams empty
+        auto streams=std::make_shared<LitVertexStreams>();
+        if(surface.vertex_rgb||surface.vertex_alpha) {
+            if(surface.rgba8.size()!=surface.vertices.size())
+                throw Error("invalid_lit_binding","Vertex modulation requires a complete NIF colour stream");
+            retained.color_count=uint32_t(surface.rgba8.size());
+            streams->rgba8=std::move(surface.rgba8);
+            geometry=detail::export_add(geometry,detail::export_product(retained.color_count,4));
+        }
+        retained.streams=std::move(streams);
         geometry=detail::export_add(geometry,detail::export_add(
             detail::export_add(detail::export_product(surface.vertices.size(),sizeof(Vertex)),
                 detail::export_product(surface.indices.size(),sizeof(uint32_t))),
@@ -371,8 +463,8 @@ LitAsset load_nif_object_impl(ResourceProvider& provider,LoadedAsset base,std::s
         {"shading_frames","decoded from BSVertexData: ByteVector3 normal + Bitangent Y, ByteVector3 tangent + Bitangent Z, Bitangent X in the position triplet's fourth slot; byte lanes map [0,255] to [-1,1] and handedness is the sign of the bitangent against cross(normal,tangent)"},
         {"lighting","default single-layer shading; not a full PBR authoring replacement"},
         {"nif",nif.logical_path},{"surfaces",count}};
-    budget.stats.max_object_input_bytes=std::max(budget.stats.max_object_input_bytes,input_bytes);
-    budget.stats.max_object_geometry_bytes=std::max(budget.stats.max_object_geometry_bytes,geometry);
+    // The scene loader commits object maxima only after the aggregate geometry
+    // check. This candidate still counts toward the real working-set peak.
     budget.pending(geometry);
     budget.observe();
     result.export_retention=std::move(retention);
@@ -387,7 +479,10 @@ LitAsset detail::load_skyrim_se_classic_lit_object_for_export(ResourceProvider& 
         throw Error("unsupported_feature","Non-starfield export loads the whole NIF and requires root_block 0",
             Json::Object{{"game","skyrim-se-classic"},{"root_block",root_block}});
     const auto logical=normalize_logical_path(logical_nif);
-    return load_nif_object_impl(provider,load_skyrim_se_classic_asset(provider,logical),"skyrim-se-classic",root_block,limits,budget);
+    const auto actor=budget.policy.facegen.find(logical);
+    auto asset=budget.policy.oversize_model_lod ? geometry_only(provider,logical,"skyrim-se-classic")
+        :assets::tes5_preview(provider,logical,"skyrim-se-classic",actor==budget.policy.facegen.end()?nullptr:actor->second.idle.get());
+    return load_nif_object_impl(provider,std::move(asset),"skyrim-se-classic",root_block,limits,budget);
 }
 LitAsset detail::load_skyrim_ng_lit_object_for_export(ResourceProvider& provider,std::string_view logical_nif,
     const FileData* cdb,uint32_t root_block,const LitObjectLimits& limits,LitExportBudgetState& budget) {
@@ -396,7 +491,10 @@ LitAsset detail::load_skyrim_ng_lit_object_for_export(ResourceProvider& provider
         throw Error("unsupported_feature","Non-starfield export loads the whole NIF and requires root_block 0",
             Json::Object{{"game","skyrim-ng"},{"root_block",root_block}});
     const auto logical=normalize_logical_path(logical_nif);
-    return load_nif_object_impl(provider,load_skyrim_ng_asset(provider,logical),"skyrim-ng",root_block,limits,budget);
+    const auto actor=budget.policy.facegen.find(logical);
+    auto asset=budget.policy.oversize_model_lod ? geometry_only(provider,logical,"skyrim-ng")
+        :assets::tes5_preview(provider,logical,"skyrim-ng",actor==budget.policy.facegen.end()?nullptr:actor->second.idle.get());
+    return load_nif_object_impl(provider,std::move(asset),"skyrim-ng",root_block,limits,budget);
 }
 LitAsset detail::load_fo4_lit_object_for_export(ResourceProvider& provider,std::string_view logical_nif,
     const FileData* cdb,uint32_t root_block,const LitObjectLimits& limits,LitExportBudgetState& budget) {
@@ -405,7 +503,10 @@ LitAsset detail::load_fo4_lit_object_for_export(ResourceProvider& provider,std::
         throw Error("unsupported_feature","Non-starfield export loads the whole NIF and requires root_block 0",
             Json::Object{{"game","fallout4"},{"root_block",root_block}});
     const auto logical=normalize_logical_path(logical_nif);
-    return load_nif_object_impl(provider,load_fo4_asset(provider,logical),"fallout4",root_block,limits,budget);
+    const auto face=budget.policy.facegen.find(logical);
+    auto asset=budget.policy.oversize_model_lod?geometry_only(provider,logical,"fallout4"):
+        assets::fo4_preview(provider,logical,face==budget.policy.facegen.end()?nullptr:&face->second);
+    return load_nif_object_impl(provider,std::move(asset),"fallout4",root_block,limits,budget);
 }
 
 LitExportScene load_non_starfield_lit_scene_for_export(ResourceProvider& provider,std::string_view game,

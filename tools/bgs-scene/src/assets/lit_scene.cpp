@@ -101,14 +101,18 @@ private:
     std::set<PhysicalInput> physical_sources_;
     std::set<std::tuple<std::string,std::filesystem::path,std::string,uint64_t>> incomplete_sources_;
     void account(const FileData& file) {
-        if(budget_)budget_->source(file);
+        // Stage the aggregate charge. A file rejected by either cap must
+        // affect neither the source peak nor the retained byte total.
+        auto next_input_bytes=scene_.unique_input_bytes;
         const auto& source=file.source;
         const bool identified=!source.physical_path.empty()&&!source.sha256.empty();
         const PhysicalInput actual{source.physical_path,source.sha256,file.bytes.size()};
         if(!file_objects_.contains(&file)&&(!identified||!physical_inputs_.contains(actual))) {
-            charge(scene_.unique_input_bytes,file.bytes.size(),scene_.limits.max_unique_input_bytes,
+            charge(next_input_bytes,file.bytes.size(),scene_.limits.max_unique_input_bytes,
                 "Scene distinct actual input byte budget exceeded");
         }
+        if(budget_)budget_->source(file);
+        scene_.unique_input_bytes=next_input_bytes;
         file_objects_.insert(&file);if(identified)physical_inputs_.insert(actual);
         // Union actual provider/caller receipts, not repeated per-object CDB
         // receipt totals or invented texture sources for authored constants.

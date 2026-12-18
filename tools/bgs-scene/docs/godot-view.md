@@ -84,6 +84,73 @@ shape、非 BC1/DXT 纹理格式（mod 的 BC7）、顶点布局变体、非不�
 逐项降级而不是整对象拒绝；本仓只加了 BS100 lighting 非 0 子型按默认 diffuse+normal 投影。
 `view --cell` 先把不可导对象列进 `cell.degraded`，保证场景先看得到。
 
+### TES5 NG 室内人物（2026-12-12 首版）
+
+`skyrim-ng` + `--frame interior` 时，`view` 与 `roster` 会先把该 CELL 里**已启用**的 ACHR
+解析成人物部件，再和室内的 REFR 一起交给同一个 `build_cell_scene`（`cell.actors` 记录解析
+结果）。一个 ACHR 的部件是：
+
+- FaceGen 头：`meshes/actors/character/facegendata/facegeom/<定义插件>/<本地 FormID 8 位
+  小写 hex>.nif`（`FE xxx` 轻插件取 12 位本地号）；
+- 服装/皮肤：`NPC_.DOFT` → OTFT `INAM` → ARMO `Armature` → ARMA，按性别取
+  `Biped Model\Male\MOD2` 或 `Biped Model\Female\MOD3`；ARMA 的 `BOD2`/`BODT`
+  First Person Flags 决定被覆盖的槽位，未被覆盖的槽位用 `NPC_.WNAM`（或 `RACE.WNAM`）
+  皮肤 ARMO 的部件补上；
+- 身高/体重按 `RACE.DATA` 与 `NPC_.NAM6`/`NAM7` 直接相乘（体重不插值，取记录值）。
+
+实例 id 是 `actor-<8 位 ACHR>-<部件序号 02>`，位置/朝向直接取 ACHR：朝向是 CK 的顺时针
+`Z` 角，按列向量矩阵转换时 `Z` 取负一次、`X`/`Y` 原样换算弧度。骨架不评估，所有部件用
+NIF 的静态绑定姿态，回执标 `actor_bind_pose_approx`。单个部件导不出或记录不完整只会降级
+该 ACHR（`cell.actors[].degraded`），不牵连整室。
+
+未做且不要当成已做：动画/骨架姿态、FaceTint 合成、体重形变、头发物理。BC1 和 BC3 的
+裁切阈值取自 `NiAlphaProperty`；没有阈值的旧包仍用 0.5。
+
+### FO4 室内人物（2026-12-12 首版）
+
+`fallout4` + `--frame interior` 走同一条人物通路，读记录用的是 FO4 的字段形状：
+
+- 性别取 `NPC_.ACBS\Flags` 的 `Female`；身高取 `NAM4`（Height Max，缺失时 `NAM6`）乘
+  `RACE.DATA` 的 `Male Height`/`Female Height`，再乘 ACHR 的 scale（范围值不插值，取记录上限）；
+- 服装：`DOFT` → OTFT `INAM` → ARMO，ARMO 通过 **`Models` 数组**（每项 `INDX` + `MODL`→ARMA）
+  给出其 addon，不是 TES5 的 `Armature` 列表；ARMA 仍按 `Biped Model\Male\MOD2` /
+  `Female\MOD3` 取网格、`BOD2` First Person Flags 决定覆盖槽，未被覆盖的槽用 `WNAM`
+  （或 `RACE.WNAM`）皮肤 ARMO 补；
+- FaceGen 头同样是 `meshes/actors/character/facegendata/facegeom/<plugin>/<id>.nif`；
+- 朝向和实例 id 与 TES5 一致，回执为 `actor_bind_pose`；所有部件共用同一个 ACHR 变换，
+  不再按部件类型抬高。
+
+在支持 `fo4_facegen_v1` 的导出器上，`--place-matrix-file` 的 FaceGeom 模型行后可紧跟一行：
+`facegen MODEL (none|INDEX|rgb R G B) HAIR_TOP_COVERED "SKELETON" "BASE" "LUT"`。三个路径是
+冻结目录中的逻辑路径，缺失时用 `""`。由当前 xEdit 记录生成，输入也进场景包缓存键：
+
+- `RACE.ANAM` 的男女字段同名，按性别取对应骨架。装备占用 `30 - Hair Top` 时不再画穿过帽子的头发，
+  保留发际线和胡须。完整角色不画 `NeckGore` 断口，眼球湿润反射层不投成实心灰壳。
+- `RACE.DFTM/DFTF` → TXST 的 `Textures (RGB/A)\\TX00`，或 `MNAM` 指向的 BGSM 的 diffuse。
+  FaceGen 的 `FaceCustomization` 色页本身已含妆容与肤色，并非白底遮罩；预览将基础头部页相对
+  低频底色的细节乘进去，不把两张完整的肤色重复压暗。缺页时只画已有的色页。
+- `NPC_.HCLF` → CLFM。`FNAM` 有 `Remapping Index` 时，`CNAM` 是 0–1 的 Y 坐标，头发灰度作 X；
+  `HNAM` 指向发色表，扩展表取 `HLTX`。没有普通表时可用 NIF 纹理组第 3 槽。直接颜色则取 `rgba` 的 RGB。
+- BGSM `bAlphaTest` 或 NIF `NiAlphaProperty` 测试位决定裁切；`iAlphaTestRef` 或 NIF 的阈值字节
+  写为 `raster.alpha_test_ref`。BC1、BC3 不再按材质路径筛选。作者只声明 source-over 的睫毛、毛发
+  按原图 alpha 混合，不把透明度当成裁切阈值。
+
+### FO4 蒙皮绑定姿态（2026-12-12）
+
+FO4 的蒙皮不在 `NiSkinInstance` 里：shape 的 skin 引用指向 `BSSkin::Instance`，它给出骨骼顺序
+和 `BSSkin::BoneData`；后者每根骨一个 `NiTransform`（NiBound 16 + Matrix33 36 + Vector3 12 +
+float 4 = 68 字节）。顶点侧的骨骼权重/索引在 BSVertexData 的 `Skinned`（0x40）位之后：四个
+hfloat 权重加四个 byte 索引，共 12 字节，位置在 vertex colour 之后、eye data 之前。
+
+读法是 `bind_i = world(bone_i) * row_i`，按作者权重混合后乘 `inverse(world(shape))` 回到
+shape 局部空间，避免下游重复施加节点变换。关键是骨架的来源：身体、衣服和手的骨节点含有旋转，
+FaceGeom 的同名节点却可能只是单位旋转的占位。头部必须按名字取 `RACE.ANAM` 骨架累乘出的
+模型空间矩阵。Third Rail 的男性居民 `001D1F48` 在占位矩阵下各骨变换差到 37 BU，使用骨架后
+差值小于 0.001，头与颈部转正。骨架缺少动态发束节点时，发束跟随同形状的头绑定。眼球跟踪的
+`BSEyeCenterExtraData` 不影响静态几何，不因该块丢弃整个头。`metadata.skin` 记录骨数、匹配数、
+离散度和已混合顶点数。衣服的分段尾部只记录，不做动画、物理或 TRI 形变；也不从 `PNAM`/`HDPT`
+单独重建缺失的 FaceGen。
+
 
 ## Merge smoke test
 

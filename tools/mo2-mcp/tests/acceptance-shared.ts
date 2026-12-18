@@ -1,14 +1,20 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { expect } from "vitest";
 
-export const PROJECT_ROOT = process.env.BGS_MO2_ACCEPTANCE_PROJECT_ROOT ?? String.raw`D:\awesome-bgs-mod-master`;
-export const REAL_MO2_ROOT = process.env.BGS_MO2_ROOT ?? String.raw`B:\WastelandBlues 2.0`;
-export const REAL_PROFILE = process.env.BGS_MO2_PROFILE ?? "BB84自用";
-export const HARNESS_MO2_ROOT = process.env.BGS_MO2_HARNESS_ROOT ?? String.raw`D:\awesome-bgs-mod-master\.artifacts\mo2`;
+function acceptanceRoot(key: string): string {
+  const value = process.env[key] ?? "";
+  if (process.env.MO2_MCP_ACCEPTANCE === "1" && !isAbsolute(value)) throw new Error(`Set ${key} to an absolute root for acceptance testing`);
+  return value;
+}
+
+export const PROJECT_ROOT = process.env.BGS_MO2_ACCEPTANCE_PROJECT_ROOT ?? process.cwd();
+export const REAL_MO2_ROOT = acceptanceRoot("BGS_MO2_ROOT");
+export const REAL_PROFILE = process.env.BGS_MO2_PROFILE ?? "Default";
+export const HARNESS_MO2_ROOT = acceptanceRoot("BGS_MO2_HARNESS_ROOT");
 export const HARNESS_PROFILE = process.env.BGS_MO2_HARNESS_PROFILE ?? "Default";
-export const ARTIFACTS = join(PROJECT_ROOT, ".opencode", "artifacts", "mo2-mcp", "acceptance");
+export const ARTIFACTS = acceptanceRoot("BGS_MO2_ACCEPTANCE_WORK_DIR");
 export const MCP_CWD = process.cwd();
 
 export const ACCEPTANCE_MOD = process.env.BGS_MO2_ACCEPTANCE_MOD ?? "LODGen 覆盖素材";

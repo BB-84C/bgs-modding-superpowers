@@ -267,6 +267,7 @@ void project_lit_channels(Consumer& c,uint32_t set_id,const State& set,Starfield
             c.ignored_component(set_id,p,"not evaluated by this reference channel sampler; no game shader claim");
         } else c.reject("unclassified TextureSet component in lit subset",p.value);
     }
+    if(out.decal)out.decal->opacity_path=paths[2];
     Json curvature;
     // Extra TextureSet channels outside the five sampled ones are not sampled by this reference
     // projection. They are recorded and ignored instead of rejecting the whole material: the
@@ -388,6 +389,7 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
     State root=c.object(c.target,"LayeredMaterial");
     bool two_sided=false,has_opacity=false,dither=false,is_decal=false,projected_parallax=false;
     unsigned shader=31,route=0;double threshold=1.0/3.0;
+    StarfieldDecal decal;bool planet=false,projected_decal=false;
     bool emissive=false,layered_emissive=false;
     std::array<uint32_t,6> layers{};std::array<uint32_t,5> blenders{};
     c.default_fact("root.two_sided",false,"material.cpp:27-41 flags=0");
@@ -420,6 +422,16 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
         else if(p.name=="BSMaterial::OpacityComponent")c.reject("active opacity component is outside opaque subset",p.value);
         else if(p.name=="BSMaterial::DecalSettingsComponent") {
             is_decal=c.boolean(at(p.value,0),is_decal,"root.is_decal","matcomps.cpp:681-705");
+            if(c.object_color_mode) {
+                planet=c.boolean(at(p.value,3),planet,"root.decal_planet","DecalSettings.IsPlanet");
+                projected_decal=c.boolean(at(p.value,4),projected_decal,"root.decal_projected","DecalSettings.IsProjected");
+                decal.overall_alpha=float(c.number(at(p.value,1),decal.overall_alpha,"root.decal_alpha","DecalSettings.MaterialOverallAlpha",true));
+                if(const auto mask=at(p.value,2)) {
+                    if(mask->ref!=0xffffff0dU||!std::holds_alternative<uint64_t>(mask->scalar))c.reject("Decal WriteMask must be uint32",mask);
+                    decal.write_mask=uint32_t(std::get<uint64_t>(mask->scalar));
+                    c.fact("root.decal_write_mask",decal.write_mask,mask,"DecalSettings.WriteMask");
+                }
+            }
             auto projected=at(at(p.value,5),0);projected_parallax=c.boolean(projected,projected_parallax,"root.projected_parallax","matcomps.cpp:1049");
         } else if(p.name=="BSMaterial::LayeredEdgeFalloffComponent") {
             auto mask=at(p.value,4);if(mask&&mask->bits&7)c.reject("active edge falloff changes alpha/RGB",mask);
@@ -504,6 +516,10 @@ StarfieldBaseMap project_material_common(sfmat::Consumer& c,const FileData& file
     c.guard(address<=1,"Wrap or Clamp required; Mirror/Border not representable");
     auto set=c.object(set_id,"TextureSet");std::string diffuse,height;
     if(lit) {
+        // Only project the known single-layer mesh-decal families. Keep
+        // projected/planetary and colourless non-normal masks on the old route.
+        if(c.object_color_mode&&shader==12&&is_decal&&has_opacity&&!planet&&!projected_decal&&
+           (decal.normal_only()||(decal.write_mask&7u)==7u))lit->decal=decal;
         project_lit_channels(c,set_id,set,*lit,is_decal,has_opacity);diffuse=lit->bindings[0].logical_path;
     } else for(const auto& p:set.components) {
         if(named(p.name,{"BSMaterial::TextureFile","BSMaterial::MRTextureFile"})) {

@@ -247,6 +247,10 @@ export class PipeClient {
     return this.connectedOnce;
   }
 
+  connectedEndpoint(): string | undefined {
+    return this.connectedOnce ? this.pipeName : undefined;
+  }
+
   close(): void {
     this.connectedOnce = false;
     this.pipeName = undefined;

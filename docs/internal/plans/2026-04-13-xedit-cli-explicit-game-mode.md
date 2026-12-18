@@ -155,8 +155,8 @@ git commit -m "feat: normalize xedit launcher commands by game mode"
 Run:
 
 ```powershell
-pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 doctor env --launcher-path "B:\WastelandBlues 2.0\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat" --game-mode Fallout4
-pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process launch --launcher-path "B:\WastelandBlues 2.0\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat" --game-mode Fallout4
+pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 doctor env --launcher-path "<MO2_ROOT>\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat" --game-mode Fallout4
+pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process launch --launcher-path "<MO2_ROOT>\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat" --game-mode Fallout4
 pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process status --xedit-pid <pid>
 pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process stop --xedit-pid <pid>
 ```
@@ -168,8 +168,8 @@ Expected: PASS with real PID reporting and clean stop.
 Run:
 
 ```powershell
-pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 doctor env --launcher-path "C:\softwares\TES Skyrim JL V3\Mod Organizer 2\Stock Game\Skyrim Special Edition\Tools\TES5Edit\runTES5EditCN.bat" --game-mode Skyrim
-pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process launch --launcher-path "C:\softwares\TES Skyrim JL V3\Mod Organizer 2\Stock Game\Skyrim Special Edition\Tools\TES5Edit\runTES5EditCN.bat" --game-mode Skyrim
+pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 doctor env --launcher-path "<MO2_ROOT>\Stock Game\Skyrim Special Edition\Tools\TES5Edit\runTES5EditCN.bat" --game-mode Skyrim
+pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process launch --launcher-path "<MO2_ROOT>\Stock Game\Skyrim Special Edition\Tools\TES5Edit\runTES5EditCN.bat" --game-mode Skyrim
 pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process status --xedit-pid <pid>
 pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process stop --xedit-pid <pid>
 ```
@@ -181,8 +181,8 @@ Expected: PASS with real PID reporting and clean stop.
 Run:
 
 ```powershell
-pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 doctor env --launcher-path "D:\SteamLibrary\steamapps\common\Starfield\Tools\xEdit\SF1Edit64.exe" --game-mode Starfield
-pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process launch --launcher-path "D:\SteamLibrary\steamapps\common\Starfield\Tools\xEdit\SF1Edit64.exe" --game-mode Starfield
+pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 doctor env --launcher-path "<STARFIELD_ROOT>\Tools\xEdit\SF1Edit64.exe" --game-mode Starfield
+pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process launch --launcher-path "<STARFIELD_ROOT>\Tools\xEdit\SF1Edit64.exe" --game-mode Starfield
 pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process status --xedit-pid <pid>
 pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process stop --xedit-pid <pid>
 ```

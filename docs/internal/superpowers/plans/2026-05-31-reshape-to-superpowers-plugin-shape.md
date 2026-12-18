@@ -53,7 +53,7 @@
 | Dev memory | `AGENTS.md` (root), `.opencode/{memory,artifacts,skills}` | Stays gitignored. **Working skills move out to top-level `skills/`**; `.opencode/` itself stays fully ignored. |
 | LB-1 MCP declaration | Per-harness manifest declaration | OpenCode plugin JS `config.mcp.xedit`; Claude Code `.mcp.json` at root with `${CLAUDE_PLUGIN_ROOT}`; Codex `.mcp.json` (same shape, smoke-test substitution). |
 | LB-2 MO2 install | How end users install C++ control-plane DLL + Python loader | **Combined into `setting-up-bgs-modding-environment` skill.** Detect MO2; if absent → guide human install. Allow opt-in: (a) agent-handled install, (b) "no MO2 needed" mode. |
-| LB-3 xEdit install | How end users get xEdit + hook-bridge DLL | **Combined into `setting-up-bgs-modding-environment` skill.** xEdit binary: download latest release from `BB-84C/TES5Edit` into `<MO2_Root>\tools\xEdit\` on user consent. **`xEditHookBridge.dll` is OWNED BY THIS REPO** — ships from `tools/xedit-hook-bridge/dist/xEditHookBridge.dll`, deployed by installer scripts. `.pas` source is dev-only (lives in sister `D:\TES5Edit-contrib`); gitignored here if ever appears. |
+| LB-3 xEdit install | How end users get xEdit + hook-bridge DLL | **Combined into `setting-up-bgs-modding-environment` skill.** xEdit binary: download latest release from `BB-84C/TES5Edit` into `<MO2_Root>\tools\xEdit\` on user consent. **`xEditHookBridge.dll` is OWNED BY THIS REPO** — ships from `tools/xedit-hook-bridge/dist/xEditHookBridge.dll`, deployed by installer scripts. `.pas` source is dev-only (lives in sister `<XEDIT_CHECKOUT>`); gitignored here if ever appears. |
 | LB-4 Harness scope | v0.1 target harnesses | OpenCode + Claude Code + Codex. |
 | LB-5 Gitignore | `.gitignore` policy | Keep `/.opencode` and `AGENTS.md` ignored as today. Move working skills out, do not track `.opencode/`. |
 | `dist/` shipping | TS build output | Commit pre-built `dist/` to git **and** add `prepare: npm run build` to `tools/xedit-mcp/package.json` (belt-and-suspenders: works for direct checkout and for git-package install). |
@@ -71,7 +71,7 @@ awesome-bgs-mod-master/                            (= bgs-modding-superpowers re
 │   │   └── SKILL.md
 │   ├── xedit-automation/                          # hub skill (moved from .opencode/skills/)
 │   │   ├── SKILL.md
-│   │   └── xedit-knowledgebase.md                 # scrub D:\TES5Edit-contrib\ refs
+│   │   └── xedit-knowledgebase.md                 # scrub <XEDIT_CHECKOUT>\ refs
 │   └── xedit-conflict-audit/                      # task skill (moved)
 │       └── SKILL.md
 ├── tools/
@@ -195,7 +195,7 @@ Goal: every harness can in principle find the plugin; no payload moved yet. Repo
 Goal: skills payload lives at `skills/` (Superpowers convention) and is tracked in git.
 
 - [ ] P2.1 Create `skills/` top-level directory.
-- [ ] P2.2 Move `.opencode/skills/xedit-automation/{SKILL.md,xedit-knowledgebase.md}` → `skills/xedit-automation/`. **Scrub `D:\TES5Edit-contrib\` references in `xedit-knowledgebase.md`** — replace with `<repo>/tools/xedit-hook-bridge/` or `BB-84C/TES5Edit` GitHub URLs as appropriate.
+- [ ] P2.2 Move `.opencode/skills/xedit-automation/{SKILL.md,xedit-knowledgebase.md}` → `skills/xedit-automation/`. **Scrub `<XEDIT_CHECKOUT>\` references in `xedit-knowledgebase.md`** — replace with `<repo>/tools/xedit-hook-bridge/` or `BB-84C/TES5Edit` GitHub URLs as appropriate.
 - [ ] P2.3 Move `.opencode/skills/xedit-conflict-audit/SKILL.md` → `skills/xedit-conflict-audit/SKILL.md`.
 - [ ] P2.4 Author `skills/using-bgs-modding-superpowers/SKILL.md` (per-session bootstrap). Content shape: mirrors `using-superpowers` — frontmatter `name`+`description`, `<EXTREMELY-IMPORTANT>` guardrails, instruction to invoke skills before acting, list of available task skills (`xedit-automation`, `xedit-conflict-audit`, `setting-up-bgs-modding-environment`), guidance on when to delegate to which.
 - [ ] P2.5 Author `skills/setting-up-bgs-modding-environment/SKILL.md` (first-run bootstrap). Content shape:
@@ -212,7 +212,7 @@ Goal: skills payload lives at `skills/` (Superpowers convention) and is tracked 
 - [ ] P2.6 Delete old `.opencode/skills/*` directories (now empty after move). `.opencode/skills/` stays as an empty dir — fine because `.opencode/` is gitignored.
 - [ ] P2.7 Commit P2: `feat(reshape): consolidate skills under tracked skills/ + author bootstrap + writing-modpack skills (P2)`.
 
-**P2 acceptance:** `skills/` contains 6 dirs (`using-bgs-modding-superpowers`, `setting-up-bgs-modding-environment`, `writing-modpack-devlog`, `writing-modpack-changelog`, `xedit-automation`, `xedit-conflict-audit`). All have `SKILL.md` with proper YAML frontmatter (`name:` + `description:`). `git ls-files skills/` returns the new tracked files. `D:\TES5Edit-contrib\` no longer appears in any tracked file.
+**P2 acceptance:** `skills/` contains 6 dirs (`using-bgs-modding-superpowers`, `setting-up-bgs-modding-environment`, `writing-modpack-devlog`, `writing-modpack-changelog`, `xedit-automation`, `xedit-conflict-audit`). All have `SKILL.md` with proper YAML frontmatter (`name:` + `description:`). `git ls-files skills/` returns the new tracked files. `<XEDIT_CHECKOUT>\` no longer appears in any tracked file.
 
 ---
 
@@ -248,8 +248,8 @@ Goal: per-harness MCP declarations actually reach `tools/xedit-mcp/dist/index.js
 
 - [ ] P4.1 In `tools/xedit-mcp/package.json`, add `scripts.prepare`: `"prepare": "npm run build"` and ensure `scripts.build` compiles `src/` → `dist/`. Add `"files": ["dist", "src", "README.md", "package.json"]` if not present.
 - [ ] P4.2 Build `tools/xedit-mcp/dist/` locally and verify `node tools/xedit-mcp/dist/index.js --help` (or stdio handshake) responds. Commit the built `dist/` to git on this branch.
-- [ ] P4.3 Smoke-test OpenCode wiring: run `opencode` from `.artifacts/mo2/` with `opencode.json` pointing at the local plugin checkout (`"plugin": ["file:D:/awesome-bgs-mod-master"]` or git ref). Confirm `xedit_list_capabilities` tool appears.
-- [ ] P4.4 Smoke-test Claude Code wiring: load the plugin via `/plugin install file:///D:/awesome-bgs-mod-master` (or marketplace ref). Confirm MCP `xedit` server registers via `.mcp.json`.
+- [ ] P4.3 Smoke-test OpenCode wiring: run `opencode` from `.artifacts/mo2/` with `opencode.json` pointing at the local plugin checkout (`"plugin": ["file:<REPO_ROOT>"]` or git ref). Confirm `xedit_list_capabilities` tool appears.
+- [ ] P4.4 Smoke-test Claude Code wiring: load the plugin via `/plugin install file:///<REPO_ROOT>` (or marketplace ref). Confirm MCP `xedit` server registers via `.mcp.json`.
 - [ ] P4.5 Smoke-test Codex wiring: install plugin via Codex CLI. Confirm `.mcp.json` is honored; if `${CLAUDE_PLUGIN_ROOT}` substitution fails on Codex, fall back to relative `./tools/xedit-mcp/dist/index.js` and document the limitation.
 - [ ] P4.6 Commit P4: `feat(reshape): verify MCP wiring on OC/CC/Codex (P4)`.
 
@@ -259,18 +259,18 @@ Goal: per-harness MCP declarations actually reach `tools/xedit-mcp/dist/index.js
 
 ## Phase P5 — Scrub migration blockers
 
-Goal: shippable code no longer assumes `D:\awesome-bgs-mod-master\` or `D:\TES5Edit-contrib\` paths.
+Goal: shippable code no longer assumes `<REPO_ROOT>\` or `<XEDIT_CHECKOUT>\` paths.
 
 - [ ] P5.1 `tools/mo2-control-plane/live-bridge/deploy-live-bridge.ps1`: change `.artifacts/mo2/...` default to a required `-MO2Root` flag with no default. Error out with a clear message if absent.
 - [ ] P5.2 `tools/mo2-control-plane/live-bridge/mo2_agent_control.py` lines 26-27: remove `.artifacts/mo2/` constants; read from env vars or constructor args.
-- [ ] P5.3 `tools/xedit-mcp/tests/integration/diag-*.test.ts`: gate behind env var `BGS_MCP_DIAG=1`. By default skip these tests. Hardcoded `D:/awesome-bgs-mod-master/...` paths become opt-in.
+- [ ] P5.3 `tools/xedit-mcp/tests/integration/diag-*.test.ts`: gate behind env var `BGS_MCP_DIAG=1`. By default skip these tests. Hardcoded `<REPO_ROOT>/...` paths become opt-in.
 - [ ] P5.4 `tools/xedit-mcp/tests/integration/live-conflict-audit.test.ts`: parameterize `xeditPath` via env `BGS_TEST_XEDIT_PATH`, default to relative `.artifacts/mo2/...` for local dev only.
 - [ ] P5.5 `tools/xedit-mcp/README.md`: rewrite as user-facing MCP doc (what tools, how to invoke from agent harness). Move dev-only links into `docs/internal/`.
 - [ ] P5.6 `tools/mo2-control-plane/live-integration.md`: move to `docs/internal/mo2-control-plane-live-integration.md`.
-- [ ] P5.7 `grep -r '\.artifacts/mo2' tools/ skills/ .claude-plugin/ .codex-plugin/ .opencode/plugins/` returns no shippable hits. Same check for `D:\TES5Edit-contrib`, `D:\awesome-bgs-mod-master`.
+- [ ] P5.7 `grep -r '\.artifacts/mo2' tools/ skills/ .claude-plugin/ .codex-plugin/ .opencode/plugins/` returns no shippable hits. Same check for `<XEDIT_CHECKOUT>`, `<REPO_ROOT>`.
 - [ ] P5.8 Commit P5: `fix(reshape): scrub dev-sandbox paths from shippable surfaces (P5)`.
 
-**P5 acceptance:** no shippable file contains a literal `.artifacts/mo2/`, `D:\awesome-bgs-mod-master\`, or `D:\TES5Edit-contrib\` reference. Tests still pass with `BGS_MCP_DIAG` unset (diag tests skip).
+**P5 acceptance:** no shippable file contains a literal `.artifacts/mo2/`, `<REPO_ROOT>\`, or `<XEDIT_CHECKOUT>\` reference. Tests still pass with `BGS_MCP_DIAG` unset (diag tests skip).
 
 ---
 
@@ -289,13 +289,13 @@ Goal: `setting-up-bgs-modding-environment` skill has real backing scripts that w
 - [ ] P6.4 Test both scripts against a clean MO2 install (the user's `.artifacts/mo2/` sandbox can be used, but the scripts must accept an arbitrary `-MO2Root` and not hardcode any path).
 - [ ] P6.5 Commit P6: `feat(reshape): MO2 control-plane installer + xEdit fetch scripts (P6)`.
 
-**P6 acceptance:** running both scripts with `-MO2Root D:\awesome-bgs-mod-master\.artifacts\mo2` cleanly deploys the control plane and (if invoked) fetches xEdit into `<MO2>/tools/xEdit/`. No paths are hardcoded.
+**P6 acceptance:** running both scripts with `-MO2Root <REPO_ROOT>\.artifacts\mo2` cleanly deploys the control plane and (if invoked) fetches xEdit into `<MO2>/tools/xEdit/`. No paths are hardcoded.
 
 ---
 
 ## Phase P7 — `xEditHookBridge.dll` packaging (owned-by-this-repo)
 
-Goal: ship the hook-bridge DLL from THIS repo as a tracked artifact (we own it). `.pas` source lives in sister `D:\TES5Edit-contrib` and stays out of this repo.
+Goal: ship the hook-bridge DLL from THIS repo as a tracked artifact (we own it). `.pas` source lives in sister `<XEDIT_CHECKOUT>` and stays out of this repo.
 
 - [ ] P7.1 Move `tools/xedit-hook-bridge/src/xEditHookBridge.dll` → `tools/xedit-hook-bridge/dist/xEditHookBridge.dll`. Track in git (`git add -f` if needed).
 - [ ] P7.2 Update `.gitignore` with scoped Delphi-leftover rules:
@@ -308,7 +308,7 @@ Goal: ship the hook-bridge DLL from THIS repo as a tracked artifact (we own it).
   ```
 - [ ] P7.3 Update `scripts/install-mo2-control-plane.ps1` (or a dedicated `scripts/install-xedit-hook-bridge.ps1`) to copy `tools/xedit-hook-bridge/dist/xEditHookBridge.dll` into the runtime location `xedit-mcp` expects — confirm against `tools/xedit-mcp/src/daemon-adapter.ts` and `tools/xedit-mcp/src/launch.ts` (likely co-located with `xEdit.exe` under `<MO2>/tools/xEdit/`).
 - [ ] P7.4 Update `skills/xedit-automation/xedit-knowledgebase.md` and `skills/setting-up-bgs-modding-environment/SKILL.md`: clarify that `xEditHookBridge.dll` ships with this plugin (owned by us), distinct from xEdit itself which is downloaded from `BB-84C/TES5Edit`.
-- [ ] P7.5 Document the dev-only build path in `docs/internal/xedit-hook-bridge-build.md`: `.pas` source lives at `D:\TES5Edit-contrib\<path>`, built by Delphi, output copied to `tools/xedit-hook-bridge/dist/`.
+- [ ] P7.5 Document the dev-only build path in `docs/internal/xedit-hook-bridge-build.md`: `.pas` source lives at `<XEDIT_CHECKOUT>\<path>`, built by Delphi, output copied to `tools/xedit-hook-bridge/dist/`.
 - [ ] P7.6 Commit P7: `feat(reshape): ship xEditHookBridge.dll from tools/xedit-hook-bridge/dist/ (P7)`.
 
 **P7 acceptance:** `tools/xedit-hook-bridge/dist/xEditHookBridge.dll` is tracked. `git status` clean for `tools/xedit-hook-bridge/`. Installer deploys the DLL to `<MO2>/tools/xEdit/` (or wherever `daemon-adapter.ts` expects).
@@ -320,7 +320,7 @@ Goal: ship the hook-bridge DLL from THIS repo as a tracked artifact (we own it).
 Goal: prove the reshape works on all three harnesses against a clean MO2.
 
 - [ ] P8.1 Run `scripts/bump-version.sh 0.1.0-rc.1` and confirm all manifests sync.
-- [ ] P8.2 **Acceptance run — OpenCode**: start `opencode` from `D:\awesome-bgs-mod-master\.artifacts\mo2`. In a clean session, ask "tell me about your superpowers". Bootstrap skill should load. Then ask the agent to invoke `xedit-conflict-audit` on a known fixture (LOAD001 case). Verify the audit succeeds, audit log written to `.opencode/artifacts/xedit-mcp/audit/<date>.jsonl`.
+- [ ] P8.2 **Acceptance run — OpenCode**: start `opencode` from `<REPO_ROOT>\.artifacts\mo2`. In a clean session, ask "tell me about your superpowers". Bootstrap skill should load. Then ask the agent to invoke `xedit-conflict-audit` on a known fixture (LOAD001 case). Verify the audit succeeds, audit log written to `.opencode/artifacts/xedit-mcp/audit/<date>.jsonl`.
 - [ ] P8.3 **Acceptance run — Claude Code**: install the plugin via local marketplace. Same session test. Verify `.mcp.json` resolution worked.
 - [ ] P8.4 **Acceptance run — Codex**: install the plugin via Codex CLI. Same session test. Verify `.mcp.json` resolution worked OR fall back to relative paths and document.
 - [ ] P8.5 **First-run bootstrap acceptance**: from a fresh OpenCode profile without MO2 detected, invoke `setting-up-bgs-modding-environment` skill. Verify:

@@ -41,22 +41,21 @@ func add_texture(scene: Dictionary, id: String, src_id: String, kind: String, va
 	var mips: Array = []; var all = PackedByteArray(); var offset=128
 	var w=width; var h=height
 	for level_index in range(levels):
-		var values: Array = []
-		for unused in range(w*h): values.append_array(texel)
-		var data=floats(values)
+		# The native v1 package retains DDS slices, not decoded float texels.
 		var block=8 if format in ["BC1","BC4_UNORM"] else 16
 		var row=w*4 if format=="RGBA8" else maxi(1,(w+3)/4)*block
 		var size=row*h if format=="RGBA8" else row*maxi(1,(h+3)/4)
+		var data := PackedByteArray(); data.resize(size); data.fill(int(texel[0]*255))
 		mips.append({"level":level_index,"width":w,"height":h,"source_offset_bytes":offset,"source_row_pitch_bytes":row,"source_bytes":size,
 			"offset_bytes":all.size(),"texel_count":w*h,"bytes":data.size(),"sha256":v.sha(data)})
 		all.append_array(data); offset+=size; w=maxi(1,w >> 1); h=maxi(1,h >> 1)
 	var src = source(src_id,"textures/"+id+".dds",offset)
 	scene.sources.append(src)
-	file(scene,"f-"+id,"textures/"+id+".f32le",all)
+	file(scene,"f-"+id,"textures/"+id+".bc",all)
 	scene.textures.append({"texture_id":id,"source_id":src_id,"qualifier":{"kind":kind,"value":value},"source_format":format,
 		"srgb_tagged":false,"header_bytes":128,"dxgi_format":0,"width":width,"height":height,"mip_count":levels,
 		"domain":"linear-rgba" if channels==4 else ("signed-tangent-xy" if channels==2 else "linear-r"),
-		"image_format":"RGBAF" if channels==4 else ("RGF" if channels==2 else "RF"),"channels":channels,"file_id":"f-"+id,"mips":mips})
+		"image_format":{"BC1":"DXT1","BC3":"DXT5","RGBA8":"RGBA8","BC4_UNORM":"RGTC_R"}[format],"channels":channels,"file_id":"f-"+id,"mips":mips})
 
 func add_surface(scene: Dictionary, index: int, two: bool) -> void:
 	var sid="s%d"%index; var aid="a%d"%index

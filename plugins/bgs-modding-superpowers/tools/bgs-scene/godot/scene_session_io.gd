@@ -4,6 +4,7 @@ extends RefCounted
 const Validation = preload("res://scene_package_validation.gd")
 const Admission = preload("res://scene_json_admission.gd")
 const CaptureConfig = preload("res://scene_capture_config.gd")
+const SceneControl = preload("res://scene_control.gd")
 const DEFAULTS = {"poll_ms":50,"max_requests":512,"max_request_bytes":65536,
 	"max_response_bytes":8388608,"max_captures":32,"max_session_output_bytes":1073741824}
 const DOMAINS = {"poll_ms":[1,1000],"max_requests":[1,100000],"max_request_bytes":[1,1048576],
@@ -220,12 +221,13 @@ func admit_operation(image_reserve: int = 0) -> Dictionary:
 	return {"ok":true,"error":{}}
 
 
-func begin_capture() -> Dictionary:
-	if capture_count>=int(limits.max_captures): return {"ok":false,"error":{"path":"$capture","code":"max_captures","message":"Capture count exhausted"}}
+func begin_capture(count: int = 1) -> Dictionary:
+	if count < 1 or count > SceneControl.MAX_CAPTURE_POSES or count > int(limits.max_captures)-capture_count:
+		return {"ok":false,"error":{"path":"$capture","code":"max_captures","message":"Cannot reserve all requested frames"}}
 	var reserve=int(capture_preflight.raw_bytes)+int(capture_preflight.png_reserve_bytes)
 	if reserve>int(capture.max_output_bytes)-int(limits.max_response_bytes):
 		return {"ok":false,"error":{"path":"$capture","code":"max_output_bytes","message":"Conservative image bound plus complete response exceeds single-capture cap"}}
-	return admit_operation(reserve)
+	return admit_operation(reserve*count)
 
 
 func new_capture_dir() -> String:
@@ -267,6 +269,42 @@ func publish(relative: String, bytes: PackedByteArray, terminal: bool = false) -
 	if _has_leaf(directory,target) or DirAccess.rename_absolute(pending,target)!=OK or not _guard(target,"file") or FileAccess.get_sha256(target)!=Validation.new().sha(bytes): return fail("$publication","write","Immutable publication/readback failed")
 	published[relative]={"bytes":bytes.size(),"sha256":Validation.new().sha(bytes)}
 	return true
+
+
+func publish_ready(ready: Dictionary) -> bool:
+	# Do not truncate or relax the response cap. Keep a byte-identical ready
+	# record when it fits; an oversized roster is a separate, pinned artifact.
+	var raw := JSON.stringify(ready,"",true,true).to_utf8_buffer()
+	var cap := int(limits.max_response_bytes)
+	if raw.size() <= cap: return publish("ready.json",raw)
+	var room := admit_operation(raw.size())
+	if not room.ok:
+		error = room.error
+		return false
+	var detail := "ready-details.json"
+	var summary := {}
+	for key in ["schema","session_id","scene","worker_pid","startup_pin","device","state_revision","next_sequence","control_limits"]:
+		summary[key] = ready[key]
+	var uploads: Array = ready.setup.uploads
+	var reasons := {"max_response_bytes":1}
+	for item in uploads:
+		if str(item.get("mip_source", "")).ends_with("level0-only-truncated-source"):
+			reasons["level0-only-truncated-source"] = reasons.get("level0-only-truncated-source",0) + 1
+	var layers: int = ready.setup.get("layered_materials",{}).get("surfaces",{}).get("layer0_fallback",0)
+	if layers > 0: reasons["layer0_fallback"] = layers
+	var fog: String = ready.setup.get("preview_fog",{}).get("degraded_reason","")
+	if not fog.is_empty(): reasons[fog] = 1
+	var ids: Array = ready.initial_state.placements.keys()
+	summary["ready_summary"] = {"instances":ids.size(),"draws":ready.members.get("nodes_count",ready.members.get("nodes",{}).size()),
+		"sources":ready.sources.size(),"uploads":uploads.size(),"degraded_reasons":reasons,
+		"instance_sample":ids.slice(0,8),"upload_sample":uploads.slice(0,8)}
+	summary["ready_details"] = {"path":output.path_join(detail),"bytes":raw.size(),"sha256":Validation.new().sha(raw)}
+	# Also honour low configured limits with a very long path or sample row.
+	if JSON.stringify(summary,"",true,true).to_utf8_buffer().size() > cap:
+		summary.ready_summary.erase("upload_sample")
+		summary.ready_summary.erase("instance_sample")
+	if not publish(detail,raw): return false
+	return publish_json("ready.json",summary)
 
 
 func publish_json(relative: String, value: Dictionary, terminal: bool = false) -> bool:

@@ -28,11 +28,14 @@ struct Knobs {
     std::string_view diffuse="Data\\Textures\\Terrain\\Synthetic\\A.DDS";
     bool ordinary_water{}, wrong_water_effect{}, wrong_water_type{}, wrong_water_name{}, wrong_water_tail{}, wrong_water_index{}, wrong_water_descriptor{};
     bool permute_water{}, no_water{}, segmented_water{};
+    // Bethesda writes bound mode 1 and ten texture slots; LODGen-authored terrain writes 0 and a
+    // shorter slot table. Both are qualified; every other value still fails closed.
+    uint32_t bound_mode{1};
     unsigned segment_fault{};
 };
 Wire fixture(Knobs k={}) {
     std::array<Wire,11> b;
-    av(b[0],0,{100,200,300},2);b[0].u32(2);b[0].u32(1);b[0].u32(4);b[0].u32(9);b[0].u32(1);
+    av(b[0],0,{100,200,300},2);b[0].u32(2);b[0].u32(1);b[0].u32(4);b[0].u32(9);b[0].u32(k.bound_mode);
     av(b[1],1,{1,2,3},4);sphere(b[1]);b[1].u32(absent);b[1].u32(2);b[1].u32(absent);
     b[1].u32(k.descriptor);b[1].u32(0x3000);b[1].u32(1);b[1].u16(3);b[1].u32(42);
     for(auto row:std::array<std::array<uint16_t,3>,3>{{{0,0,0},{0x3c00,0,0xbc00},{0,0x3c00,0}}}) {
@@ -88,6 +91,7 @@ struct Memory : ResourceProvider {
     std::string scope() const override{return "synthetic";}
 };
 void check(bool v,const char* why){if(!v)throw std::runtime_error(why);}
+template<class F> void refuses_typed(F call){try{call();}catch(const Error&){return;}throw std::runtime_error("expected a typed refusal");}
 template<class F> void refuses(std::string_view code,F call){try{call();}catch(const Error& e){if(e.code()==code)return;throw;}throw std::runtime_error("expected typed refusal");}
 void static_model_geometry_test() {
     // Deliberately different IDs, no material assets, opaque unselected shape.
@@ -118,8 +122,46 @@ void static_model_geometry_test() {
     refuses("malformed_input",[&]{load(true);});
     refuses("malformed_input",[&]{load(false,true);});
 }
+// A real full LOD4 tile carries ~1.1e4-1.6e4 vertices; its land JSON is hundreds of kilobytes and
+// used to be reachable only through the exporter. This pins the large-array path of the land
+// projection and its dump (a 128x128 grid is 16384 vertices / 32768 triangles).
+void large_land_json_test() {
+    Fo4TerrainLand land;
+    land.game = "fallout4";
+    land.provider_scope = "synthetic";
+    constexpr int side = 128;
+    land.vertices.reserve(side * side);
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            Vertex vertex;
+            vertex.position = Vec3{float(x) * 8.f, float(y) * 8.f, 0.f};
+            vertex.uv = Vec2{float(x) / (side - 1), float(y) / (side - 1)};
+            land.vertices.push_back(vertex);
+        }
+    }
+    land.indices.reserve((side - 1) * (side - 1) * 6);
+    for (int y = 0; y < side - 1; ++y) {
+        for (int x = 0; x < side - 1; ++x) {
+            const auto a = uint32_t(y * side + x), b = a + 1, c = a + uint32_t(side), d = c + 1;
+            land.indices.insert(land.indices.end(), {a, c, b, b, c, d});
+        }
+    }
+    land.texture_slots[0] = "Data\\Textures\\Terrain\\Synthetic\\A.DDS";
+    land.texture_slots[1] = "Data\\Textures\\Terrain\\Synthetic\\A_n.DDS";
+    land.texture_keys[0] = "textures/terrain/synthetic/a.dds";
+    land.texture_keys[1] = "textures/terrain/synthetic/a_n.dds";
+    Json document = fo4_terrain_land_to_json(land);
+    const auto wire = document.dump();
+    check(wire.find("\"triangle_count\":32258") != std::string::npos,
+          "large land keeps every vertex and triangle");
+    check(wire.size() > 600u * 1024u, "large land JSON is emitted in full, not truncated");
+    check(wire.front() == '{' && wire.back() == '}', "large land JSON is a complete object");
+    check(wire.find("\"vertex_count\":16384") != std::string::npos, "large land JSON carries its counts");
+    check(wire.find("textures/terrain/synthetic/a.dds") != std::string::npos, "large land JSON carries its key");
+}
 void tests() {
     static_model_geometry_test();
+    large_land_json_test();
     Memory p;const auto z=load_fo4_terrain_land(p,p.f->source.logical_path);
     check(p.reads==1&&z.vertices.size()==3&&z.indices==std::vector<uint32_t>{0,2,1},"preserve mesh topology, no DDS read");
     check(z.vertices[1].position.x==1.f&&z.vertices[1].position.z==-1.f&&z.vertices[1].uv.x==.5f&&z.vertices[1].uv.y==.25f,"half xyz and UV; ignore opaque NaN half word");
@@ -129,14 +171,28 @@ void tests() {
     auto j=fo4_terrain_land_to_json(z);check(j["game"]==Json("fallout4")&&j["schema"]==Json("bgs-scene-fo4-terrain-land/v1")&&j["bs_version"]==Json(130),"separate schema");
     Memory other(Knobs{.unknown=0x7c00});const auto changed=load_fo4_terrain_land(other,other.f->source.logical_path);
     check(changed.vertices[1].position.z==z.vertices[1].position.z&&changed.vertices[1].uv.x==z.vertices[1].uv.x,"opaque word not a consumed field");
-    for(auto k:{Knobs{.bs=100},Knobs{.descriptor=0x405},Knobs{.tex_count=9},Knobs{.water_effect=2},Knobs{.sub=0},Knobs{.segment_bytes=267},Knobs{.index=9},Knobs{.diffuse="Data/Textures/../outside.dds"}}) {
+    for(auto k:{Knobs{.bs=100},Knobs{.descriptor=0x405},Knobs{.tex_count=11},Knobs{.tex_count=0},Knobs{.sub=0},Knobs{.index=9},Knobs{.diffuse="Data/Textures/../outside.dds"}}) {
         Memory m(k);const auto code=k.bs==100?"unsupported_format": k.index==9?"malformed_input": k.diffuse.find("..")!=std::string_view::npos?"unsafe_path":"unsupported_feature";
         refuses(code,[&]{load_fo4_terrain_land(m,m.f->source.logical_path);});
     }
+    // Water-payload faults are no longer land faults: the opt-in WATER projection still gates them.
+    refuses_typed([&]{Memory m(Knobs{.water_effect=2});load_fo4_terrain_water(m,m.f->source.logical_path);});
+    refuses_typed([&]{Memory m(Knobs{.segment_bytes=267});load_fo4_terrain_water(m,m.f->source.logical_path);});
     Memory ordinary(Knobs{.ordinary_water=true});const auto w=load_fo4_terrain_land(ordinary,ordinary.f->source.logical_path);
     check(w.has_water&&w.water_root==4&&w.water_shapes==std::vector<uint32_t>{5}&&w.water_effects==std::vector<uint32_t>{6}&&w.vertices.size()==z.vertices.size()&&w.indices==z.indices&&w.texture_keys==z.texture_keys,"ordinary WATER excluded from land and preserves its slots");
-    for(auto k:{Knobs{.ordinary_water=true,.wrong_water_effect=true},Knobs{.ordinary_water=true,.wrong_water_type=true},Knobs{.ordinary_water=true,.wrong_water_name=true},Knobs{.ordinary_water=true,.wrong_water_tail=true},Knobs{.ordinary_water=true,.wrong_water_descriptor=true},Knobs{.water_effect=2,.ordinary_water=true},Knobs{.sub=0,.ordinary_water=true}}){
-        Memory m(k);refuses("unsupported_feature",[&]{load_fo4_terrain_land(m,m.f->source.logical_path);});
+    // LODGen-authored terrain (xLODGen) writes bound mode 0 and a shorter texture-slot table; both
+    // are qualified here because the bound chain and the primary slot order are still validated.
+    Memory lgenerated(Knobs{.tex_count=2,.bound_mode=0});
+    const auto generated=load_fo4_terrain_land(lgenerated,lgenerated.f->source.logical_path);
+    check(generated.texture_keys[0]=="textures/terrain/synthetic/a.dds"&&generated.texture_slots[2].empty(),
+          "short authored slot table keeps its primary diffuse key");
+    refuses("unsupported_feature",[&]{Memory m(Knobs{.bound_mode=2});load_fo4_terrain_land(m,m.f->source.logical_path);});
+    // A land read no longer fails on an unknown authored WATER payload: it records the branch and
+    // keeps the tile. The strict gate still applies to the opt-in water projection below.
+    for(auto k:{Knobs{.ordinary_water=true,.wrong_water_effect=true},Knobs{.ordinary_water=true,.wrong_water_type=true},Knobs{.ordinary_water=true,.wrong_water_name=true},Knobs{.ordinary_water=true,.wrong_water_tail=true},Knobs{.ordinary_water=true,.wrong_water_descriptor=true},Knobs{.water_effect=2,.ordinary_water=true}}){
+        Memory m(k);const auto land_with_bad_water=load_fo4_terrain_land(m,m.f->source.logical_path);
+        check(!land_with_bad_water.water_ignored.empty()&&land_with_bad_water.vertices.size()==z.vertices.size(),
+              "unknown authored WATER payload is recorded and dropped, land is preserved");
     }
     Memory bad_water_index(Knobs{.ordinary_water=true,.wrong_water_index=true});
     refuses("malformed_input",[&]{load_fo4_terrain_land(bad_water_index,bad_water_index.f->source.logical_path);});

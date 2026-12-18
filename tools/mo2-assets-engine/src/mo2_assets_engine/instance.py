@@ -6,7 +6,7 @@ a portable 2.4.2 / 2.5.x instance:
 
     [General]
     gameName=Skyrim Special Edition
-    gamePath=@ByteArray(C:\\\\softwares\\\\...\\\\Stock Game\\\\Skyrim Special Edition)
+    gamePath=@ByteArray(<APPLICATIONS_ROOT>\\\\...\\\\Stock Game\\\\Skyrim Special Edition)
     selected_profile=@ByteArray(BGS Classic 342 Isolation)
 """
 

@@ -15,7 +15,7 @@ import {
   watcherLiveness,
 } from "../../src/mo2-dialog-state.js";
 
-const ROOT = "C:\\softwares\\TES Skyrim JL V3\\Mod Organizer 2";
+const ROOT = "C:\\Fixture Mo2 Root";
 const ORIGINAL_ENV = process.env.BGS_MO2_DIALOGS_DIR;
 
 afterEach(() => {
@@ -82,7 +82,7 @@ describe("mo2 dialog state reader", () => {
         {
           level: "E",
           at: "2026-12-10T06:00:34.9170000Z",
-          summary: "failed to initialize plugin C:/softwares/TES Skyrim JL V3/Mod Organizer 2/plugins/mo2_agent_control.py: Traceback (most recent call last):",
+          summary: "failed to initialize plugin C:/Fixture Mo2 Root/plugins/mo2_agent_control.py: Traceback (most recent call last):",
           plugin: "mo2_agent_control.py",
           exception: "NameError: name '__file__' is not defined",
           lines: ["Traceback (most recent call last):", "NameError: name '__file__' is not defined"],
@@ -129,7 +129,7 @@ describe("mo2 dialog state reader", () => {
     const dir = await makeStateDir();
     const events = [
       { event: "startup_error", at: "2026-12-10T06:00:34Z", pid: 1, root: ROOT, level: "E", exception: "NameError: x" },
-      { event: "startup_error", at: "2026-12-10T06:00:35Z", pid: 2, root: "D:\\Starfield MO2", level: "E", exception: "other" },
+      { event: "startup_error", at: "2026-12-10T06:00:35Z", pid: 2, root: "D:\\Fixture Mo2 Root", level: "E", exception: "other" },
       { event: "dialog", at: "2026-12-10T06:00:36Z", pid: 1, root: ROOT, title: "Error", disposition: "dismissed" },
     ];
     await writeFile(join(dir, "state", "events.jsonl"), events.map((e) => JSON.stringify(e)).join("\n"), "utf8");

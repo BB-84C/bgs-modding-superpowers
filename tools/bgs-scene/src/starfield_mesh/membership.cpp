@@ -24,7 +24,7 @@ struct GraphIndex {
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> parents;
 };
 
-GraphIndex index_graph(const StarfieldRawGraph& graph) {
+GraphIndex index_graph(const StarfieldRawGraph& graph, bool export_preview) {
     GraphIndex index;
     for (size_t i = 0; i < graph.blocks.size(); ++i) {
         const auto id = graph.blocks[i].index;
@@ -45,7 +45,8 @@ GraphIndex index_graph(const StarfieldRawGraph& graph) {
         if (block == index.blocks.end()) malformed("decoded object has no block");
         if (!index.objects.emplace(object.block, i).second) malformed("duplicate decoded object block");
         const auto& type = graph.blocks[block->second].type;
-        if ((object.kind == StarfieldGraphObjectKind::NiNode && type != "NiNode") ||
+        const bool preview_node=export_preview && (type=="BSBlastNode"||type=="NiSwitchNode");
+        if ((object.kind == StarfieldGraphObjectKind::NiNode && type != "NiNode" && !preview_node) ||
             (object.kind == StarfieldGraphObjectKind::BSGeometry && type != "BSGeometry") ||
             (object.kind != StarfieldGraphObjectKind::NiNode && object.kind != StarfieldGraphObjectKind::BSGeometry))
             malformed("object kind disagrees with its raw block type");
@@ -166,8 +167,8 @@ Json uint_array(const std::vector<uint32_t>& values) {
 }
 
 StarfieldMembershipView build_starfield_normal_membership(const StarfieldRawGraph& graph,
-    uint32_t root_block) {
-    const GraphIndex index = index_graph(graph);
+    uint32_t root_block, bool preview_ignore_root_extras) {
+    const GraphIndex index = index_graph(graph,preview_ignore_root_extras);
     if (std::find(graph.footer_roots.begin(), graph.footer_roots.end(), root_block) == graph.footer_roots.end())
         malformed("selected block is not an explicit footer root");
     const size_t root_position = required_object(index, root_block);
@@ -194,8 +195,19 @@ StarfieldMembershipView build_starfield_normal_membership(const StarfieldRawGrap
     for (uint32_t ref : graph.objects[root_position].extra_refs) {
         if (ref == kNoRef) continue;
         const auto found = index.extras.find(ref);
-        if (found == index.extras.end())
-            unsupported("opaque extra before the first BSX may change first-match lookup");
+        if (found == index.extras.end()) {
+            // This is a root ExtraData slot only, never an alternate parent
+            // path, child, or actual BSX decoder. Keep the guard for inspection
+            // and for any block that doubles as a geometry/control reference.
+            const auto& block = graph.blocks.at(index.blocks.at(ref));
+            const bool geometry_or_control = index.objects.contains(ref)||index.parents.contains(ref)||
+                std::find(graph.footer_roots.begin(),graph.footer_roots.end(),ref)!=graph.footer_roots.end()||
+                std::any_of(graph.objects.begin(),graph.objects.end(),[&](const auto& o){return o.controller==ref||o.collision==ref;});
+            if(!preview_ignore_root_extras||geometry_or_control||!block.type.ends_with("ExtraData"))
+                unsupported("opaque extra before the first BSX may change first-match lookup");
+            view.ignored_root_extras.push_back(ref);
+            continue;
+        }
         const auto& extra = graph.integer_extras[found->second];
         if (ascii_c_string(graph, index, extra.name_index) != "BSX") continue;
         view.bsx_found = true;

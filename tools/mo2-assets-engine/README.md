@@ -25,7 +25,7 @@ see* — a mod's loose file, a specific archive's entry, or nothing. With
 directory as its asset root.
 
     mo2-assets resolve-assets \
-      --root "C:\softwares\TES Skyrim JL V3\Mod Organizer 2" \
+      --root "<MO2_ROOT>" \
       --profile "JueLun V3" \
       --paths-file inn-hall-paths.txt \
       --collect-losers \
@@ -46,8 +46,14 @@ Options:
   standalone step is `mo2-assets nif-textures --paths-file <nif list> [--root DIR]`.
 - `--cache-dir DIR` persist the mod/archive index and reuse it while nothing changed:
   cold Classic run 33 s, hot run 2 s (parse only) / 9 s with 1.2 GB materialized.
-  Invalidation: profile INI/modlist/plugins size+mtime, per-mod directory mtime, and
-  per-archive file size+mtime. `--rebuild-cache` forces a rebuild.
+  The index checks profile inputs by content and file metadata, mod roots and nested
+  directory timestamps, and archive size, mtime, file ID and change time. It retains
+  stored path spelling and escapes glob metacharacters for literal extraction. Plugin
+  order and loose precedence are evaluated again on each invocation. `--rebuild-cache`
+  forces a rebuild. Managed scene lookups verify each cached member's SHA-256 before
+  reuse. A preserved caller file is marked `kept_existing` in the report.
+  Materialization groups exact winners by archive and reads dependencies from the
+  bytes just staged; pre-existing output is not used to discover dependencies.
 - `--frozen-root DIR` additionally report, per path, whether that frozen root also
   has the file and whether its bytes match the winner (`frozen_root.matches_winner`).
 - `--game` override game detection (normally from `ModOrganizer.ini gameName`).
@@ -75,7 +81,7 @@ rank winning. `--root <instance> --profile <name>` is the MO2 mode; `--data-dir`
   INI lists, then by name.
 
 ```
-mo2-assets resolve-assets --data-dir "B:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data" \
+mo2-assets resolve-assets --data-dir "<SKYRIM_ROOT>\Data" \
     --plugins <profile>\plugins.txt --paths-file <paths> --materialize <dir>
 ```
 
@@ -138,7 +144,7 @@ a leading `Data/` are accepted on input.
 
 Archive members are read with the team's `bgs-archive` CLI (`--json list` /
 `--json extract --filter`); loose files are only read. Override the executable with
-`BGS_ARCHIVE_EXE` if it is not at `D:\RE\.dsh\tools\bgs-archive\bgs-archive.exe`.
+`BGS_ARCHIVE_EXE` if it is not at `<WORKSPACE>\.dsh\tools\bgs-archive\bgs-archive.exe`.
 
 ### JSON contract (`schema: mo2-assets-resolve/v1`)
 

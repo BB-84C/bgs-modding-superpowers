@@ -2560,7 +2560,7 @@ git commit -m "feat(assets-engine): mo2-assets CLI with summary / mod-conflicts 
 
 **Background:** Semantic acceptance per `~/.config/opencode/memory/10-semantic-proof-and-acceptance-design.md`. The CLI must agree with MO2's own Conflicts tab on the loose-file slice for at least one real mod in the harness. Archive-aware buckets are validated against synthetic fixtures (Tasks 4-8) — there is no in-MO2 UI to cross-check against, which is exactly the gap this engine fills.
 
-The harness lives at `D:\awesome-bgs-mod-master\.artifacts\mo2\` per repo memory and is not checked in. The acceptance test SKIPS cleanly when the harness path is absent (so CI / fresh clones still run the synthetic suite without the harness).
+The harness lives at `<REPO_ROOT>\.artifacts\mo2\` per repo memory and is not checked in. The acceptance test SKIPS cleanly when the harness path is absent (so CI / fresh clones still run the synthetic suite without the harness).
 
 - [ ] **Step 1: Write the gated acceptance test**
 
@@ -2585,7 +2585,7 @@ from mo2_assets_engine.cli.app import app
 HARNESS_PROFILE = Path(
     os.environ.get(
         "BGS_MO2_ROOT",
-        r"D:\awesome-bgs-mod-master\.artifacts\mo2",
+        r"<REPO_ROOT>\.artifacts\mo2",
     )
 ) / "profiles" / "Default"
 
@@ -2662,8 +2662,8 @@ Expected on CI / fresh clone: 2 skipped.
 This is the semantic gate. The user runs:
 ```powershell
 mo2-assets mod-conflicts "<a real mod name from .artifacts/mo2>" `
-  --profile "D:\awesome-bgs-mod-master\.artifacts\mo2\profiles\Default" `
-  --mods "D:\awesome-bgs-mod-master\.artifacts\mo2\mods" `
+  --profile "<REPO_ROOT>\.artifacts\mo2\profiles\Default" `
+  --mods "<REPO_ROOT>\.artifacts\mo2\mods" `
   --game fallout4 `
   --format human
 ```
@@ -2746,8 +2746,8 @@ Per `AGENTS.md` "2026-06-03 — dev cycle ends at vendor sync, not at push":
 
 ```powershell
 git push origin main
-git -C 'D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main
-git -C 'D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers' log --oneline -3
+git -C '<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main
+git -C '<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers' log --oneline -3
 ```
 
 Verify the vendor clone reflects the new commits and a grep for `mo2-assets-engine` returns the materialized tree.

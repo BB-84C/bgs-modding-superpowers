@@ -21,6 +21,7 @@ analysis the conflict-preview substrate is not asked to do today.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -29,11 +30,16 @@ from .archives.bsa import BSAArchive
 from .types import Mod
 
 
-def enumerate_projected_loose_paths(mod: Mod) -> list[str]:
-    """Return a mod's loose files as normalized virtual Data paths."""
+def enumerate_projected_loose_paths(mod: Mod, *, directories: dict[str, int] | None = None) -> list[str]:
+    """Return normalized paths; optionally retain nested directory stamps for invalidation."""
     if not mod.root.exists():
         return []
-    return [path.relative_to(mod.root).as_posix().lower() for path in _walk_visible_files(mod.root, mod_root=mod.root)]
+    return list(_walk_visible_files(mod.root, '', directories, projected=True))
+
+
+def enumerate_data_loose_paths(root: Path, directories: dict[str, int]) -> list[str]:
+    """Physical Data is not a mod; retain all files and stamp its nested directories."""
+    return list(_walk_visible_files(root, '', directories, projected=False))
 
 
 def enumerate_archive_member_paths(archive_path: Path) -> list[str]:
@@ -45,7 +51,8 @@ def enumerate_archive_member_paths(archive_path: Path) -> list[str]:
     return []
 
 
-def _walk_visible_files(current: Path, *, mod_root: Path) -> Iterator[Path]:
+def _walk_visible_files(current: Path | str, prefix: str, directories: dict[str, int] | None,
+                        *, projected: bool) -> Iterator[str]:
     """Walk loose-file content under `current`, applying mod-root filters
     only at the immediate `mod_root` level (not at recursive sub-levels).
 
@@ -54,16 +61,20 @@ def _walk_visible_files(current: Path, *, mod_root: Path) -> Iterator[Path]:
     file-to-file conflicts (same archive name from two mods = collision)
     without opening them.
     """
-    for child in sorted(current.iterdir()):
+    # Windows already supplies type and timestamps during enumeration. Avoid two
+    # extra opens per file on a mod volume with hundreds of thousands of entries.
+    with os.scandir(current) as entries:
+        children = sorted(entries, key=lambda e: os.path.normcase(e.name))
+    for child in children:
+        name = child.name.lower()
         if child.is_dir():
-            if child.name.lower().endswith(".mohidden"):
+            if (projected and name.endswith('.mohidden')) or (not projected and child.is_symlink()):
                 continue
-            yield from _walk_visible_files(child, mod_root=mod_root)
-        elif child.is_file():
-            if child.parent == mod_root:
-                # Skip mod-root meta.ini: it's MO2 metadata, not a game asset.
-                # USVFS does not overlay it. A nested meta.ini (e.g. under
-                # Data/) is kept because some mods ship one as real content.
-                if child.name.lower() == "meta.ini":
-                    continue
-            yield child
+            relative = prefix + child.name
+            if directories is not None:
+                # On NTFS the parent listing can lag a nested write. Read the
+                # directory itself, just as warm validation does; never stat each file.
+                directories[relative] = os.stat(child.path).st_mtime_ns
+            yield from _walk_visible_files(child.path, relative + '/', directories, projected=projected)
+        elif child.is_file() and (not projected or prefix or name != 'meta.ini'):
+            yield (prefix + name).lower()

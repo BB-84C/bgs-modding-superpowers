@@ -1,0 +1,13 @@
+{
+  "schema": "bgs-scene-position-contrast-v1-vectors",
+  "absolute_tolerance": 0.00002,
+  "weight_cases": [
+    {"name": "masks_disabled", "blender_red": 0.66, "vertex_rgba": [0.2, 0.3, 0.4, 0.5], "vertex_channel": 3, "use_vertex_mask": false, "detail_red": 0.1, "use_detail_mask": false, "detail_enabled": true, "parameters": [0.5, 0.8, 1.0], "weight": 0.7},
+    {"name": "green_vertex_detail_intensity", "blender_red": 0.9, "vertex_rgba": [0.2, 0.8, 0.4, 1.0], "vertex_channel": 1, "use_vertex_mask": true, "detail_red": 0.75, "use_detail_mask": true, "detail_enabled": true, "parameters": [0.5, 0.8, 0.5], "weight": 0.2125},
+    {"name": "detail_globally_disabled", "blender_red": 0.8, "vertex_rgba": [0.2, 0.3, 0.4, 1.0], "vertex_channel": 2, "use_vertex_mask": true, "detail_red": 0.125, "use_detail_mask": true, "detail_enabled": false, "parameters": [0.5, 1.0, 1.0], "weight": 0.32},
+    {"name": "off_center_nonzero_ramp", "blender_red": 0.83, "vertex_rgba": [1.0, 1.0, 1.0, 1.0], "vertex_channel": 0, "use_vertex_mask": true, "detail_red": 1.0, "use_detail_mask": false, "detail_enabled": false, "parameters": [0.56, 0.515, 1.0], "weight": 0.793290638111},
+    {"name": "off_center_saturates", "blender_red": 0.95, "vertex_rgba": [1.0, 1.0, 1.0, 1.0], "vertex_channel": 0, "use_vertex_mask": true, "detail_red": 1.0, "use_detail_mask": false, "detail_enabled": false, "parameters": [0.56, 0.515, 1.0], "weight": 1.0},
+    {"name": "minimum_ramp", "blender_red": 0.5, "vertex_rgba": [1.0, 1.0, 1.0, 1.0], "vertex_channel": 0, "use_vertex_mask": false, "detail_red": 1.0, "use_detail_mask": false, "detail_enabled": false, "parameters": [0.5, 0.0, 1.0], "weight": 0.5}
+  ],
+  "ordered_scalar_case": {"layers": [0.1, 0.9, 0.4], "blender_red": [0.25, 0.6], "vertex_factor": [1.0, 1.0], "detail_factor": [1.0, 1.0], "parameters": [[0.5, 1.0, 1.0], [0.5, 1.0, 1.0]], "weights": [0.25, 0.6], "enabled": [true, true], "intermediate": 0.3, "result": 0.36}
+}

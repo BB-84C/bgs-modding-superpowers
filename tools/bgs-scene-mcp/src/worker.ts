@@ -11,6 +11,9 @@ export const WORKER_COMMANDS = [
 
 export type WorkerCommand = (typeof WORKER_COMMANDS)[number];
 
+export const MAX_CAPTURE_POSES = 8;
+export type CapturePose = Pick<Camera, "eye" | "look_at"> & { fov?: number };
+
 export interface Camera {
   eye: [number, number, number];
   look_at: [number, number, number];
@@ -48,6 +51,8 @@ export interface CommandExtras {
   exporter?: string;
   out?: string;
   inlineReceipt?: boolean;
+  fastCapture?: boolean;
+  poses?: CapturePose[];
   rootBlock?: number;
   diagnostic?: string;
   keepSession?: boolean;
@@ -58,16 +63,26 @@ export interface CommandExtras {
   config?: string;
   dryRun?: boolean;
   cell?: string;
+  fov?: number;
   worldspace?: string;
   grid?: number[];
   ring?: string;
   assetSource?: string;
+  /** Private profile index leased for the whole scene call (not a user argument). */
+  mo2SceneCache?: string;
+  /** Private xEdit-session appearance cache shared by roster and view. */
+  actorCache?: string;
   assetArchives?: string[];
   bgsArchive?: string;
   dataDir?: string;
+  frozenMembers?: string;
   cameraHeight?: number;
   cameraDistance?: number;
   cameraYaw?: number;
+  overview?: boolean;
+  objectLod?: boolean;
+  grass?: boolean;
+  lighting?: "legacy" | "quality";
   jobTimeout?: number;
 }
 
@@ -112,10 +127,19 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       return argv;
     }
     case "capture":
+      argv.push(...sessionArgs(config));
+      if (extras.fastCapture) argv.push("--fast");
+      if (extras.poses) argv.push("--poses", JSON.stringify(extras.poses));
+      return argv;
     case "status":
       argv.push(...sessionArgs(config));
       return argv;
     case "apply-records": {
+      if (extras.records?.length && extras.xeditPid && !extras.batch) {
+        argv.push(...sessionArgs(config), "--xedit-pid", String(extras.xeditPid));
+        for (const record of extras.records) argv.push("--record", record);
+        return argv;
+      }
       if (!extras.batch) throw new Error("apply-records requires a record update batch file");
       argv.push(...sessionArgs(config), "--batch", extras.batch);
       return argv;
@@ -150,13 +174,22 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
         argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid),
           "--worldspace", String(extras.worldspace), "--grid", ...grid.map(String));
         argv.push("--exporter", String(extras.exporter), "--data-dir", extras.dataDir);
+        if (extras.frozenMembers) argv.push("--frozen-members", extras.frozenMembers);
         if (extras.cdb) argv.push("--cdb", extras.cdb);
         if (extras.diagnostic) argv.push("--diagnostic", extras.diagnostic);
         if (extras.ring) argv.push("--ring", extras.ring);
+        // A profile-backed exterior resolves every asset (meshes, materials, terrain pages, BTR/BTO
+        // dependencies) through MO2 priority instead of the stock archives.
+        if (extras.assetSource) argv.push("--asset-source", extras.assetSource);
+        if (extras.bgsArchive) argv.push("--bgs-archive", extras.bgsArchive);
         if (extras.camera) argv.push(...cameraArgs(extras.camera));
         if (extras.cameraHeight !== undefined) argv.push("--camera-height", String(extras.cameraHeight));
         if (extras.cameraDistance !== undefined) argv.push("--camera-distance", String(extras.cameraDistance));
         if (extras.cameraYaw !== undefined) argv.push("--camera-yaw", String(extras.cameraYaw));
+        if (extras.overview) argv.push("--overview");
+        if (extras.grass) argv.push("--grass");
+        if (extras.lighting) argv.push("--lighting", extras.lighting);
+        if (extras.objectLod !== undefined) argv.push(extras.objectLod ? "--object-lod" : "--no-object-lod");
         argv.push("--out", extras.out ?? joinPath(config.workRoot, "view"), "--device", config.device, "--adapter-index", String(config.adapterIndex), "--device-name", config.deviceName);
         if (config.godot) argv.push("--godot", config.godot);
         if (config.productRoot) argv.push("--product-root", config.productRoot);
@@ -170,7 +203,13 @@ export function buildWorkerArgv(config: WorkerConfig, command: WorkerCommand, ex
       if (hasRecords && hasCell) throw new Error("view accepts records or cell, not both");
       argv.push(...sessionArgs(config), "--game", extras.game as string, "--xedit-pid", String(extras.xeditPid));
       for (const record of (extras.records ?? []) as string[]) argv.push("--record", record);
-      if (hasCell) argv.push("--cell", String(extras.cell));
+      if (hasCell) {
+        // Bounded Stock Starfield scales the actual ready allowance after export,
+        // using only the remainder of the 1,250-second parent deadline.
+        const dynamicReady = extras.game === "starfield" && extras.assetArchives?.length;
+        argv.push("--cell", String(extras.cell), "--ready-timeout", dynamicReady ? "1250" : "480", "--asset-time-budget", "650");
+        if (extras.fov !== undefined) argv.push("--fov", String(extras.fov));
+      }
       if (extras.root) argv.push("--root", extras.root);
       for (const archive of extras.assetArchives ?? []) argv.push("--asset-archive", archive);
       if (extras.bgsArchive) argv.push("--bgs-archive", extras.bgsArchive);
@@ -239,9 +278,10 @@ export function classifyWorkerFailure(exitCode: number, stdout: string, stderr: 
   let message = last || `worker exited with code ${exitCode}`;
   let code = EXIT_CODES[exitCode] ?? "worker_crash";
   try {
-    const parsed = JSON.parse(last) as { code?: unknown; error?: unknown };
+    const parsed = JSON.parse(last) as { code?: unknown; error?: unknown; detail?: unknown };
     if (typeof parsed.code === "string" && parsed.code) code = parsed.code;
     if (typeof parsed.error === "string" && parsed.error) message = parsed.error;
+    if (code === "gpu_memory_unavailable") return { ok: false, code, message, exitCode, detail: parsed.detail };
   } catch {
     // plain-text stderr keeps the legacy mapping and the last line
   }
@@ -275,6 +315,33 @@ export function normalizeCamera(input: unknown): Camera | undefined {
   return { eye: vector("eye"), look_at: vector("look_at"), up: vector("up"), span };
 }
 
+export function normalizeCapturePoses(input: unknown): CapturePose[] {
+  if (!Array.isArray(input) || input.length < 1 || input.length > MAX_CAPTURE_POSES) {
+    throw new Error(`poses must be an array of 1 to ${MAX_CAPTURE_POSES} absolute poses`);
+  }
+  return input.map((row, i) => {
+    const label = `poses[${i}]`;
+    if (!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).some((key) => !["eye", "look_at", "fov"].includes(key))) {
+      throw new Error(`${label} needs eye/look_at and optional fov`);
+    }
+    const vector = (name: "eye" | "look_at"): Camera["eye"] => {
+      const raw = row[name];
+      if (!Array.isArray(raw) || raw.length !== 3 || raw.some((v) => typeof v !== "number" || !Number.isFinite(Math.fround(v)))) {
+        throw new Error(`${label}.${name} needs three finite f32 coordinates`);
+      }
+      return raw as Camera["eye"];
+    };
+    const pose: CapturePose = { eye: vector("eye"), look_at: vector("look_at") };
+    if (Object.hasOwn(row, "fov")) {
+      if (typeof row.fov !== "number" || !Number.isFinite(row.fov) || row.fov < 1 || row.fov > 179) {
+        throw new Error(`${label}.fov must be 1 to 179 degrees`);
+      }
+      pose.fov = row.fov;
+    }
+    return pose;
+  });
+}
+
 export interface SessionLike {
   readonly id: string;
   snapshot(): unknown;
@@ -292,7 +359,7 @@ export type SessionPick<T extends SessionLike> =
 export class SessionTable<T extends SessionLike> {
   private readonly entries = new Map<string, T>();
 
-  add(session: T): T {
+  add<S extends T>(session: S): S {
     this.entries.set(session.id, session);
     return session;
   }

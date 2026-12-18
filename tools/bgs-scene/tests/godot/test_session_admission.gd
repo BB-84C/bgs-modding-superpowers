@@ -416,6 +416,24 @@ func bounded_rejection_integration(io: RefCounted, recipe: Dictionary) -> void:
 		sequence+=1
 	check(sequence==5 and model.snapshot().next_sequence==5 and not model.snapshot().closed and state_only(model)==before,"both encoded-key rejection pipelines complete without terminal/error or state drift")
 
+func _oversize_ready(io: RefCounted) -> void:
+	var places := {}
+	for i in range(200): places["fixture-%03d"%i] = [1,0,0,i,0,1,0,0,0,0,1,0,0,0,0,1]
+	var full := {"schema":"synthetic-ready-test", "session_id":"synthetic-startup", "worker_pid":42,
+		"startup_pin":io.startup_pin,"scene":{},"device":{},"state_revision":0,"next_sequence":1,
+		"control_limits":io.limits,"initial_state":{"placements":places},"members":{"nodes_count":205},
+		"setup":{"uploads":[{"mip_source":"level0-only-truncated-source"}]},"sources":[]}
+	var bytes := JSON.stringify(full,"",true,true).to_utf8_buffer()
+	check(bytes.size()>int(io.limits.max_response_bytes),"overflow fixture must exceed the actual wire limit")
+	check(io.publish_ready(full),"oversized ready becomes a pinned sidecar without changing its roster")
+	if not io.published.has("ready.json"): return
+	var record = JSON.parse_string(FileAccess.get_file_as_string(io.output.path_join("ready.json")))
+	check(io.published["ready.json"].bytes<=int(io.limits.max_response_bytes),"bounded ready summary")
+	check(record.ready_summary.instances==200 and record.ready_summary.draws==205,"ready summary counts")
+	check(record.ready_summary.degraded_reasons["level0-only-truncated-source"]==1,"ready degradation tally")
+	check(record.ready_summary.instance_sample.size()==8,"bounded instance details")
+	check(read_pin(record.ready_details)==bytes,"full ready roster survives byte-for-byte")
+
 func _tests() -> void:
 	if OS.get_name()!="Windows": stop("qualified managed-local startup IO is Windows only"); return
 	_test_json_oracle()
@@ -458,7 +476,9 @@ func _tests() -> void:
 				check(DirAccess.dir_exists_absolute(io.output.path_join(leaf)),row.name+": fixed child "+leaf)
 			check(not FileAccess.file_exists(io.output.path_join("ready.json")),row.name+": startup IO is not renderer ready")
 			if row.name==fixture.bounded_rejection.startup_case: bounded_rejection_integration(io,fixture.bounded_rejection)
-			else: io_control_integration(io)
+			else:
+				io_control_integration(io)
+				_oversize_ready(io)
 			var second=SessionIO.new()
 			check(second.load_startup(PackedStringArray(row.argv)),row.name+": second load remains read-only")
 			check(not second.claim([fixture.inputs]),row.name+": existing leaf never overwritten")

@@ -26,5 +26,17 @@ struct LitTiny : Tiny {
         add(103,replacement,bytes,slot,true);
     }
     void strength(float value,uint16_t slot=0) {add(103,float_param,floats({value}),slot);}
+    // The MAST materials supply a slot-2 opacity page, not colour alpha.
+    void decal_settings(uint32_t mask,std::optional<float> overall,bool active=true) {
+        std::erase_if(f.declarations,[&](const auto& row){
+            const auto& b=row.second;
+            return row.first=="CLAS"&&b.size()>=4&&std::equal(b.begin(),b.begin()+4,word(decal).begin());
+        });
+        f.cls("BSMaterial::DecalSettingsComponent",{{"IsDecal",0xffffff10},{"MaterialOverallAlpha",0xffffff11},{"WriteMask",0xffffff0d}});
+        Bytes data=word(0,2);put(data,active,1);
+        if(overall){put(data,1,2);append(data,floats({*overall}));}
+        put(data,2,2);put(data,mask);put(data,0xffff,2);add(100,decal,data,0,true);
+        shader_value("1LayerStandardDecal");has_opacity(true);
+    }
 };
 }

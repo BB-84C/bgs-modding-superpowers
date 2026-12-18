@@ -34,6 +34,10 @@ var _file_uses: Dictionary = {}
 var _texture_uses: Dictionary = {}
 var _surface_geometry: Dictionary = {}
 var _manifest_bytes = 0
+var _defer_payloads := false
+var _part_ok := false
+var _checked_mips := {}
+var admission_us := {}
 
 
 func fail(path: String, code: String, message: String) -> bool:
@@ -255,7 +259,8 @@ func load_pinned(path: String, length: int, digest: String, local_limits: Dictio
 	if not _locals_ok(): return false
 	if not hash_string(digest,"$entry/sha256") or length <= 0 or not _guard_absolute(path,"file"):
 		return false
-	if path.replace("\\","/").get_file() != "scene.json" or path.contains(".bgs-scene-stage-"):
+	var leaf: String = path.replace("\\","/").get_file()
+	if not leaf in ["scene.json","scene-set.json"] or path.contains(".bgs-scene-stage-"):
 		return fail(path,"entry_path","Only final scene.json packages are consumable")
 	_root = path.replace("\\","/").get_base_dir()
 	_memory_only = false
@@ -279,7 +284,135 @@ func load_pinned(path: String, length: int, digest: String, local_limits: Dictio
 	if bytes.size() != length or size_after!=length or sha(bytes) != digest:
 		return fail(path,"entry_pin","Entry bytes/hash mismatch")
 	scene_pin = {"path":path,"bytes":length,"sha256":digest}
-	return _validate(bytes)
+	return _validate_set(bytes) if leaf=="scene-set.json" else _validate(bytes)
+
+
+# Per-part normal admission remains authoritative. Namespacing happens only in
+# the in-memory composition and never changes the original package or REFR IDs.
+func _set_namespace(value: Variant, prefix: String, key: String = "") -> Variant:
+	if value is Dictionary:
+		var out := {}
+		for k in value: out[k]=_set_namespace(value[k],prefix,str(k))
+		return out
+	if value is Array:
+		var out: Array = []
+		for item in value: out.append(prefix+item if key=="surface_ids" else _set_namespace(item,prefix))
+		return out
+	if value is String and key in ["source_id","asset_id","model_id","surface_id","draw_id","texture_id","texture","decal_opacity","file_id","nif_source_id","mesh_source_id","material_source_id","cdb_source_id"]:
+		return prefix+value
+	return value
+
+
+# Worker callbacks only touch their own validator, file handles and buffers.
+# Every group is joined before composition or any possible failure return.
+func _part_manifest(path: String, pin: Dictionary, limits: Dictionary) -> void:
+	_defer_payloads = true
+	_part_ok = load_pinned(path,int(pin.bytes),pin.sha256,limits)
+
+
+func _part_payloads() -> void:
+	_part_ok = false
+	_part_ok = _load_payloads()
+
+
+func _validate_set(bytes: PackedByteArray) -> bool:
+	const SET_TABLES = {"sources":"source_id","assets":"asset_id","models":"model_id","surfaces":"surface_id",
+		"instances":"instance_id","draws":"draw_id","textures":"texture_id","files":"file_id"}
+	var admitted = Admission.new().admit(bytes,64 * 1024)
+	if not admitted.ok:
+		error=admitted.error
+		return false
+	var entry = admitted.value
+	if not keys(entry,["schema","dataset_id","revision","game","parts"],"$set") or entry.schema!="bgs-scene-cell-parts/v1" or not entry.parts is Array or entry.parts.size()<2 or entry.parts.size()>16:
+		return fail("$set","parts","Expected a bounded set of 2..16 independently pinned packages")
+	# Aggregate capacity is distinct from per-package admission. Preserve any
+	# explicit lower local limit, including for externally supplied manifests.
+	var payload_cap := mini(int(_local.get("output_bytes", 5 * 1024 ** 3)), 5 * 1024 ** 3)
+	var working_cap := mini(int(_local.get("working_set_estimate_bytes",16 * 1024 ** 3)), 16 * 1024 ** 3)
+	var seen := {}
+	var part_reports: Array = []
+	var payload_total := 0
+	var working_total := 0
+	var summed_counts := {}
+	var readers := []
+	var mip_owners := {}
+	for index in range(entry.parts.size()):
+		var pin = entry.parts[index]
+		var label := "$set/parts/%d" % index
+		if not keys(pin,["bytes","sha256"],label) or not uint(pin.bytes,1,int(_local.get("manifest_bytes",DEFAULTS.manifest_bytes)),label) or not hash_string(pin.sha256,label):
+			return false
+		readers.append(get_script().new())
+	# Bound parallel work even if the machine has many hardware threads.
+	# Validate the aggregate against recomputed counts BEFORE loading payloads.
+	var begin := Time.get_ticks_usec()
+	var manifest_task := WorkerThreadPool.add_group_task(func(i: int) -> void:
+		readers[i]._part_manifest(_root.path_join("part-%d/scene.json" % i),entry.parts[i],_local.duplicate()),
+		readers.size(),mini(4,readers.size()),false,"scene manifest admission")
+	WorkerThreadPool.wait_for_group_task_completion(manifest_task)
+	admission_us["manifest"] = Time.get_ticks_usec()-begin
+	for index in range(readers.size()):
+		var label := "$set/parts/%d" % index
+		var part: RefCounted = readers[index]
+		if not part._part_ok:
+			error=part.error
+			return fail(label,"part_manifest","Part manifest validation failed")
+		var doc: Dictionary = part.scene
+		if doc.dataset_id!=entry.dataset_id or doc.revision!=entry.revision or doc.game!=entry.game:
+			return fail(label,"part_binding","Package disagrees with the set identity")
+		if index==0:
+			if doc.game not in GAMES:
+				return fail(label,"game","Unsupported cell part game")
+			scene=doc.duplicate()
+			for name in SET_TABLES:
+				scene[name]=[]
+				tables[name]={}
+		else:
+			for key in ["game","dataset_id","revision","producer","provider","coordinate_contract"]:
+				if doc[key]!=scene[key]: return fail(label,"part_binding","Package set identity differs at "+key)
+			if doc.has("lights") or doc.has("cell_lighting"):
+				return fail(label,"lighting_ownership","Only the first part may own cell lighting")
+		for row in doc.instances:
+			if seen.has(row.instance_id): return fail(label,"duplicate_instance","Placement occurs in more than one part")
+			seen[row.instance_id]=true
+		payload_total+=int(doc.counts.payload_bytes)+int(entry.parts[index].bytes)
+		working_total+=maxi(int(part.budget_report.working_set_estimate_bytes.declared_observed),int(part.budget_report.working_set_estimate_bytes.consumer_observed))
+		if payload_total>payload_cap or working_total>working_cap:
+			return fail(label,"aggregate_budget","Composed payload %d/%d B, working set %d/%d B" % [payload_total,payload_cap,working_total,working_cap])
+		# Exactly one owner validates a repeated mip chain. Every physical
+		# payload still has its own file length and SHA checked. The set
+		# cannot pass unless all owners independently succeed.
+		for t in doc.textures:
+			var fingerprint := str(part.tables.files[t.file_id].sha256)+JSON.stringify(t.mips,"",true,true)
+			if mip_owners.has(fingerprint): part._checked_mips[t.texture_id]=true
+			else: mip_owners[fingerprint]=true
+	var payload_at := Time.get_ticks_usec()
+	var payload_task := WorkerThreadPool.add_group_task(func(i: int) -> void:
+		readers[i]._part_payloads(),readers.size(),mini(4,readers.size()),false,"scene payload admission")
+	WorkerThreadPool.wait_for_group_task_completion(payload_task)
+	var compose_at := Time.get_ticks_usec()
+	admission_us["payload"] = compose_at-payload_at
+	for index in range(readers.size()):
+		var part: RefCounted = readers[index]
+		if not part._part_ok:
+			error=part.error
+			return fail("$set/parts/%d"%index,"part_payload","Part payload validation failed")
+		var doc: Dictionary = part.scene
+		var prefix := "p%d-" % index
+		for name in SET_TABLES:
+			for row in doc[name]:
+				var bound = _set_namespace(row,prefix)
+				scene[name].append(bound)
+				tables[name][bound[SET_TABLES[name]]]=bound
+		for key in part.buffers: buffers[prefix+key]=part.buffers[key]
+		for key in doc.counts: summed_counts[key]=int(summed_counts.get(key,0))+int(doc.counts[key])
+		part_reports.append({"scene":part.scene_pin,"budgets":part.budget_report,"counts":doc.counts})
+		readers[index]=null
+	admission_us["compose"] = Time.get_ticks_usec()-compose_at
+	scene.counts=summed_counts
+	budget_report={"parts":part_reports,"aggregate":{"payload_bytes":payload_total,"working_set_estimate_bytes":working_total,"payload_limit":payload_cap,"working_set_limit":working_cap},
+		"working_set_estimate_bytes":{"consumer_observed":working_total}}
+	scene_pin["parts"]=part_reports.map(func(row): return row.scene)
+	return true
 
 
 func validate_memory(bytes: PackedByteArray, payloads: Dictionary, local_limits: Dictionary = {}) -> bool:
@@ -390,6 +523,10 @@ func _validate(bytes: PackedByteArray) -> bool:
 		return false
 	if not _counts_and_budgets():
 		return false
+	return _defer_payloads or _load_payloads()
+
+
+func _load_payloads() -> bool:
 	if not _memory_only and not _inventory(_root):
 		return false
 	if _memory_only:
@@ -466,7 +603,16 @@ func _cdb_ok(a: Dictionary, path: String) -> bool:
 func _surface_sources_ok(s: Dictionary, a: Dictionary, path: String) -> bool:
 	if _native_dialect():
 		return s.material_source_id == null and s.mesh_source_id == a.nif_source_id
-	return s.material_source_id == a.cdb_source_id and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",path)
+	var material_source: Variant = a.cdb_source_id
+	if s.logical_material == "materials/__bgs_preview__/unnamed.mat":
+		material_source = a.nif_source_id
+		# A fileless neutral preview is not an alternate material-source route.
+		if not s.material is Dictionary or s.material.get("kind") != "single-layer-v1" or not s.material.get("bindings") is Array:
+			return false
+		for binding in s.material.bindings:
+			if not binding is Dictionary or binding.get("kind") == "texture":
+				return false
+	return s.material_source_id == material_source and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",path)
 
 
 func _geometry_schema() -> bool:
@@ -524,7 +670,7 @@ func _textures_schema() -> bool:
 			if role == "color": expected = ["linear-rgba",4,["BC1","BC2","BC3","BC6H","BC7","RGBA8"]]
 			elif role == "normal": expected = ["signed-tangent-xy",2,["BC5_SNORM"]]
 			else: expected = ["linear-r",1,["BC4_UNORM"]]
-		elif t.qualifier.kind == "scalar-mask" and role in ["blender","global_detail"]:
+		elif t.qualifier.kind == "scalar-mask" and role in ["blender","global_detail","decal_opacity"]:
 			expected = ["linear-r",1,["BC4_UNORM"]]
 		else:
 			return fail(p,"qualifier","Unknown lit role or scalar-mask purpose")
@@ -535,7 +681,7 @@ func _textures_schema() -> bool:
 		# Legacy FourCC headers carry no DXGI code and are never sRGB-tagged; a DX10
 		# extension carries the code the reader classified. The sRGB tag belongs to the
 		# DXGI variant of the same family (an _SRGB code is the only tagged form).
-		var dxgi_srgb = int(t.dxgi_format) in [72,75,78,99]
+		var dxgi_srgb = int(t.dxgi_format) in [29,72,75,78,99]
 		if not ((int(t.header_bytes)==128 and int(t.dxgi_format)==0 and not t.srgb_tagged) or (int(t.header_bytes)==148 and int(t.dxgi_format)!=0 and t.srgb_tagged==dxgi_srgb)):
 			return fail(p,"dds_header_profile","Unsupported source header/format/sRGB combination")
 		var w = int(t.width); var h = int(t.height)
@@ -587,15 +733,45 @@ func _uv(uv: Variant, legacy: bool, surface: Dictionary, path: String) -> bool:
 	return int(uv.coordinates)==(0 if int(uv.source_channel)<2 else 1) or fail(path,"uv_channel","Raw channel/coordinates mismatch")
 
 
-func _raster(r: Variant, path: String) -> bool:
-	var alpha_ok = f(r.alpha) and float(r.alpha) >= 0.0 and float(r.alpha) <= 1.0
-	if not keys(r,["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"],path) or not alpha_ok:
+func _raster(r: Variant, path: String, single_layer: bool = false) -> bool:
+	if not r is Dictionary:
+		return fail(path,"unsupported_raster","Expected a raster object")
+	var fields := ["alpha","alpha_blend","alpha_test","two_sided","z_test","z_write"]
+	var blend: bool = r.has("blend_mode") or r.has("opacity")
+	if blend: fields.append_array(["blend_mode","opacity"])
+	if r.has("decal"):
+		if not single_layer or not blend or not r.decal in ["color", "normal"]:
+			return fail(path, "unsupported_raster", "Decals need an explicit single-layer blend")
+		fields.append("decal")
+		if r.has("decal_write_mask"):
+			fields.append("decal_write_mask")
+			if not uint(r.decal_write_mask, 0, 4294967295, path+"/decal_write_mask"): return false
+		if r.has("decal_opacity"):
+			fields.append("decal_opacity")
+			var id = r.decal_opacity
+			if not id is String or not tables.get("textures") is Dictionary or not tables.textures.has(id):
+				return fail(path, "decal_opacity", "Undeclared decal opacity page")
+			var texture = tables.textures[id]
+			if texture.qualifier.kind != "scalar-mask" or texture.qualifier.value != "decal_opacity" or texture.domain != "linear-r":
+				return fail(path, "decal_opacity", "Expected linear-R decal opacity coverage")
+			_texture_uses[id] = true
+	# Optional authored cutout reference (BGSM iAlphaTestRef, 0..255). Absent keeps the
+	# consumer's legacy 0.5 threshold, so packages that never carried it stay valid.
+	var authored_ref: bool = r.has("alpha_test_ref")
+	if authored_ref: fields.append("alpha_test_ref")
+	if not keys(r,fields,path) or not f(r.alpha) or float(r.alpha) < 0.0 or float(r.alpha) > 1.0:
 		return fail(path,"unsupported_raster","Authored alpha outside [0,1]")
 	# The v1 draw arm is opaque with the authored cutout mask: alpha and two-sided
 	# state are projected from the source, so only the depth pair has to hold.
 	for key in ["alpha_blend","alpha_test","two_sided","z_test","z_write"]:
 		if not boolean(r[key],path+"/"+key):
 			return fail(path,"unsupported_raster","Unsupported blend/test/cull/depth")
+	if authored_ref and (typeof(u(r.alpha_test_ref,0,255)) != TYPE_INT or not r.alpha_test):
+		return fail(path+"/alpha_test_ref","unsupported_raster","Authored cutout reference needs an integral 0..255 and an alpha-tested raster")
+	if blend:
+		return (single_layer and r.blend_mode == "alpha_blend" and f(r.opacity)
+			and r.opacity >= 0 and r.opacity <= 1 and r.alpha == r.opacity
+			and r.alpha_blend and not r.alpha_test and r.z_test and not r.z_write) or fail(path,"unsupported_raster","Invalid single-layer alpha blend state")
 	for key in ["z_test","z_write"]:
 		if not r[key]:
 			return fail(path,"unsupported_raster","Surface cannot be depth-composited")
@@ -645,14 +821,79 @@ func _mask(mask: Variant, purpose: String, surface: Dictionary, path: String) ->
 	return (mask.logical_path=="" and mask.texture_id==null and (mask.kind!="reference_one" or fp(mask.linear_r)==1.0)) or fail(path,"mask_constant","Invalid fileless mask")
 
 
+func _emissive(value: Variant, path: String) -> bool:
+	var fields := ["color","multiplier"]
+	if value is Dictionary and value.has("texture"): fields.append("texture")
+	if not keys(value,fields,path) or not vector(value.color,3,path+"/color") or not f(value.multiplier) or value.multiplier < 0:
+		return fail(path,"emissive","Expected finite nonnegative emission values")
+	for channel in value.color:
+		if channel < 0: return fail(path,"emissive","Expected nonnegative linear RGB")
+	if value.has("texture"):
+		var id = value.texture
+		if not id is String or not tables.get("textures") is Dictionary or not tables.textures.has(id):
+			return fail(path,"emissive_texture","Expected packaged color texture ID")
+		var t = tables.textures[id]
+		if t.qualifier.kind != "lit-role" or t.qualifier.value != "color" or t.domain != "linear-rgba":
+			return fail(path,"emissive_texture","Expected lit-role/color in linear-rgba domain")
+		_texture_uses[id] = true
+	return true
+
+
+func _blender(b: Variant, surface: Dictionary, path: String) -> bool:
+	if not keys(b,["position","effective_contrast_uniform","mask_intensity","vertex_channel","use_vertex_mask","use_detail_mask","channels","normal_mode"],path):
+		return false
+	for name in ["position","effective_contrast_uniform","mask_intensity"]:
+		if not f(b[name]) or b[name]<0 or b[name]>1:
+			return fail(path+"/"+name,"blend_domain","Expected unit finite f32")
+	if not uint(b.vertex_channel,0,3,path+"/vertex_channel") or not uint(b.normal_mode,0,1,path+"/normal_mode") or not boolean(b.use_vertex_mask,path+"/use_vertex_mask") or not boolean(b.use_detail_mask,path+"/use_detail_mask") or not keys(b.channels,ROLES,path+"/channels"):
+		return false
+	for name in ROLES:
+		if not boolean(b.channels[name],path+"/channels/"+name): return false
+	return (not b.use_vertex_mask or int(surface.geometry.rgba8.count)>0) or fail(path.get_base_dir(),"missing_rgba","Vertex mask requires real RGBA stream")
+
+
 func _materials() -> bool:
 	for s in scene.surfaces:
 		var m = s.material
 		var p = "$/surfaces/"+s.surface_id+"/material"
-		if not m is Dictionary or not m.get("kind") in ["single-layer-v1","fixed-opaque-two-layer-v1"]:
+		if not m is Dictionary or not m.get("kind") in ["single-layer-v1","fixed-opaque-two-layer-v1","fixed-opaque-n-layer-v1"]:
 			return fail(p,"material_kind","Unsupported material")
 		var single = m.kind=="single-layer-v1"
-		var fields = ["kind","raster","bindings","uv","normal_strength","color_transform","vertex_color_affects_material"] if single else ["kind","raster","layers","blender","blender_mask","detail_mask","detail_enabled"]
+		var three = m.kind=="fixed-opaque-n-layer-v1"
+		var fields = ["kind","raster","bindings","uv","normal_strength","color_transform","vertex_color_affects_material"] if single else ["kind","raster","layers","detail_mask","detail_enabled"]
+		if not single: fields.append_array(["blends"] if three else ["blender","blender_mask"])
+		elif _native_dialect() and m.has("vertex_alpha_affects_material"):
+			fields.append("vertex_alpha_affects_material")
+		if m.has("emissive"):
+			if not single: return fail(p,"emissive","Emission requires a single-layer material")
+			fields.append("emissive")
+			if not _emissive(m.emissive,p+"/emissive"): return false
+		if m.has("fo4_palette"):
+			var lut: Variant = m.fo4_palette
+			var lp: String = p + "/fo4_palette"
+			if not single or scene.game != "fallout4" or not keys(lut,["texture","row","alpha","bgra"],lp) \
+					or not f(lut.row) or lut.row < 0 or lut.row > 1 or not lut.bgra is bool or not lut.alpha is bool \
+					or not lut.texture is String or not tables.textures.has(lut.texture):
+				return fail(lp,"fo4_palette","Expected FO4 single-layer palette, unit row and a color texture")
+			var page: Dictionary = tables.textures[lut.texture]
+			if page.qualifier.kind != "lit-role" or page.qualifier.value != "color" or page.domain != "linear-rgba" \
+					or (lut.bgra and page.image_format != "RGBA8"):
+				return fail(lp,"fo4_palette","Palette has an incompatible texture format or role")
+			_texture_uses[lut.texture] = true
+			fields.append("fo4_palette")
+		if m.has("facegen"):
+			var q = p+"/facegen"
+			if not single or scene.game != "fallout4" or not m.facegen is Dictionary:
+				return fail(q,"facegen","FaceGen requires an FO4 single layer")
+			fields.append("facegen")
+			var layer = m.facegen
+			var face_fields := ["texture", "logical_path"]
+			if layer.has("hair_index"):
+				face_fields.append("hair_index")
+				if not f(layer.hair_index) or layer.hair_index < 0 or layer.hair_index > 1:
+					return fail(q,"facegen","Expected a CLFM lookup coordinate in [0,1]")
+			if not keys(layer,face_fields,q) or not logical(layer.logical_path,q) or not _texture_reference(layer.texture,"lit-role","color",layer.logical_path,q):
+				return false
 		if m.has("tes5_specular"):
 			if not single or scene.game not in ["skyrim-se-classic","skyrim-ng"]:
 				return fail(p,"tes5_specular","Specular evidence requires a TES5 single layer")
@@ -669,31 +910,35 @@ func _materials() -> bool:
 			var size = u(nif.get("bytes"))
 			if size == null or not uint(h.source.block,0,4294967294,q+"/source/block") or not uint(h.source.offset,0,int(size)-20,q+"/source/offset"):
 				return fail(q,"tes5_specular","Expected a source span inside the surface NIF")
-		if not keys(m,fields,p) or not _raster(m.raster,p+"/raster"):
+		if not keys(m,fields,p) or not _raster(m.raster,p+"/raster",single):
 			return false
 		if single:
-			if not boolean(m.vertex_color_affects_material,p) or m.vertex_color_affects_material or not _layer(m,s,true,p):
-				return fail(p,"single_color","Single must not multiply vertex COLOR")
+			var vertex_alpha: Variant = m.get("vertex_alpha_affects_material",false)
+			if not boolean(m.vertex_color_affects_material,p) or not boolean(vertex_alpha,p): return false
+			if m.vertex_color_affects_material or vertex_alpha:
+				if not _native_dialect() or int(s.geometry.rgba8.count) != int(s.vertex_count):
+					return fail(p,"single_color","Native vertex modulation requires a complete RGBA stream")
+				if vertex_alpha and not (m.raster.alpha_test or m.raster.get("blend_mode") == "alpha_blend"):
+					return fail(p,"vertex_alpha","Vertex alpha requires cutout or source-over coverage")
+			if not _layer(m,s,true,p): return false
 		else:
-			if not m.layers is Array or m.layers.size()!=2:
-				return fail(p,"layers","Exactly two fixed layers required")
-			for i in range(2):
-				if not m.layers[i] is Dictionary or not _layer(m.layers[i],s,false,p+"/layers/%d"%i):
-					return false
-			var b = m.blender
-			if not keys(b,["position","effective_contrast_uniform","mask_intensity","vertex_channel","use_vertex_mask","use_detail_mask","channels","normal_mode"],p+"/blender"):
+			var layer_count := 3 if three else 2
+			if not m.layers is Array or m.layers.size()!=layer_count:
+				return fail(p,"layers","Expected exactly %d fixed layers"%layer_count)
+			for i in range(layer_count):
+				if not m.layers[i] is Dictionary: return fail(p+"/layers/%d"%i,"layer","Expected an object")
+				if not _layer(m.layers[i],s,false,p+"/layers/%d"%i): return false
+			if three:
+				if not m.blends is Array or m.blends.size()!=2:
+					return fail(p+"/blends","blends","Exactly two ordered blend stages required")
+				for i in range(2):
+					var stage = m.blends[i]
+					var q: String = p+"/blends/%d"%i
+					if not keys(stage,["blender","blender_mask"],q) or not _blender(stage.blender,s,q+"/blender") or not _mask(stage.blender_mask,"blender",s,q+"/blender_mask"):
+						return false
+			elif not _blender(m.blender,s,p+"/blender") or not _mask(m.blender_mask,"blender",s,p+"/blender_mask"):
 				return false
-			for name in ["position","effective_contrast_uniform","mask_intensity"]:
-				if not f(b[name]) or b[name]<0 or b[name]>1:
-					return fail(p+"/blender/"+name,"blend_domain","Expected unit finite f32")
-			if not uint(b.vertex_channel,0,3,p+"/blender/vertex_channel") or not uint(b.normal_mode,0,1,p+"/blender/normal_mode") or not boolean(b.use_vertex_mask,p+"/blender/use_vertex_mask") or not boolean(b.use_detail_mask,p+"/blender/use_detail_mask") or not boolean(m.detail_enabled,p+"/detail_enabled") or not keys(b.channels,ROLES,p+"/blender/channels"):
-				return false
-			for name in ROLES:
-				if not boolean(b.channels[name],p+"/blender/channels/"+name):
-					return false
-			if b.use_vertex_mask and int(s.geometry.rgba8.count)==0:
-				return fail(p,"missing_rgba","Vertex mask requires real RGBA stream")
-			if not _mask(m.blender_mask,"blender",s,p+"/blender_mask") or not _mask(m.detail_mask,"global_detail",s,p+"/detail_mask"):
+			if not boolean(m.detail_enabled,p+"/detail_enabled") or not _mask(m.detail_mask,"global_detail",s,p+"/detail_mask"):
 				return false
 	return true
 
@@ -724,7 +969,7 @@ func _graph() -> bool:
 			if not sid is String or not tables.surfaces.has(sid) or surface_owner.has(sid):
 				return fail(p,"surface_membership","Missing/duplicate surface membership")
 			var s = tables.surfaces[sid]
-			var surface_material_ok = (s.material_source_id == null and s.mesh_source_id == a.nif_source_id) if embedded else (s.material_source_id == a.cdb_source_id and _source_kind(s.mesh_source_id,"frozen-root","geometries/",".mesh",p))
+			var surface_material_ok = _surface_sources_ok(s,a,p)
 			if s.asset_id!=a.asset_id or not eq_u(s.source_surface_index,i,p) or not surface_material_ok:
 				return fail(p,"surface_membership","Surface source/asset/order mismatch")
 			surface_owner[sid] = a.asset_id
@@ -812,22 +1057,59 @@ func _lights() -> bool:
 	return true
 
 
+func _lighting_error(path: String, value: Variant, reason: String) -> bool:
+	# Avoid serializing an untrusted container just to report its type.
+	var actual := ""
+	if value is Array or value is Dictionary:
+		actual = "%s(size=%d)" % [type_string(typeof(value)),value.size()]
+	else:
+		actual = JSON.stringify(value.left(96) if value is String else value)
+	return fail(path,"cell_lighting",reason + "; got " + actual)
+
+
+func _lighting_record(value: Variant, fields: Array, path: String) -> bool:
+	if not value is Dictionary:
+		return _lighting_error(path,value,"Expected an object")
+	for key in fields:
+		if not value.has(key):
+			return fail(path+"/"+key,"cell_lighting","Required field is missing; got <absent>")
+	for key in value:
+		if not key in fields:
+			return _lighting_error(path+"/"+str(key),value[key],"Unknown field")
+	return true
+
+
 func _cell_lighting() -> bool:
+	const P := "$/cell_lighting"
 	var row = scene.cell_lighting
-	if not row is Dictionary:
-		return fail("$/cell_lighting","cell_lighting","Object required")
-	if not keys(row,["cell","ambient","directional","fog","units"],"$/cell_lighting"):
+	if not _lighting_record(row,["cell","ambient","directional","fog","units"],P): return false
+	for spec in [["cell",["file","formId","editorId","interior"]], ["directional",["color","rotationDegrees","fade"]],
+			["fog",["color","near","far","power"]], ["units",["length","angle","color"]]]:
+		if not _lighting_record(row[spec[0]],spec[1],P+"/"+spec[0]): return false
+	if not row.cell.file is String or row.cell.file.is_empty():
+		return _lighting_error(P+"/cell/file",row.cell.file,"Expected a nonempty plugin name")
+	if not id(row.cell.formId,P+"/cell/formId"):
+		error.message += "; got " + JSON.stringify(row.cell.formId).left(96)
 		return false
-	if not keys(row.cell,["file","formId","editorId","interior"],"$/cell_lighting/cell") or not row.cell.file is String or row.cell.file.is_empty() or not id(row.cell.formId,"$/cell_lighting/cell/formId") or not row.cell.editorId is String or not boolean(row.cell.interior,"$/cell_lighting/cell/interior"):
-		return false
-	if not vector(row.ambient,3,"$/cell_lighting/ambient"):
-		return false
-	if not keys(row.directional,["color","rotationDegrees","fade"],"$/cell_lighting/directional") or not vector(row.directional.color,3,"$/cell_lighting/directional/color") or not vector(row.directional.rotationDegrees,3,"$/cell_lighting/directional/rotationDegrees") or not f(row.directional.fade):
-		return false
-	if not keys(row.fog,["color","near","far","power"],"$/cell_lighting/fog") or not vector(row.fog.color,3,"$/cell_lighting/fog/color") or not f(row.fog.near) or not f(row.fog.far) or not f(row.fog.power) or row.fog.far <= 0:
-		return false
-	if not keys(row.units,["length","angle","color"],"$/cell_lighting/units") or not row.units.length is String or not row.units.angle is String or not row.units.color is String:
-		return false
+	if not row.cell.editorId is String:
+		return _lighting_error(P+"/cell/editorId",row.cell.editorId,"Expected a string")
+	if not row.cell.interior is bool:
+		return _lighting_error(P+"/cell/interior",row.cell.interior,"Expected a boolean")
+	for pair in [["ambient",row.ambient],["directional/color",row.directional.color],
+			["directional/rotationDegrees",row.directional.rotationDegrees],["fog/color",row.fog.color]]:
+		var path: String = P+"/"+pair[0]
+		if not pair[1] is Array or pair[1].size()!=3:
+			return _lighting_error(path,pair[1],"Expected exactly three components")
+		for i in range(3):
+			if not f(pair[1][i]): return _lighting_error(path+"/%d"%i,pair[1][i],"Expected a finite f32")
+	if not f(row.directional.fade):
+		return _lighting_error(P+"/directional/fade",row.directional.fade,"Expected a finite f32")
+	for key in ["near","far","power"]:
+		if not f(row.fog[key]): return _lighting_error(P+"/fog/"+key,row.fog[key],"Expected a finite f32")
+	if row.fog.far < 0:
+		return _lighting_error(P+"/fog/far",row.fog.far,"Expected a nonnegative distance; zero disables distance fog")
+	for key in ["length","angle","color"]:
+		if not row.units[key] is String: return _lighting_error(P+"/units/"+key,row.units[key],"Expected a string")
 	return true
 
 func _counts_and_budgets() -> bool:
@@ -908,8 +1190,12 @@ func _inventory(path: String) -> bool:
 		var name=dir.get_next()
 		while not name.is_empty():
 			var child=name if relative.is_empty() else relative.path_join(name)
-			if not _guard_absolute(path.path_join(child)):
-				dir.list_dir_end(); return false
+			# The containing directory just passed the full DOS prefix guard.
+			# Check the enumerated leaf here; _read_payload repeats the full
+			# guard immediately before opening each file. Pending directories
+			# likewise get the full guard before we ever descend into them.
+			if dir.is_link(path.path_join(child)):
+				dir.list_dir_end(); return fail(child,"path_reparse","Reparse entry during inventory")
 			if dir.current_is_dir():
 				if not dirs.has(child): dir.list_dir_end(); return fail(child,"extra_directory","Undeclared directory")
 				pending.append(child)
@@ -949,6 +1235,19 @@ func _validate_binary() -> bool:
 		var g = s.geometry
 		var v: PackedByteArray = buffers[g.vertices.file_id]
 		var frames: PackedByteArray = buffers[g.frames.file_id] if int(g.frames.count)>0 else PackedByteArray()
+		# Material admission checked the shape and stream selection. Validate
+		# the arithmetic for every UV owner, including inactive masks.
+		var m: Dictionary = s.material
+		var owners: Array = []
+		if m.kind=="single-layer-v1":
+			owners.append(m.uv)
+		else:
+			for layer in m.layers: owners.append(layer.uv)
+			if m.kind=="fixed-opaque-n-layer-v1":
+				for stage in m.blends: owners.append(stage.blender_mask.uv)
+			else:
+				owners.append(m.blender_mask.uv)
+			owners.append(m.detail_mask.uv)
 		for i in range(int(s.vertex_count)):
 			for n in range(5):
 				if not is_finite(v.decode_float(i*20+n*4)): return fail(s.surface_id,"vertex_finite","Nonfinite position/UV1")
@@ -969,8 +1268,6 @@ func _validate_binary() -> bool:
 				if int(uv.count)>0:
 					var bytes: PackedByteArray = buffers[uv.file_id]
 					if not is_finite(bytes.decode_float(i*8)) or not is_finite(bytes.decode_float(i*8+4)): return fail(s.surface_id,"uv2_finite","Nonfinite real UV2")
-			# Validate transformed UV multiply/add, including inactive material owners.
-			var owners = [s.material.uv] if s.material.kind=="single-layer-v1" else [s.material.layers[0].uv,s.material.layers[1].uv,s.material.blender_mask.uv,s.material.detail_mask.uv]
 			for uv in owners:
 				var coord = Vector2(v.decode_float(i*20+12),v.decode_float(i*20+16))
 				if int(uv.coordinates)==1:
@@ -988,6 +1285,7 @@ func _validate_binary() -> bool:
 	# on the CPU just to re-check a bound the format already guarantees would be a
 	# second decode path, so it is deliberately not done here.
 	for t in scene.textures:
+		if _checked_mips.has(t.texture_id): continue
 		var data: PackedByteArray = buffers[t.file_id]
 		var total = 0
 		for m in t.mips:

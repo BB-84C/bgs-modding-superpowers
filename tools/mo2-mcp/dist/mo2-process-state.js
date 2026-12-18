@@ -21,7 +21,7 @@ const execFileP = promisify(execFile);
 export async function probeMo2Process(mo2Root) {
     try {
         // PowerShell single-quoted strings escape ' as ''. mo2Root may contain
-        // spaces (e.g. "B:\WastelandBlues 2.0") but not single quotes in normal use.
+        // spaces (e.g. "<MO2_ROOT>") but not single quotes in normal use.
         const escapedRoot = mo2Root.replace(/'/g, "''");
         const psScript = `
       $procs = Get-Process -Name 'ModOrganizer*' -ErrorAction SilentlyContinue |

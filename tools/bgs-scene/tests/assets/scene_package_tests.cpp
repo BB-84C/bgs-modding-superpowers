@@ -149,6 +149,49 @@ int main(int argc,char** argv) {
         check(receipt.counts["textures"]==Json(4u)&&receipt.counts["geometry_bytes"]==Json(geometry_bytes)&&receipt.counts["texture_bytes"]==Json(texture_bytes),"purpose/all-mip accounting mismatch");
         check(receipt.scene_bytes==fs::file_size(receipt.scene_path),"manifest byte count");
         check(pin_scene_package_file(receipt.scene_path,limits.max_manifest_bytes).sha256==receipt.scene_sha256,"manifest readback pin");
+        auto& pane=f.asset->base.surfaces.front().material;
+        const auto opaque=pane;
+        pane.alpha=.25f;pane.alpha_blend=true;pane.preview_alpha_blend=true;pane.z_write=false;
+        pane.emissive=LocalEmission{{.25f,.5f,1},2,"textures/color.dds"};
+        f.asset->base.surfaces.front().emissive_texture=f.asset->inputs.front().textures[0];
+        const auto glass_package=export_to("glass");auto glass_bytes=bytes(glass_package.scene_path);
+        const std::string glass_text(glass_bytes.begin(),glass_bytes.end());
+        check(glass_text.find("\"blend_mode\":\"alpha_blend\"")!=std::string::npos&&
+              glass_text.find("\"opacity\":0.25")!=std::string::npos,"package keeps explicit source-over opacity");
+        pane.z_write=true;rejects("invalid_lit_binding",[&]{export_to("glass-bad-depth");});
+        check(glass_text.find("\"emissive\":{\"color\":[0.25,0.5,1],\"multiplier\":2,\"texture\":\"t0\"}")!=std::string::npos,
+              "package emissive texture is bound to the authored color-role payload");
+        pane=opaque;f.asset->base.surfaces.front().emissive_texture.reset();
+        // The same BC4 file used as layer masks must get a distinct opacity
+        // identity. A normal-only decal must not acquire an albedo write.
+        auto& single=f.asset->inputs.front();
+        for(bool trim:{false,true}) {
+            pane.alpha=trim?1.f:.15f;pane.alpha_blend=pane.preview_alpha_blend=true;pane.z_write=false;
+            single.material.decal=StarfieldDecal{trim?0x30u:0x207u,pane.alpha,"textures/mask.dds"};
+            single.decal_opacity=f.asset->inputs.back().two_layer->detail_mask.texture;
+            auto published=export_to(trim?"decal-normal":"decal-color");
+            const auto raw=bytes(published.scene_path);const std::string text(raw.begin(),raw.end());
+            check(text.find(trim?"\"decal\":\"normal\"":"\"decal\":\"color\"")!=std::string::npos&&
+                  text.find(trim?"\"decal_write_mask\":48":"\"decal_write_mask\":519")!=std::string::npos,
+                  "MAST decal channel class and authored WriteMask");
+            check(text.find("\"decal_opacity\":\"t0\"")!=std::string::npos&&
+                  text.find("\"kind\":\"scalar-mask\",\"value\":\"decal_opacity\"")!=std::string::npos&&
+                  published.counts["textures"]==Json(5u),"BC4 opacity must retain its own qualifier");
+            check(text.find(trim?"\"opacity\":1":"\"opacity\":0.15")!=std::string::npos,"overall opacity was lost");
+            if(trim) {
+                single.material.decal->write_mask=0x130u;
+                auto extended=export_to("normal-and-auxiliary");
+                const auto data=bytes(extended.scene_path);const std::string doc(data.begin(),data.end());
+                check(doc.find("\"decal\":\"normal\"")!=std::string::npos&&doc.find("\"decal_write_mask\":304")!=std::string::npos,
+                      "normal + auxiliary retains raw WriteMask without enabling RGB");
+                single.material.decal->write_mask=0x100u;
+                rejects("invalid_lit_binding",[&]{export_to("auxiliary-without-normal");});
+                single.material.decal->write_mask=0x30u;
+            }
+            single.decal_opacity.reset();
+            rejects("invalid_lit_binding",[&]{export_to(trim?"trim-no-mask":"floor-no-mask");});
+        }
+        pane=opaque;single.material.decal.reset();
         check(bytes(owned/"ok/geometry/s0.rgba8.bin")==Bytes({0,17,128,255,1,2,3,4,255,128,64,0}),"single source RGBA was lost or modulated");
         check(!fs::exists(owned/"ok/geometry/s0.uv2.bin"),"missing UV2 fabricated");
         check(bytes(owned/"ok/geometry/s1.uv2.bin").size()==24,"independent UV2 lost");

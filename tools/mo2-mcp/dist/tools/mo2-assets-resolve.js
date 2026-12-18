@@ -16,6 +16,9 @@ import { z } from "zod";
 import { resolveReadProfile } from "../path-helpers.js";
 import { registerTool } from "../tool-registry.js";
 import { requireBoundContext } from "../binding.js";
+// Both resolver modes can index an entire profile on the first request. Reserve
+// headroom for dispatch and delivery under the host's 240 s tool deadline.
+const RESOLVE_TIMEOUT_MS = 210_000;
 const inputSchema = z
     .object({
     profile: z.string().optional(),
@@ -49,7 +52,7 @@ registerTool({
                 profile_dir: profileDir,
                 paths,
                 collect_losers: args.collect_losers,
-            });
+            }, RESOLVE_TIMEOUT_MS);
             return {
                 ok: true,
                 result: { ...(result ?? {}) },
@@ -74,7 +77,7 @@ registerTool({
         const result = await bound.sidecar.call("assets.resolve_file", {
             profile_dir: profileDir,
             virtual_path: args.virtual_path,
-        });
+        }, RESOLVE_TIMEOUT_MS);
         return { ok: true, result, error: null };
     },
 });

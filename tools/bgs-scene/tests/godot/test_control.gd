@@ -5,7 +5,7 @@ const Validation = preload("res://scene_package_validation.gd")
 # Only the pure response formatting/sizing methods are used; never SessionIO.new().
 const SessionIO = preload("res://scene_session_io.gd")
 const PREPARE_KEYS = ["ok", "error", "action", "sequence", "request_id",
-	"request_sha256", "before_state_revision", "candidate_state"]
+	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast", "poses", "records"]
 const COMMIT_KEYS = ["ok", "status", "error", "sequence", "request_id",
 	"request_sha256", "state_revision", "next_sequence"]
 # Frozen standard SHA-256 known-answer value, independent of Validation.sha.
@@ -101,6 +101,7 @@ func _initialize() -> void:
 	_test_configure()
 	_test_json_and_envelope()
 	_test_payloads()
+	_test_capture_poses()
 	_test_progression()
 	_test_commit_guards()
 	_test_io_admission_digest()
@@ -110,6 +111,26 @@ func _initialize() -> void:
 	print(JSON.stringify({"suite": "scene_control", "checks": results.size(),
 		"results": results, "failures": failures, "ok": failures.is_empty()}))
 	quit(0 if failures.is_empty() else 1)
+
+
+func _test_capture_poses() -> void:
+	var c = model()
+	var a := {"eye":[5,-7,4], "look_at":[0,0,0], "fov":65}
+	var b := {"eye":[-5,-7,4], "look_at":[0,0,0]}
+	var payload := {"expected_state_revision":0,"compact":true,"fast":true,"poses":[a,b]}
+	var p = prepare(c,request("capture",1,"pose-batch",payload))
+	expect(p.ok,true,"two ordered capture poses admitted")
+	if p.ok:
+		expect(p.poses.size(),2,"pose count")
+		expect(p.poses[0].camera.eye,[5.0,-7.0,4.0],"first eye preserved")
+		expect(p.poses[0].fov,65.0,"FOV preserved")
+		expect(p.poses[1].camera.up,[0.0,0.0,1.0],"up carried from session")
+		expect(c.commit(p,outcome("completed")).state_revision,0,"shots do not advance state revision")
+		expect(c.snapshot().camera,camera(),"batch leaves adopted camera unchanged")
+	for bad in [[],[a,a,a,a,a,a,a,a,a],[a,{"eye":[0,0,0],"look_at":[0,0,0]}],[a,{"eye":b.eye,"look_at":b.look_at,"fov":180}]]:
+		payload.poses=bad
+		var fail = prepare(model(),request("capture",1,"bad",payload))
+		expect(fail.ok,false,"invalid whole batch refused")
 
 
 func _test_sha_vectors() -> void:
@@ -296,6 +317,14 @@ func _test_payloads() -> void:
 
 func _test_progression() -> void:
 	var c = model()
+	var records := [{"id":"refr-05000800","action":"deleted","original":""}]
+	var overlay := prepare(c,request("state.apply",1,"records",{"compact":true,"expected_state_revision":0,"records":records}))
+	expect(overlay.ok,true,"a record batch uses the same optimistic revision")
+	expect(overlay.records,records,"worker receives the exact edit order")
+	expect(overlay.candidate_state,initial(),"edits never rewrite the immutable input projection")
+	for bad in [{"records": []},{"records":records,"camera":camera()},{"records":records,"placements":{"anchor":matrix()}}]:
+		bad.merge({"compact":true,"expected_state_revision":0})
+		expect(prepare(c,request("state.apply",1,"mixed",bad)).ok,false,"no mixed or empty record batches")
 	var rejected = prepare(c, request("state.apply", 1, "invalid-first", {"expected_state_revision": 4, "camera": camera()}))
 	c.commit(rejected, outcome("rejected", rejected.error))
 	var p = prepare(c, request("state.apply", 2, "move", {"expected_state_revision": 0, "placements": {"target": matrix(9.0)}}), 2)
@@ -314,8 +343,11 @@ func _test_progression() -> void:
 	var get_prepared = prepare(c, request("state.get", 4, "get"), 4)
 	expect(get_prepared.candidate_state.placements.target, matrix(9.0), "get observes adopted not expected state")
 	expect(c.commit(get_prepared, outcome("completed")).state_revision, 2, "get completion does not revise")
-	var cap = prepare(c, request("capture", 5, "capture", {"expected_state_revision": 2}), 5)
+	var bad_compact = prepare(c, request("capture", 5, "bad-compact", {"expected_state_revision": 2, "compact": "yes"}), 5)
+	expect(bad_compact.ok, false, "capture rejects non-boolean receipt preference")
+	var cap = prepare(c, request("capture", 5, "capture", {"expected_state_revision": 2, "compact": true}), 5)
 	expect(cap.ok, true, "capture current revision accepted")
+	expect(cap.compact, true, "compact preference is carried through admission")
 	expect(c.commit(cap, outcome("completed")).state_revision, 2, "capture completion does not revise")
 	var close = prepare(c, request("session.close", 6, "close"), 6)
 	expect(c.snapshot().closed, false, "close prepare is pure")

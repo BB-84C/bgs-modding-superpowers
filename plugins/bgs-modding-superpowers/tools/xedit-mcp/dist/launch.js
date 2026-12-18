@@ -128,6 +128,11 @@ export async function launchDaemon(opts) {
         if (opts.starfieldRedPill === false) {
             launchArgs.push("--no-starfield-redpill", "1");
         }
+        if (opts.buildRefs) {
+            // Value-less switch: "1" mirrors the other PS-side sentinels; the client
+            // appends xEdit's own -buildrefs to the spawned argv.
+            launchArgs.push("--build-refs", "1");
+        }
         let launchError;
         const launchOut = await runPwshCapture(pwsh, launchArgs).catch(error => {
             if (!(error instanceof PwshExitError))
@@ -140,7 +145,10 @@ export async function launchDaemon(opts) {
         const ticks = /^xedit-created-utc-ticks: (\d{18})\r?$/m.exec(launchOut)?.[1];
         if (!launchedPid || !image || !ticks)
             throw launchError ?? new Error("xedit-client launch did not supply its process identity");
-        const original = identity = { pwsh, clientScript: opts.clientScript, pid: launchedPid, launcherPath: image, createdUtcTicks: ticks, timeoutMs: 10_000 };
+        // The client spends up to 20 s inside a normal close (Starfield xEdit needs
+        // well over the old 5 s window to release an 11 GB load), so the script call
+        // budget must exceed that or a healthy stop reports "exit not confirmed".
+        const original = identity = { pwsh, clientScript: opts.clientScript, pid: launchedPid, launcherPath: image, createdUtcTicks: ticks, timeoutMs: 30_000 };
         if (launchError)
             throw new RetainedLaunchError(launchError, "failed launch retained without closing", original);
         // process launch has already consumed its own PowerShell readiness budget.
@@ -207,7 +215,7 @@ export async function launchDaemon(opts) {
         // sees an empty load order via xedit_session and the integration test fails the
         // appropriate assertion with the empty envelope captured as semantic-RED evidence.
         return {
-            pid: launchedPid,
+            pid: launchedPid, createdUtcTicks: ticks,
             adapter,
             waitForExit: (timeoutMs) => waitForManagedProcessExit({ ...original, timeoutMs }),
             stop: (force) => stopManagedProcess(original, force),

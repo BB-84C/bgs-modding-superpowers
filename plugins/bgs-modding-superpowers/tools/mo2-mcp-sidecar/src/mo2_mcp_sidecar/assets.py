@@ -17,10 +17,10 @@ def init_assets(cache: WorldCache) -> None:
     _cache = cache
 
 
-def _world(profile_dir: str):
+def _world(profile_dir: str, *, projected_only: bool = False):
     if _cache is None:
         raise RuntimeError("assets module not initialized; init_assets() must run first")
-    return _cache.get(Path(profile_dir))
+    return _cache.get(Path(profile_dir), projected_only=projected_only)
 
 
 def _normalize_virtual_path(path: str) -> str:
@@ -127,23 +127,28 @@ def assets_conflicts(params: dict) -> dict:
 
 
 def assets_resolve_file(params: dict) -> dict:
-    """Resolve a single virtual_path to winner + loser providers."""
+    """Resolve enabled-mod projected files; a miss does not rule out archive members."""
     profile_dir = params["profile_dir"]
     virtual_path = params["virtual_path"]
     lookup_key = _normalize_virtual_path(virtual_path)
-    w = _world(profile_dir)
+    w = _world(profile_dir, projected_only=True)
     from mo2_assets_engine.conflict_resolver import resolve_tree  # type: ignore[import-not-found]
 
     resolved = resolve_tree(w.tree).get(lookup_key)
+    scope = {
+        "virtual_path": virtual_path,
+        "coverage": "enabled_mod_projected_loose_only",
+        "archive_member_winner": "unknown",
+    }
     if resolved is None:
         return {
-            "virtual_path": virtual_path,
+            **scope,
             "relative_path": lookup_key,
             "winner": None,
             "losers": [],
             "is_conflict": False,
         }
-    return {"virtual_path": virtual_path, **_resolved_to_wire(resolved)}
+    return {**scope, **_resolved_to_wire(resolved)}
 
 
 def assets_report_for_mod(params: dict) -> dict:
@@ -201,7 +206,84 @@ def world_invalidate(params: dict) -> dict:
     if _cache is None:
         return {"invalidated": False, "reason": "cache_not_init"}
     _cache.invalidate(Path(profile_dir))
+    # Archive-aware resolvers cache archive member lists; a modlist change can add
+    # or remove archives, so drop them together with the loose world.
+    assets_invalidate_resolvers()
     return {"invalidated": True, "profile_dir": profile_dir}
+
+# --- Archive-aware resolution (loose + BSA/BA2), offline -------------------
+#
+# `assets.resolve_file` above only sees projected loose files: it deliberately does
+# not open archives, so it reports `archive_member_winner: unknown`. Scene exporters
+# need the real answer ("which mod, or which archive entry"), so these methods run the
+# mo2_assets_engine resolver, which indexes archives through bgs-archive and applies
+# the engine's loose-over-archive / archive-load-order rules.
+
+_RESOLVERS: dict[str, Any] = {}
+
+
+def _resolver_for(profile_dir: str):
+    from mo2_assets_engine.asset_resolver import AssetResolver  # type: ignore[import-not-found]
+
+    key = str(Path(profile_dir).resolve()).lower()
+    resolver = _RESOLVERS.get(key)
+    if resolver is None:
+        root = Path(profile_dir).parent.parent
+        resolver = AssetResolver.from_instance(root=root, profile_dir=Path(profile_dir))
+        _RESOLVERS[key] = resolver
+    return resolver
+
+
+def assets_invalidate_resolvers() -> dict:
+    """Drop cached archive-aware resolvers (profile or mods changed on disk)."""
+    dropped = len(_RESOLVERS)
+    _RESOLVERS.clear()
+    return {"dropped": dropped}
+
+
+def _requested_paths(params: dict) -> list[str]:
+    paths = params.get("paths") or []
+    if isinstance(paths, str):
+        paths = [paths]
+    if not paths:
+        raise ValueError("at least one logical path is required")
+    return list(paths)
+
+
+def assets_resolve_paths(params: dict) -> dict:
+    """Resolve logical Data paths including archive members."""
+    resolver = _resolver_for(params["profile_dir"])
+    resolutions = resolver.resolve(_requested_paths(params), collect_losers=bool(params.get("collect_losers")))
+    return {
+        "schema": "mo2-assets-resolve/v1",
+        "coverage": "loose_and_archive_members",
+        "game": resolver.game.value,
+        "sources": [resolution.to_wire() for resolution in resolutions],
+        "stats": resolver.stats(resolutions),
+        "missing": [resolution.logical for resolution in resolutions if not resolution.resolved],
+    }
+
+
+def assets_materialize_paths(params: dict) -> dict:
+    """Resolve and write the winning bytes under `target_dir`."""
+    target_dir = params.get("target_dir")
+    if not target_dir:
+        raise ValueError("materialize needs target_dir")
+    resolver = _resolver_for(params["profile_dir"])
+    resolutions = resolver.resolve(_requested_paths(params), collect_losers=bool(params.get("collect_losers")))
+    resolver.materialize(resolutions, Path(target_dir), overwrite=bool(params.get("overwrite")))
+    return {
+        "schema": "mo2-assets-materialize/v1",
+        "target_dir": str(target_dir),
+        "sources": [resolution.to_wire() for resolution in resolutions],
+        "stats": resolver.stats(resolutions),
+        "missing": [resolution.logical for resolution in resolutions if not resolution.resolved],
+        "errors": [
+            {"logical": resolution.logical, "error": resolution.error}
+            for resolution in resolutions
+            if resolution.error
+        ],
+    }
 
 
 def register() -> None:
@@ -210,4 +292,6 @@ def register() -> None:
     register_method("assets.conflicts", assets_conflicts)
     register_method("assets.report_for_mod", assets_report_for_mod)
     register_method("assets.resolve_file", assets_resolve_file)
+    register_method("assets.resolve_paths", assets_resolve_paths)
+    register_method("assets.materialize_paths", assets_materialize_paths)
     register_method("world.invalidate", world_invalidate)

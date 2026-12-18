@@ -8,6 +8,7 @@
 #include "bgs_scene/diagnostic_scene.hpp"
 #include "bgs_scene/lit_render.hpp"
 #include "bgs_scene/lit_scene.hpp"
+#include "starfield_overview.hpp"
 
 #include <Windows.h>
 #include <Psapi.h>
@@ -64,6 +65,11 @@ Options parse(const std::vector<std::string>& args, std::string_view command) {
     std::string_view placement_kind;
     for (size_t i=1; i<args.size(); ++i) {
         const auto& key=args[i];
+        if (command=="inspect-diagnostic-scene" && key=="--overview-proxy") {
+            if (!result.values.emplace(key,"1").second)
+                throw Error("invalid_arguments","Duplicate --overview-proxy");
+            continue;
+        }
         if (key=="--json") {
             if (json_seen && (command=="inspect-material" || command=="inspect-mesh" ||
                 command=="inspect-geometry" || command=="render-geometry" || command=="inspect-membership" ||
@@ -913,7 +919,8 @@ int wmain(int argc, wchar_t** argv) {
             "inspect-material --game starfield --cdb FILE --material LOGICAL_MAT [--json]",
             "inspect-mesh --game starfield --mesh FILE [--json]",
             "inspect-membership --game starfield --root ROOT --input LOGICAL_NIF --root-block N [--json]",
-            "inspect-diagnostic-scene --game starfield --root ROOT --model MODEL_ID LOGICAL_NIF ROOT_BLOCK --place INSTANCE_ID MODEL_ID TX TY TZ RX RY RZ SCALE [--model ...] [--place ...] [--json]",
+            "inspect-diagnostic-scene --game starfield --root ROOT --model MODEL_ID LOGICAL_NIF ROOT_BLOCK --place INSTANCE_ID MODEL_ID TX TY TZ RX RY RZ SCALE [--model ...] [--place ...] [--overview-proxy] [--json]",
+            "--overview-proxy: return per-model transformed shape bounds and available coarse geometry rather than flattened placed surfaces",
             "render-diagnostic-scene --game starfield --root ROOT --model MODEL_ID LOGICAL_NIF ROOT_BLOCK --place INSTANCE_ID MODEL_ID TX TY TZ RX RY RZ SCALE --out NEW_DIR [--model ...] [--place ...] [--device warp] [--width 1280] [--height 720] [--yaw-deg 35] [--pitch-deg 25] [--target-x X --target-y Y --target-z Z] [--span VERTICAL_SPAN] [--json]",
             "inspect-geometry --game starfield --root ROOT --input LOGICAL_NIF --cdb FILE --geometry-block N [--mesh-slot 0] [--json]",
             "render-geometry --game starfield --root ROOT --input LOGICAL_NIF --cdb FILE --geometry-block N --out NEW_DIR [--mesh-slot 0] [--device warp] [--width 1280] [--height 720] [--yaw-deg 35] [--pitch-deg 25] [--target-x X --target-y Y --target-z Z] [--span VERTICAL_SPAN] [--json]",
@@ -994,12 +1001,16 @@ int wmain(int argc, wchar_t** argv) {
             if(diagnostic_render){required(options,"--out");render_options=rendering_options(options);}
             validate_diagnostic_request(options.models,options.scene_placements);
             FrozenRootProvider provider(path_from_utf8(root));
-            const auto scene=load_starfield_diagnostic_scene(provider,options.models,options.scene_placements);
-            if(diagnostic_render)data=render_diagnostic_scene(scene,provider,render_options,required(options,"--out"),output);
-            else data=Json::Object{{"scene",diagnostic_scene_to_json(scene)},
-                {"input_root",path_to_utf8(provider.root())},{"provider",provider.scope()},
-                {"mode","geometry-diagnostic-v1"},{"synthetic_colors",true},
-                {"scene_scope","conditional-diagnostic-scene"},{"graphics_device_created",false},{"native_process",audit(false)}};
+            if (options.count("--overview-proxy")) {
+                data=overview_proxy_models(provider,options.models);
+            } else {
+                const auto scene=load_starfield_diagnostic_scene(provider,options.models,options.scene_placements);
+                if(diagnostic_render)data=render_diagnostic_scene(scene,provider,render_options,required(options,"--out"),output);
+                else data=Json::Object{{"scene",diagnostic_scene_to_json(scene)},
+                    {"input_root",path_to_utf8(provider.root())},{"provider",provider.scope()},
+                    {"mode","geometry-diagnostic-v1"},{"synthetic_colors",true},
+                    {"scene_scope","conditional-diagnostic-scene"},{"graphics_device_created",false},{"native_process",audit(false)}};
+            }
         }
         else if(membership) {
             const auto& game=required(options,"--game");

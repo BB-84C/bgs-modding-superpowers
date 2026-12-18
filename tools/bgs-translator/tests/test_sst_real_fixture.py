@@ -8,16 +8,14 @@ install stay green.
 from __future__ import annotations
 
 from pathlib import Path
+import os
 
 import pytest
 
 from bgs_translator.sst.hash import compute_rhash
 from bgs_translator.sst.reader import read_sst
 
-_FIXTURE_ROOT = Path(
-    r"D:\SteamLibrary\steamapps\common\Starfield\Tools"
-    r"\xTranslator-313-1-4-5-alpha-1694868294\_xTranslator\UserDictionaries\Starfield"
-)
+_FIXTURE_ROOT = Path(os.environ.get("BGS_TRANSLATOR_SST_FIXTURE_DIR", str(Path(__file__).parent / "fixtures" / "sst")))
 
 _SMALL_FIXTURE = _FIXTURE_ROOT / "srb_showreadbooks_en_zhhans.sst"
 

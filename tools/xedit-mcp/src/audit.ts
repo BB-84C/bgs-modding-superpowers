@@ -20,6 +20,7 @@ export interface AuditRecord {
   flushed?: { attempted: number; renamed: number; failed: number };
   pendingRemaining?: number;
   daemonExited?: boolean;
+  unexpectedExit?: import('./unexpected-exit.js').UnexpectedExit;
   flushOutcome?: "known" | "unknown";
   dirtyStateProbeUnavailable?: boolean;
 }

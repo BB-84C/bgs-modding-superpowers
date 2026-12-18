@@ -59,8 +59,7 @@ export interface DialogEvent {
 /**
  * Where the watchdog keeps its state. Resolution order:
  *   1. BGS_MO2_DIALOGS_DIR (explicit; the watchdog honours the same variable)
- *   2. D:\RE\.dsh\tools\mo2-dialogs (team deployment on this machine)
- *   3. %LOCALAPPDATA%\bgs-mo2-dialogs
+ *   2. %LOCALAPPDATA%\bgs-mo2-dialogs
  */
 export declare function dialogsStateDir(): string;
 export declare function stateFiles(stateDir?: string): {

@@ -14,7 +14,7 @@
 
 ## Decision rationale (TL;DR)
 
-Three perspectives consulted 2026-06-08 (saved under `D:\awesome-bgs-mod-master\.opencode\artifacts\web-rewrite-research\`):
+Three perspectives consulted 2026-06-08 (saved under `<REPO_ROOT>\.opencode\artifacts\web-rewrite-research\`):
 
 - `nicegui-eval.md` — librarian-alpha
 - `fastapi-htmx-alpine-eval.md` — librarian-beta

@@ -12,7 +12,7 @@ queryKeys: [Starfield record version 576, main record version, xEdit record head
 severity: high
 sources:
   - kind: tooling-docs
-    ref: D:/TES5Edit-contrib/Core/wbImplementation.pas
+    ref: <XEDIT_CHECKOUT>/Core/wbImplementation.pas
     sectionPath: BasePtr.mrsVersion case by game mode
 related: [plugin-format.create-record-header-side-effects.v1]
 lastReviewed: "2026-06-02"

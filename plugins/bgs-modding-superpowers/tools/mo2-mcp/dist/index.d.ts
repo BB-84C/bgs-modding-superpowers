@@ -2,8 +2,10 @@ import "./pipeline/rules/STOCK001-stock-game-deny.js";
 import "./pipeline/rules/PATHSAFE001-path-traversal-deny.js";
 import "./pipeline/rules/NAMESAFE001-no-path-in-name.js";
 import "./pipeline/rules/CEILING001-permission-ceiling.js";
+import "./tools/target-observation.js";
 import "./tools/mo2-session.js";
 import "./tools/mo2-status.js";
+import "./tools/mo2-dismiss-dialog.js";
 import "./tools/mo2-machine-contract.js";
 import "./tools/mo2-modlist.js";
 import "./tools/mo2-pluginlist.js";
@@ -13,6 +15,7 @@ import "./tools/mo2-profile-ini-get.js";
 import "./tools/mo2-assets-summary.js";
 import "./tools/mo2-assets-conflicts.js";
 import "./tools/mo2-assets-resolve.js";
+import "./tools/mo2-assets-materialize.js";
 import "./tools/mo2-search-files.js";
 import "./tools/mo2-list-executables.js";
 import "./tools/mo2-audit-query.js";
@@ -93,7 +96,7 @@ import "./tools/mo2-rename-profile.js";
  *   shape preserved for some external consumer, add a SEPARATE field
  *   (e.g. `x-branches`) outside the JSON Schema standard keyword set; do
  *   NOT use anyOf/oneOf/allOf at the top level.
- *   See also: D:\awesome-bgs-mod-master\AGENTS.md — "MCP inputSchema
+ *   See also: <REPO_ROOT>\AGENTS.md — "MCP inputSchema
  *   Anthropic Compatibility (2026-06-17)".
  */
 export declare function normalizeMcpInputSchema(schema: Record<string, unknown>): Record<string, unknown>;

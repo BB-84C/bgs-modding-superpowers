@@ -15,7 +15,7 @@ import { _setProbeRunnerForTests } from "../../src/tools/mo2-dismiss-dialog.js";
 import "../../src/tools/mo2-dismiss-dialog.js";
 import "../../src/tools/mo2-session.js";
 
-const ROOT = "C:\\softwares\\TES Skyrim JL V3\\Mod Organizer 2";
+const ROOT = "C:\\Fixture Mo2 Root";
 const ORIGINAL_PROBE = process.env.BGS_MO2_DIALOG_PROBE;
 const ORIGINAL_STATE = process.env.BGS_MO2_DIALOGS_DIR;
 
@@ -99,7 +99,7 @@ function probeJson(overrides: Record<string, unknown> = {}): string {
 
 const ERROR_DIALOG = {
   title: "Error",
-  body: "failed to initialize plugin C:/softwares/TES Skyrim JL V3/Mod Organizer 2/plugins/mo2_agent_control.py: Traceback (most recent call last):\nNameError: name '__file__' is not defined",
+  body: "failed to initialize plugin C:/Fixture Mo2 Root/plugins/mo2_agent_control.py: Traceback (most recent call last):\nNameError: name '__file__' is not defined",
   buttons: ["OK"],
   disposition: "dismiss",
   reason: "single acknowledgement button set (OK)",

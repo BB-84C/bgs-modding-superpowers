@@ -33,6 +33,83 @@ class ArchiveExecutableTests(unittest.TestCase):
                 which.assert_called_once_with('bgs-archive')
 
 
+class ManagedProfileFreezeTests(unittest.TestCase):
+    def test_managed_room_uses_source_bytes_even_below_placement_limit(self):
+        # Small placement counts do not imply a small room: model replacements
+        # can exhaust the distinct-input budget before the last actor is admitted.
+        for game in ('fallout4', 'skyrim-ng', 'skyrim-se-classic'):
+            self.assertTrue(worker.plan_interior_by_bytes(game, True, True, True))
+            self.assertFalse(worker.plan_interior_by_bytes(game, True, True, False))
+            self.assertFalse(worker.plan_interior_by_bytes(game, True, False, True))
+            self.assertFalse(worker.plan_interior_by_bytes(game, False, True, True))
+        self.assertTrue(worker.plan_interior_by_bytes('starfield', True, True, False))
+
+    def test_managed_classic_cell_uses_native_scan_before_export(self):
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / 'exporter'
+            exe.write_bytes(b'--collect-missing')
+            self.assertTrue(worker.can_scan_cell(exe, 'fallout4', managed=True))
+            self.assertTrue(worker.can_scan_cell(exe, 'skyrim-se-classic', managed=True))
+            self.assertTrue(worker.can_scan_cell(exe, 'starfield', managed=False))
+            self.assertFalse(worker.can_scan_cell(exe, 'fallout4', managed=False))
+            exe.write_bytes(b'older exporter')
+            self.assertFalse(worker.can_scan_cell(exe, 'fallout4', managed=True))
+
+    def test_optional_missing_roles_are_retried_and_attributed_not_skipped(self):
+        model = 'meshes/room.nif'
+        glow = 'textures/diamondcorrugated01_m.dds'
+        rough = 'textures/example.dds'
+        reply = {'data': {'accepted_approximations': [f'{model}:optional_texture_missing:glow:{glow}',
+                                                       f'{model}:optional_texture_missing:glow:../outside.dds'],
+                          'unsupported_features': [{'logical_nif':model, 'feature':f'optional_texture_missing:roughness:{rough}'}]}}
+        self.assertEqual(worker._missing_assets(reply, []), {glow, rough})
+        self.assertEqual(worker._optional_texture_notes(reply), [
+            {'logical_nif': model, 'role': 'glow', 'path': glow, 'reason': 'optional_texture_missing'},
+            {'logical_nif': model, 'role': 'roughness', 'path': rough, 'reason': 'optional_texture_missing'}])
+        reply['data']['accepted_approximations'].append(f'{model}:missing_diffuse_placeholder:textures/gray.dds')
+        self.assertEqual(worker._missing_assets(reply, []), {glow, rough, 'textures/gray.dds'})
+        self.assertEqual(worker._skipped_ledger(reply), [])
+
+    def test_frozen_mo2_root_reuses_known_gaps_and_keeps_them_in_receipt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            existing = 'materials/base.bgsm'
+            (root / existing).parent.mkdir()
+            (root / existing).write_bytes(b'material')
+            gap = 'meshes/gap.nif'
+            new = 'textures/dependency.dds'
+            exports, pulls = [], []
+            def export():
+                exports.append(True)
+                return {'ok': True, 'data': {'missing_assets': [gap, new, existing]}}
+            def freeze(paths):
+                pulls.append(paths)
+                for path in paths:
+                    (root / path).parent.mkdir(exist_ok=True)
+                    (root / path).write_bytes(b'texture')
+            payload, _, actual = worker.materialize_until_complete(export, root, freeze, known_missing={gap})
+            self.assertEqual(pulls, [[new]])
+            self.assertEqual(len(exports), 2)
+            self.assertEqual(actual, {new})
+            self.assertEqual(payload['asset_convergence']['assets']['unresolved'], [gap])
+            self.assertEqual((root / existing).read_bytes(), b'material')
+            exports.clear()
+            worker.materialize_until_complete(export, root, freeze, known_missing={gap})
+            self.assertEqual(len(exports), 1)
+
+    def test_only_a_private_managed_matrix_root_bypasses_the_mirror(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            frozen = work / 'sc_001-frozen'
+            frozen.mkdir()
+            source = 'mo2:fixture:Default'
+            self.assertTrue(worker.managed_mo2_root(source, frozen, work, 'sc_001', True, 'lease'))
+            self.assertFalse(worker.managed_mo2_root(source, frozen, work, 'sc_001', False, 'lease'))
+            self.assertFalse(worker.managed_mo2_root(source, frozen, work, 'sc_001', True, ''))
+            self.assertFalse(worker.managed_mo2_root('data:fixture', frozen, work, 'sc_001', True, 'lease'))
+            self.assertFalse(worker.managed_mo2_root(source, work, work, 'sc_001', True, 'lease'))
+
+
 def png_bytes(width, height):
     header = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
     body = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])
@@ -217,6 +294,28 @@ class AssetConvergenceTests(unittest.TestCase):
             self.assertEqual(result, good)
 
 
+class MultipartInteriorTests(unittest.TestCase):
+    def test_entry_pose_respects_degrees_and_active_marker(self):
+        marker = {"base": {"editorId": "COCMarkerHeading"},
+                  "position": {"present": True, "x": -14598, "y": 3048, "z": 0},
+                  "rotation": {"present": True, "unit": "degrees", "z": 180}}
+        page = {"references": [dict(marker, initiallyDisabled=True), marker]}
+        pose = worker.interior_entry_camera([page])
+        self.assertEqual(pose["eye"], [-14598, 2896, 100])
+        self.assertAlmostEqual(pose["look_at"][0], -14598)
+        self.assertAlmostEqual(pose["look_at"][1], 2384)
+        self.assertIsNone(worker.interior_entry_camera([{"references": [dict(marker, deleted=True)]}]))
+        marker["rotation"]["unit"] = "radians"
+        self.assertIsNone(worker.interior_entry_camera([page]))
+
+
+class CellModelPathTests(unittest.TestCase):
+    def test_qualified_data_mesh_prefix_is_canonical(self):
+        for raw in (r"Data\Meshes\flora\deposit.nif", "meshes/data/meshes/flora/deposit.nif"):
+            self.assertEqual(worker._logical_nif(raw), "meshes/flora/deposit.nif")
+        self.assertEqual(worker._logical_nif("kit/data/meshes/a.nif"), "meshes/kit/data/meshes/a.nif")
+
+
 class StarfieldCellBudgetTests(unittest.TestCase):
     def test_starfield_cell_camera_uses_walkable_storey_and_faces_objects(self):
         room = [{"logical": "meshes/items/chair.nif", "translation": [0, y, 2.1]} for y in (1, 2, 3)]
@@ -267,6 +366,64 @@ class XeditFileSlotTests(unittest.TestCase):
         self.assertEqual(worker._resident_instance_id("FE023ABC"), "refr-FE023ABC")
         self.assertEqual(worker._resident_instance_id("FD023ABC"), "refr-FD023ABC")
         self.assertEqual(worker._resident_instance_id("000133C6"), "refr-0133C6")
+
+
+class StarfieldAuthoredLightTests(unittest.TestCase):
+    def test_native_shadow_eligibility_uses_only_inline_binary_flags(self):
+        from cell_lights import native_interior_shadow_roles
+        def row(form, binary=None, **extra):
+            return dict(formId=form, base={"signature":"LIGH"},
+                        baseLight={"flagsBinary":binary,"flags":4096}, **extra)
+        rows = [row("shadow_omni", "1001000000001"), row("shadow_fo4_omni", "10000000000011"),
+                row("shadow_spot", "00000000001"), row("shadow_hemisphere", "000000000001"), row("flicker", "1001"),
+                row("no_inline_bits"), row("not_binary", "Shadow Omnidirectional"),
+                row("disabled", "1001000000001", initiallyDisabled=True)]
+        page = {"cell":{"exterior":False},"references":rows}
+        for game in ("skyrim-ng", "skyrim-se-classic", "fallout4"):
+            self.assertEqual(native_interior_shadow_roles([page], game),
+                             {"shadow_omni":"omni","shadow_fo4_omni":"omni","shadow_spot":"spot","shadow_hemisphere":"hemisphere"})
+        self.assertEqual(native_interior_shadow_roles([page], "starfield"), {})
+        self.assertEqual(native_interior_shadow_roles([{**page,"cell":{"exterior":True}}], "fallout4"), {})
+
+    def test_only_starfield_with_authored_lights_requests_forward_plus(self):
+        doc = {"lights": [{} for _ in range(16)]}
+        for game, lights, expected in [("starfield", doc, "forward_plus"),
+                                       ("starfield", {"lights": []}, "mobile"),
+                                       ("starfield", None, "mobile"),
+                                       ("skyrim-ng", doc, "mobile"),
+                                       ("fallout4", doc, "mobile")]:
+            method = worker.resident_rendering_method(game, lights)
+            self.assertEqual(method, expected)
+            command = worker.worker_argv("godot", "stage", 1, "log", "startup", {"bytes": 1, "sha256": "x"}, method)
+            self.assertEqual(command[command.index("--rendering-method") + 1], expected)
+
+    def test_actual_dat2_defines_extent_and_type_xrds_does_not(self):
+        from cell_lights import collect_starfield_preview
+        from copy import deepcopy
+
+        light = {"formId": "001D915F", "base": {"file": "Starfield.esm", "formId": "0007930C", "signature": "LIGH"},
+                 "position": {"x": 1, "y": 2, "z": 3, "present": True}, "rotation": {"y": 270},
+                 "baseLight": {"radius": 5, "luminousPower": 5000, "fov": 90},
+                 "lightData": {"luminousScale": 0.4, "endDistanceCap": 4}, "lightRadius": {"value": -10000}}
+        area = deepcopy(light)
+        area["formId"] = "001D9164"
+        area["areaLight"] = {"width": 2, "height": 2}
+        lookups = []
+
+        def typed(*args):
+            lookups.append(args)
+            return [{"object": {"name": "Light Type", "value": "Shadow Spotlight"}},
+                    {"object": {"name": "Color", "summary": "RGB(255, 128, 0)"}}]
+
+        result = collect_starfield_preview({"references": [light, area]}, typed)
+        spot, omni = result["lights"]
+        self.assertEqual(lookups, [("Starfield.esm", "0007930C", "DAT2")])
+        self.assertEqual((spot["kind"], spot["radius"], spot["halfAngleDegrees"], spot["energy"]), ("spot", 4, 45, 1))
+        self.assertAlmostEqual(spot["direction"][2], -1.0)
+        self.assertEqual(spot["color"], [1, 128 / 255, 0])
+        self.assertEqual(omni["kind"], "omni")
+        self.assertGreater(omni["radius"], spot["radius"])
+        self.assertIn("area_to_enlarged_omni", omni["notes"])
 
 
 class CellLightingRoutingTests(unittest.TestCase):
@@ -406,6 +563,44 @@ class SceneAndStartupTests(unittest.TestCase):
         self.assertEqual(tail[2:], ["--session-bytes", "7", "--session-sha256", "c" * 64])
 
 
+class ReadyDetailTests(unittest.TestCase):
+    def test_variable_large_room_ready_reserves_capture_close_and_delivery(self):
+        payload = 3_287_817_646
+        seconds = worker.set_ready_seconds(9, payload, elapsed=502, max_ready=1250)
+        self.assertGreater(seconds, 483)
+        self.assertLessEqual(seconds + 502 + 25 + 20 + 15, 1250)
+        self.assertLess(worker.set_ready_seconds(8, payload, 502, 1250), seconds)
+        self.assertLess(worker.set_ready_seconds(9, payload // 2, 502, 1250), seconds)
+        self.assertEqual(worker.set_ready_seconds(16, 5 * 1024**3, 900, 1250), 290)
+        self.assertEqual(worker.set_ready_seconds(9, payload, 400, 115), 115)
+        with self.assertRaisesRegex(worker.WorkerError, 'godot_ready_budget'):
+            worker.set_ready_seconds(10, payload, 1190, 1250)
+
+    def test_oversize_ready_preserves_full_roster_only_from_pinned_session_leaf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ready = dict(schema=worker.READY_SCHEMA, session_id='session', scene={'revision': 4},
+                         worker_pid=1234, startup_pin={'sha256': 'a' * 64}, state_revision=0,
+                         next_sequence=1, device={'method': 'mobile'}, control_limits={'max_response_bytes': 4096})
+            roster = {'id-%04d' % i: list(range(16)) for i in range(400)}
+            full = dict(ready, initial_state={'placements': roster}, members={'instance_ids': list(roster)})
+            detail = root / 'ready-details.json'
+            detail_pin = worker.write_new_json(detail, full)
+            self.assertGreater(detail_pin['bytes'], 4096)
+            envelope = dict(ready, ready_details=detail_pin, ready_summary={'instances': len(roster)})
+            expanded = worker.expand_ready(root, envelope)
+            self.assertEqual(expanded['initial_state']['placements'], roster)
+            self.assertEqual(expanded['ready_details'], detail_pin)
+            self.assertEqual(expanded['ready_summary']['instances'], len(roster))
+            self.assertIs(worker.expand_ready(root, full), full)
+            for wrong in [dict(detail_pin, path=str(root / 'alias.json')), dict(detail_pin, sha256='0' * 64),
+                          dict(detail_pin, bytes=4095), dict(detail_pin, bytes=2**40)]:
+                with self.assertRaises(worker.WorkerError):
+                    worker.expand_ready(root, dict(envelope, ready_details=wrong))
+            with self.assertRaises(worker.WorkerError):
+                worker.expand_ready(root, dict(envelope, session_id='wrong-session'))
+
+
 class SessionLayoutTests(unittest.TestCase):
     def test_new_layout_refuses_existing_session(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -426,6 +621,19 @@ class SessionLayoutTests(unittest.TestCase):
 
 
 class CaptureRecordTests(unittest.TestCase):
+    def test_level_one_png_preserves_rgba8_including_transparent_pixels(self):
+        import struct
+        import zlib
+        rgba = bytes((255, 12, 55, 0, 44, 128, 98, 1, 16, 0, 0, 128, 1, 2, 3, 255))
+        png = worker.encode_fast_png(rgba, 2, 2)
+        self.assertEqual(worker.png_size(png), (2, 2))
+        self.assertEqual(png[24:29], bytes((8, 6, 0, 0, 0)))
+        n = struct.unpack_from('>I', png, 33)[0]
+        self.assertEqual(png[37:41], b'IDAT')
+        self.assertEqual(zlib.decompress(png[41:41+n]), b'\0'+rgba[:8]+b'\0'+rgba[8:])
+        with self.assertRaises(worker.WorkerError):
+            worker.encode_fast_png(rgba[:-1], 2, 2)
+
     def _layout(self, folder):
         session = Path(folder) / "session"
         (session / "worker").mkdir(parents=True)
@@ -686,6 +894,19 @@ class WorldspaceViewTests(unittest.TestCase):
         self.assertEqual(camera["yaw"], 0.0)
         self.assertGreater(camera["look_at"][0], camera["eye"][0])
         self.assertEqual(camera["instances_ahead"], 12)
+
+    def test_default_shoreline_camera_uses_visible_wet_samples_and_clears_water(self):
+        doc = self._land_document(grid=(0, 0))
+        water = {'planes':[{'scope':'near','cell':[0,0],'height_bu':450.0}]}
+        result = worker.worldspace_camera(doc, [0,0], [0,0], [], water=water)
+        self.assertEqual(result['source'], 'shoreline-overview')
+        self.assertGreater(result['eye'][1], max(result['ground'], 450.0))
+        self.assertEqual(result['look_at'][1], 450.0)
+        self.assertGreaterEqual(result['visible_wet_samples'], 3)
+        dry = worker.worldspace_camera(doc, [0,0], [0,0], [], water={'planes':[{'scope':'near','cell':[0,0],'height_bu':-450.0}]})
+        self.assertEqual(dry['source'], 'grid-centre-overview')
+        manual = worker.worldspace_camera(doc, [0,0], [0,0], [], height=900.0, water=water)
+        self.assertEqual(manual['source'], 'grid-centre-overview')
 
     def test_overview_knobs_override_height_distance_and_bearing(self):
         camera = worker.worldspace_camera(self._land_document(), [4, -12], [6, -10], [],

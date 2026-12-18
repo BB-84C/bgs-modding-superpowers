@@ -22,7 +22,7 @@ sources:
     url: "https://www.nexusmods.com/starfield/mods/1"
     ref: Starfield Community Patch
   - kind: project-internal-doc
-    ref: D:/Starfield MO2/mods recon, BB84 reference take current as of 2026-08
+    ref: <MO2_ROOT>/mods recon, BB84 reference take current as of 2026-08
 lastReviewed: "2026-06-24"
 schemaVersion: 1
 ---

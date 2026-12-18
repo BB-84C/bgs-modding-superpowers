@@ -40,6 +40,19 @@ template<class F> LitExportScene modified(const LitExportScene& original,F&& f) 
     f(*a,*r);a->export_retention=r;
     for(auto& m:scene.scene.models)m.asset=a;return scene;
 }
+void geometry_only_retry() {
+    auto p=mixed_fixture(); const auto cdb=file("materials/export.cdb");
+    auto cap=policy();cap.oversize_model_lod=true;
+    const auto out=export_load(p,*cdb,{},cap);
+    const auto& asset=*out.scene.models.front().asset;
+    check(asset.base.surfaces.size()==2&&asset.export_retention->surfaces.size()==2,
+          "oversize retry keeps both slot-zero geometries");
+    check(std::all_of(asset.inputs.begin(),asset.inputs.end(),[](const auto& input){
+        return !input.two_layer&&!input.textures[0]&&input.material.bindings[0].kind==LitBindingKind::authored_constant;
+    }),"oversize retry never binds the texture payload");
+    check(std::any_of(asset.export_retention->unsupported_features.begin(),asset.export_retention->unsupported_features.end(),
+        [](const auto& note){return note.starts_with("oversize_model_lod_fallback:");}),"oversize geometry fallback is reported");
+}
 void retention_controls() {
     const auto cdb=file("materials/export.cdb");auto p=mixed_fixture();
     const auto legacy=load_starfield_lit_scene(p,*cdb,export_models,export_instances);
@@ -166,18 +179,67 @@ void degraded_tangent_controls() {
         auto out=export_load(p,*cdb);
         auto view=make_lit_export_view(out);
         const auto& a=*out.scene.models.front().asset;
-        check(a.base.surfaces.size()==(usable_uv?2:1),"only unrepairable tangent surface is skipped");
+        check(a.base.surfaces.size()==2,
+              "a surface with an unrepairable tangent gradient is admitted with a recorded fallback");
         check(a.base.surfaces.back().block_index==7,"healthy sibling remains drawable");
         if(usable_uv) {
             const auto& frames=a.inputs.front().frames;
             check(frames[0].tangent.x==1&&frames[0].tangent.z==0&&frames[1].tangent.x==1,
                   "collinear and zero tangents rebuilt from authored UV gradient");
             check(frames[2].tangent.x==1&&frames[2].handedness==1,"untouched frame stays authored");
+        } else {
+            const auto& frame=a.inputs.front().frames.at(0);
+            const auto dot=frame.normal.x*frame.tangent.x+frame.normal.y*frame.tangent.y+frame.normal.z*frame.tangent.z;
+            check(std::abs(dot)<1e-4f,"axis fallback tangent is orthogonal to the authored normal");
+            check(frame.tangent.x!=0||frame.tangent.y!=0||frame.tangent.z!=0,"fallback tangent is non-zero");
         }
         auto evidence=a.evidence;
         check(evidence["unsupported_features"].dump().find("degenerate_tangent_frame")!=std::string::npos,
-              "repair/skip is auditable without weakening writer admission");
+              "repair/fallback is auditable without weakening writer admission");
+        check(usable_uv||evidence["unsupported_features"].dump().find("degenerate_tangent_frame:axis_fallback:")!=std::string::npos,
+              "the axis fallback is named per block instead of silently admitting the surface");
     }
+}
+void missing_second_layer_dependency_keeps_geometry() {
+    {
+        auto p=mixed_fixture();p.files.erase(two_files[2]);
+        const auto cdb=file("materials/export.cdb");const auto out=export_load(p,*cdb);
+        const auto& asset=*out.scene.models.at(0).asset;
+        check(asset.inputs[0].two_layer&&out.scene.draw_sources.size()==4,"missing roughness keeps both layers, draws and aliases");
+        const auto& layer=asset.inputs[0].two_layer->layers[0];
+        check(!layer.textures[2]&&layer.projection.bindings[2].kind==LitBindingKind::reference_default,
+              "unavailable roughness carries no fabricated file");
+        const auto& notes=asset.export_retention->unsupported_features;
+        check(std::any_of(notes.begin(),notes.end(),[](const auto& s){return s.starts_with("optional_texture_missing:roughness:")&&s.ends_with(two_files[2]);}),
+              "partial channel degradation identifies role and actual source");
+    }
+    auto p=mixed_fixture();p.files.erase(two_files[5]);
+    const auto cdb=file("materials/export.cdb");
+    const auto out=export_load(p,*cdb);
+    const auto& asset=*out.scene.models.at(0).asset;
+    check(out.scene.draw_sources.size()==4&&asset.base.surfaces.size()==2&&!asset.inputs[0].two_layer,
+        "a missing blender page must not remove either instance or the valid sibling");
+    check(std::any_of(asset.export_retention->unsupported_features.begin(),asset.export_retention->unsupported_features.end(),[](const auto& s){return s.starts_with("layered_dependency_missing:block 4:");}),
+        "fallback reports the missing upper-layer dependency against its original block");
+}
+void missing_third_layer_mask_keeps_geometry() {
+    auto p=mixed_fixture();
+    surface_batch_fixture=[](const FileData& cdb,std::span<const StarfieldLitMaterialRequest>) {
+        ++batches;
+        auto q=projected_two(cdb);auto& third=q.third_layer.emplace();
+        third.layer=q.layers[1];third.blender=q.blender;third.mask=q.blender_mask;
+        third.mask.logical_path="textures/third-stage-missing.dds";
+        StarfieldLitMaterial single;single.base.source=cdb.source;
+        single.bindings[0]={LitBindingKind::authored_constant,"",{.3f,.2f,.1f,1},{}};
+        return std::vector<StarfieldSurfaceProjection>{q,single};
+    };
+    const auto cdb=file("materials/export.cdb");const auto out=export_load(p,*cdb);
+    const auto& asset=*out.scene.models.at(0).asset;
+    check(out.scene.draw_sources.size()==4&&asset.base.surfaces.size()==2&&!asset.inputs[0].two_layer,
+        "a missing third-layer stage mask must keep the source geometry and sibling surface");
+    const auto& notes=asset.export_retention->unsupported_features;
+    check(std::any_of(notes.begin(),notes.end(),[](const auto& s){return s.starts_with("material_semantics_degraded:three_layer->layer0:block 4:");}),
+        "three-layer fallback must name the correct source expression");
 }
 void model_local_admission_controls() {
     const auto cdb=file("materials/export.cdb");
@@ -269,7 +331,7 @@ int main(int argc,char** argv) {
     try {
         degraded_tangent_controls();
         if(argc!=2||std::string_view(argv[1])!="--tangent-only") {
-            retention_controls();budget_and_absent_controls();model_local_admission_controls();
+            geometry_only_retry();retention_controls();budget_and_absent_controls();missing_second_layer_dependency_keeps_geometry();missing_third_layer_mask_keeps_geometry();model_local_admission_controls();
             model_preflight_controls();cached_draw_bounds_controls();shared_single_controls();
         }
         std::cout<<"PASS "<<checks<<" export retention controls\n";return 0;

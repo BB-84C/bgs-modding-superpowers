@@ -184,6 +184,14 @@ int main() {
         }
         for(const auto* old:{"inspect","render-asset","inspect-material","inspect-mesh","inspect-geometry","render-geometry","inspect-membership","help","capabilities"})
             reject({old,"--model","A","meshes/a.nif","0"});
+        auto proxy=valid();proxy.push_back("--overview-proxy");
+        reset();const auto preview=run(proxy);
+        check(preview.status==0 && preview.text.find("bgs-scene-map-models/v1")!=std::string::npos &&
+              preview.text.find("test_io")!=std::string::npos && reads==1 && loads==0 && stages==0,
+              "overview scan must expose a per-model read failure without drawing");
+        proxy.push_back("--overview-proxy");reject(proxy);
+        auto render_proxy=valid("render-diagnostic-scene");
+        render_proxy.insert(render_proxy.end(),{"--out","memory-output","--overview-proxy"});reject(render_proxy);
         auto missing_out=valid("render-diagnostic-scene");reject(missing_out);
         for(const auto& pair:std::vector<std::pair<std::string,std::string>>{{"--device","hardware"},{"--width","0"},{"--height","4097"},
             {"--width","1.5"},{"--yaw-deg","nan"},{"--pitch-deg","inf"},{"--span","0"},{"--target-x","0"}}) {

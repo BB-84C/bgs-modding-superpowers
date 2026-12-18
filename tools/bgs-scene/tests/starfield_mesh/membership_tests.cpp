@@ -335,6 +335,13 @@ void unsupported_and_validation() {
 
     graph = base(); block(graph, 9, "OpaqueExtra"); graph.objects[0].extra_refs = {9, 100};
     rejects("unsupported_membership", [&] { build_starfield_normal_membership(graph, 0); });
+    auto extra_only=base(); block(extra_only,9,"UnknownExtraData"); extra_only.objects[0].extra_refs={9,100};
+    rejects("unsupported_membership",[&]{build_starfield_normal_membership(extra_only,0);});
+    const auto projected=build_starfield_normal_membership(extra_only,0,true);
+    check(projected.handled&&projected.bsx_block==100&&projected.ignored_root_extras==std::vector<uint32_t>{9},
+        "export records ignored ExtraData and still applies the first actual BSX");
+    extra_only.objects[0].child_slots={9};
+    rejects("unsupported_membership",[&]{build_starfield_normal_membership(extra_only,0,true);});
     graph.objects[0].extra_refs = {100, 9};
     check(build_starfield_normal_membership(graph, 0).handled, "opaque extra after first BSX cannot change first match");
     graph.objects[0].extra_refs = {9};

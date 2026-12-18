@@ -13,12 +13,14 @@ from __future__ import annotations
 import json
 from enum import StrEnum
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Any
 
 import typer
 
 from ..archive_order import Game
 from ..asset_resolver import AssetResolutionError, AssetResolver
+from ..bgs_archive import ArchiveExecutableUnavailable
 from ..conflict_resolver import resolve_tree
 from ..mod_enumerator import enumerate_archive_member_paths
 from ..profile import read_profile
@@ -330,6 +332,7 @@ def resolve_assets(
         bool,
         typer.Option("--rebuild-cache", help="ignore any cached index and rebuild it"),
     ] = False,
+    scene_cache: Annotated[bool, typer.Option('--scene-cache', hidden=True)] = False,
     output_format: FormatOpt = OutputFormat.JSON,
 ) -> None:
     """Resolve logical Data paths to their winning mod/archive, offline.
@@ -343,6 +346,7 @@ def resolve_assets(
     if data_dir is None and root is None:
         raise typer.BadParameter("one of --root or --data-dir is required")
     logical_paths = _collect_paths(path_option, paths_file)
+    start = perf_counter()
     try:
         if data_dir is not None:
             resolver = AssetResolver.from_data_dir(
@@ -359,10 +363,14 @@ def resolve_assets(
                 game=game,
                 cache_dir=cache_dir,
                 use_cache=not rebuild_cache,
+                compact_index=scene_cache and not rebuild_cache,
             )
-    except (AssetResolutionError, FileNotFoundError, ValueError) as error:
+    except (ArchiveExecutableUnavailable, AssetResolutionError, FileNotFoundError, ValueError) as error:
         raise typer.BadParameter(str(error)) from error
 
+    if scene_cache and cache_dir and root and not rebuild_cache:
+        resolver.member_store = cache_dir / 'members'
+    indexed = perf_counter()
     resolutions = resolver.resolve(logical_paths, collect_losers=collect_losers)
     texture_report: dict[str, Any] | None = None
     if include_nif_textures:
@@ -370,16 +378,15 @@ def resolve_assets(
         # material file (FO4 BGSM/BGEM, Starfield .mat). Level 2: those materials
         # reference their own texture slots. Starfield materials are CDB-keyed, so
         # their texture resolution belongs to starfield-world; we only carry the file.
-        first = resolver.referenced_assets(resolutions)
+        first = resolver.referenced_assets(resolutions, materialize=materialize)
         extra_paths: list[str] = [*first["textures"], *first["materials"]]  # type: ignore[list-item]
         per_file: dict[str, Any] = dict(first["per_file"])  # type: ignore[arg-type]
         material_files: list[str] = list(first["materials"])  # type: ignore[arg-type]
         if material_files:
             material_resolutions = resolver.resolve(material_files, collect_losers=collect_losers)
             resolutions = [*resolutions, *material_resolutions]
-            second = resolver.referenced_assets(material_resolutions)
-            for logical, found in second["per_file"].items():  # type: ignore[union-attr]
-                per_file[logical] = found
+            second = resolver.referenced_assets(material_resolutions, materialize=materialize)
+            per_file.update(second["per_file"])  # type: ignore[arg-type]
             extra_paths.extend(second["textures"])  # type: ignore[arg-type]
         texture_paths = sorted({path for path in extra_paths if path.endswith(".dds")})
         other_paths = sorted({path for path in extra_paths if not path.endswith(".dds")})
@@ -403,8 +410,9 @@ def resolve_assets(
     if frozen_root is not None:
         resolver.frozen_root = frozen_root
         resolver.compare_frozen_root(resolutions)
+    resolved = perf_counter()
     if materialize is not None:
-        resolver.materialize(resolutions, materialize)
+        resolver.materialize([r for r in resolutions if not r.materialized], materialize)
     elif frozen_root is not None:
         for resolution in resolutions:
             resolution.finalize_hashes()
@@ -422,7 +430,15 @@ def resolve_assets(
         "sources": [resolution.to_wire() for resolution in resolutions],
         "stats": {
             **resolver.stats(resolutions),
+            'timings_s': {'index': round(indexed - start, 3),
+                          'resolve_and_dependencies': round(resolved - indexed, 3),
+                          'freeze_remaining': round(perf_counter() - resolved, 3)},
+            'archive_probes': resolver.archive_probes,
+            'archive_members_reused': resolver.members_reused,
+            'archive_extract_calls': getattr(resolver.reader, 'extract_calls_count', None),
             "cache": {
+                'loose_seconds': round(resolver.cache_stats.loose_seconds, 3),
+                'archive_seconds': round(resolver.cache_stats.archive_seconds, 3),
                 "hit": resolver.cache_stats.hit,
                 "mods_reused": resolver.cache_stats.mods_reused,
                 "mods_rescanned": resolver.cache_stats.mods_rescanned,

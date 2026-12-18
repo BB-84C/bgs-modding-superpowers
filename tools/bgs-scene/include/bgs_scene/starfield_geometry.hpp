@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bgs_scene/asset.hpp"
+#include <map>
 
 namespace bgs::scene {
 struct StarfieldMeshSlot {
@@ -19,11 +20,18 @@ struct StarfieldGeometryBinding {
     std::array<StarfieldMeshSlot, 4> mesh_slots;
     bool static_lighting_property{};
     Json metadata;
+    // Bone palette in the shape's own space; the ordinary NIF hierarchy still
+    // applies exactly once. External bone names come from the shape's SkinAttach.
+    std::vector<Mat4> bind_skin_transforms;
+    bool race_skeleton_bound{};
 };
 // Raw bytes only; no resource IO, default-first selection, shader evaluation,
 // controller execution, inline geometry, skinning or guessed parent paths.
 StarfieldGeometryBinding read_starfield_geometry_binding(const FileData& nif,
-    uint32_t geometry_block, uint32_t mesh_slot);
+    uint32_t geometry_block, uint32_t mesh_slot, bool preview_allow_unnamed_material = false,
+    const FileData* race_skeleton = nullptr, const std::map<std::string,Mat4>* idle = nullptr);
+// Normalized preview identity, never a source path or CDB lookup request.
+inline constexpr std::string_view starfield_unnamed_preview_material="materials/__bgs_preview__/unnamed.mat";
 Json starfield_geometry_binding_to_json(const StarfieldGeometryBinding&);
 
 // Explicit CDB remains shared/const at the caller; the provider resolves only

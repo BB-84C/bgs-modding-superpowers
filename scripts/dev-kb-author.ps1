@@ -120,4 +120,4 @@ if (-not $SkipMaterialize) {
 }
 Write-Host '  4. Push to main, then vendor pull:' -ForegroundColor Yellow
 Write-Host "       git push origin main" -ForegroundColor Yellow
-Write-Host "       git -C 'D:\Starfield MO2\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main" -ForegroundColor Yellow
+Write-Host "       git -C '<MO2_ROOT>\.opencode\vendor\bgs-modding-superpowers' pull --ff-only origin main" -ForegroundColor Yellow

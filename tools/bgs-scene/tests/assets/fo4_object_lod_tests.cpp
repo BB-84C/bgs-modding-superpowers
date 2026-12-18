@@ -19,18 +19,21 @@ void av(Wire& w,uint32_t name,float ty=0,float sc=1,uint32_t extra_count=0,uint3
     w.u32(14);w.f(0);w.f(ty);w.f(0);for(float v:{1.f,0.f,0.f,0.f,1.f,0.f,0.f,0.f,1.f})w.f(v);w.f(sc);w.u32(nil);
 }
 struct Knobs {
-    uint32_t bs{130}, descriptor_low{0x00430205}, first_start{0}, subsegments{0}, effect{5}, shader{6}, tex_count{10};
+    uint32_t bs{130}, descriptor_low{0x00430205}, descriptor_high{0x0001b000}, first_start{0}, subsegments{0}, effect{5}, shader{6}, tex_count{10};
     uint16_t bad_index{2}, flags{4844};
     uint32_t extra_count{}, extra_ref{12}, extra_name{3}, extra_value{0x01234567};
     bool extra_wrong_type{}, held_bad_index{}, hold_all{};
+    // xLODGen lays out the same half XYZ/UV and packed normal/tangent lanes and
+    // appends one 4-byte authored vertex-colour lane (descriptor 0x0003b00005430206).
+    bool vertex_color{};
     size_t extra_size{8};
 };
 Wire fixture(Knobs k={}) {
     std::vector<Wire> b(k.extra_count?13:12);
     for(uint32_t i:{0u,8u}) {
         auto& q=b[i];const bool held=i==0||k.hold_all;av(q,2,1,4,held?k.extra_count:0,k.extra_ref);for(unsigned a=0;a<4;++a)q.f(1);
-        q.u32(nil);q.u32(k.shader);q.u32(i==0?k.effect:nil);q.u32(k.descriptor_low);q.u32(0x0001b000);q.u32(1);q.u16(3);q.u32(66);
-        for(unsigned u=0;u<3;++u){q.u16(u==1?0x3c00:0);q.u16(u==2?0x3c00:0);q.u16(0xbc00);q.u16(0x7e00);q.u16(0x3800);q.u16(0x3400);q.u32(0x81818181);q.u32(0x80808080);}
+        q.u32(nil);q.u32(k.shader);q.u32(i==0?k.effect:nil);q.u32(k.descriptor_low);q.u32(k.descriptor_high);q.u32(1);q.u16(3);q.u32(uint32_t(66+(k.vertex_color?12:0)));
+        for(unsigned u=0;u<3;++u){q.u16(u==1?0x3c00:0);q.u16(u==2?0x3c00:0);q.u16(0xbc00);q.u16(0x7e00);q.u16(0x3800);q.u16(0x3400);q.u32(0x81818181);q.u32(0x80808080);if(k.vertex_color)q.u32(0x80808080);}
         q.u16(0);q.u16(i==0&&k.held_bad_index?9:k.bad_index);q.u16(1);
         q.u32(2);q.u32(2);q.u32(2);q.u32(k.first_start);q.u32(1);q.u32(nil);q.u32(k.subsegments);
         q.u32(0);q.u32(0);q.u32(nil);q.u32(0);
@@ -77,6 +80,25 @@ void tests(){
     }
     rejects("unsupported_format",[&]{load_fo4_terrain_land(p,p.input->source.logical_path);});
     rejects("unsupported_format",[&]{load_fo4_asset(p,p.input->source.logical_path);});
+    // xLODGen's object LOD descriptor adds one authored vertex-colour lane. The
+    // shared lanes keep their offsets, the colour lane is dropped (no consumer in
+    // this projection) and recorded per shape instead of costing the whole tile.
+    Memory color(Knobs{.descriptor_low=0x05430206,.descriptor_high=0x0003b000,.vertex_color=true});
+    auto c=load_fo4_object_lod(color,color.input->source.logical_path);
+    check(c.parts.size()==2&&c.ignored_vertex_colors==std::vector<uint32_t>({8,0}),"record every colour-lane shape");
+    check(c.parts[0].vertices.size()==3&&c.parts[0].vertices[1].position.x==1.f&&c.parts[0].vertices[1].uv.y==.25f&&c.parts[0].indices==std::vector<uint32_t>{0,2,1},
+        "shared XYZ/UV lanes keep their offsets next to the colour lane");
+    check(c.parts[0].vertices[0].position.z==-1.f&&c.parts[0].indices.size()==3,"geometry counts unaffected by the extra lane");
+    auto cj=fo4_object_lod_to_json(c);const auto ctext=cj.dump();
+    check(ctext.find("\"ignored_vertex_colors\":[8,0]")!=std::string::npos,"wire colour-lane degradation list");
+    check(ctext.find("colour lanes are dropped")!=std::string::npos,"scope states the dropped lane");
+    // Only the two authored layouts are qualified: an unknown lane is refused, and
+    // the colour stride must really be present in the vertex stream.
+    for(auto k:{Knobs{.descriptor_high=0x0003b000},Knobs{.descriptor_low=0x05430206}}){
+        Memory u(k);rejects("unsupported_feature",[&]{load_fo4_object_lod(u,u.input->source.logical_path);});
+    }
+    Memory short_lane(Knobs{.descriptor_low=0x05430206,.descriptor_high=0x0003b000});
+    rejects("malformed_input",[&]{load_fo4_object_lod(short_lane,short_lane.input->source.logical_path);});
 }
 void partial_tests(){
     Memory plain;auto full=load_fo4_object_lod_partial(plain,plain.input->source.logical_path);

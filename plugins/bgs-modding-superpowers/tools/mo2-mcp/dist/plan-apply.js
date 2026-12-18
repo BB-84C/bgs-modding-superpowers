@@ -117,6 +117,7 @@ export async function runPlanMode(handler, args, ctx, cache, _snapshots) {
             args,
             diff: built.diff,
             affectedFiles: built.affectedFiles,
+            warnings: built.warnings,
             lease,
             leaseLockTargetHashes,
             binding: ctx.binding ? bound : undefined,
@@ -138,6 +139,7 @@ export async function runPlanMode(handler, args, ctx, cache, _snapshots) {
             lease_token: lease.token,
             diff: built.diff,
             affected_files: built.affectedFiles,
+            warnings: rec.warnings ?? [],
             expires_at: new Date(rec.expiresAt).toISOString(),
         },
     };
@@ -228,6 +230,7 @@ export async function runApplyMode(handler, args, ctx, cache, snapshots) {
                 mode: "apply",
                 plan_id: rec.planId,
                 snapshot_id: rec.snapshotId,
+                warnings: rec.warnings ?? [],
                 ...result,
             },
         };

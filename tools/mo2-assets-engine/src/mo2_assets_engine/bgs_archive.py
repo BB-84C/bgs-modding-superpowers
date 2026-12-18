@@ -23,17 +23,50 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-DEFAULT_EXECUTABLE = Path(r"D:\RE\.dsh\tools\bgs-archive\bgs-archive.exe")
 _EXECUTABLE_ENV = "BGS_ARCHIVE_EXE"
+
+if os.name == 'nt':
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _basic_info = ctypes.WinDLL('kernel32', use_last_error=True).GetFileInformationByHandleEx
+    _basic_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _basic_info.restype = wintypes.BOOL
+
+
+def archive_stamp(path: Path) -> tuple[int, int, int, int]:
+    """Detect repacks even when an installer restores size and mtime.
+
+    Windows stat().st_ctime is creation time, not NTFS ChangeTime. FileBasicInfo
+    exposes the latter without reading the archive payload. Use one revision for
+    directory tables, spelling and the extracted bytes.
+    """
+    stat = path.stat()
+    changed = stat.st_ctime_ns
+    if os.name == 'nt':
+        with path.open('rb') as stream:
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            info = (ctypes.c_int64 * 5)()  # four LARGE_INTEGER times + attributes/padding
+            if not _basic_info(handle, 0, info, ctypes.sizeof(info)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            changed = info[3]
+    return stat.st_size, stat.st_mtime_ns, stat.st_ino, changed
 
 
 class ArchiveToolError(RuntimeError):
     """bgs-archive was missing, failed, or answered something unusable."""
+
+
+class ArchiveExecutableUnavailable(ArchiveToolError):
+    """Archive lookup cannot run without the configured executable."""
 
 
 @dataclass(frozen=True)
@@ -73,22 +106,24 @@ class BgsArchiveReader:
         timeout_seconds: float = 300.0,
         runner: Callable[[list[str]], str] | None = None,
     ) -> None:
-        resolved = executable or os.environ.get(_EXECUTABLE_ENV) or DEFAULT_EXECUTABLE
-        self.executable = Path(resolved)
+        resolved = executable or os.environ.get(_EXECUTABLE_ENV) or shutil.which("bgs-archive")
+        # Keep loose-file resolution usable even when the optional archive CLI is absent.
+        self.executable = Path(resolved) if resolved else None
         self.timeout_seconds = timeout_seconds
         self._runner = runner
-        self._list_cache: dict[tuple[str, int, int], list[ArchiveMember]] = {}
-        # archive key -> {normalized path: stored path}, pruned to keep memory bounded
-        self._original_names: dict[str, dict[str, str]] = {}
+        self.extract_calls_count = 0
+        self._list_cache: dict[tuple[str, int, int, int, int], list[ArchiveMember]] = {}
+        # Keep only spellings that differ from the normalized key. The disk index
+        # seeds these too, so a warm extract never has to re-list a large archive.
+        self._original_names: dict[tuple[str, int, int, int, int], dict[str, str]] = {}
 
     # -- public API -----------------------------------------------------
     def list_members(self, archive_path: Path) -> list[ArchiveMember]:
         archive_path = Path(archive_path)
         try:
-            stat = archive_path.stat()
+            key = (str(archive_path).lower(), *archive_stamp(archive_path))
         except FileNotFoundError as error:
             raise ArchiveToolError(f"archive not found: {archive_path}") from error
-        key = (str(archive_path).lower(), stat.st_size, stat.st_mtime_ns)
         cached = self._list_cache.get(key)
         if cached is not None:
             return cached
@@ -114,61 +149,58 @@ class BgsArchiveReader:
                     original_path=raw_path,
                 )
             )
-        self._remember_originals(str(archive_path).lower(), originals)
+        self._original_names[key] = {k: v for k, v in originals.items() if k != v}
         self._list_cache[key] = members
         return members
 
-    def _remember_originals(self, key: str, originals: dict[str, str]) -> None:
-        while len(self._original_names) >= 8:
-            self._original_names.pop(next(iter(self._original_names)))
-        self._original_names[key] = originals
+    def seed_spellings(self, path: Path, stamp: list[int], names: dict[str, str]) -> None:
+        self._original_names[(str(path).lower(), stamp[0], stamp[1], stamp[2], stamp[3])] = names
+
+    def _spellings(self, archive_path: Path) -> dict[str, str]:
+        key = (str(archive_path).lower(), *archive_stamp(archive_path))
+        if key not in self._original_names:
+            self.list_members(archive_path)
+        return self._original_names.get(key, {})
 
     def original_path_for(self, archive_path: Path, logical_path: str) -> str:
         """Stored spelling of a member (what `extract --filter` matches)."""
-        key = str(archive_path).lower()
         normalized = normalize_logical_path(logical_path)
-        mapping = self._original_names.get(key)
-        if mapping is None:
-            mapping = {}
-            for member in self.list_members(archive_path):
-                mapping.setdefault(member.path, member.original_path or member.path)
-            self._remember_originals(key, mapping)
-        return mapping.get(normalized, logical_path)
+        return self._spellings(archive_path).get(normalized, normalized)
+
+    def extract_members(self, archive_path: Path, paths: list[str], out_dir: Path) -> dict[str, Path]:
+        """Extract literal alternatives only, into an empty, caller-owned staging directory."""
+        originals = self._spellings(archive_path)
+        spellings = [originals.get(p, p) for p in paths]
+        if not paths or any(normalize_logical_path(name) != p
+                            for p, name in zip(paths, spellings, strict=True)):
+            raise ArchiveToolError('not a literal archive group')
+        # globset on Windows treats backslashes as separators, not escapes.
+        # A singleton character class quotes even the brackets in '[a].nif'.
+        literals = [re.sub(r'[*?\[\]{},]', lambda m: '[' + m[0] + ']', s.replace('\\', '/'))
+                    for s in spellings]
+        pattern = literals[0] if len(paths) == 1 else '{' + ','.join(literals) + '}'
+        payload = self._invoke(['extract', '--json', '--out', str(out_dir), '--filter', pattern, str(archive_path)])
+        data = payload.get('data') or {}
+        returned = {normalize_logical_path(p) for p in data.get('paths', [])}
+        files = {normalize_logical_path(p.relative_to(out_dir).as_posix()): p
+                 for p in out_dir.rglob('*') if p.is_file()}
+        if data.get('extracted_count') != len(paths) or returned != set(paths) or files.keys() != returned:
+            raise ArchiveToolError('archive group did not return exactly the requested members')
+        return files
 
     def extract_member(self, archive_path: Path, logical_path: str, out_dir: Path) -> Path:
         """Extract one member into `out_dir` and return the written file path."""
         archive_path = Path(archive_path)
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        # The stored spelling matters: `extract --filter` is case-sensitive and FO4
-        # BA2s keep the original case.
-        stored_path = self.original_path_for(archive_path, logical_path)
-        payload = self._invoke(
-            ["extract", "--json", "--out", str(out_dir), "--filter", stored_path, str(archive_path)]
-        )
-        data = payload.get("data")
-        count = data.get("extracted_count") if isinstance(data, dict) else None
-        if not isinstance(count, int) or count < 1:
-            raise ArchiveToolError(
-                f"bgs-archive extracted nothing for {logical_path!r} from {archive_path.name}"
-            )
         wanted = normalize_logical_path(logical_path)
-        for candidate in out_dir.rglob("*"):
-            if not candidate.is_file():
-                continue
-            relative = normalize_logical_path(candidate.relative_to(out_dir).as_posix())
-            if relative == wanted:
-                return candidate
-        # The filter is a glob, so a pattern match may produce a differently-cased
-        # path than requested; fall back to the first extracted file.
-        extracted = [path for path in out_dir.rglob("*") if path.is_file()]
-        if extracted:
-            return extracted[0]
-        raise ArchiveToolError(f"bgs-archive reported {count} extracted file(s) but wrote none")
+        return self.extract_members(archive_path, [wanted], out_dir)[wanted]
 
     # -- internals ------------------------------------------------------
     def _invoke(self, arguments: list[str]) -> dict[str, Any]:
-        stdout = self._run([str(self.executable), *arguments])
+        if arguments[0] == 'extract':
+            self.extract_calls_count += 1
+        stdout = self._run([str(self.executable) if self.executable else "bgs-archive", *arguments])
         try:
             payload = json.loads(stdout)
         except json.JSONDecodeError as error:
@@ -181,8 +213,10 @@ class BgsArchiveReader:
     def _run(self, command: list[str]) -> str:
         if self._runner is not None:
             return self._runner(command)
-        if not self.executable.exists():
-            raise ArchiveToolError(
+        if self.executable is None:
+            raise ArchiveExecutableUnavailable(f"bgs-archive not found on PATH; set {_EXECUTABLE_ENV} to its executable path")
+        if not self.executable.is_file():
+            raise ArchiveExecutableUnavailable(
                 f"bgs-archive not found at {self.executable}; set {_EXECUTABLE_ENV} to its path"
             )
         try:
@@ -193,6 +227,7 @@ class BgsArchiveReader:
                 encoding="utf-8",
                 errors="replace",
                 timeout=self.timeout_seconds,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 check=False,
             )
         except OSError as error:

@@ -3,6 +3,9 @@
   "workspaceRoot": null,
   "nodeExe": null,
   "pythonExe": null,
+  "sceneGodot": null,
+  "sceneAdapterIndex": null,
+  "sceneDeviceName": null,
   "runtimeRoot": null,
   "stockExecutable": null,
   "allowedStockRoots": []

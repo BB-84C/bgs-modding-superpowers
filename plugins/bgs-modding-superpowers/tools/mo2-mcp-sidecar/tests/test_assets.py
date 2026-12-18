@@ -165,6 +165,85 @@ def test_assets_resolve_file_exposes_winning_owner_mod_at_top_level(tmp_path):
     assert result["winner"]["source_type"] == "loose"
 
 
+@pytest.mark.parametrize("malformed", [None, "Display", "Archive"], ids=["valid-ini", "malformed-display", "malformed-archive"])
+def test_assets_resolve_file_keeps_enabled_mod_projection(tmp_path, malformed):
+    from configparser import ParsingError
+
+    from mo2_mcp_sidecar.world import WorldCache
+
+    mods = tmp_path / "mods"
+    profile = tmp_path / "profiles" / "Default"
+    profile.mkdir(parents=True)
+    (profile / "modlist.txt").write_text(
+        "-Disabled\n+High\n+Missing_separator\n+Middle\n+Low\n", encoding="utf-8"
+    )
+    (profile / "plugins.txt").write_text("", encoding="utf-8")
+    ini = profile / "StarfieldCustom.ini"
+    ini.write_text(
+        "[Display]\n" + ("missingDelimiter\n" if malformed == "Display" else "bValid=1\n")
+        + "[Archive]\nsResourceArchive2List=Fixture.ba2\n"
+        + ("sResourceArchiveList missingDelimiter\n" if malformed == "Archive" else ""),
+        encoding="utf-8",
+    )
+    for root, filename in (
+        (mods / "High", "Fixture.NIF"),
+        (mods / "Middle", "Fixture.nif"),
+        (mods / "Low", "fixture.nif"),
+        (mods / "Disabled", "fixture.nif"),
+        (mods / "Disabled", "disabled-only.nif"),
+        (mods / "Missing_separator", "separator-only.nif"),
+        (mods / "High" / "hidden.mohidden", "hidden.nif"),
+        (tmp_path / "overwrite", "overwrite-only.nif"),
+        (tmp_path / "game" / "Data", "game-only.nif"),
+    ):
+        (root / "meshes").mkdir(parents=True, exist_ok=True)
+        (root / "meshes" / filename).write_bytes(b"fixture")
+    (mods / "High" / "Fixture.ba2").write_bytes(b"container filename only; do not open")
+    (mods / "Low" / "Fixture.ba2").write_bytes(b"container filename only; do not open")
+    (mods / "High" / "meta.ini").write_bytes(b"MO2 metadata, not projected")
+    assets.init_assets(WorldCache(mods_root=mods, game="STARFIELD"))
+
+    def resolve(path):
+        result = assets.assets_resolve_file({"profile_dir": str(profile), "virtual_path": path})
+        assert result.pop("coverage") == "enabled_mod_projected_loose_only"
+        assert result.pop("archive_member_winner") == "unknown"
+        assert result.pop("virtual_path") == path
+        return result
+
+    def names(chain):
+        return [{"mod": name, "source_type": "loose"} for name in chain]
+
+    assert resolve(r"\DaTa\MeSHes\FIXTURE.NIF") == {
+        "relative_path": "meshes/fixture.nif",
+        "winner": names(["High"])[0],
+        "losers": names(["Middle", "Low"]),
+        "is_conflict": True,
+    }
+    assert resolve("Data/Fixture.BA2") == {
+        "relative_path": "fixture.ba2",
+        "winner": names(["High"])[0],
+        "losers": names(["Low"]),
+        "is_conflict": True,
+    }
+    for path in (
+        "meshes/missing.nif", "meshes/disabled-only.nif", "meshes/separator-only.nif",
+        "hidden.mohidden/meshes/hidden.nif", "meshes/overwrite-only.nif",
+        "meshes/game-only.nif", "meta.ini",
+    ):
+        assert resolve(path) == {
+            "relative_path": path, "winner": None, "losers": [], "is_conflict": False,
+        }
+
+    if malformed == "Archive":
+        # The projected read remains independent of invalid archive metadata.
+        with pytest.raises(ParsingError, match="missingDelimiter"):
+            assets.assets_summary({"profile_dir": str(profile)})
+    else:
+        summary = assets.assets_summary({"profile_dir": str(profile)})
+        assert summary["archive_count"] == 1
+        assert summary["unattached_archive_count"] == 0
+
+
 # --- BUG-25: Data/ prefix + case normalization in resolve_file + conflicts ---
 # WL2 Lane 4D found mo2_assets_resolve returned winner=null on a path that
 # definitely existed because mod_enumerator stores paths mod-relative AND
@@ -372,3 +451,63 @@ def test_assets_conflicts_path_prefix_unset_unaffected(tmp_path):
 
     result = assets.assets_conflicts({"profile_dir": str(profile)})
     assert result["total_count"] == 0
+
+
+# --- archive-aware resolution (engine resolver, offline) ---------------------
+
+def _portable_instance(tmp_path):
+    """A portable MO2 instance with one loose asset and no archives."""
+    root = tmp_path / "MO2"
+    (root / "game" / "Data").mkdir(parents=True)
+    (root / "ModOrganizer.ini").write_text(
+        "[General]\n"
+        "gameName=Skyrim Special Edition\n"
+        f"gamePath=@ByteArray({str(root / 'game').replace(chr(92), chr(92) * 2)})\n"
+        "selected_profile=@ByteArray(Default)\n",
+        encoding="utf-8",
+    )
+    profile = root / "profiles" / "Default"
+    profile.mkdir(parents=True)
+    (profile / "modlist.txt").write_text("+Replacer\n", encoding="utf-8")
+    (profile / "plugins.txt").write_text("", encoding="utf-8")
+    (profile / "Skyrim.ini").write_text("[Archive]\n", encoding="utf-8")
+    mod = root / "mods" / "Replacer"
+    (mod / "meshes" / "clutter").mkdir(parents=True)
+    (mod / "meshes" / "clutter" / "table.nif").write_bytes(b"NIF-FROM-MOD")
+    return profile
+
+
+def test_assets_resolve_paths_reports_loose_winner_with_bytes(tmp_path):
+    profile = _portable_instance(tmp_path)
+    assets._RESOLVERS.clear()
+    result = assets.assets_resolve_paths(
+        {"profile_dir": str(profile), "paths": ["MESHES\\Clutter\\Table.nif"]}
+    )
+    assert result["coverage"] == "loose_and_archive_members"
+    source = result["sources"][0]
+    assert source["logical"] == "meshes/clutter/table.nif"
+    assert source["winner"]["kind"] == "loose"
+    assert source["winner"]["mod"] == "Replacer"
+    assert source["bytes"] == len(b"NIF-FROM-MOD")
+    assert result["stats"]["from_loose"] == 1
+
+
+def test_assets_materialize_paths_writes_the_winning_bytes(tmp_path):
+    profile = _portable_instance(tmp_path)
+    assets._RESOLVERS.clear()
+    target = tmp_path / "out"
+    result = assets.assets_materialize_paths(
+        {"profile_dir": str(profile), "paths": ["meshes/clutter/table.nif"], "target_dir": str(target)}
+    )
+    written = target / "meshes" / "clutter" / "table.nif"
+    assert written.read_bytes() == b"NIF-FROM-MOD"
+    assert result["stats"]["materialized"] == 1
+    source = result["sources"][0]
+    assert source["materialized"] == str(written)
+    assert source["sha256"] and len(source["sha256"]) == 64
+
+
+def test_assets_materialize_paths_requires_target_dir(tmp_path):
+    profile = _portable_instance(tmp_path)
+    with pytest.raises(ValueError, match="target_dir"):
+        assets.assets_materialize_paths({"profile_dir": str(profile), "paths": ["a.nif"]})

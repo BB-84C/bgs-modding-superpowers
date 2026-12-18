@@ -50,11 +50,11 @@ class WorldCache:
     def __init__(self, mods_root: Path, game: str) -> None:
         self.mods_root = Path(mods_root)
         self.game = game  # P-B7: passed to engine on each _build
-        self._cache: dict[str, tuple[WorldKey, World]] = {}
+        self._cache: dict[tuple[str, bool], tuple[WorldKey, World]] = {}
         self._build_locks: dict[str, threading.Lock] = {}
         self._registry_lock = threading.Lock()  # guards _build_locks dict mutation
 
-    def _compute_key(self, profile_dir: Path) -> WorldKey:
+    def _compute_key(self, profile_dir: Path, *, projected_only: bool) -> WorldKey:
         modlist = profile_dir / "modlist.txt"
         plugins = profile_dir / "plugins.txt"
         return WorldKey(
@@ -62,7 +62,7 @@ class WorldCache:
             modlist_mtime_ns=modlist.stat().st_mtime_ns if modlist.exists() else 0,
             plugins_mtime_ns=plugins.stat().st_mtime_ns if plugins.exists() else 0,
             content_fingerprint=self._content_fingerprint(modlist),
-            ini_fingerprint=self._ini_fingerprint(profile_dir),
+            ini_fingerprint="" if projected_only else self._ini_fingerprint(profile_dir),
         )
 
     def _content_fingerprint(self, modlist: Path) -> str:
@@ -149,24 +149,40 @@ class WorldCache:
                 self._build_locks[key_str] = lock
             return lock
 
-    def get(self, profile_dir: Path) -> World:
-        """Return cached World or rebuild if mtime changed. Lock coalesces concurrent builds."""
+    def get(self, profile_dir: Path, *, projected_only: bool = False) -> World:
+        """Get the cached full world or the INI-independent projected-file view."""
         key_str = str(profile_dir)
-        lock = self._get_lock(key_str)
-        with lock:
-            current_key = self._compute_key(profile_dir)
-            cached = self._cache.get(key_str)
+        slot = (key_str, projected_only)
+        with self._get_lock(key_str):
+            current_key = self._compute_key(profile_dir, projected_only=projected_only)
+            cached = self._cache.get(slot)
             if cached and cached[0] == current_key:
                 return cached[1]
-            world = self._build(profile_dir)
-            self._cache[key_str] = (current_key, world)
+            world = self._build_projected(profile_dir) if projected_only else self._build(profile_dir)
+            self._cache[slot] = (current_key, world)
             return world
 
     def invalidate(self, profile_dir: Path) -> None:
-        """Explicit invalidation (called by MCP after T2/T3 apply)."""
+        """Explicitly invalidate both views after a T2/T3 apply."""
         key_str = str(profile_dir)
         with self._get_lock(key_str):
-            self._cache.pop(key_str, None)
+            self._cache.pop((key_str, False), None)
+            self._cache.pop((key_str, True), None)
+
+    def _build_projected(self, profile_dir: Path) -> World:
+        from mo2_assets_engine.profile import read_profile  # type: ignore[import-not-found]
+        from mo2_assets_engine.virtual_data_tree import (  # type: ignore[import-not-found]
+            VirtualDataTree,
+            build_projected_loose_providers,
+        )
+
+        profile = read_profile(profile_dir=profile_dir, mods_root=self.mods_root)
+        return World(
+            profile=profile,
+            mods=profile.enabled_mods,
+            game=self.game,
+            tree=VirtualDataTree(file_providers=build_projected_loose_providers(profile)),
+        )
 
     def _build(self, profile_dir: Path) -> World:
         """Build a World by reading profile + constructing a virtual Data tree."""

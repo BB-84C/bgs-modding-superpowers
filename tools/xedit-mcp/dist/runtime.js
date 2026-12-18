@@ -19,6 +19,7 @@ import { makeNavigateAncestryHandler } from "./tools/navigate-ancestry.js";
 import { makeCallHandler } from "./tools/call.js";
 import { refuse } from "./envelope.js";
 import { MCP_ERROR_CODES } from "./types.js";
+import { ExitJournal, observeExit } from './unexpected-exit.js';
 import { launchDaemon, RetainedLaunchError } from "./launch.js";
 import { PendingSaveTracker, dirtyFileNames, pendingSaveLifecycleRisk, refreshPendingSaveAuthority, withPendingShutdownSave, } from "./pending-save.js";
 import { hashArgs } from "./audit-line.js";
@@ -198,7 +199,7 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
     },
     launcherPath: {
         type: "string",
-        description: "Absolute path to xEdit.exe. Override the default <moRoot>/tools/xEdit/xEdit.exe.",
+        description: "Absolute path to xEdit.exe. Omit to use the host-configured shared runtime when available; MO2 can fall back to its local tools/xEdit/xEdit.exe.",
     },
     gameMode: {
         type: "string",
@@ -327,8 +328,67 @@ export class XeditSessionRuntime {
     pendingSaveTracker = new PendingSaveTracker();
     lastFlush;
     notReadyHint = () => lifecycleNotReadyHint(this.state.status, this.daemonRef !== null, this.lastFlush);
+    observeExit;
+    journal;
+    stopObserving;
+    expectedExit = false;
+    unexpectedExit;
+    exitReady;
+    exitAudit;
+    monitor(daemon) {
+        this.stopObserving?.();
+        this.unexpectedExit = undefined;
+        this.expectedExit = false;
+        this.exitAudit = undefined;
+        const journal = this.journal = new ExitJournal(daemon.pid);
+        daemon.adapter = journal.wrap(daemon.adapter);
+        let observed;
+        this.exitReady = new Promise(resolve => { observed = resolve; });
+        this.stopObserving = this.observeExit(daemon.pid, daemon.createdUtcTicks, fact => {
+            if (this.daemonRef === daemon && !this.expectedExit)
+                this.recordUnexpectedExit(fact);
+            observed();
+        });
+    }
+    recordUnexpectedExit(fact) {
+        if (this.unexpectedExit || !this.journal || this.expectedExit)
+            return;
+        const exit = this.unexpectedExit = this.journal.snapshot(fact);
+        this.exitAudit = this.audit.append({ tool: 'xedit_status', argsHash: hashArgs({}), decision: 'warned',
+            ok: false, code: 'unexpected_exit', daemonExited: true, daemonPid: exit.daemonPid, unexpectedExit: exit }).catch(() => { });
+    }
+    // Registry sweeps can win the race against the process-handle observer.
+    // Bound the wait; if the handle could not be pinned report that explicitly.
+    async terminalEvidence() {
+        const journal = this.journal;
+        if (!this.expectedExit && journal && !this.unexpectedExit) {
+            if (this.exitReady)
+                await Promise.race([this.exitReady, new Promise(resolve => setTimeout(resolve, 1000))]);
+            if (journal !== this.journal)
+                return undefined;
+            this.recordUnexpectedExit({ exitCode: null, exitedAt: new Date().toISOString(), timeSource: 'observed' });
+        }
+        const evidence = this.unexpectedExit;
+        await this.exitAudit;
+        if (this.journal === journal) {
+            this.stopObserving?.();
+            this.stopObserving = undefined;
+        }
+        return evidence;
+    }
+    async requestStop(current, force) {
+        this.expectedExit = true;
+        try {
+            await current.stop(force);
+        }
+        catch (e) {
+            this.expectedExit = false;
+            throw e;
+        }
+    }
     constructor(opts) {
         this.id = opts.id;
+        this.observeExit = opts.observeExit ?? observeExit;
         // Every audit row carries the session id so concurrent sessions stay separable.
         const base = opts.audit;
         this.audit = {
@@ -340,6 +400,7 @@ export class XeditSessionRuntime {
     }
     statusFields() {
         return { ...statusFields(this.state, this.daemonRef, this.lastFlush), ...this.referencesFields(),
+            ...(this.unexpectedExit ? { unexpectedExit: this.unexpectedExit } : {}),
             ...(this.target ? { launchMode: this.target.launchMode ?? "mo2" } : {}) };
     }
     /**
@@ -367,6 +428,7 @@ export class XeditSessionRuntime {
     adopt(daemon, target) {
         this.target = target;
         this.daemonRef = daemon;
+        this.monitor(daemon);
         this.launchGeneration += 1;
         this.toolset = buildServerToolset({
             adapter: daemon.adapter,
@@ -399,18 +461,23 @@ export class XeditSessionRuntime {
         const daemon = this.daemonRef;
         if (!daemon || (this.state.status !== "ready" && this.state.status !== "starting"))
             return "idle";
-        if (isPidAlive(daemon.pid))
+        if (!this.unexpectedExit && isPidAlive(daemon.pid))
             return "alive";
         const pid = daemon.pid;
+        if (!this.expectedExit)
+            this.recordUnexpectedExit({ exitCode: null, exitedAt: new Date().toISOString(), timeSource: 'observed' });
         this.clearRuntimeState({ status: "failed", error: `daemon pid ${pid} exited unexpectedly`, at: Date.now() });
         return "dead";
     }
     async dispose() {
         if (this.daemonRef) {
             try {
-                await this.daemonRef.stop();
+                await this.requestStop(this.daemonRef);
             }
             catch { /* best effort */ }
+            finally {
+                this.stopObserving?.();
+            }
         }
     }
     /** Drop the published liveness record for this session. */
@@ -418,6 +485,9 @@ export class XeditSessionRuntime {
         forgetXeditSession(this.id);
     }
     clearRuntimeState(next = { status: "not_started" }) {
+        this.stopObserving?.();
+        this.stopObserving = undefined;
+        this.journal = undefined;
         forgetXeditSession(this.id);
         this.launchGeneration += 1;
         this.state = next;
@@ -555,6 +625,7 @@ export class XeditSessionRuntime {
                     return;
                 }
                 this.daemonRef = daemon;
+                this.monitor(daemon);
                 this.toolset = buildServerToolset({
                     adapter: daemon.adapter,
                     sessionId: this.id,
@@ -793,8 +864,15 @@ export class XeditSessionRuntime {
                         this.toolset = null;
                     },
                 });
-                const env = await flush(args);
-                return jsonResult(env, !env.ok);
+                this.expectedExit = true;
+                try {
+                    const env = await flush(args);
+                    return jsonResult(env, !env.ok);
+                }
+                finally {
+                    if (this.daemonRef === current && this.state.status === 'ready')
+                        this.expectedExit = false;
+                }
             }
             if (name === "xedit_stop") {
                 const force = args.force === true;
@@ -912,7 +990,7 @@ export class XeditSessionRuntime {
                     // A normal GUI close invokes SaveChanged on a dirty daemon. After the
                     // narrow discard check, use the pinned no-save stop primitive instead.
                     try {
-                        await current.stop(force || Boolean(discardedFiles?.length));
+                        await this.requestStop(current, force || Boolean(discardedFiles?.length));
                     }
                     catch (e) {
                         if (!current.readOnly)
@@ -1024,7 +1102,7 @@ export class XeditSessionRuntime {
                 }
                 if (current) {
                     try {
-                        await current.stop(force);
+                        await this.requestStop(current, force);
                     }
                     catch (e) {
                         if (!current.readOnly)

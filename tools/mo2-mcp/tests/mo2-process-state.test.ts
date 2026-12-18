@@ -120,12 +120,12 @@ describe("probeMo2Process", () => {
 
   it("invokes pwsh with the mo2Root embedded in the Where-Object filter", async () => {
     setStdout("");
-    await probeMo2Process("B:\\WastelandBlues 2.0");
+    await probeMo2Process("B:\\Fixture Mo2 Root");
     expect(mockExecFile).toHaveBeenCalledTimes(1);
     const args = mockExecFile.mock.calls[0];
     expect(args[0]).toBe("pwsh");
     const psScript = (args[1] as string[])[2];
-    expect(psScript).toContain("B:\\WastelandBlues 2.0");
+    expect(psScript).toContain("B:\\Fixture Mo2 Root");
     expect(psScript).toContain("ModOrganizer*");
   });
 });

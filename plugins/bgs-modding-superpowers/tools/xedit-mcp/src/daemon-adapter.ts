@@ -4,10 +4,20 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 
+// Bulk export streams to a host-owned directory; bound both transports without
+// extending interactive reads. Leave headroom in the 240 s MCP envelope.
+export const WORLD_EXPORT_TIMEOUT_SECONDS = 210;
+
 export interface DaemonCall {
   command: string;
   args?: Record<string, unknown>;
   requestId?: string;
+  /**
+   * Per-call transport budget in seconds. Most commands answer in well under the adapter default, but
+   * `system.build_references` blocks the whole daemon for minutes, so that one call owns a longer
+   * budget instead of raising the default for every call.
+   */
+  timeoutSeconds?: number;
 }
 
 export type NativeEnvelope =
@@ -49,8 +59,17 @@ export function createPowershellAdapter(opts: PowershellAdapterOptions): DaemonA
   if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
     throw new Error(`Invalid timeoutSeconds: ${opts.timeoutSeconds}. Must be a positive finite number.`);
   }
+  const resolveTimeout = (override: number | undefined): number => {
+    if (override === undefined) return timeoutSeconds;
+    if (!Number.isFinite(override) || override <= 0) {
+      throw new Error(`Invalid per-call timeoutSeconds: ${override}. Must be a positive finite number.`);
+    }
+    return override;
+  };
   return {
-    async call({ command, args, requestId }: DaemonCall): Promise<NativeEnvelope> {
+    async call({ command, args, requestId, timeoutSeconds: callTimeoutSeconds }: DaemonCall): Promise<NativeEnvelope> {
+      const callTimeout = resolveTimeout(callTimeoutSeconds ??
+        (command === "world.export_placements" || command === "world.export_terrain" ? WORLD_EXPORT_TIMEOUT_SECONDS : undefined));
       const scratch = opts.scratchDir ?? join(tmpdir(), "xedit-mcp-calls");
       await mkdir(scratch, { recursive: true });
       const fileId = randomUUID();
@@ -81,7 +100,7 @@ export function createPowershellAdapter(opts: PowershellAdapterOptions): DaemonA
           "--response-file",
           resPath,
           "--timeout-seconds",
-          String(timeoutSeconds),
+          String(callTimeout),
         ]);
 
         const raw = await readFile(resPath, "utf8");

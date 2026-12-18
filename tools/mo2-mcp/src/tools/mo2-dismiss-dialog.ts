@@ -186,5 +186,3 @@ registerTool({
   handler: (args, ctx) =>
     routeToPlanApply(handler, args, ctx, ctx.plans, ctx.snapshots) as Promise<unknown>,
 });
-
-

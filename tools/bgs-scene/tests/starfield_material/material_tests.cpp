@@ -24,6 +24,23 @@ void basic() {
     auto badref=file;auto& c=db.chunks.back();for(size_t i=0;i<4;++i)badref.bytes[c.payload()+i]=0xee;
     fails([&]{Database x(badref);x.events({2});},"bad_reference");
 }
+void material_identity_index_parity() {
+    constexpr std::string_view alias="materials/other/native.mat",wrong="materials/tests/blender.mat",duplicate="materials/tests/duplicate.mat";
+    Fixture f;f.indices();f.list(object_info,{
+        Fixture::object(terminal(),1),Fixture::object(terminal(0x8ebe84ff),2),
+        Fixture::object(resource_id(query),3,1),Fixture::object(resource_id(alias),8,1),
+        Fixture::object(resource_id(wrong),21,2),Fixture::object(resource_id(duplicate),22,1),
+        Fixture::object(resource_id(duplicate),33,2),Fixture::object(resource_id("materials/tests/native.dds"),36,1)});
+    auto file=f.build();Database db(file);
+    for(bool indexed:{false,true}) {
+        if(indexed){db.index_material_identities();db.index_material_identities();}
+        require(find_material_target(db,query)==3,"look up the full .mat identity despite same-name DDS");
+        require(find_material_target(db,alias)==8,"retain directory identity for a same-basename .mat");
+        fails([&]{find_material_target(db,duplicate);},"ambiguous_material");
+        fails([&]{find_material_target(db,wrong);},"unsupported_material_type");
+        fails([&]{find_material_target(db,"materials/tests/missing.mat");},"material_not_found");
+    }
+}
 void ordered() {
     Fixture f;f.indices();auto cls=f.cls("BSMaterial::Color",{{"x",0xffffff11},{"y",0xffffff10},{"empty",0xffffff02}});
     f.list(object_info,{Fixture::object(terminal(),1),Fixture::object(resource_id(query),2,1),Fixture::object({10,20,30},3,2)});
@@ -142,4 +159,4 @@ void additional_boundaries() {
     Node heavy=std::make_shared<Value>();heavy->bytes.resize(16000016);fails([&]{retained_units(heavy);},"cdb_budget");
 }
 }
-int main(){try{basic();ordered();epochs_and_allocation();indexed_event_parity();scalars_and_defensive();typed_links();derived();additional_boundaries();std::cout<<"PASS "<<assertions<<" semantic assertions\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL after "<<assertions<<": "<<e.what()<<'\n';return 1;}}
+int main(){try{basic();material_identity_index_parity();ordered();epochs_and_allocation();indexed_event_parity();scalars_and_defensive();typed_links();derived();additional_boundaries();std::cout<<"PASS "<<assertions<<" semantic assertions\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL after "<<assertions<<": "<<e.what()<<'\n';return 1;}}

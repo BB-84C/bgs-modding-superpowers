@@ -34,6 +34,8 @@ double starfield_btd_height_world_z(double header_lo, double header_hi, uint16_t
 Json starfield_btd_world_frame();
 
 Json inspect_starfield_btd_layout(ResourceProvider&, std::string_view logical_btd);
+// Return the raw 128x128 parent tile containing a centered cell (not tile) coordinate.
+Json inspect_starfield_btd_height_lod(ResourceProvider&, std::string_view logical_btd, int32_t x, int32_t y, int32_t lod);
 
 // A single raw LOD0 cell from the supported centered BTDB v6 5x5 profile.
 // The result carries the raw codes plus the native world frame of that cell; it contains

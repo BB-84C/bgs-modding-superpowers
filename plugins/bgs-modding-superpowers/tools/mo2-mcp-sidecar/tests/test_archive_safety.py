@@ -109,7 +109,7 @@ def test_safe_member_rejects_nested_parent_traversal(tmp_path):
 def test_safe_7z_targets_ignore_absolute_build_root_directory_marker(tmp_path):
     infos = [
         _SevenZipInfo(
-            "D:/awesome-bgs-mod-master/.opencode/artifacts/mo2-mcp/acceptance/fixtures/_build/simple",
+            "D:/fixture/archive-test/acceptance/fixtures/_build/simple",
             is_directory=True,
         ),
         _SevenZipInfo("textures", is_directory=True),
@@ -219,7 +219,7 @@ def test_extract_7z_ignores_py7zr_absolute_build_root_marker(tmp_path):
         z.write(
             source_root,
             arcname=(
-                "D:/awesome-bgs-mod-master/.opencode/artifacts/mo2-mcp"
+                "D:/fixture/archive-test"
                 "/acceptance/fixtures/_build/simple"
             ),
         )

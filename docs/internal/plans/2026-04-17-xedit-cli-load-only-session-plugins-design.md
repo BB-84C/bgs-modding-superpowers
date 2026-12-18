@@ -10,12 +10,12 @@ The caller or agent provides the desired plugin set for a launch, `xedit-cli` ma
 
 This design is scoped to the active worktree:
 
-- `D:\awesome-bgs-mod-master\.worktrees\xedit-step1-hooks`
+- `<REPO_ROOT>\.worktrees\xedit-step1-hooks`
 
 It continues to use the shared project assets under the repository root for real verification:
 
-- `D:\awesome-bgs-mod-master\.artifacts\mo2`
-- `D:\awesome-bgs-mod-master\.artifacts\TES5Edit-source` only as a source reference, not as the primary implementation target for this slice
+- `<REPO_ROOT>\.artifacts\mo2`
+- `<REPO_ROOT>\.artifacts\TES5Edit-source` only as a source reference, not as the primary implementation target for this slice
 
 ## Problem Statement
 
@@ -188,12 +188,12 @@ Different plugin-set scenarios may still be tested, but they should be treated a
 
 ### Shared verification assets, not primary edit targets
 
-- `D:\awesome-bgs-mod-master\.artifacts\mo2`
-- `D:\awesome-bgs-mod-master\.artifacts\TES5Edit-source`
+- `<REPO_ROOT>\.artifacts\mo2`
+- `<REPO_ROOT>\.artifacts\TES5Edit-source`
 
 ### Explicit non-target for this slice
 
-- `D:\TES5Edit-contrib`
+- `<XEDIT_CHECKOUT>`
 
 That clean xEdit fork is for future upstream contribution work and should not be mixed into this repository slice.
 

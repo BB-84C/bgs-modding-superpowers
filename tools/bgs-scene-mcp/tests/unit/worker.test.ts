@@ -4,6 +4,7 @@ import {
   buildWorkerArgv,
   classifyWorkerFailure,
   normalizeCamera,
+  normalizeCapturePoses,
   parseWorkerStdout,
   sessionRefusalSummary,
   SessionTable,
@@ -81,6 +82,26 @@ describe("buildWorkerArgv", () => {
     expect(flagValue(buildWorkerArgv(config(), "close"), "--exit-timeout")).toBe("60");
   });
 
+  test("capture sends ordered poses in one worker request, keeping legacy argv unchanged", () => {
+    const first = { eye: [1, 2, 3], look_at: [0, 0, 0], fov: 65 };
+    const second = { eye: [2, 3, 4], look_at: [1, 2, 2] };
+    const poses = normalizeCapturePoses([first, second]);
+    const argv = buildWorkerArgv(config(), "capture", { poses, fastCapture: true });
+    expect(argv).toContain("--fast");
+    expect(JSON.parse(flagValue(argv, "--poses")!)).toEqual([first, second]);
+    expect(buildWorkerArgv(config(), "capture")).not.toContain("--poses");
+    for (const bad of [[], Array(9).fill(first), [{ ...first, up: [0, 0, 1] }],
+      [{ ...first, eye: [0, 1, 1e80] }], [{ ...first, fov: 0 }]]) {
+      expect(() => normalizeCapturePoses(bad)).toThrow(/pose/);
+    }
+  });
+
+  test("winning record updates bind to the current daemon and never send an untrusted package path", () => {
+    const argv = buildWorkerArgv(config(), "apply-records", { records: ["Patch.esp:05000800", "Patch.esp:0005ED9A"], xeditPid: 420 });
+    expect(argv.slice(-6)).toEqual(["--xedit-pid", "420", "--record", "Patch.esp:05000800", "--record", "Patch.esp:0005ED9A"]);
+    expect(argv).not.toContain("--batch");
+  });
+
   test("apply-records and world-capture carry their batch/config pins", () => {
     const records = buildWorkerArgv(config(), "apply-records", { batch: "D:\\work\\batch.json" });
     expect(flagValue(records, "--batch")).toBe("D:\\work\\batch.json");
@@ -101,8 +122,20 @@ describe("buildWorkerArgv", () => {
     expect(flagValue(argv, "--cdb")).toBe("D:\\cache\\materialsbeta.cdb");
     expect(flagValue(argv, "--bgs-archive")).toBe("D:\\tools\\bgs-archive.exe");
     expect(argv).toContain("--bounded-starfield-cell");
+    expect(flagValue(argv, "--ready-timeout")).toBe("1250");
     expect(argv.filter(arg => arg === "--asset-archive")).toHaveLength(2);
     expect(argv).not.toContain("--root");
+  });
+
+  test("interior FOV and long-view startup budget survive view and keep-session", () => {
+    for (const keepSession of [true, false]) {
+      const argv = buildWorkerArgv(config(), "view", { game: "starfield", xeditPid: 123,
+        cell: "0006BB29", cdb: "materials.cdb", root: "frozen", exporter: "export.exe", fov: 59, keepSession });
+      expect(flagValue(argv, "--fov")).toBe("59");
+      expect(flagValue(argv, "--ready-timeout")).toBe("480");
+      expect(flagValue(argv, "--asset-time-budget")).toBe("650");
+      expect(argv.includes("--keep-session")).toBe(keepSession);
+    }
   });
 
   test("missing required extras fail before spawning", () => {
@@ -132,6 +165,15 @@ describe("classifyWorkerFailure", () => {
     expect(classifyWorkerFailure(4, "", "timeout").code).toBe("worker_timeout");
     expect(classifyWorkerFailure(5, "", "process").code).toBe("worker_process");
     expect(classifyWorkerFailure(9, "", "boom").code).toBe("worker_crash");
+  });
+
+  test("keeps GPU memory facts structured and does not expose raw diagnostics", () => {
+    const detail = { adapterIndex: 1, deviceName: "NVIDIA GPU", freeMiB: 22, requiredMiB: 2048,
+      processes: [{ name: "python.exe", pid: 12 }], phase: "preflight" };
+    const output = JSON.stringify({ ok: false, code: "gpu_memory_unavailable", error: "GPU 1 is full", detail });
+    const failed = classifyWorkerFailure(5, "", `private log\n${output}\n`);
+    expect(failed).toMatchObject({ code: "gpu_memory_unavailable", message: "GPU 1 is full", detail });
+    expect(JSON.stringify(failed)).not.toContain("private log");
   });
 
   test("keeps a bounded stderr tail", () => {
@@ -289,6 +331,24 @@ describe("buildWorkerArgv view", () => {
     expect(argv).not.toContain("--root");
     expect(argv).not.toContain("--record");
     expect(argv).not.toContain("--cell");
+  });
+
+  test("a profile-backed worldspace view forwards the MO2 source and archive tool", () => {
+    const workerConfig = config({ sessionId: "sv_1" });
+    const assetSource = `mo2:${workerConfig.workRoot}\\GameMO2:Default`;
+    const archive = `${workerConfig.productRoot}\\bin\\bgs-archive.exe`;
+    const base = {
+      game: "fallout4", xeditPid: 4242, worldspace: "0000003C", grid: [6, 6, 8, 8],
+      dataDir: `${workerConfig.workRoot}\\Game\\Data`,
+      exporter: `${workerConfig.productRoot}\\bin\\bgs-scene-export.exe`, out: `${workerConfig.workRoot}\\out`,
+    };
+    const argv = buildWorkerArgv(workerConfig, "view", { ...base, assetSource, bgsArchive: archive, jobTimeout: 1800 });
+    expect(flagValue(argv, "--asset-source")).toBe(assetSource);
+    expect(flagValue(argv, "--bgs-archive")).toBe(archive);
+    // Omitting profile and archive options must not synthesize them.
+    const stock = buildWorkerArgv(workerConfig, "view", base);
+    expect(stock).not.toContain("--asset-source");
+    expect(stock).not.toContain("--bgs-archive");
   });
 
   test("rejects a worldspace view without a grid or a Data directory", () => {

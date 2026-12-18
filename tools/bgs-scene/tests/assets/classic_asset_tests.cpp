@@ -43,7 +43,7 @@ Wire shape(uint32_t shader,bool colors=false) {
 Wire shader(uint32_t textures) {
     Wire w;w.mark("subtype");w.u32(0);net(w,none);w.mark("flags1");w.u32(0x80000000);w.mark("flags2");w.u32(1);
     w.mark("uv");w.f(.25f);w.f(-.5f);w.f(2);w.f(3);w.mark("textures");w.u32(textures);
-    w.f(0);w.f(0);w.f(0);w.f(1);w.mark("clamp");w.u32(2);w.mark("alpha");w.f(1);
+    w.mark("emissive");w.f(0);w.f(0);w.f(0);w.f(1);w.mark("clamp");w.u32(2);w.mark("alpha");w.f(1);
     w.mark("refraction");w.f(0);w.mark("glossiness");w.f(31.5f);
     w.f(.25f);w.f(.5f);w.f(.75f);w.f(1.5f);for(unsigned i=0;i<2;++i)w.f(0);return w;
 }
@@ -144,6 +144,33 @@ Json particle_bounds() {
     return results;
 }
 void decal_projection() {
+    for(bool ng:{false,true})for(bool rgb:{false,true})for(bool alpha:{false,true})for(bool test:{false,true}) {
+        Fixture f;f.blocks[1]=shape(2,true);
+        auto& mesh=f.blocks[1];mesh.patch(mesh.at["vertices"]+28,0xdf051225u);
+        auto& prop=f.blocks[2];prop.patch(prop.at["flags1"],0x80000000u|(alpha?8:0));
+        prop.patch(prop.at["flags2"],1u|(rgb?32:0));
+        if(test)f.add_alpha(512,78);else f.rebuild();
+        Memory provider(f);const auto a=ng?load_skyrim_ng_asset(provider,"meshes/classic.nif"):load_skyrim_se_classic_asset(provider,"meshes/classic.nif");
+        const auto& s=a.surfaces.at(0);
+        check(s.vertex_rgb==rgb&&s.vertex_alpha==(test&&alpha),"BS100 lighting channels need independent authorization");
+        if(rgb||(test&&alpha))check(s.rgba8.size()==3&&s.rgba8[0]==std::array<uint8_t,4>{37,18,5,223},"RGBA bytes stay in NIF order");
+        else check(s.rgba8.empty(),"inert vertex data must not tint a draw");
+    }
+    // Oil puddle: both Decal/Dynamic Decal, tested depth without writes,
+    // NiAlphaProperty SRC_ALPHA/INV_SRC_ALPHA, material opacity exactly one.
+    for(bool ng:{false,true})for(bool test:{false,true})for(bool both:{false,true}) {
+        Fixture source;
+        auto& prop=source.blocks[2];
+        prop.patch(prop.at["flags1"],both?0x8e400189u:0x86400189u);
+        prop.patch(prop.at["flags2"],0x00208020u);
+        source.add_alpha(uint16_t(4333|(test?512:0)),70);
+        Memory reader(source);
+        const auto layer=ng?load_skyrim_ng_asset(reader,"meshes/classic.nif"):load_skyrim_se_classic_asset(reader,"meshes/classic.nif");
+        const auto& m=layer.surfaces.at(0).material;
+        check(m.preview_alpha_blend==(both&&!test)&&m.alpha_test==(!both||test),"double-flag decal requires source-over without an authored test");
+        if(both&&!test)check(m.alpha==1&&m.z_test&&!m.z_write,"decal opacity and depth state must survive");
+        if(test)check(m.alpha_test_ref_authored&&m.alpha_test_ref==70,"decal test must retain its threshold");
+    }
     // Blend on, test off: the draw keeps its alpha but is cut at 0.5, and the projection is
     // recorded per block instead of painting a dark sheet where the fringe used to be.
     Fixture blended;blended.add_alpha(1);
@@ -173,6 +200,16 @@ void decal_projection() {
             "the rejection counts the skipped decal");
     }
 }
+void glass_projection() {
+    Fixture f;f.blocks[2].patch(f.blocks[2].at["alpha"],std::bit_cast<uint32_t>(.25f));f.add_alpha(1);
+    for(bool ng:{false,true}) {
+        Memory p(f);
+        const auto a=ng?load_skyrim_ng_asset(p,"meshes/classic.nif"):load_skyrim_se_classic_asset(p,"meshes/classic.nif");
+        const auto& m=a.surfaces.at(0).material;
+        check(m.preview_alpha_blend&&m.alpha_blend&&!m.alpha_test&&m.z_test&&!m.z_write&&m.alpha==.25f,
+              "NiAlpha blend plus BSLighting fractional alpha survives for TES5 glass");
+    }
+}
 void refraction_projection() {
     // One drawable surface and one refraction plane in the same asset. The
     // first variant matches the fireplace, then isolate the two bits and the
@@ -200,8 +237,174 @@ void refraction_projection() {
               "distortion texture is not consumed as diffuse");
     }
 }
+void pure_glass_and_color_controller() {
+    for(bool fire:{false,true}) {
+        Fixture f;
+        f.blocks[2].patch(f.blocks[2].at["flags1"],0x80000000u|(1u<<(fire?16:15)));
+        f.blocks[2].patch(f.blocks[2].at["alpha"],std::bit_cast<uint32_t>(.25f));
+        f.blocks.emplace_back();f.types.push_back(4);f.extra_types.emplace_back("BSLightingShaderPropertyColorController");f.rebuild();
+        Memory p(f);p.files.erase("textures/synthetic/classic.dds");
+        try {
+            const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");
+            check(!fire&&a.surfaces.size()==1,"only the non-fire refraction object becomes glass");
+            const auto& m=a.surfaces.at(0).material;
+            check(m.preview_alpha_blend&&m.alpha==.25f&&!m.z_write&&m.z_test&&!a.surfaces[0].diffuse,
+                  "glass keeps authored fractional alpha and never fetches the distortion page");
+            for(const auto* note:{"controller_ignored:BSLightingShaderPropertyColorController:block 4","glass_projected_approx:block 1"})
+                check(std::find(a.unconsumed_features.begin(),a.unconsumed_features.end(),note)!=a.unconsumed_features.end(),"exact projection note");
+        } catch(const Error& e){if(!fire||e.code()!="unsupported_feature")throw;++checks;}
+    }
+}
+void transmissive_vs_decal() {
+    for(bool decal:{false,true})for(bool authored_test:{false,true}) {
+        Fixture f;auto& shader=f.blocks[2];
+        shader.patch(shader.at["subtype"],1);
+        shader.patch(shader.at["flags1"],0x80000000u|(decal?(1u<<26):0));
+        f.blocks[3]=textures("textures/synthetic/glasstile.dds");
+        f.add_alpha(uint16_t(4333|(authored_test?512:0)));
+        Memory p(f);p.put("textures/synthetic/glasstile.dds",dds());
+        const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");const auto& m=a.surfaces.at(0).material;
+        check(m.preview_alpha_blend==(!decal&&!authored_test)&&m.alpha_test==(decal||authored_test),
+            "authored source-over glass uses texture alpha even at scalar alpha 1; decal/cutout stay tested");
+    }
+}
+void actor_partition_tests() {
+    // BS100 FaceGen: the partition's first dword is UV, never inline XYZ.
+    Fixture f;f.extra_types={"BSDynamicTriShape","BSDismemberSkinInstance","NiSkinPartition"};
+    f.blocks[3]=textures("Data\\Textures\\Synthetic\\Classic.dds");
+    f.types[1]=4;f.types.push_back(5);f.types.push_back(6);
+    auto& sh=f.blocks[1];sh.patch(sh.at["skin"],4);sh.b.resize(sh.at["descriptor"]);
+    constexpr uint64_t descriptor=(uint64_t(2|64)<<44)|1;
+    sh.u64(descriptor);sh.u16(0);sh.u16(3);sh.u32(0);sh.u32(0);sh.mark("dynamic_size");sh.u32(48);
+    for(int i=0;i<3;++i){sh.f(float(i));sh.f(1);sh.f(float(100+i));sh.f(0);}
+    Wire skin;skin.u32(none);skin.u32(5);skin.u32(0);skin.u32(0);skin.u32(1);skin.u16(0x101);skin.u16(32);
+    Wire part;part.u32(1);part.u32(12);part.u32(4);part.u64(descriptor);
+    for(int i=0;i<3;++i){part.u16(0x3800);part.u16(0x3c00);}
+    part.u16(3);part.u16(1);part.u16(0);part.u16(0);part.u16(0);
+    for(int i=0;i<6;++i)part.u8(0);
+    part.u64(descriptor);part.u16(0);part.u16(1);part.u16(2);
+    f.blocks.push_back(skin);f.blocks.push_back(part);f.rebuild();Memory src(f);
+    const auto actor=load_skyrim_ng_asset(src,"meshes/classic.nif");
+    const auto& face=actor.surfaces.at(0);
+    check(face.material.diffuse_logical=="textures/synthetic/classic.dds",
+        "FaceGen texture dependencies strip only the leading Data component");
+    check(face.vertices.at(2).position.z==102.f&&face.vertices.at(0).uv.x==.5f&&face.indices.at(2)==2,
+        "dynamic actor must pair authored XYZ with partition UV and global triangle indices");
+    // Geometry starts in shape-local space. Move only the vertex selected by
+    // the partition map, through a rotated and scaled root, in world units.
+    auto weighted=f;Wire binding;
+    binding.u32(none);binding.u32(5);binding.u32(0);binding.u32(1);binding.u32(0);
+    binding.u32(1);binding.u16(0x101);binding.u16(32);weighted.blocks[4]=binding;
+    Wire lanes=part;lanes.b.resize(32);
+    lanes.u16(1);lanes.u16(1);lanes.u16(1);lanes.u16(0);lanes.u16(4);lanes.u16(0);
+    lanes.u8(1);lanes.u16(2);lanes.u8(1);lanes.f(1);lanes.f(0);lanes.f(0);lanes.f(0);
+    lanes.u8(0);lanes.u8(1);lanes.u32(0);lanes.u16(0);lanes.u64(descriptor);
+    lanes.u16(0);lanes.u16(1);lanes.u16(2);weighted.blocks[5]=lanes;weighted.rebuild();Memory posed(weighted);
+    Mat4 delta;delta.m[3]=8;
+    auto moving=load_skyrim_actor_asset(posed,"meshes/classic.nif","skyrim-ng",{{"root",delta}});
+    const auto& body=moving.surfaces.front();
+    for(size_t i=0;i<3;++i) {
+        const auto a=transform_point(face.world,face.vertices[i].position);
+        const auto b=transform_point(body.world,body.vertices[i].position);
+        check(b.x-a.x==(i==2?8.f:0.f)&&b.y==a.y&&b.z==a.z,"BS100 must respect partition remap and local basis");
+    }
+    check(std::any_of(moving.unconsumed_features.begin(),moving.unconsumed_features.end(),
+        [](auto& note){return note.starts_with("actor_idle_pose_partial:");}),"untouched vertices must report partial pose");
+    auto wrong=f;wrong.blocks[1].patch(wrong.blocks[1].at["dynamic_size"],32);wrong.rebuild();Memory bad_size(wrong);
+    rejects("malformed_input",[&]{load_skyrim_ng_asset(bad_size,"meshes/classic.nif");});
+    auto bad_skin=f;bad_skin.blocks[4].b.pop_back();bad_skin.rebuild();Memory bad_extent(bad_skin);
+    rejects("malformed_input",[&]{load_skyrim_ng_asset(bad_extent,"meshes/classic.nif");});
+}
+void legacy_vertex_frames() {
+    // A separate NiTriShapeData can omit the entire T/B array or contain a
+    // zero or collinear lane after a good vertex. All must remain drawable.
+    for(bool authored:{false,true}) {
+        Fixture f;f.extra_types={"NiTriShape","NiTriShapeData"};f.types={0,4,2,3,5};
+        Wire shape;av(shape,1);shape.u32(4);shape.u32(none);shape.u64(0);shape.u8(0);shape.u32(2);shape.u32(none);
+        Wire d;d.u32(0);d.u16(3);d.u8(0);d.u8(0);d.u8(1);
+        auto point=[&](float x,float y,float z){d.f(x);d.f(y);d.f(z);};
+        point(0,0,0);point(1,0,0);point(0,1,0);d.u16(authored?0x1001:1);d.u32(0);d.u8(1);
+        point(0,0,1);point(0,0,1);point(1,0,0);
+        if(authored) {
+            point(0,1,0);point(0,0,0);point(1,0,0);
+            point(1,0,0);point(0,1,0);point(0,1,0);
+        }
+        point(0,0,0);d.f(1);d.u8(0);
+        d.f(0);d.f(0);d.f(1);d.f(0);d.f(0);d.f(1);
+        d.u16(0);d.u32(none); // consistency flags, optional additional geometry
+        d.u16(1);d.u32(3);d.u8(1);d.u16(0);d.u16(1);d.u16(2);d.u16(0);
+        f.blocks[1]=std::move(shape);f.blocks.push_back(std::move(d));f.rebuild();Memory m(f);
+        const auto asset=load_skyrim_se_classic_asset(m,"meshes/classic.nif");
+        const auto& frames=asset.surfaces.at(0).frames;
+        check(frames.size()==3,"classic frame count");
+        if(authored)check(frames[0].tangent.y==1&&frames[0].handedness==-1,"valid mirrored authored frame retained");
+        for(const auto& frame:frames) {
+            const auto& a=frame.normal;const auto& b=frame.tangent;
+            check((frame.handedness==1||frame.handedness==-1)&&
+                (a.y*b.z!=a.z*b.y||a.z*b.x!=a.x*b.z||a.x*b.y!=a.y*b.x),"classic fallback frame must pass export admission");
+        }
+        check(std::find(asset.unsupported_features.begin(),asset.unsupported_features.end(),
+            "shading_frame_admitted_as_default:NiTriShapeData")!=asset.unsupported_features.end(),"fallback logged for missing or bad frames");
+    }
+}
 void tests() {
+    legacy_vertex_frames();
+    {
+        Fixture leaf;leaf.types[0]=4;leaf.extra_types.push_back("BSLeafAnimNode");
+        leaf.blocks[3]=textures("skyrimhd\\build\\pc\\data\\textures\\synthetic\\classic.dds");leaf.rebuild();
+        Memory source(leaf);const auto shrub=load_skyrim_ng_asset(source,"meshes/classic.nif");
+        check(shrub.surfaces.size()==1&&shrub.surfaces.front().material.diffuse_logical=="textures/synthetic/classic.dds",
+            "static leaf node must retain its child and use the real texture after removing the known authoring prefix");
+        // DLC-authored models keep the same redundant build root as the base game
+        // (DLC02 spiky-grass ash variants are the observed case), not only skyrimhd.
+        Fixture ash;ash.types[0]=4;ash.extra_types.push_back("BSLeafAnimNode");
+        ash.blocks[3]=textures("dlc02\\build\\pc\\data\\textures\\synthetic\\classic.dds");ash.rebuild();
+        Memory ash_source(ash);const auto grass=load_skyrim_ng_asset(ash_source,"meshes/classic.nif");
+        check(grass.surfaces.size()==1&&grass.surfaces.front().material.diffuse_logical=="textures/synthetic/classic.dds",
+            "a DLC authoring build root is removed like the base-game one");
+    }
+    {   // The same words deeper in a real texture path are not an authoring root and
+        // must not be rewritten.
+        Fixture f;f.blocks[3]=textures("textures/synthetic/build/pc/data/classic.dds");f.rebuild();
+        Memory p(f);p.put("textures/synthetic/build/pc/data/classic.dds",dds());
+        const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");
+        check(a.surfaces.size()==1&&a.surfaces.front().material.diffuse_logical=="textures/synthetic/build/pc/data/classic.dds",
+            "build/pc/data inside an already-Data-relative path is not a stripped authoring root");
+    }
+    actor_partition_tests();
+    transmissive_vs_decal();
+    {
+        Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags2"],1|(1<<6));
+        s.patch(s.at["emissive"],std::bit_cast<uint32_t>(.5f));s.patch(s.at["emissive"]+12,std::bit_cast<uint32_t>(2.f));
+        Wire tex;tex.u32(3);tex.text("textures/synthetic/classic.dds");tex.text("");tex.text("textures/synthetic/actual_g.dds");
+        f.blocks[3]=std::move(tex);f.rebuild();Memory p(f);p.put("textures/synthetic/actual_g.dds",dds());
+        const auto a=load_skyrim_se_classic_asset(p,"meshes/classic.nif");const auto& s0=a.surfaces.at(0);
+        check(s0.material.emissive&&s0.material.emissive->color.x==.5f&&s0.material.emissive->multiplier==2&&
+              s0.emissive_texture&&s0.emissive_texture->file->source.logical_path=="textures/synthetic/actual_g.dds",
+              "Glow_Map binds slot 2, and carries authored RGB and strength");
+        for(bool ng:{false,true}) {
+            Memory absent(f);
+            const auto fallback=ng?load_skyrim_ng_asset(absent,"meshes/classic.nif"):load_skyrim_se_classic_asset(absent,"meshes/classic.nif");
+            const auto& kept=fallback.surfaces.at(0);
+            check(kept.diffuse&&!kept.material.emissive&&!kept.emissive_texture&&fallback.required_files.size()==2,
+                  "absent glow disables emission but retains diffuse and geometry");
+            check(std::any_of(fallback.unconsumed_features.begin(),fallback.unconsumed_features.end(),[](const auto& note){
+                return note=="optional_texture_missing:glow:textures/synthetic/actual_g.dds";
+            }),"missing glow named in the projection receipt for both TES5 builds");
+        }
+    }
+    for(bool own:{false,true})for(bool glow:{false,true})for(bool page:{false,true}) {
+        Fixture f;auto& s=f.blocks[2];s.patch(s.at["flags1"],0x80000000u|(own?(1u<<22):0));
+        s.patch(s.at["flags2"],1u|(glow?(1u<<6):0));s.patch(s.at["emissive"],std::bit_cast<uint32_t>(.5f));
+        Wire tex;tex.u32(3);tex.text("textures/synthetic/classic.dds");tex.text("");tex.text(page?"textures/synthetic/actual_g.dds":"");
+        f.blocks[3]=std::move(tex);f.rebuild();Memory p(f);p.put("textures/synthetic/actual_g.dds",dds());
+        const auto a=load_skyrim_ng_asset(p,"meshes/classic.nif");const auto& surface=a.surfaces.at(0);
+        check(bool(surface.material.emissive)==(own||(glow&&page)),"nonzero emissive RGB alone never enables emission; glow flag needs its actual slot");
+        check(bool(surface.emissive_texture)==(page&&(own||glow)),"Own_Emit must sample a real authored _g mask even when Glow_Map bit is absent");
+    }
+    pure_glass_and_color_controller();
     decal_projection();
+    glass_projection();
     refraction_projection();
     particle_bounds();
     Fixture f;Memory p(f);auto a=load_skyrim_se_classic_asset(p,"MESHES\\CLASSIC.NIF");

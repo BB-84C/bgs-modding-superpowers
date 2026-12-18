@@ -206,14 +206,14 @@ git commit -m "feat: add live xedit-cli conflict index launch path"
 
 Run `doctor env` against the provided real launcher path.
 
-Run: `pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 doctor env --launcher-path "B:\WastelandBlues 2.0\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat" --game-mode Fallout4`
+Run: `pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 doctor env --launcher-path "<MO2_ROOT>\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat" --game-mode Fallout4`
 Expected: PASS with a compact launcher-aware summary.
 
 **Step 2: Run the real process launch check**
 
 Launch FO4Edit through the CLI and capture the PID.
 
-Run: `pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process launch --launcher-path "B:\WastelandBlues 2.0\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat" --game-mode Fallout4`
+Run: `pwsh -File tools/xedit-cli/bin/xedit-cli.ps1 process launch --launcher-path "<MO2_ROOT>\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat" --game-mode Fallout4`
 Expected: PASS with a real PID in the output.
 
 **Step 3: Run the real process status check**

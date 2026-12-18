@@ -50,7 +50,7 @@ For users who do NOT have a Nexus Premium account (and therefore no APIKEY for t
 
 The agent-friendly free-account workflow is:
 
-1. **Agent surfaces what needs downloading**: lists mods + Nexus URLs + target categories from BB84's `F:\Starfield Mods\<category>\` convention (or whatever the user's download organization is).
+1. **Agent lists the downloads**: give the mod names, Nexus URLs and the user's preferred destination for each archive, for example `<MOD_DOWNLOADS>/<category>/`.
 2. **User manually downloads** via Chrome / Firefox by clicking the "Manual Download" button on each Nexus mod page. Chrome handles Cloudflare WAF, captcha, and the wait timer. Free user accepts 10-30 second wait per file. File lands in user's chosen download path.
 3. **Agent monitors download path** for new archives matching the expected names.
 4. **Agent takes over from the file**:

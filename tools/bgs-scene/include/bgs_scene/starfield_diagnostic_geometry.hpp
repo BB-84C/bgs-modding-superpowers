@@ -22,6 +22,7 @@ struct StarfieldDiagnosticBinding {
 // All retained static external geometries, slot zero. One structural parse;
 // serialized root is included once. No material/shader/visibility evaluation,
 // runtime root reset, REFR placement or engine LOD selection.
-StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData&, uint32_t root_block);
+StarfieldDiagnosticBinding read_starfield_diagnostic_binding(const FileData&, uint32_t root_block,
+    bool preview_ignore_root_extras = false);
 Json starfield_diagnostic_binding_to_json(const StarfieldDiagnosticBinding&);
 } // namespace bgs::scene

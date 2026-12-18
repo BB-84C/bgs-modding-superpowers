@@ -4,13 +4,12 @@ Cold resolution on the Classic pack costs ~30 s: walking 522 mod directories and
 listing every member of 107 BSA/BA2 archives through `bgs-archive`. Both are stable
 between runs, so they are cached and revalidated cheaply:
 
-- the profile signature (modlist.txt / plugins.txt / game INIs: size + mtime) must
-  match, otherwise the whole cache is rebuilt;
-- each mod is re-scanned only when its directory mtime changed (a mod gaining or
-  losing files touches its directory; enabling/disabling it changes modlist.txt);
-- each archive is re-listed only when its file size or mtime changed. Archives are
-  large (gigabytes) so hashing them every run is not an option; size+mtime is the
-  same evidence MO2 itself uses to notice a changed download.
+- the profile signature (modlist.txt / plugins.txt / game INIs: SHA-256 + stat)
+  controls reuse of mod projections; archive precedence is always recomputed;
+- a mod is re-scanned when its root or any visible subdirectory changes (adding
+  or deleting a nested override does not change the root directory mtime);
+- each archive table is keyed by file ID, size, mtime and change time. Verify the
+  individual frozen members rather than hashing gigabytes of unused archive data.
 
 The cache is a single JSON document per (instance root, profile) inside the caller's
 `--cache-dir`. It is a pure accelerator: deleting it, or failing to parse it, simply
@@ -19,18 +18,22 @@ falls back to the cold path.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
+import tempfile
+import zlib
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable
 
-from .bgs_archive import ArchiveMember, BgsArchiveReader
-from .mod_enumerator import enumerate_projected_loose_paths
+from .bgs_archive import ArchiveExecutableUnavailable, BgsArchiveReader, archive_stamp
+from .mod_enumerator import enumerate_data_loose_paths, enumerate_projected_loose_paths
 from .profile import MO2Profile
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 _PROFILE_FILES = (
     "modlist.txt",
     "plugins.txt",
@@ -40,6 +43,8 @@ _PROFILE_FILES = (
     "Fallout4Custom.ini",
     "Fallout.ini",
     "FalloutCustom.ini",
+    "Starfield.ini",
+    "StarfieldCustom.ini",
 )
 
 
@@ -53,6 +58,8 @@ class CacheStats:
     archives_reused: int = 0
     load_seconds: float = 0.0
     save_seconds: float = 0.0
+    loose_seconds: float = 0.0
+    archive_seconds: float = 0.0
 
 
 def cache_file_for(cache_dir: Path, root: Path, profile_dir: Path) -> Path:
@@ -68,34 +75,74 @@ def _stat_tuple(path: Path) -> list[int] | None:
     return [stat.st_size, stat.st_mtime_ns]
 
 
-def _profile_signature(profile_dir: Path) -> dict[str, list[int] | None]:
-    return {name: _stat_tuple(profile_dir / name) for name in _PROFILE_FILES}
+def _profile_signature(profile_dir: Path) -> dict[str, object]:
+    signature: dict[str, object] = {}
+    for name in _PROFILE_FILES:
+        path = profile_dir / name
+        stamp = _stat_tuple(path)
+        signature[name] = [stamp, hashlib.sha256(path.read_bytes()).hexdigest()] if stamp else None
+    return signature
 
 
-def load_index(cache_dir: Path | None, root: Path, profile_dir: Path) -> dict | None:
+def _directories_unchanged(root: Path, directories: dict[str, int]) -> bool:
+    try:
+        return all((root / path).stat().st_mtime_ns == stamp for path, stamp in directories.items())
+    except OSError:
+        return False
+
+
+# A corrupt compressed cache must not expand without bound. Oversized indices
+# are not required for correctness; they can be rebuilt from local providers.
+_MAX_INDEX_BYTES = 256 * 1024 * 1024
+
+
+def load_index(cache_dir: Path | None, root: Path, profile_dir: Path, *, compact: bool = False) -> dict | None:
     if cache_dir is None:
         return None
     path = cache_file_for(cache_dir, root, profile_dir)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if compact:
+            with gzip.open(path.with_suffix('.json.gz'), 'rb') as stream:
+                raw = stream.read(_MAX_INDEX_BYTES + 1)
+            if len(raw) > _MAX_INDEX_BYTES:
+                return None
+            payload = json.loads(raw)
+        else:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, EOFError, zlib.error, json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(payload, dict) or payload.get("version") != CACHE_VERSION:
         return None
     return payload
 
 
-def save_index(cache_dir: Path | None, root: Path, profile_dir: Path, payload: dict) -> float:
+def save_index(cache_dir: Path | None, root: Path, profile_dir: Path, payload: dict,
+               *, compact: bool = False) -> float:
     if cache_dir is None:
         return 0.0
     import time
 
     started = time.monotonic()
     path = cache_file_for(cache_dir, root, profile_dir)
+    raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    if compact:
+        if len(raw) > _MAX_INDEX_BYTES:
+            return 0.0
+        path = path.with_suffix('.json.gz')
+        raw = gzip.compress(raw, compresslevel=1, mtime=0)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".json.tmp")
-    temp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    os.replace(temp, path)
+    with tempfile.NamedTemporaryFile('wb', dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(raw)
+        except BaseException:
+            stream.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
     return time.monotonic() - started
 
 
@@ -143,19 +190,24 @@ def rebuild_index(
         key = mod.name
         cached = cached_mods.get(key)
         files: list[str]
+        directories: dict[str, int] = {}
         if (
             not force
             and cached is not None
+            and cached.get('root') == str(mod.root)
             and cached.get("priority") == mod.priority
             and cached.get("root_stat") == root_stat
             and isinstance(cached.get("files"), list)
+            and isinstance(cached.get('directories'), dict)
+            and _directories_unchanged(mod.root, cached['directories'])
         ):
-            files = cached["files"]  # type: ignore[assignment]
+            files, directories = cached['files'], cached['directories']
             result.stats.mods_reused += 1
         else:
-            files = enumerate_projected_loose_paths(mod)
+            files = enumerate_projected_loose_paths(mod, directories=directories)
             result.stats.mods_rescanned += 1
-        mod_state[key] = {"priority": mod.priority, "root_stat": root_stat, "files": files}
+        mod_state[key] = {'root': str(mod.root), 'priority': mod.priority, 'root_stat': root_stat,
+                          'directories': directories, 'files': files}
         for relative in files:
             result.loose_index.setdefault(relative, []).append(
                 (mod.name, mod.priority, mod.root / relative)
@@ -167,53 +219,71 @@ def rebuild_index(
     for name, priority, root_path in extra_roots:
         root_stat = _stat_tuple(root_path)
         cached = cached_mods.get(name)
-        files: list[str]
         if (
             not force
             and cached is not None
+            and cached.get('root') == str(root_path)
             and cached.get("priority") == priority
             and cached.get("root_stat") == root_stat
             and isinstance(cached.get("files"), list)
+            and isinstance(cached.get('directories'), dict)
+            and _directories_unchanged(root_path, cached['directories'])
         ):
-            files = cached["files"]  # type: ignore[assignment]
+            files, directories = cached['files'], cached['directories']
             result.stats.mods_reused += 1
         else:
-            files = [
-                path.relative_to(root_path).as_posix().lower()
-                for path in sorted(root_path.rglob("*"))
-                if path.is_file()
-            ]
+            directories = {}
+            files = enumerate_data_loose_paths(root_path, directories)
             result.stats.mods_rescanned += 1
-        mod_state[name] = {"priority": priority, "root_stat": root_stat, "files": files}
+        mod_state[name] = {'root': str(root_path), 'priority': priority, 'root_stat': root_stat,
+                           'directories': directories, 'files': files}
         for relative in files:
             result.loose_index.setdefault(relative, []).append((name, priority, root_path / relative))
 
-    cached_archives: dict[str, dict] = {}
-    if signature_ok and isinstance(reuse.get("archives"), dict):
-        cached_archives = reuse["archives"]  # type: ignore[index]
-
+    index_started = time.monotonic()
+    result.stats.loose_seconds = index_started - started
+    # Rank is recomputed from the current profile. Physical archive directories
+    # remain valid across a change in priority if the archive itself is unchanged.
+    cached_archives = (reuse or {}).get('archives', {})
     archive_state: dict[str, dict] = {}
-    for name, archive_path in archives:
-        key = str(archive_path).lower()
-        stat = _stat_tuple(archive_path)
-        cached = cached_archives.get(key)
-        members: dict[str, int | None]
-        if (
-            not force
-            and cached is not None
-            and cached.get("stat") == stat
-            and isinstance(cached.get("members"), dict)
-        ):
-            members = cached["members"]  # type: ignore[assignment]
-            result.stats.archives_reused += 1
-        else:
-            try:
-                members = {member.path: member.size for member in reader.list_members(archive_path)}
-            except Exception:  # noqa: BLE001 - an unreadable archive contributes nothing
-                members = {}
-            result.stats.archives_relisted += 1
-        archive_state[key] = {"name": name, "stat": stat, "members": members}
-        result.members[key] = members
+
+    def index_archive(source: tuple[str, Path]) -> tuple[str, dict, bool]:
+        name, path = source
+        key = str(path).lower()
+        try:
+            stamp = list(archive_stamp(path))
+        except OSError:
+            stamp = None
+        cached = cached_archives.get(key) if isinstance(cached_archives, dict) else None
+        if (not force and stamp and isinstance(cached, dict) and cached.get('stat') == stamp
+                and isinstance(cached.get('members'), dict) and isinstance(cached.get('spellings'), dict)
+                and cached.get('count') == len(cached['members'])
+                and cached.get('spelling_count') == len(cached['spellings'])):
+            if hasattr(reader, 'seed_spellings'):
+                reader.seed_spellings(path, stamp, cached['spellings'])
+            return key, cached, True
+        try:
+            rows = reader.list_members(path)
+        except ArchiveExecutableUnavailable:
+            raise
+        except Exception:  # A transient read failure must not poison the next run.
+            return key, {'members': {}}, False
+        members = {member.path: member.size for member in rows}
+        spellings = {m.path: m.original_path for m in rows if m.original_path and m.original_path != m.path}
+        return key, {'name': name, 'stat': stamp, 'members': members, 'spellings': spellings,
+                     'count': len(members), 'spelling_count': len(spellings)}, False
+
+    # Keep index publication in load order even when small and large BA2s finish out of order.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for key, entry, reused in pool.map(index_archive, archives):
+            if reused:
+                result.stats.archives_reused += 1
+            else:
+                result.stats.archives_relisted += 1
+            if 'stat' in entry:
+                archive_state[key] = entry
+            result.members[key] = entry['members']
+    result.stats.archive_seconds = time.monotonic() - index_started
 
     result.payload = {
         "version": CACHE_VERSION,

@@ -27,9 +27,6 @@ sources:
   - kind: tooling-docs
     ref: TES5Edit-contrib Core/wbDefinitionsCommon.pas
     sectionPath: wbWorldLargeRefs definition (lines 7840-7863; .IncludeFlag(dfNoCopyAsOverride))
-  - kind: project-internal-doc
-    ref: D:\RE\.dsh\artifacts\bgs-classic-crate-writer\REPORT.md
-    sectionPath: 结论 5（RNAM 两条独立拒绝实测）
 lastReviewed: "2026-12-09"
 schemaVersion: 1
 ---

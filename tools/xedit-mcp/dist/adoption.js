@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ownerEvidence } from "./owned.js";
 import { attachStockOwned } from "./owned.js";
-import { readOwnedReceipts } from "./reclaim.js";
+import { hostStillAlive, readOwnedReceipts } from "./reclaim.js";
 import { recordXeditSession, listXeditSessions } from "./session-registry.js";
 import { resolveStockApproval } from "./targets.js";
 import { isPidAlive } from "./runtime.js";
@@ -57,6 +57,13 @@ export async function adoptOrphanedOwnedSessions(add, env = process.env) {
         const owned = record.launchMode === "stock-read-only" || record.launchMode === "stock-owned-edit";
         if (!owned) {
             outcome.skipped.push({ sessionId: record.sessionId, reason: "not an owned-stock session" });
+            continue;
+        }
+        // A shared receipt is not a transfer of ownership. Reclaim already makes
+        // this check, but adoption runs first and its probes reach a live daemon.
+        // In particular the current owner's private patch may be dirty.
+        if (hostStillAlive(record)) {
+            outcome.skipped.push({ sessionId: record.sessionId, reason: `owned by live MCP host ${record.hostPid}` });
             continue;
         }
         if (!isPidAlive(record.daemonPid)) {

@@ -69,6 +69,14 @@ void palette_tests() {
         check(t.format==TextureFormat::Bc5Snorm&&!t.srgb_tagged&&t.file->bytes==f.bytes,"signed raw endpoint facts retained");
         rejects("unsupported_format",[&]{assets::read_dds(std::make_shared<FileData>(f));});
     }
+    auto legacy=fixture(bc5);put(legacy,84,0x55354342); // BC5U, same 16-byte storage
+    block(legacy,128,64,0,all(0));block(legacy,136,160,0,all(0));
+    const auto dds_file=std::make_shared<FileData>(file(legacy));const auto legacy_texture=assets::read_dds(dds_file);
+    check(legacy_texture->format==TextureFormat::Bc5Unorm,"legacy unsigned BC5 remains distinct from signed BC5");
+    const auto n=probe_lit_texel(*legacy_texture,LitRole::normal,0,0,0);
+    const auto x=128.f/255-1,y=320.f/255-1;
+    near(n[0],x);near(n[1],y);near(n[2],std::sqrt(1-x*x-y*y));
+    rejects("unsupported_format",[&]{probe_lit_texel(*legacy_texture,LitRole::color,0,0,0);});
     auto b=fixture();block(b,128,255,0,all(2));
     near(probe_lit_texel(read_lit_dds(file(b),LitRole::roughness),LitRole::roughness,0,0,0)[0],6.0f/7);
     check(std::abs(6.0f/7-218.0f/255)>1e-4f,"interpolation discriminator excludes BC3 integer-alpha decoder");
@@ -123,6 +131,27 @@ void color_tests() {
     near(p[0],(10.0f/255)/12.92f);near(p[2],float(std::pow((128.0/255+0.055)/1.055,2.4)));check(p[3]==1,"linear color alpha");
     put(b,20,8);rejects("unsupported_format",[&]{read_lit_dds(file(b),LitRole::color);});
 }
+void character_color_tests() {
+    auto rgba=fixture(dx10,2,1);put(rgba,8,0x2100f);put(rgba,20,8);put(rgba,128,29);
+    put(rgba,148,0xff0000ff);put(rgba,152,0xffff0000);
+    const auto t=read_lit_dds(file(rgba),LitRole::color);
+    check(t.format==TextureFormat::Rgba8&&t.dxgi_format==29&&t.srgb_tagged&&t.header_bytes==148,
+          "Starfield chargen RGBA8_SRGB keeps the DX10 identity");
+    check(probe_lit_texel(t,LitRole::color,0,1,0)==std::array<float,4>{0,0,1,1},"byte-order and texel stride");
+    put(rgba,20,12);rejects("unsupported_format",[&]{read_lit_dds(file(rgba),LitRole::color);});
+    put(rgba,20,8);rgba.pop_back();rejects("malformed_input",[&]{read_lit_dds(file(rgba),LitRole::color);});
+    for(bool normal:{true,false}) {
+        auto page=fixture(bc1,2,1);page.resize(normal?136:130);
+        put(page,8,0x2100f);put(page,20,normal?8:2);put(page,80,normal?0x80000:0x20000);
+        put(page,84,0);put(page,88,normal?32:8);put(page,92,0xff);
+        if(normal){put(page,96,0xff00);put(page,100,0xff0000);put(page,104,0xff000000);}
+        auto role=normal?LitRole::normal:LitRole::roughness;
+        try {read_lit_dds(file(page),role);throw std::runtime_error("auxiliary texture reinterpreted as BC");}
+        catch(const Error& e) {check(e.code()=="unsupported_format"&&std::string_view(e.what())==
+            "DDS format does not match the lit channel role","only role mismatch enters the channel fallback");}
+        page.pop_back();rejects("malformed_input",[&]{read_lit_dds(file(page),role);});
+    }
+}
 void negatives() {
     for(auto format:{bc4,bc5,bc1,bc3,dx10})for(auto role:{LitRole::color,LitRole::normal,LitRole::roughness,LitRole::metalness,LitRole::occlusion}) {
         const bool allowed=(format==bc5?role==LitRole::normal:format==bc4?uint32_t(role)>=2:role==LitRole::color);
@@ -166,6 +195,6 @@ void negatives() {
 }
 }
 int main() {
-    try{palette_tests();layout_tests();color_tests();negatives();std::cout<<"lit DDS checks: "<<checks<<'\n';return 0;}
+    try{palette_tests();layout_tests();color_tests();character_color_tests();negatives();std::cout<<"lit DDS checks: "<<checks<<'\n';return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

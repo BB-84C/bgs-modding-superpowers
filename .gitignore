@@ -26,11 +26,15 @@ Desktop.ini
 !/.opencode/INSTALL.md
 !/.opencode/bgs-modding-superpowers-helpers.mjs
 
+# Local dependency installation for the tracked marketplace mirror. Runtime
+# packages are installed or materialized, not added to each source revision.
+/plugins/bgs-modding-superpowers/tools/*/node_modules/
+
 # Dev-internal router (per AGENTS.md policy)
 AGENTS.md
 
 # xedit-hook-bridge: ship the DLL from dist/ only. The .pas source lives in
-# the sister xEdit fork (D:\TES5Edit-contrib), and Delphi build leftovers
+# the sister xEdit fork (<XEDIT_CHECKOUT>), and Delphi build leftovers
 # (.dcu / .dproj.local / .identcache / .res) are dev-only artifacts.
 /tools/xedit-hook-bridge/src/
 /tools/xedit-hook-bridge/*.dcu

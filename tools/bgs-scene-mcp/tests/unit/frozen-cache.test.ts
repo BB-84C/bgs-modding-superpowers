@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, existsSync }
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import { frozenCacheKey, frozenCacheRoot, materializeAssetRoot, pruneFrozenCache, tryLeaseCacheEntry } from "../../src/zero-config.js";
+import { frozenCacheKey, frozenCacheRoot, leaseActorCache, leaseExteriorMembers, materializeAssetRoot, pruneFrozenCache, tryLeaseCacheEntry } from "../../src/zero-config.js";
 
 const sessionRecord = (overrides: Record<string, unknown> = {}) => ({
   schema: "xedit-session-registry/v1",
@@ -31,7 +31,7 @@ describe("frozen asset cache", () => {
     expect(frozenCacheKey("skyrim-se-classic", sessionRecord({ dataPath: "D:\\Other\\Data" }), ["meshes/a.nif"])).not.toBe(base);
   });
 
-  const scratch = fileURLToPath(new URL("../../../../.dsh/artifacts/task-270-tests/", import.meta.url));
+  const scratch = process.env.BGS_SCENE_TEST_ROOT || fileURLToPath(new URL("../../../../.dsh/artifacts/task-270-tests/", import.meta.url));
   const roots: string[] = [];
   const setup = () => {
     mkdirSync(scratch, { recursive: true });
@@ -94,6 +94,109 @@ describe("frozen asset cache", () => {
       expect(existsSync(path)).toBe(true);
     } finally { release?.(); }
     expect(pruneFrozenCache(work, new Set(), { maxBytes: 0, now })).toEqual([oldest]);
+  });
+
+  it("reuses stock members across xEdit sessions and invalidates when an archive changes", () => {
+    const work = setup();
+    const dataPath = join(work, "Data");
+    mkdirSync(dataPath);
+    const archive = join(dataPath, "Test.ba2");
+    writeFileSync(archive, "first");
+    const first = sessionRecord({ dataPath });
+    const second = sessionRecord({ dataPath, sessionId: "xs_ccccccc3" });
+    const original = leaseExteriorMembers(work, "starfield", first)!;
+    writeFileSync(join(original.root, "member"), "authored");
+    expect(leaseExteriorMembers(work, "starfield", second)).toBeUndefined();
+    expect(pruneFrozenCache(work, new Set(), { maxBytes: 0 })).not.toContain(original.root);
+    original.release();
+    const warm = leaseExteriorMembers(work, "starfield", second)!;
+    expect(warm.root).toBe(original.root);
+    expect(existsSync(join(warm.root, "member"))).toBe(true);
+    warm.release();
+    writeFileSync(archive, "a different revision and size");
+    const changed = leaseExteriorMembers(work, "starfield", first)!;
+    expect(changed.root).not.toBe(original.root);
+    expect(existsSync(join(changed.root, "member"))).toBe(false);
+    changed.release();
+  });
+
+  it("evicts a cold package, not a recently used sibling or a complete tile in the same stock root", () => {
+    const work = setup();
+    const name = `stock-${"c".repeat(64)}`;
+    const root = join(frozenCacheRoot(work), name);
+    const cold = join(root, "classic-packages", "1".repeat(64));
+    const hot = join(root, "classic-packages", "2".repeat(64));
+    const tile = join(root, "decoded-lod", "fallout4", "a".repeat(24), "commonwealth.4.-8.-4");
+    for (const path of [cold, hot, tile]) {
+      mkdirSync(path, { recursive: true });
+      writeFileSync(join(path, "payload"), "12345678");
+      writeFileSync(join(path, path === tile ? "page.json" : "complete.json"), "{}");
+    }
+    writeFileSync(join(root, ".complete.json"), "{}");
+    utimesSync(join(cold, "complete.json"), 0, (now - 5000) / 1000);
+    const release = tryLeaseCacheEntry(root)!;
+    try {
+      expect(pruneFrozenCache(work, new Set(), { maxBytes: 1, now })).toEqual([]);
+      expect(existsSync(join(cold, "payload"))).toBe(true);
+    } finally { release(); }
+    pruneFrozenCache(work, new Set(), { maxBytes: 22, now });
+    expect(existsSync(cold)).toBe(false);
+    expect(existsSync(join(hot, "payload"))).toBe(true);
+    expect(existsSync(join(tile, "page.json"))).toBe(true);
+    expect(existsSync(join(root, ".complete.json"))).toBe(true);
+  });
+
+  it("trims only cold MO2 members under the profile lease before its index", () => {
+    const work = setup();
+    const name = `mo2-${"e".repeat(20)}`;
+    const root = join(frozenCacheRoot(work), name);
+    const members = join(root, "members");
+    const index = join(root, `mo2-assets-index-${"a".repeat(16)}.json.gz`);
+    const cold = `${"a".repeat(64)}.${"b".repeat(64)}`;
+    const hot = `${"c".repeat(64)}.${"d".repeat(64)}`;
+    mkdirSync(members, { recursive: true });
+    writeFileSync(join(root, ".complete.json"), "{}");
+    writeFileSync(index, "12345");
+    writeFileSync(join(members, cold), "1234");
+    writeFileSync(join(members, hot), "1234");
+    utimesSync(index, 0, (now - 8000) / 1000);
+    utimesSync(join(members, cold), 0, (now - 5000) / 1000);
+    utimesSync(join(members, hot), 0, (now - 1000) / 1000);
+    const release = tryLeaseCacheEntry(root)!;
+    try {
+      expect(pruneFrozenCache(work, new Set(), { maxBytes: 0, now })).toEqual([]);
+      expect(existsSync(join(members, cold))).toBe(true);
+    } finally { release(); }
+    expect(pruneFrozenCache(work, new Set(), { maxBytes: 11, now })).toEqual([`${name}/members/${cold}`]);
+    expect(existsSync(index)).toBe(true);
+    expect(existsSync(join(members, hot))).toBe(true);
+    expect(existsSync(join(root, ".complete.json"))).toBe(true);
+    expect(pruneFrozenCache(work, new Set(), { maxBytes: 11, now })).toEqual([]);
+    pruneFrozenCache(work, new Set(), { maxBytes: 0, now });
+    expect(existsSync(index)).toBe(false);
+    expect(existsSync(join(members, hot))).toBe(false);
+  });
+
+  it("reuses actor data only within the same leased xEdit generation", () => {
+    const work = setup();
+    const session = sessionRecord({ launchMode: 'mo2', readySince: now });
+    const first = leaseActorCache(work, session, 'fallout4')!;
+    expect(leaseActorCache(work, session, 'fallout4')).toBeUndefined();
+    expect(leaseActorCache(work, { ...session, launchMode: 'stock-owned-edit' }, 'fallout4')).toBeUndefined();
+    expect(leaseActorCache(work, { ...session, sessionId: '../outside' }, 'fallout4')).toBeUndefined();
+    writeFileSync(join(first.root, 'appearances.json'), 'test');
+    expect(pruneFrozenCache(work, new Set(), { maxBytes: 0 })).toEqual([]);
+    first.release();
+    const warm = leaseActorCache(work, session, 'fallout4')!;
+    expect(warm.root).toBe(first.root);
+    warm.release();
+    for (const update of [{ readySince: now + 1 }, { daemonPid: 42 }, { sessionId: 'xs_bbbbbbb2' }]) {
+      const other = leaseActorCache(work, { ...session, ...update }, 'fallout4')!;
+      expect(other.root).not.toBe(first.root);
+      other.release();
+    }
+    pruneFrozenCache(work, new Set(), { maxBytes: 0 });
+    expect(existsSync(first.root)).toBe(false);
   });
 
   it("is a no-op when no cache directory exists yet", () => {

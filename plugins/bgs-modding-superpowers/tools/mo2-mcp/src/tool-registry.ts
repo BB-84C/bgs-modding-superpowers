@@ -11,6 +11,12 @@ export interface ToolDef {
   inputSchema: z.ZodTypeAny;
   handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
   tier: "T1" | "T2" | "T3";
+  /**
+   * Optional ceiling override. A tool's tier describes what it can mutate *in MO2*;
+   * a tool that only writes outside the instance (e.g. materializing assets into a
+   * caller-provided directory) can require less than its tier would imply.
+   */
+  requiredCeiling?: "read-only" | "metadata-editable" | "full-control";
 }
 
 const _registry = new Map<string, ToolDef>();

@@ -96,8 +96,13 @@ void terrain(){
     check(a.has_water&&a.water_root==6&&a.water_shapes==std::vector<uint32_t>{7},"skipped water binding reported");
     Memory lod8(Knobs{.water_ordinary=true});const auto water8=load_skyrim_terrain_land(lod8,"skyrim-se-classic",lod8.file->source.logical_path);
     check(water8.water_shapes==std::vector<uint32_t>{7}&&water8.indices==a.indices,"unnamed ordinary water child excluded, never treated as land");
+    // An unknown authored WATER payload is no longer a land fault for either dialect: the land
+    // projection records the branch and drops it; the opt-in WATER reader still gates it strictly.
     Memory wrong_water(Knobs{.water_ordinary=true,.water_shape_name=1});
-    refuses("unsupported_feature",[&]{load_skyrim_terrain_land(wrong_water,"skyrim-ng",wrong_water.file->source.logical_path);});
+    const auto tolerant=load_skyrim_terrain_land(wrong_water,"skyrim-ng",wrong_water.file->source.logical_path);
+    check(!tolerant.water_ignored.empty()&&tolerant.vertices.size()==a.vertices.size(),
+          "unknown authored WATER payload is recorded and dropped, land is preserved");
+    // The strict WATER reader has its own refusals below; this fixture only proves land tolerance.
     Memory dry(Knobs{.water=false,.opaque_word=0});const auto b=load_skyrim_terrain_land(dry,"skyrim-ng",dry.file->source.logical_path);
     check(!b.has_water&&b.vertices[1].position.x==a.vertices[1].position.x,"water absence and opaque word independence");
     refuses("unsupported_game",[&]{load_skyrim_terrain_land(p,"fallout4",p.file->source.logical_path);});
@@ -110,10 +115,15 @@ void terrain(){
     Memory capital(Knobs{.water_ordinary=true,.land_name="Land"});
     const auto upper=load_skyrim_terrain_land(capital,"skyrim-ng",capital.file->source.logical_path);
     check(upper.land_block==1&&upper.shader_block==2&&upper.texture_set_block==3&&upper.indices==a.indices&&upper.texture_slots==a.texture_slots&&upper.water_shapes==std::vector<uint32_t>{7},"NG Land is a distinct authored spelling with the same checked role");
-    for(auto k:{Knobs{.land_name="LAND"},Knobs{.land_name="Water"},Knobs{.subtype=0,.land_name="Land"},Knobs{.water_ordinary=true,.water_shape_name=1,.land_name="Land"}}){
+    for(auto k:{Knobs{.land_name="LAND"},Knobs{.land_name="Water"},Knobs{.subtype=0,.land_name="Land"}}){
         Memory m(k);refuses("unsupported_feature",[&]{load_skyrim_terrain_land(m,"skyrim-ng",m.file->source.logical_path);});
     }
-    refuses("unsupported_feature",[&]{load_skyrim_terrain_land(capital,"skyrim-se-classic",capital.file->source.logical_path);});
+    // A named ordinary WATER child is a water-shape fault, not a land fault (see the tolerance check above).
+    Memory named_water(Knobs{.water_ordinary=true,.water_shape_name=1,.land_name="Land"});
+    check(!load_skyrim_terrain_land(named_water,"skyrim-ng",named_water.file->source.logical_path).water_ignored.empty(),
+          "named ordinary WATER child is recorded and dropped by the land projection");
+    const auto classic_upper=load_skyrim_terrain_land(capital,"skyrim-se-classic",capital.file->source.logical_path);
+    check(classic_upper.indices==upper.indices&&classic_upper.texture_slots==upper.texture_slots&&classic_upper.water_shapes==upper.water_shapes,"Classic stock capital Land keeps the same checked geometry and WATER binding");
     Memory invalid(Knobs{.diffuse="Data\\Textures\\..\\out.dds"});
     refuses("unsafe_path",[&]{load_skyrim_terrain_land(invalid,"skyrim-ng",invalid.file->source.logical_path);});
 }
@@ -163,6 +173,7 @@ void objects(){
     auto& texture=blocks[4];texture.u32(9);texture.text("textures/terrain/synthetic/objects/a.dds");texture.text("textures/terrain/synthetic/objects/a_n.dds");for(int i=0;i<7;++i)texture.text("");
     blocks[5].u32(6);for(int i=0;i<6;++i)blocks[6].f(1);
     Wire wire;wire.raw("Gamebryo File Format, Version 20.2.0.7\n");wire.u32(0x14020007);wire.u8(1);wire.u32(12);wire.u32(7);wire.u32(100);
+    const auto exporter_at=wire.b.size();
     wire.u8(0);wire.u8(0);wire.u8(0);wire.u16(7);
     for(auto t:{"NiNode","BSMultiBoundNode","BSSubIndexTriShape","BSLightingShaderProperty","BSShaderTextureSet","BSMultiBound","BSMultiBoundAABB"})wire.text(t);
     for(int i=0;i<7;++i)wire.u16(uint16_t(i));
@@ -179,11 +190,48 @@ void objects(){
     check(classic["parts"].dump().find("\"indices\":[0,1,2]")!=std::string::npos,"Classic keeps the stored triangle order");
     const auto ng=inspect_skyrim_ng_object_lod(p,key);classic["game"]="skyrim-ng";
     check(classic==ng&&p.reads==std::vector<std::string>{std::string(key),std::string(key)},"only edition differs; no DDS read");
+    // Structural path (generator output): publish what the projection can carry and record
+    // every difference instead of refusing the tile.
+    const auto generated=[&](std::string_view game) {
+        // Keep all shape bytes the same: select a projection from export field 0,
+        // not the local game profile, path, file length or a particular mod name.
+        Memory g;g.file->bytes=p.file->bytes;
+        constexpr char tag[]="LODGen test";
+        auto& bytes=g.file->bytes;bytes[exporter_at]=uint8_t(sizeof(tag));
+        bytes.insert(bytes.begin()+exporter_at+1,tag,tag+sizeof(tag));
+        g.file->source={std::string(key),{},bytes.size(),sha256(bytes)};
+        return inspect_skyrim_object_lod_partial(g,game,key);
+    };
+    auto structural=generated("skyrim-se-classic");
+    const auto structural_text=structural.dump();
+    check(structural_text.find("\"schema\":\"bgs-scene-skyrim-object-lod-degraded/v1\"")!=std::string::npos,
+          "structural path reports its own schema");
+    check(structural_text.find("\"texture_keys\":[\"textures/terrain/synthetic/objects/a.dds\",\"textures/terrain/synthetic/objects/a_n.dds\"")!=std::string::npos,
+          "structural parts keep their authored diffuse and normal keys");
+    check(structural_text.find("\"indices\":[0,1,2]")!=std::string::npos && structural["complete"]==Json(false),
+          "stock tile publishes its stored triangle order and records annotations");
     const auto patch=[&](size_t at,uint32_t v){for(unsigned b=0;b<4;++b)p.file->bytes[at+b]=uint8_t(v>>(b*8));};
+    check(generated("skyrim-ng")["schema"]==Json("bgs-scene-skyrim-object-lod-degraded/v1"),"NG also routes generated tiles by header");
+    auto partial=inspect_skyrim_object_lod_partial(p,"skyrim-ng",key);
+    check(partial["schema"]==Json("bgs-scene-skyrim-object-lod-partial/v1")&&
+          inspect_skyrim_object_lod_partial(p,"skyrim-se-classic",key)["schema"]==partial["schema"],
+          "unmarked tiles retain the authored-normal partial route in both editions");
+    check(partial["parts"].dump().find("\"indices\":[0,1,2]")!=std::string::npos,"static preview accepts a valid authored triangle");
+    const auto pristine=p.file->bytes;
+    const auto index_at=shape_at+shape.b.size()-23; // particle size and 13-byte segment tail follow the six indices bytes
+    p.file->bytes[index_at]=0xff;
+    auto broken=inspect_skyrim_object_lod_partial(p,"skyrim-ng",key);
+    check(broken["parts"]==Json::array()&&broken["omitted_parts"].dump().find("No valid triangles remain")!=std::string::npos,"invalid triangle is omitted rather than poisoning the parser");
+    p.file->bytes=pristine;
     const auto diag=[&]{return inspect_skyrim_classic_object_geometry(p,key);};
     refuses("unsupported_feature",diag); // ordinary flags are not a diagnostic match
     patch(shape_at+12,0x2080000Eu);
     refuses("unsupported_feature",[&]{inspect_skyrim_object_lod(p,"skyrim-se-classic",key);});
+    // The structural path keeps the geometry and records the unqualified AV word.
+    const auto tolerant=generated("skyrim-se-classic");
+    check(tolerant.dump().find("\"indices\":[0,1,2]")!=std::string::npos &&
+          tolerant.dump().find("\"av_dependencies\"")!=std::string::npos,
+          "unqualified AV dependencies degrade instead of refusing the tile");
     auto geometry=diag();
     check(geometry["schema"]==Json("bgs-scene-skyrim-classic-object-geometry/v1")&&geometry["game"]==Json("skyrim-se-classic"),"diagnostic is not ordinary LOD");
     const auto text=geometry["parts"].dump();

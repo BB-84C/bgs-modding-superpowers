@@ -1,3 +1,13 @@
+function recordOf(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+        ? value : undefined;
+}
+function firstBoolean(...values) {
+    for (const value of values)
+        if (typeof value === "boolean")
+            return value;
+    return undefined;
+}
 export async function buildContext(opts) {
     const { adapter, sessionId } = opts;
     const [describeRes, capsRes, filesRes] = await Promise.all([
@@ -28,6 +38,14 @@ export async function buildContext(opts) {
             .filter((s) => s.length > 0)
         : [];
     const supports = (caps.supports ?? {});
+    const startup = recordOf(caps.startup ?? supports.startup);
+    // Contract 0.34 reports the startup reference build as capabilities.startup
+    // .referencesBuilt; older daemons say nothing, and absence must stay distinct
+    // from an explicit false or a -buildrefs launch looks like "not built".
+    const referencesBuilt = firstBoolean(startup?.referencesBuilt, supports.referencesBuilt, startup?.buildRefs);
+    const referencesSource = startup?.referencesBuilt !== undefined ? "capabilities.startup.referencesBuilt"
+        : supports.referencesBuilt !== undefined ? "capabilities.supports.referencesBuilt"
+            : "not_reported";
     const capabilities = {
         contractVersion: String(caps.contractVersion ?? "unknown"),
         // Prefer the friendly `gameName` ("Fallout4") over the internal `gameMode`
@@ -38,6 +56,12 @@ export async function buildContext(opts) {
         supports,
         fetchedAt: new Date().toISOString(),
     };
+    if (referencesBuilt !== undefined) {
+        capabilities.referencesBuilt = referencesBuilt;
+        capabilities.referencesSource = referencesSource;
+    }
+    if (supports.buildRefsOption !== undefined)
+        capabilities.buildRefsOption = supports.buildRefsOption === true;
     // Consent is advertised by the daemon under the supports tree, but NOT at the
     // top level. xEdit r6 places the same boolean under TWO nested keys (both
     // reflect the single `-IKnowWhatImDoing` CLI flag):

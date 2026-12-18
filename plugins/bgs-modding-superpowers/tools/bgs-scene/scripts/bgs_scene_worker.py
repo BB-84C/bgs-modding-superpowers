@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import godot_session  # noqa: E402  (sibling module; no package install)
+import gpu_memory  # noqa: E402
 import bgs_scene_reconnect as reconnect  # noqa: E402
 import world_capture_contract as world_contract  # noqa: E402
 from scene_asset_freeze import missing_logical_paths  # noqa: E402
@@ -67,6 +68,9 @@ CLOSURE = (
     "scene_session_io.gd",
     "scene_control.gd",
     "scene_runtime.gd",
+    "scene_draw_map.gd",
+    "signed_normal_texture.gd",
+    "scene_texture_upload.gd",
     "scene_capture_config.gd",
     "scene_package_validation.gd",
     "scene_json_admission.gd",
@@ -74,12 +78,16 @@ CLOSURE = (
     "scene_residency_package.gd",
     "scene_cell_residency.gd",
     "bgs_preview.gdshader",
+    "position_contrast.gdshaderinc",
 )
 
 #: The finite world-capture job needs only these staged files (world_capture.gd preloads the rest).
 WORLD_CLOSURE = ("project.godot", "world_capture.gd", "scene_json_admission.gd")
-EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd",
-                    "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd")
+EXTERIOR_CLOSURE = ("project.godot", "exterior_view.gd", "lod_ring_layer.gd", "scene_draw_map.gd",
+                    "scene_json_admission.gd", "exterior_camera_clearance.gd", "exterior_water_layer.gd", "signed_normal_texture.gd", "exterior_overview_color.gd",
+                    "exterior_object_lod.gd", "starfield_object_lod.gd", "fo4_object_lod_import.gd", "skyrim_object_lod_import.gd",
+                    "skyrim_terrain_import.gd", "scene_texture_upload.gd", "exterior_two_layer.gd",
+                    "exterior_tree_lod.gd", "exterior_weather.gd", "bgs_preview.gdshader", "position_contrast.gdshaderinc")
 
 DEFAULT_READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
@@ -100,10 +108,33 @@ EXIT_PROCESS = 5
 class WorkerError(ValueError):
     """Bounded diagnostic: a short code plus one message. Never carries payloads."""
 
-    def __init__(self, code, message, *, exit_code=EXIT_USAGE):
+    def __init__(self, code, message, *, exit_code=EXIT_USAGE, detail=None):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.exit_code = exit_code
+        self.detail = detail
+
+
+def gpu_preflight(layout, args, config, payload=0, *, streaming=False):
+    if getattr(args, 'device', 'hardware') != 'hardware':
+        return None
+    name = getattr(args, 'expected_device_name', None) or getattr(args, 'device_name', None)
+    plan = gpu_memory.request(args.adapter_index, name, config, payload, streaming=streaming)
+    detail = gpu_memory.diagnostic(layout, plan, 'preflight')
+    if detail:
+        raise WorkerError(gpu_memory.CODE, gpu_memory.describe(detail), exit_code=EXIT_PROCESS, detail=detail)
+    return plan
+
+
+def check_gpu_readback(layout, plan, reason):
+    if plan and gpu_memory.readback_failed(reason, layout):
+        detail = gpu_memory.diagnostic(layout, plan, 'readback')
+        if isinstance(reason, dict):
+            if reason.get('retryable') is True:
+                detail['retryable'] = True
+            if type(reason.get('readback_errors')) is int:
+                detail['readbackErrors'] = reason['readback_errors']
+        raise WorkerError(gpu_memory.CODE, gpu_memory.describe(detail), exit_code=EXIT_PROCESS, detail=detail)
 
 
 def require(condition, code, message, exit_code=EXIT_USAGE):
@@ -157,6 +188,15 @@ def write_atomic_json(path, value):
         os.fsync(stream.fileno())
     os.replace(pending, path)
     return path
+
+
+def touch_cache_entry(path):
+    """Refresh a leased entry's LRU stamp, never a shared payload or a symlink."""
+    try:
+        if not path.is_symlink() and path.stat().st_nlink == 1:
+            os.utime(path, None)
+    except OSError:
+        pass  # Failure to refresh recency must not fail an otherwise valid view.
 
 
 def pin(path, raw=None):
@@ -416,6 +456,7 @@ def load_scene(scene_path):
         "pin": {"path": str(path), "bytes": len(raw), "sha256": sha256(raw)},
         "scene": {"dataset_id": value["dataset_id"], "revision": int(revision), "entry_sha256": sha256(raw)},
         "game": value.get("game"),
+        "gpu_payload": gpu_memory.payload_bytes(value.get('counts')),
     }
 
 
@@ -487,23 +528,31 @@ def fo4_height_fog(source, scene):
             "density": max(-0.02, min(0.02, density))}
 
 
-def write_preview_settings(stage, projection, fov, near=None, height_fog=None):
+def write_preview_settings(stage, projection, fov, near=None, height_fog=None, starfield_lights=None, native_shadow_roles=None):
     """Stage optional viewer settings separately from the admitted package."""
     payload = {"projection": projection, "fov": float(fov or 75.0)} if projection else {}
     if near is not None and projection:
         payload["near"] = float(near)
     if height_fog is not None:
         payload["height_fog"] = height_fog
+    if starfield_lights is not None:
+        payload["starfield_lights"] = starfield_lights
+    if native_shadow_roles:
+        payload["native_shadow_roles"] = native_shadow_roles
     if payload:
         (Path(stage) / "preview.json").write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
 
 
-def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin):
+def resident_rendering_method(game, starfield_lights):
+    return "forward_plus" if game == "starfield" and (starfield_lights or {}).get("lights") else "mobile"
+
+
+def worker_argv(godot, stage, adapter_index, log_path, startup_path, startup_pin, rendering_method="mobile"):
     return [
         str(godot),
         "--path", str(stage),
         "--rendering-driver", "d3d12",
-        "--rendering-method", "mobile",
+        "--rendering-method", rendering_method,
         "--gpu-index", str(adapter_index),
         "--audio-driver", "Dummy",
         "--xr-mode", "off",
@@ -657,7 +706,31 @@ def _last_lines(path, count=20):
     return lines[-count:]
 
 
-def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, timeout):
+def expand_ready(worker_dir, envelope):
+    """Restore the complete adoption proof, never accepting a sample as the roster."""
+    if 'ready_details' not in envelope:
+        return envelope
+    leaf = Path(worker_dir) / 'ready-details.json'
+    detail = envelope['ready_details']
+    require(isinstance(detail, dict) and isinstance(detail.get('path'), str)
+            and Path(detail['path']) == leaf and type(detail.get('bytes')) is int
+            and 0 < detail['bytes'] <= MAX_FILE, 'ready_details', 'invalid session-local ready detail pin')
+    godot_session.guarded(leaf, 'file')
+    raw = read_bounded(leaf, detail['bytes'])
+    require(len(raw) == detail['bytes'] and sha256(raw) == detail.get('sha256'),
+            'ready_details', 'worker ready detail length/hash mismatch')
+    full = godot_session.strict_json(raw)
+    keys = ('schema', 'session_id', 'scene', 'worker_pid', 'startup_pin', 'device',
+            'state_revision', 'next_sequence', 'control_limits')
+    require(isinstance(full, dict) and all(k in envelope and full.get(k) == envelope[k] for k in keys),
+            'ready_details', 'worker ready detail identity differs from summary')
+    summary = envelope.get('ready_summary')
+    require(isinstance(summary, dict) and summary.get('instances') == len(full['initial_state']['placements']),
+            'ready_details', 'summary does not describe the complete placement table')
+    return dict(full, ready_details=detail, ready_summary=summary)
+
+
+def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, timeout, method="mobile"):
     ready_path = layout["worker"] / "ready.json"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -678,9 +751,10 @@ def wait_for_ready(layout, process, expected_device_name, scene, startup_pin, ti
                     "check --adapter-index/--device-name (no silent fallback)",
                     exit_code=EXIT_PROCESS,
                 )
-            require(device.get("driver") == "d3d12" and device.get("method") == "mobile", "ready_device", "worker is not D3D12/mobile")
+            require(device.get("driver") == "d3d12" and device.get("method") == method,
+                    "ready_device", f"worker is not D3D12/{method}")
             require(device.get("render_loop_enabled") is False, "ready_device", "render loop must stay disabled")
-            return ready
+            return expand_ready(layout['worker'], ready)
         code = process.poll()
         if code is not None:
             raise WorkerError(
@@ -752,20 +826,28 @@ def save_control(layout, control):
     return write_atomic_json(layout["control"], control)
 
 
+_interactive_client = None  # One admitted binding per warm Python process (never shared across processes).
+_interactive_stdio = False
+
+
 def make_client(control):
+    global _interactive_client
     worker_dir = control.get("worker_dir") or str(Path(control["session_dir"]) / "worker")
-    return godot_session.SessionClient(
-        control["work_root"],
-        worker_dir,
-        control["session_id"],
-        control["scene"],
-        tuple(control["protected_paths"]),
-    )
+    args = (control["work_root"], worker_dir, control["session_id"], control["scene"], tuple(control["protected_paths"]))
+    ready = control.get("ready_pin") if _interactive_stdio else None
+    if ready is None:
+        return godot_session.SessionClient(*args)
+    binding = (args, control["pid"], ready)
+    if _interactive_client is None or _interactive_client[0] != binding:
+        _interactive_client = (binding, godot_session.SessionClient(*args, ready_pin=ready))
+    return _interactive_client[1]
 
 
-def exchange(control, layout, op, payload, timeout):
+def exchange(control, layout, op, payload, timeout, phases=None):
     """Publish one immutable request and wait for its response; persist sequence/revision."""
+    began = time.perf_counter_ns()
     client = make_client(control)
+    hits, reads = client.ready_hits, client.ready_reads
     sequence = int(control["next_sequence"])
     request = {
         "schema": SCHEMA_CONTROL_OP,
@@ -777,22 +859,37 @@ def exchange(control, layout, op, payload, timeout):
         "payload": payload,
     }
     raw = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    encoded = time.perf_counter_ns()
     client.submit(raw, sequence)
+    submitted = time.perf_counter_ns()
     deadline = time.monotonic() + timeout
+    response_path = layout["worker"] / "responses" / f"{sequence:08d}.json"
     while True:
-        result = client.result(sequence)
-        if result["status"] == "responded":
-            response = result["response"]
-            break
+        # The worker publishes the complete response by rename. Until then, a
+        # full Client.result() only reparses ready.json and rehashes the same
+        # immutable request; perform the guarded, digest-bound read once it exists.
+        if os.path.lexists(response_path):
+            published = time.perf_counter_ns()
+            result = client.result(sequence)
+            if result["status"] == "responded":
+                response = result["response"]
+                parsed = time.perf_counter_ns()
+                break
         if not pid_alive(control["pid"]):
             raise WorkerError("process_exited", f"worker pid {control['pid']} is gone before response {sequence}", exit_code=EXIT_PROCESS)
         if time.monotonic() > deadline:
             raise WorkerError("timeout", f"no response for {op} sequence {sequence} within {timeout:.0f}s", exit_code=EXIT_TIMEOUT)
-        time.sleep(0.1)
+        time.sleep(0.02 if payload.get("compact") else 0.1)
     control["next_sequence"] = int(response["next_sequence"])
     control["state_revision"] = int(response["state_revision"])
     control["last"] = {"sequence": sequence, "op": op, "ok": response["ok"], "status": response["status"]}
     save_control(layout, control)
+    if phases is not None:
+        phases.update(ipc_request_json=(encoded-began)//1000, ipc_submit=(submitted-encoded)//1000,
+                      ipc_wait=(published-submitted)//1000, ipc_reply_read_parse=(parsed-published)//1000,
+                      ipc_save_control=(time.perf_counter_ns()-parsed)//1000,
+                      ipc_request_bytes=len(raw), ipc_reply_bytes=response_path.stat().st_size,
+                      ready_cache_hits=client.ready_hits-hits, ready_full_reads=client.ready_reads-reads)
     if not response["ok"]:
         raise WorkerError(
             "rejected",
@@ -807,22 +904,86 @@ def png_size(raw):
     return int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
 
 
+def encode_fast_png(rgba, width, height):
+    """Lossless RGBA8 PNG, filter zero and zlib level 1. No color conversion."""
+    import zlib
+    stride = width * 4
+    require(len(rgba) == stride * height, "capture_size", "RGBA8 byte count differs")
+    scanlines = bytearray((stride + 1) * height)
+    for y in range(height):
+        offset = y * (stride + 1) + 1
+        scanlines[offset:offset + stride] = rgba[y * stride:(y + 1) * stride]
+    def chunk(kind, payload):
+        data = kind + payload
+        return struct.pack(">I", len(payload)) + data + struct.pack(">I", zlib.crc32(data))
+    return (PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(scanlines, 1)) + chunk(b"IEND", b""))
+
+
+def fast_capture_png(capture, layout, expected_size):
+    size = capture.get("size")
+    require(isinstance(size, list) and len(size) == 2 and
+            all(godot_session.integer(n, 1, 8192) for n in size) and
+            (expected_size is None or tuple(size) == tuple(expected_size)), "capture_size", "Invalid RGBA dimensions")
+    width, height = map(int, size)
+    pins = capture.get("raw") or {}
+    seq = capture.get("capture_sequence")
+    require(godot_session.integer(seq, 1, 100000), "capture_result", "Missing capture sequence")
+    leaf = f"captures/{int(seq):08d}/colour.rgba8"
+    require(pins.get("path") == leaf and pins.get("bytes") == width * height * 4,
+            "capture_file", "Unexpected RGBA artifact path or size")
+    source = layout["worker"] / leaf
+    start = time.perf_counter_ns()
+    godot_session.guarded(source, "file")
+    rgba = read_bounded(source, width * height * 4)
+    require(len(rgba) == pins["bytes"] and sha256(rgba) == pins.get("sha256"), "capture_file", "RGBA bytes differ from pin")
+    verified = time.perf_counter_ns()
+    png = encode_fast_png(rgba, width, height)
+    encoded = time.perf_counter_ns()
+    budget = capture.get("png_budget_bytes")
+    require(godot_session.integer(budget, 1, 256 * 1024 * 1024) and len(png) <= budget,
+            "capture_output_bound", "Fast PNG exceeds the worker's reservation")
+    path = source.with_suffix(".png")
+    pending = path.with_name(".colour.fast.png.pending")
+    require(not os.path.lexists(path), "capture_file", "PNG publication already exists")
+    with pending.open("xb") as stream:
+        stream.write(png)
+    pending.rename(path)
+    return path, png, {"python_rgba_verify": (verified - start) // 1000,
+                       "python_png_encode": (encoded - verified) // 1000,
+                       "python_png_publish": (time.perf_counter_ns() - encoded) // 1000}
+
+
 def verify_capture(response, layout, expected_size):
     capture = response["result"].get("capture")
     require(isinstance(capture, dict), "capture_result", "capture response has no capture record")
-    png = capture.get("png")
-    require(isinstance(png, dict) and isinstance(png.get("path"), str), "capture_result", "capture response has no PNG pin")
-    path = layout["worker"] / png["path"]
-    require(path.is_file(), "capture_file", "captured PNG is missing")
-    raw = read_bounded(path, 256 * 1024 * 1024)
-    require(len(raw) == png["bytes"] and sha256(raw) == png["sha256"], "capture_file", "captured PNG bytes differ from its pin")
+    phase = dict(capture.get("phase_us") or {})
+    if capture.get("output_mode") == "raw_for_fast_png":
+        path, raw, codec = fast_capture_png(capture, layout, expected_size)
+        phase.update(codec)
+    else:
+        started = time.perf_counter_ns()
+        png = capture.get("png")
+        require(isinstance(png, dict) and isinstance(png.get("path"), str), "capture_result", "capture response has no PNG pin")
+        path = layout["worker"] / png["path"]
+        require(path.is_file(), "capture_file", "captured PNG is missing")
+        raw = read_bounded(path, 256 * 1024 * 1024)
+        require(len(raw) == png["bytes"] and sha256(raw) == png["sha256"], "capture_file", "captured PNG bytes differ from its pin")
+        phase["python_png_verify"] = (time.perf_counter_ns() - started) // 1000
     size = png_size(raw)
     require(size == tuple(capture.get("png_decoded_size", size)), "capture_size", "PNG size differs from decoded size")
     if expected_size is not None:
         require(size == tuple(expected_size), "capture_size", f"capture is {size[0]}x{size[1]}, expected {expected_size[0]}x{expected_size[1]}")
     raw_pin = capture.get("raw") or {}
     shot = {"png": str(path), "bytes": len(raw), "sha256": sha256(raw), "size": list(size),
-            "raw_sha256": raw_pin.get("sha256")}
+            "raw_sha256": raw_pin.get("sha256"), "phase_us": phase,
+            "diagnostic_mode": capture.get("diagnostic_mode", "audit"),
+            "manual_draw_count": capture.get("manual_draw_count", 2)}
+    if isinstance(response['result'].get('live_records'),dict):
+        shot['live_records'] = response['result']['live_records']
+    if isinstance(capture.get("render_performance"), dict):
+        shot["render_performance"] = {**capture["render_performance"],
+                                       "draw_to_capture_us": capture.get("draw_to_capture_us")}
     # An empty frame is published as a degraded capture, never as a session failure; surface the
     # coverage numbers so callers can distinguish "nothing in frame" from "renderer broke".
     if isinstance(capture.get("diagnostic"), dict):
@@ -830,6 +991,31 @@ def verify_capture(response, layout, expected_size):
         shot["diagnostic_degraded"] = bool(capture.get("diagnostic_degraded",
                                                     capture["diagnostic"].get("degraded", False)))
     return shot
+
+
+def verify_capture_poses(response, layout, expected_size, poses):
+    result = response["result"]
+    frames = result.get("frames")
+    require(isinstance(frames, list) and len(frames) == len(poses), "capture_result", "Batch frame count differs from requested poses")
+    shots, last = [], None
+    f32 = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]
+    for i, (frame, pose) in enumerate(zip(frames, poses, strict=True)):
+        require(isinstance(frame, dict) and frame.get("pose_index") == i and
+                frame.get("output_mode") == "raw_for_fast_png" and frame.get("manual_draw_count") == 1 and
+                all(frame.get(k) == response.get(k) for k in ("sequence", "request_id", "state_revision", "scene")),
+                "capture_result", "Batch frame order/request binding differs")
+        sequence = frame.get("capture_sequence")
+        require(godot_session.integer(sequence, 1, 100000) and (last is None or sequence == last + 1),
+                "capture_result", "Batch capture sequences are not consecutive")
+        last = sequence
+        camera = frame.get("camera")
+        fov = f32(pose["fov"]) if "fov" in pose else result.get("base_fov")
+        require(isinstance(camera, dict) and all(camera.get(k) == [f32(x) for x in pose[k]] for k in ("eye", "look_at"))
+                and frame.get("fov") == fov, "capture_result", "Batch frame camera/FOV differs from request")
+        shot = verify_capture({"result": {"capture": frame}}, layout, expected_size)
+        shots.append({"pose_index": i, "capture_sequence": int(sequence),
+                      "camera": camera, "fov": fov, **shot})
+    return shots
 
 
 def state_camera(response):
@@ -859,37 +1045,62 @@ def command_start(args):
         config_path = Path(godot_session.ordinary_path(args.capture_config))
         require(config_path.is_file(), "capture_config", "--capture-config must be an existing file")
         config_pin = pin(config_path)
-        resolution = read_json(config_path).get("resolution") or {}
+        config_value = read_json(config_path)
+        resolution = config_value.get("resolution") or {}
         expected_size = (resolution.get("width"), resolution.get("height")) if resolution else None
     else:
         config_value = build_capture_config(args.device, args.width, args.height, args.msaa, camera)
         config_pin = write_new_json(layout["capture_config"], config_value)
         expected_size = (config_value["resolution"]["width"], config_value["resolution"]["height"])
+    # Publishing startup.json signals a possibly live child to the MCP cleanup
+    # guard, so an admission refusal must happen before this handoff.
+    gpu = gpu_preflight(layout, args, config_value, getattr(args, 'gpu_payload', 0) or loaded['gpu_payload'])
     stage_pins = stage_project(product_root, layout["stage"])
     write_preview_settings(layout["stage"], getattr(args, "projection", None),
-                           getattr(args, "fov", None), getattr(args, "near", None), height_fog)
+                           getattr(args, "fov", None), getattr(args, "near", None), height_fog,
+                           getattr(args, "starfield_lights", None), getattr(args, "native_shadow_roles", None))
     startup = build_startup(layout, loaded, config_pin, args.expected_device_name, args.session_id)
     startup["lifecycle"] = lifecycle
     startup_pin = write_new_json(layout["startup"], startup)
     prepare_profile(layout)
-    argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin)
+    starfield_lights = getattr(args, "starfield_lights", None)
+    method = resident_rendering_method(loaded["game"], starfield_lights)
+    argv = worker_argv(godot, layout["stage"], args.adapter_index, layout["log"], layout["startup"], startup_pin, method)
     started = time.time()
     process = spawn_resident_worker(argv, layout, lifecycle, getattr(args, "detachable", True))
     try:
         hidden = hide_process_windows(process.pid)
-        ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin, args.ready_timeout)
+        ready = wait_for_ready(layout, process, args.expected_device_name, loaded["scene"], startup_pin,
+                               args.ready_timeout, method)
+        if method == "forward_plus":
+            setup = (ready.get("setup") or {}).get("starfield_lights") or {}
+            authored_count = len(starfield_lights["lights"])
+            require((ready.get("device") or {}).get("method") == method and
+                    len(setup.get("active") or []) == authored_count,
+                    "starfield_lights", f"Forward+ worker did not enable all {authored_count} authored light placements")
         observed_fog = (ready.get("setup") or {}).get("preview_fog")
         if height_fog is not None:
             require(isinstance(observed_fog, dict) and observed_fog.get("mode") == height_fog["mode"],
                     "fo4_height_fog", "worker did not adopt the FO4 height-fog preview")
-    except BaseException:
+    except BaseException as error:
         process.kill()
+        if isinstance(error, WorkerError):
+            check_gpu_readback(layout, gpu, error)
         raise
     finally:
         process.close()
     nodes = (ready.get("members") or {}).get("nodes") or {}
     instances = sorted({node.get("instance_id") for node in nodes.values()
                         if isinstance(node, dict) and isinstance(node.get("instance_id"), str) and node.get("instance_id")})
+    if Path(args.scene).name == "scene-set.json":
+        members = ready.get("members") or {}
+        ids = members.get("instance_ids")
+        placements = (ready.get("initial_state") or {}).get("placements") or {}
+        require(members.get("scope") == "cell-set-member-digest-v1" and isinstance(ids, list)
+                and len(ids) == len(placements) and set(ids) == set(placements)
+                and members.get("nodes_count", 0) >= len(ids), "ready_members",
+                "Multipart worker did not adopt the complete cell instance roster")
+        instances = sorted(ids)
     require(bool(instances), "ready_members", "ready record lists no instance members")
     control = {
         "schema": SCHEMA_CONTROL,
@@ -905,16 +1116,21 @@ def command_start(args):
         "hidden_windows": hidden,
         "adapter_index": args.adapter_index,
         "expected_device_name": args.expected_device_name,
+        "gpu_memory_plan": gpu,
         "scene": loaded["scene"],
         "game": loaded["game"],
         "scene_pin": loaded["pin"],
         "startup_pin": startup_pin,
         "capture_config_pin": config_pin,
         "capture_size": list(expected_size) if expected_size else None,
+        "compact_interaction_receipts": (ready.get("setup") or {}).get("compact_interaction_receipts") is True,
+        "fast_capture_raw": (ready.get("setup") or {}).get("fast_capture_raw") is True,
+        "max_capture_poses": (ready.get("setup") or {}).get("max_capture_poses", 0),
         "protected_paths": [str(Path(loaded["pin"]["path"]).parent), str(product_root)],
         "ready_pin": pin(layout["worker"] / "ready.json"),
         "ready_device": ready["device"],
         "instances": instances,
+        "room_source": getattr(args,'room_source',None),
         "state_revision": int(ready["state_revision"]),
         "next_sequence": int(ready["next_sequence"]),
         "started_at": started,
@@ -923,7 +1139,9 @@ def command_start(args):
     save_control(layout, control)
     return {
         "ok": True,
-        **({"cell_fog": ready["setup"]["preview_fog"]} if height_fog is not None else {}),
+        **({'cell_fog': observed_fog} if observed_fog else {}),
+        **({'room_reflections': ready['setup']['room_reflections']}
+           if (ready.get('setup') or {}).get('room_reflections') else {}),
         "session_id": args.session_id,
         "pid": process.pid,
         "session_dir": str(layout["session_dir"]),
@@ -934,6 +1152,9 @@ def command_start(args):
         "instances": instances,
         "device": ready["device"],
         "ready_pin": control["ready_pin"],
+        "ready_us": (ready.get('setup') or {}).get('ready_us', {}),
+        **({'ready_details': ready['ready_details'], 'ready_summary': ready['ready_summary']}
+           if 'ready_details' in ready else {}),
         "state_revision": control["state_revision"],
         "next_sequence": control["next_sequence"],
         "hidden_windows": hidden,
@@ -1034,6 +1255,7 @@ def command_world_capture(args):
         return {"ok": True, "status": "validated", "dry_run": True, "world": job["world"],
                 "poses": [pose["id"] for pose in job["poses"]],
                 "resolution": job["resolution"], "argv": argv, "stage_pins": stage_pins}
+    gpu = gpu_preflight(layout, args, job, job['world']['bytes'])
     started = time.time()
     process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
     hidden = hide_process_windows(process.pid)
@@ -1053,6 +1275,7 @@ def command_world_capture(args):
                 detail = read_json(failed_path)
             except WorkerError:
                 detail = {"error": "failed.json unreadable"}
+        check_gpu_readback(layout, gpu, detail)
         raise WorkerError("world_failed",
                           f"world job exited {exit_code}: {json.dumps(detail, sort_keys=True, ensure_ascii=True)}; "
                           f"log tail: {_last_lines(layout['log'])}", exit_code=EXIT_PROCESS)
@@ -1066,17 +1289,29 @@ def command_world_capture(args):
 
 
 def command_camera(args):
+    began = time.perf_counter_ns()
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
+    loaded = time.perf_counter_ns()
     camera = camera_from_arguments(args)
     require(camera is not None, "camera_arguments", "camera command needs --camera or --eye/--look-at/--span")
-    response = exchange(control, layout, "state.apply", {"expected_state_revision": int(control["state_revision"]), "camera": camera}, args.timeout)
+    payload = {"expected_state_revision": int(control["state_revision"]), "camera": camera}
+    if control.get("compact_interaction_receipts"):
+        payload["compact"] = True
+    started = time.perf_counter_ns()
+    ipc = {}
+    response = exchange(control, layout, "state.apply", payload, args.timeout, ipc)
     return {
         "ok": True,
         "status": "applied",
         "sequence": int(response["sequence"]),
         "state_revision": int(response["state_revision"]),
         "camera": state_camera(response),
+        "ipc": ipc,
+        "phase_us": {**response["result"].get("phase_us", {}),
+                     "python_load_control": (loaded - began) // 1000,
+                     "python_camera_args": (started - loaded) // 1000,
+                     "python_request_reply": (time.perf_counter_ns() - started) // 1000},
     }
 
 
@@ -1091,8 +1326,39 @@ def remember_shot(layout, label, shot):
 def command_capture(args):
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
-    response = exchange(control, layout, "capture", {"expected_state_revision": int(control["state_revision"])}, args.timeout)
+    payload = {"expected_state_revision": int(control["state_revision"])}
+    if control.get("compact_interaction_receipts"):
+        payload["compact"] = True
+    if getattr(args, "fast", False) and control.get("fast_capture_raw"):
+        payload["fast"] = True
+    poses = None
+    if getattr(args, "poses", None) is not None:
+        maximum = control.get("max_capture_poses", 0)
+        require(godot_session.integer(maximum, 1, 8), "capture_poses_unsupported", "Restart this session with a worker supporting batch poses")
+        poses = godot_session.strict_json(args.poses.encode("utf-8"))
+        require(isinstance(poses, list) and 1 <= len(poses) <= maximum, "capture_poses", f"Expected 1 to {maximum} ordered poses")
+        require(payload.get("fast") and payload.get("compact"), "capture_poses", "Poses require fast capture with compact receipts")
+        payload["poses"] = poses
+    started = time.perf_counter_ns()
+    ipc_phases = {}
+    try:
+        response = exchange(control, layout, "capture", payload, args.timeout, ipc_phases)
+    except (WorkerError, godot_session.SessionError) as error:
+        check_gpu_readback(layout, control.get('gpu_memory_plan'), error)
+        raise
+    exchanged = time.perf_counter_ns()
+    if poses is not None:
+        frames = verify_capture_poses(response, layout, control.get("capture_size"), poses)
+        control["last_capture"] = frames[-1]
+        save_control(layout, control)
+        return {"ok": True, "status": "completed", "sequence": int(response["sequence"]),
+                "state_revision": int(response["state_revision"]), "camera": state_camera(response),
+                "frames": frames, "ipc": ipc_phases,
+                "phase_us": {**response["result"].get("phase_us", {}),
+                             "python_request_reply": (exchanged - started) // 1000}}
     shot = verify_capture(response, layout, control.get("capture_size"))
+    shot["ipc"] = ipc_phases
+    shot["phase_us"]["python_request_reply"] = (exchanged - started) // 1000
     control["last_capture"] = shot
     save_control(layout, control)
     return {"ok": True, "status": "completed", "sequence": int(response["sequence"]),
@@ -1102,6 +1368,11 @@ def command_capture(args):
 def apply_record_batch(layout, control, batch_value, *, reason, timeout, session=None, generation=None, batch_pin=None, game=None):
     """Validate one record-update batch and submit it as a single atomic state.apply."""
     batch = validate_record_batch(batch_value, control.get("instances") or (), game or control.get("game", "starfield"))
+    overrides = control.get('record_overlays',{})
+    original = (control.get('room_source') or {}).get('originals',{})
+    hidden = {original[form]['id'] for form in overrides if form in original}
+    require(not hidden.intersection(batch['placements']), 'batch_instance',
+            'This record was replaced or removed. Refresh it via records, not a stale raw placement.')
     require(batch["expected_state_revision"] == int(control["state_revision"]), "batch_revision",
             f"batch expects revision {batch['expected_state_revision']} but the worker is at "
             f"{control['state_revision']}; re-read and rebuild the batch")
@@ -1126,6 +1397,9 @@ def command_apply_records(args):
     """Apply one batch of xEdit record updates (raw f32 leaves) to the running worker."""
     layout = existing_session_layout(args.work_root, args.session_id)
     control = load_control(layout)
+    if getattr(args, 'record', None):
+        import cell_record_edits
+        return cell_record_edits.apply(args, layout, control)
     batch_path = Path(godot_session.ordinary_path(args.batch))
     require(batch_path.is_file(), "batch_file", "--batch must be an existing file")
     raw = read_bounded(batch_path, 1024 * 1024)
@@ -1231,6 +1505,12 @@ def _xedit_model_path(pipe, base_file, base_form):
 def _logical_nif(value):
     text = value.replace("\\", "/").strip().lstrip("/").lower()
     text = re.sub(r"/+", "/", text)
+    # The game sometimes serializes a Data-relative path under MODL. The
+    # daemon may already have prepended the virtual meshes/ prefix to it.
+    if text.startswith("meshes/data/meshes/"):
+        text = text[len("meshes/data/"):]
+    elif text.startswith("data/meshes/"):
+        text = text[len("data/"):]
     if not text.startswith("meshes/"):
         text = "meshes/" + text
     if not text.endswith(".nif"):
@@ -1329,12 +1609,44 @@ def read_view_record(pipe, files, file_name, form_id, game, *, winning=False):
 MISSING_RESOURCE = re.compile(r"Required resource is missing:\s*(.+?)\s*$")
 
 
+def _optional_texture_notes(payload):
+    """Keep an admitted draw distinct from a skipped model, even on archive retry."""
+    data = payload.get('data') or {}
+    rows = [note.partition(':')[::2] for note in data.get('accepted_approximations', []) if isinstance(note, str)]
+    rows.extend((item.get('logical_nif'), item.get('feature')) for item in data.get('unsupported_features', [])
+                if isinstance(item, dict))
+    result = []
+    for nif, note in rows:
+        if not isinstance(note, str) or not isinstance(nif, str):
+            continue
+        kind, _, payload_path = note.partition(':')
+        if kind == 'optional_texture_missing':
+            role, _, path = payload_path.partition(':')
+        elif kind == 'missing_diffuse_placeholder':
+            role, path = 'diffuse', payload_path
+        else:
+            continue
+        if (role not in ('glow', 'roughness', 'metalness', 'occlusion', 'diffuse') or
+                not path.startswith('textures/') or not path.endswith('.dds') or
+                any(c in ':*?"<>|\\' or ord(c) < 32 for c in path) or
+                any(part in ('', '.', '..') or part.endswith(('.', ' ')) for part in path.split('/'))):
+            continue
+        result.append({'logical_nif': nif, 'role': role, 'path': path, 'reason': kind})
+    return result
+
+
 def _missing_assets(payload, ledger):
     context = (payload.get("error") or {}).get("context") or {}
     data = payload.get("data") or {}
     candidates = data.get("missing_assets", context.get("missing_assets"))
     if not isinstance(candidates, list):
         candidates = [match.group(1) for line in ledger if (match := MISSING_RESOURCE.search(line))]
+    # Optional FaceGen pages must participate in archive convergence without
+    # making a character disappear when an authored lookup is actually absent.
+    marker = ':facegen_optional_missing:'
+    candidates = list(candidates) + [row.split(marker, 1)[1] for row in data.get('accepted_approximations', [])
+                                     if isinstance(row, str) and marker in row]
+    candidates.extend(row['path'] for row in _optional_texture_notes(payload))
     paths = set()
     for value in candidates:
         if not isinstance(value, str):
@@ -1359,7 +1671,8 @@ def _checked_missing_report(payload, report):
     return {"ok": True, "data": report}
 
 
-def materialize_until_complete(run, root, ensure_missing, attempts=24, after_round=None, *, deadline=None):
+def materialize_until_complete(run, root, ensure_missing, attempts=24, after_round=None, *, deadline=None,
+                               known_missing=()):
     """Return (payload, skip ledger, fetched paths), retaining usable output on a cap.
 
     The producer must retain its last successful output across attempts. `deadline`
@@ -1381,7 +1694,9 @@ def materialize_until_complete(run, root, ensure_missing, attempts=24, after_rou
         ledger = _skipped_ledger(payload)
         missing = {path for path in _missing_assets(payload, ledger) if not (root / path).is_file()}
         observed_missing.update(missing)
-        paths = sorted(missing - attempted)
+        # A negative entry from this very freeze is still reported as unresolved;
+        # it does not warrant another profile scan and another full export.
+        paths = sorted(p for p in missing - attempted if p.lower() not in known_missing)
         if payload.get("ok") is True:
             last_success = (payload, ledger, missing)
             if not paths:
@@ -1414,6 +1729,19 @@ def materialize_until_complete(run, root, ensure_missing, attempts=24, after_rou
 STARFIELD_CELL_BUDGET = {"preflight": 40, "archive_index": 20, "freeze": 60,
                          "scan": 25, "export": 135, "godot_ready": 120,
                          "capture": 15, "close": 15, "delivery": 15}
+# Large sets require serial native exports and an independent validation/upload
+# per part. Small CELLs keep their original phase budgets.
+STARFIELD_SET_BUDGET = dict(STARFIELD_CELL_BUDGET, archive_index=30, freeze=120, scan=100,
+                            export=400, godot_ready=480, capture=25, close=20)
+
+
+def set_ready_seconds(parts, payload_bytes, elapsed, max_ready):
+    """Leave the capture/close/delivery tail inside the cell parent's 1250 s."""
+    reserve = sum(STARFIELD_SET_BUDGET[k] for k in ('capture', 'close', 'delivery'))
+    requested = 120 + 15 * parts + math.ceil(100 * payload_bytes / 1_000_000_000)
+    actual = min(requested, max_ready, math.floor(1250 - elapsed - reserve))
+    require(actual > 0, 'godot_ready_budget', 'No time left for ready before capture/close/delivery reserve')
+    return actual
 
 
 def view_stage_timeout(name, started, budget, clock=time.monotonic):
@@ -1422,9 +1750,33 @@ def view_stage_timeout(name, started, budget, clock=time.monotonic):
                        f"budget {budget:.2f}s, over by {max(0.0, elapsed - budget):.2f}s")
 
 
-def _exporter_payload(exporter, argv, timeout=900):
-    completed = subprocess.run([str(exporter)] + argv, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=timeout)
+def _exporter_payload(exporter, argv, timeout=900, *, cancel=None):
+    command = [str(exporter)] + argv
+    if cancel is None:
+        completed = subprocess.run(command, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=timeout)
+    else:
+        # A superseded cell owns only this private scan/export subprocess.
+        # Drain it before the caller removes any partial package files.
+        from concurrent.futures import CancelledError
+        if cancel.is_set():
+            raise CancelledError()
+        deadline = time.monotonic() + timeout
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              encoding='utf-8', errors='replace',
+                              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)) as child:
+            while True:
+                try:
+                    out, err = child.communicate(timeout=.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if cancel.is_set() or time.monotonic() >= deadline:
+                        child.kill()
+                        child.communicate()
+                        if cancel.is_set():
+                            raise CancelledError() from None
+                        raise subprocess.TimeoutExpired(command, timeout) from None
+            completed = subprocess.CompletedProcess(command, child.returncode, out, err)
     stdout = (completed.stdout or "").strip()
     payload = {}
     if stdout:
@@ -1629,6 +1981,57 @@ def read_cell_rows(pipe, file_name, cell_form, collect=None):
     return native, "cell.references"
 
 
+def interior_actors(pipe, files, game, references, appearances=None):
+    if game == 'skyrim-ng':
+        import tes5_actor_preview
+        return tes5_actor_preview.expand(pipe, lambda form: _file_for_form_id(files, form, game), references, appearances)
+    if game == 'fallout4':
+        import fo4_actor_preview
+        return fo4_actor_preview.expand(pipe, lambda form: _file_for_form_id(files, form, game), references, appearances)
+    if game == 'starfield':
+        import starfield_actor_preview
+        return starfield_actor_preview.expand(pipe, lambda form: _file_for_form_id(files, form, game), references)
+    return [], []
+
+
+def _actor_parts(pipe, files, game, pages, stats=None):
+    if not pages or (pages[0].get('cell') or {}).get('exterior') is not False:
+        return [], []
+    refs = [r for page in pages for r in page.get('references', []) if r.get('signature') == 'ACHR']
+    cache = os.environ.get('BGS_SCENE_ACTOR_CACHE')
+    if not refs or not cache or game not in ('fallout4', 'skyrim-ng'):
+        return interior_actors(pipe, files, game, refs)
+    # The scene MCP owns this directory's lease from roster until capture. Never
+    # persist NPC data across requests when a live daemon may accept mutations.
+    supports = (pipe.call('system.capabilities', {}).get('result') or {}).get('supports') or {}
+    if (supports.get('elementsMutation') or {}).get('iKnowWhatImDoing') is not False:
+        return interior_actors(pipe, files, game, refs)
+    path = ordinary_directory(cache) / 'appearances.json'
+    appearances = {}
+    if path.is_file() and not path.is_symlink():
+        try:
+            stored = read_json(path)
+            if (isinstance(stored, dict) and stored.get('pid') == pipe.pid and stored.get('game') == game
+                    and isinstance(stored.get('actors'), dict)):
+                appearances = stored['actors']
+        except (OSError, ValueError, WorkerError):
+            pass  # A bad optional cache is a miss, never a reason to skip the room.
+    needed = {str((ref.get('base') or {}).get('formId', '')).upper().zfill(8) for ref in refs
+              if not ref.get('deleted') and not ref.get('initiallyDisabled')}
+    before = set(appearances)
+    result = interior_actors(pipe, files, game, refs, appearances)
+    if stats is not None:
+        stats.update(reused=len(before & needed), resolved=len(set(appearances) - before))
+    try:
+        if set(appearances) != before:
+            write_atomic_json(path, dict(pid=pipe.pid, game=game, actors=appearances))
+        # Keep the last-use marker separate from the read-only cached payload.
+        write_atomic_json(path.parent / '.complete.json', dict(pid=pipe.pid, game=game))
+    except OSError:
+        pass
+    return result
+
+
 def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
     """Collapse roster rows into the exporter's model/instance groups, skipping non-content.
 
@@ -1659,7 +2062,7 @@ def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
             models[logical] = "m%03d_%s" % (len(models), _model_id(logical))
         radians = row["angles"]
         form = row["refr"].upper().zfill(8)
-        instances.append({"refr": _resident_instance_id(form, full=full_form_ids),
+        instances.append({"refr": row.get("instance_id") or _resident_instance_id(form, full=full_form_ids),
                           "logical": logical, "model": models[logical],
                           "translation": row["translation"], "angles": row["angles"],
                           "scale": row["scale"],
@@ -1671,21 +2074,26 @@ def build_cell_scene(rows, *, full_form_ids=False, water_deferred=None):
 def _raster_degradations(scene):
     """Surfaces the preview projects with a simpler raster state than the package authored.
 
-    The v1 draw arm is opaque: an authored alpha below 1 or a blend/test request is rendered without
-    the blend (and both faces are drawn), which is a deliberately accepted projection rather than a
-    package rejection.
+    Only the explicit single-layer blend contract enters the transparent pass.
+    Legacy raster flags retain their existing preview policy.
     """
     rows = []
+    formats = {t['texture_id']: t.get('image_format') for t in scene.get('textures', [])}
     for surface in scene.get("surfaces") or []:
-        raster = (surface.get("material") or {}).get("raster") or {}
+        material = surface.get("material") or {}
+        raster = material.get("raster") or {}
         alpha = raster.get("alpha", 1)
-        notes = []
-        if isinstance(alpha, (int, float)) and float(alpha) < 1.0:
+        explicit_blend = raster.get("blend_mode") == "alpha_blend"
+        notes = ["alpha_blend_preview_no_refraction"] if explicit_blend else []
+        if not explicit_blend and isinstance(alpha, (int, float)) and float(alpha) < 1.0:
             notes.append("alpha->opaque")
-        if raster.get("alpha_blend") is True:
+        if not explicit_blend and raster.get("alpha_blend") is True:
             notes.append("alpha_blend->opaque")
         if raster.get("alpha_test") is True:
-            notes.append("alpha_test->opaque")
+            color = (material.get('bindings') or [{}])[0]
+            if (material.get('kind') != 'single-layer-v1' or color.get('kind') != 'texture'
+                    or formats.get(color.get('texture_id')) not in ('DXT1', 'DXT5')):
+                notes.append("alpha_test->opaque")
         if notes:
             rows.append({"surface_id": surface.get("surface_id"),
                          "logical_material": surface.get("logical_material"), "notes": notes})
@@ -1768,6 +2176,19 @@ def remember_worker(cache_root, key, started):
                                   "pid": int(started["pid"])}), encoding="utf-8")
 
 
+def cached_idle_notes(cache_root, input_key, payload, *, publish=True):
+    """Never put diagnostics inside a closed, hash-admitted scene package."""
+    path = Path(cache_root) / 'idle-partial' / (input_key + '.json')
+    if payload is None:
+        return read_json(path) if path.is_file() else []
+    notes = [s for s in (payload.get('data') or {}).get('accepted_approximations', [])
+             if isinstance(s, str) and ':actor_idle_pose_partial:' in s]
+    if publish and (notes or path.is_file()):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic_json(path, notes)
+    return notes
+
+
 def _cache_key(*parts):
     digest = hashlib.sha256()
     for part in parts:
@@ -1819,6 +2240,49 @@ def asset_resolver_source_args(source):
     return ["--root", root or raw, "--profile", profile or "Default"]
 
 
+class ExteriorProfileAssets:
+    """One resolver and winner ledger per exterior job, including derived dependencies."""
+
+    def __init__(self, source, destination, archive_tool, *, resolver=None):
+        self.root = Path(destination)
+        if resolver is None:
+            engine = Path(os.environ.get('BGS_MO2_ASSETS_ENGINE', str(MO2_ASSETS_ENGINE)))
+            if engine.is_dir() and str(engine) not in sys.path:
+                sys.path.insert(0, str(engine))
+            from mo2_assets_engine.asset_resolver import AssetResolver
+            from mo2_assets_engine.bgs_archive import BgsArchiveReader
+            opts = asset_resolver_source_args(source)
+            require(len(opts) == 4 and opts[0] == '--root', 'asset_source', 'an identified MO2 profile is required')
+            # The profile index is expensive on a large pack (hundreds of mods times their
+            # archives); reuse the same instance-local cache the rest of the MO2 tooling keeps.
+            cache_dir = Path(os.environ.get('BGS_MO2_ASSETS_CACHE')
+                             or (Path(opts[1]) / '.mo2-mcp' / 'asset-index'))
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            resolver = AssetResolver.from_instance(root=opts[1], profile=opts[3],
+                                                   reader=BgsArchiveReader(archive_tool),
+                                                   cache_dir=cache_dir)
+        self.resolver = resolver
+        self.rows = {}
+
+    def freeze(self, paths):
+        from mo2_assets_engine.bgs_archive import normalize_logical_path
+        names = sorted({normalize_logical_path(p) for p in paths if isinstance(p, str)})
+        pending = [p for p in names if p not in self.rows and '/' in p and not any(
+            c in p for c in ':\x00\n\r') and not {'', '.', '..'}.intersection(p.split('/'))]
+        created = []
+        if pending:
+            for item in self.resolver.materialize(self.resolver.resolve(pending), self.root):
+                self.rows[item.logical] = item.to_wire()
+                if item.materialized:
+                    created.append(item.logical)
+        return created, [p for p in names if not self.rows.get(p, {}).get('materialized')]
+
+    def extract(self, path):
+        from mo2_assets_engine.bgs_archive import normalize_logical_path
+        self.freeze([path])
+        return self.rows.get(normalize_logical_path(path), {}).get('materialized')
+
+
 def materialize_mo2_paths(source, paths, destination, *, cache_dir=None):
     """Materialize explicit virtual paths through MO2 priority into an existing virtual Data root.
 
@@ -1836,7 +2300,12 @@ def materialize_mo2_paths(source, paths, destination, *, cache_dir=None):
     launcher = [sys.executable, "-B", "-m", "mo2_assets_engine.cli.app"] if engine.is_dir() else [installed]
     argv = launcher + ["resolve-assets", *asset_resolver_source_args(source),
                        "--paths-file", str(paths_file), "--materialize", str(destination)]
-    cache_dir = cache_dir or os.environ.get("BGS_MO2_ASSETS_CACHE")
+    # The scene MCP owns this profile lease through all dependency rounds.
+    # Stock/standalone calls retain their original per-view cache policy.
+    profile_index = os.environ.get('BGS_SCENE_MO2_INDEX') if source.startswith('mo2:') else None
+    if profile_index:
+        argv.append('--scene-cache')
+    cache_dir = profile_index or cache_dir or os.environ.get("BGS_MO2_ASSETS_CACHE")
     if cache_dir:
         argv.extend(["--cache-dir", str(cache_dir)])
     resolved = subprocess.run(argv, capture_output=True, text=True, timeout=1800,
@@ -1863,7 +2332,7 @@ def _skipped_ledger(payload):
 
 def _split_skip(line):
     parts = line.split(":")
-    if len(parts) < 4:
+    if len(parts) < 3:
         return line, "skipped", ""
     logical, code = parts[0], parts[1]
     return logical, code, ":".join(parts[2:])
@@ -1877,6 +2346,27 @@ def _skip_dependency(line):
     if not (tail.startswith("meshes/") or tail.startswith("textures/") or tail.startswith("materials/")):
         return None
     return tail
+
+
+def can_scan_cell(exporter, game, *, managed):
+    """Use the light dependency pass instead of building a package on each retry."""
+    return (game == 'starfield' or managed) and b'--collect-missing' in exporter.read_bytes()
+
+
+def plan_interior_by_bytes(game, interior, scan_supported, managed):
+    """A few high-resolution replacements can fill a part before its last actor."""
+    return bool(interior and scan_supported and (game == 'starfield' or managed))
+
+
+def managed_mo2_root(source, root, work, session_id, matrix_input, profile_index):
+    """Only a per-call MO2 snapshot may receive extra files directly.
+
+    Explicit roots, shared Stock snapshots and legacy whitespace-delimited
+    placement lists still need an independent mirror or space aliases.
+    """
+    return bool(profile_index and source and source.startswith('mo2:') and matrix_input
+                and root and Path(root) == Path(work) / (session_id + '-frozen')
+                and not os.path.islink(root))
 
 
 def cell_asset_mirror(root, mirror):
@@ -2151,6 +2641,30 @@ def frame_camera(bounds, target_fill=1.0):
     return {"eye": eye, "look_at": center, "up": [0.0, 0.0, 1.0], "span": span}
 
 
+def interior_entry_camera(pages):
+    """FO4/TES5 authored arrival marker, not the AABB centre of several disconnected rooms."""
+    for page in pages:
+        for ref in page.get("references", []):
+            if (ref.get("deleted") or ref.get("initiallyDisabled") or
+                    (ref.get("base") or {}).get("editorId") != "COCMarkerHeading"):
+                continue
+            position, rotation = ref.get("position") or {}, ref.get("rotation") or {}
+            if not position.get("present") or not rotation.get("present"):
+                continue
+            if rotation.get("unit", page.get("rotationUnit")) != "degrees":
+                continue
+            x, y, z = (float(position[k]) for k in ("x", "y", "z"))
+            yaw = math.radians(float(rotation["z"]))
+            if not all(math.isfinite(v) for v in (x, y, z, yaw)):
+                continue
+            # Entry markers can be inside the loading-door plug. Step through
+            # the threshold along the authored heading, towards the playable room.
+            dx, dy = math.sin(yaw), math.cos(yaw)
+            return {"eye": [x+152*dx, y+152*dy, z+100], "look_at": [x+664*dx, y+664*dy, z+76],
+                    "up": [0.0, 0.0, 1.0], "span": 640.0}
+    return None
+
+
 def instance_bounds(instances):
     """Cheap room extent from REFR placements, for cameras that do not need model extents."""
     if not instances:
@@ -2238,12 +2752,43 @@ def exporter_accepts_place_matrix_file(exporter):
     return b"--place-matrix-file" in raw
 
 
-def write_place_matrix_file(path, models, instances, model_blocks=None):
-    """Line format for `--place-matrix-file`: model rows then place rows (16 matrix numbers)."""
+def write_place_matrix_file(path, models, instances, model_blocks=None, *, faces=None, poses=None,
+                            rigs=None, sf_idle=None):
+    """Model rows, FO4 faces, classic poses or Starfield rigs and AF poses, then placements."""
     blocks = model_blocks if isinstance(model_blocks, dict) else {}
     lines = ["# bgs-scene-export-input/v1"]
     for logical, model_id in models.items():
         lines.append("model %s %s %s" % (model_id, int(blocks.get(model_id, 0) or 0), logical))
+        if rigs and logical in rigs:
+            lines.append('rig %s %s' % (model_id, rigs[logical]))
+        if faces and logical in faces:
+            face = faces[logical]
+            hair = face.get('hair') or {}
+            value = ('rgb %d %d %d' % tuple(hair['rgb']) if 'rgb' in hair
+                     else str(hair.get('index', 'none')))
+            resources = [face.get('skeleton'), face.get('base'), hair.get('lut')]
+            lines.append('facegen %s %s %d %s' % (model_id, value, int(face.get('hair_top_covered', False)),
+                                                 ' '.join(json.dumps(asset or '', ensure_ascii=False)
+                                                          for asset in resources)))
+    groups = {}
+    for logical, model_id in models.items():
+        pose = (poses or {}).get(logical)
+        if not pose:
+            continue
+        key = id(pose)
+        if key not in groups:
+            groups[key] = 'p%d' % len(groups)
+            for i, (bone, delta) in enumerate(pose.items()):
+                # Identity deltas can leave f64 round-off well below the f32 range.
+                packed = struct.unpack('<12f', struct.pack('<12f', *delta))
+                lines.append('idle_bone %s %d %s %s' % (groups[key], i, json.dumps(bone.lower()),
+                                                       ' '.join('%.9g' % value for value in packed)))
+        lines.append('idle %s %s' % (model_id, groups[key]))
+    for skeleton in sorted({rigs[logical] for logical in models if rigs and logical in rigs}):
+        for name, matrix in (sf_idle or {}).get(skeleton, {}).items():
+            packed = struct.unpack('<12f', struct.pack('<12f', *matrix))
+            lines.append('sf_idle %s %s %s' % (skeleton, json.dumps(name),
+                                                ' '.join('%.9g' % value for value in packed)))
     for item in instances:
         lines.append("place %s %s %s" % (
             item["refr"], item["model"],
@@ -2424,13 +2969,22 @@ def command_roster(args):
             rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers, effects = build_cell_scene(rows)
+            actor_stats = {}
+            actor_parts, actors = _actor_parts(pipe, files, args.game, roster_pages, actor_stats)
+            models, instances, markers, effects = build_cell_scene(rows + actor_parts)
             payload["kind"] = "cell"
             payload["cell"] = {"file": cell_file, "formId": cell_id, "rows": len(rows),
                                "markers": markers, "effects": effects,
                                "instances": len(instances),
                                "rosterSource": roster_source}
-            payload["nifs"] = sorted(models)
+            if actor_stats:
+                payload["cell"]["actorCache"] = actor_stats
+            if actors:
+                payload["cell"]["actors"] = actors
+            required = set(models)
+            if args.game == 'starfield':
+                required.update(a['skeleton'] for a in actors if a.get('skeleton'))
+            payload["nifs"] = sorted(required)
         else:
             records = []
             nifs = []
@@ -2582,8 +3136,91 @@ def _instances_ahead(camera, instances):
     return ahead
 
 
+
+def _water_overview(decoded, water, grid_min, grid_max, framed):
+    """Preview visible wet LAND before selecting a shoreline camera; no per-game positions."""
+    planes = {tuple(p['cell']): p['height_bu'] for p in water.get('planes', []) if p.get('scope') == 'near'}
+    if not planes:
+        return None
+    unit = WORLDSPACE_CELL_UNITS
+    def sample(x, y):
+        land = land_height_at(decoded,x,y)
+        level = planes.get((math.floor(x/unit),math.floor(y/unit)))
+        return land, level
+    x0,y0 = (v*unit for v in grid_min)
+    x1,y1 = ((v+1)*unit for v in grid_max)
+    # Sample the world independently of any object metadata or map name.
+    targets = []
+    for (gx,gy),level in sorted(planes.items()):
+        for j in range(1,8,2):
+            for i in range(1,8,2):
+                point = ((gx+i/8)*unit,(gy+j/8)*unit)
+                land,_ = sample(*point)
+                if land is not None and land < level-22:
+                    targets.append((*point,level))
+    if len(targets) < 4:
+        return None
+    options = []
+    for iy in range(1,12,2):
+        for ix in range(1,12,2):
+            x,y = x0+(x1-x0)*ix/12,y0+(y1-y0)*iy/12
+            ground, wet = sample(x,y)
+            if ground is None:
+                continue
+            for bearing in range(0,360,45):
+                dx,dy = math.cos(math.radians(bearing)),math.sin(math.radians(bearing))
+                neighbors = []
+                for px,py,level in targets:
+                    forward=(px-x)*dx+(py-y)*dy
+                    lateral=abs((px-x)*dy-(py-y)*dx)
+                    if 750 < forward < 5500 and lateral < 0.69*forward:
+                        neighbors.append((px,py,level))
+                if len(neighbors) < 3:
+                    continue
+                water_top = max(level for _,_,level in neighbors)
+                eye = max(ground,wet if wet is not None else ground,water_top)+1050
+                clear = []
+                for px,py,level in neighbors:
+                    ray = ((x+(px-x)*t,y+(py-y)*t,eye+(level-eye)*t) for t in (.16,.32,.48,.64,.8,.92))
+                    if all((h := land_height_at(decoded,rx,ry)) is not None and h < rz-15 for rx,ry,rz in ray):
+                        clear.append((px,py,level))
+                if len(clear) < 3:
+                    continue
+                look = [sum(q[i] for q in clear)/len(clear) for i in range(3)]
+                camera=dict(eye=[x,eye,-y],look_at=[look[0],look[2],-look[1]],up=[0.,1.,0.],fov=WORLDSPACE_DEFAULT_FOV)
+                # Cap the water bonus so a broad river doesn't always beat populated shoreline.
+                ahead = _instances_ahead(camera,framed)
+                score = min(len(clear),36)+min(ahead,2000)/100
+                options.append((score,len(clear),ahead,camera,ground,water_top,bearing))
+    if not options:
+        return None
+    _,visible,ahead,camera,ground,level,bearing = max(options,key=lambda row:row[:3])
+    return dict(camera,source='shoreline-overview',ground=round(ground,3),water_height=level,
+                visible_wet_samples=visible,instances_ahead=ahead,yaw=bearing)
+
+def near_window_for_camera(grid_min, grid_max, eye):
+    """Keep an explicit camera cell one cell inside the near window (max 5x5).
+
+    Object LOD may only draw outside the near window, so a camera on the window
+    edge sees the LOD4 sheet of its own neighbours at a few hundred BU. Grow the
+    window by at most one cell per side; a camera further than one cell outside
+    the grid, or a window that would exceed 5x5, is left exactly as requested.
+    """
+    if not isinstance(eye, list) or len(eye) != 3 or not all(isinstance(v, (int, float)) and v == v for v in eye):
+        return None
+    cell = [int(eye[0] // WORLDSPACE_CELL_UNITS), int(-eye[2] // WORLDSPACE_CELL_UNITS)]
+    if any(cell[i] - grid_min[i] < -1 or cell[i] - grid_max[i] > 1 for i in (0, 1)):
+        return None
+    applied = [[min(grid_min[0], cell[0] - 1), min(grid_min[1], cell[1] - 1)],
+               [max(grid_max[0], cell[0] + 1), max(grid_max[1], cell[1] + 1)]]
+    if applied == [list(grid_min), list(grid_max)] or any(applied[1][i] - applied[0][i] >= 5 for i in (0, 1)):
+        return None
+    return {"requested": [list(grid_min), list(grid_max)], "camera_cell": cell, "applied": applied,
+            "reason": "camera_cell_kept_one_cell_inside_near_window"}
+
+
 def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
-                      height=None, distance=None, yaw=None):
+                      height=None, distance=None, yaw=None, water=None):
     """The default exterior frame: grid centre, `height` up, aimed down the busiest side.
 
     A user-facing exterior shot is not an eye-level walk-through: the eye sits several hundred
@@ -2596,16 +3233,21 @@ def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
     """
     center_x = (grid_min[0] + grid_max[0] + 1) * WORLDSPACE_CELL_UNITS / 2.0
     center_y = (grid_min[1] + grid_max[1] + 1) * WORLDSPACE_CELL_UNITS / 2.0
-    ground = land_height_at(land_heights(document), center_x, center_y)
-    if ground is None:
-        ground = 0.0
+    decoded = land_heights(document)
+    ground = land_height_at(decoded, center_x, center_y)
     if camera is not None:
+        # In mesh-floored child worlds the requested cell may have a LAND
+        # record but no VHGT. Zero is not its ground (Diamond City is below it).
+        if ground is None:
+            return dict(camera, source='explicit', ground=None)
         resolved = dict(camera)
         resolved["eye"] = [camera["eye"][0], max(float(camera["eye"][1]),
                                                  ground + WORLDSPACE_EYE_HEIGHT), camera["eye"][2]]
         resolved.setdefault("source", "explicit")
         resolved["ground"] = round(ground, 3)
         return resolved
+    if ground is None:
+        ground = 0.0
     resolved_height = WORLDSPACE_OVERVIEW_HEIGHT if height is None else float(height)
     resolved_distance = WORLDSPACE_OVERVIEW_DISTANCE if distance is None else float(distance)
     require(math.isfinite(resolved_height) and 0.0 <= resolved_height <= 40000.0, "camera_height",
@@ -2618,6 +3260,10 @@ def worldspace_camera(document, grid_min, grid_max, instances, camera=None, *,
     else:
         bearings = [0.0, 90.0, 180.0, 270.0]
     framed = _job_frame_instances(instances)
+    if water and height is None and distance is None and yaw is None:
+        selected = _water_overview(decoded,water,grid_min,grid_max,framed)
+        if selected is not None:
+            return selected
     bounds = instance_bounds(framed) if framed else None
     if bounds is not None:
         bounds = dict(bounds, size=[bounds["max"][axis] - bounds["min"][axis] for axis in range(3)])
@@ -2676,7 +3322,7 @@ def worldspace_terrain(exporter, explicit=None):
     return _terrain_cli(None)
 
 
-def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace_id, build_dir):
+def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace_id, build_dir, consume=None):
     """Run `exterior_job_build.py` for this grid and return its build summary.
 
     The builder is the chain's owner: this call passes the daemon, the game, the archive set and
@@ -2695,16 +3341,56 @@ def run_worldspace_build(args, *, data_dir, terrain, game, file_name, worldspace
             "--grid-max", str(args.grid[2]), str(args.grid[3]),
             "--fov", str(getattr(args, "fov", None) or WORLDSPACE_DEFAULT_FOV)]
     ring = getattr(args, "ring", None) or []
+    asset_source = getattr(args, 'asset_source', None)
+    if asset_source:
+        argv.extend(['--asset-source', asset_source])
     if ring:
         argv.append("--no-ring")
     else:
         argv.extend(["--ring-levels", str(getattr(args, "ring_levels", None) or "4,16")])
+    if not ring:
+        if getattr(args,"overview",False):
+            argv.append("--world-overview")
+        if getattr(args,"grass",False):
+            argv.append("--grass")
+        object_lod = getattr(args,"object_lod",None)
+        if object_lod is True or (object_lod is None and getattr(args,"overview",False)):
+            argv.append("--object-lod")
+    members = getattr(args, "frozen_members", None)
+    if members:
+        argv.extend(["--frozen-members", str(ordinary_directory(members))])
     if game == "starfield":
         if getattr(args, "diagnostic", None):
             argv.extend(["--diagnostic", str(args.diagnostic)])
         if args.cdb:
             argv.extend(["--cdb", str(args.cdb)])
     budget = args.job_timeout if game == "starfield" else args.job_timeout + 600
+    if consume is not None:
+        control = build_dir.parent / "package-control"
+        control.mkdir()
+        argv.extend(["--package-stream", str(control), "--stream-timeout", str(budget)])
+        log = build_dir.parent / "package-builder.log"
+        deadline = time.monotonic() + budget
+        with log.open("wb") as output:
+            producer = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                plan = build_dir / "job.json"
+                while not plan.is_file() and producer.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.05)
+                require(plan.is_file() and producer.poll() is None, "worldspace_build",
+                        "package producer did not publish a render plan: " + "\n".join(_last_lines(log)))
+                result = consume(read_json(plan), producer, deadline, log)
+                code = producer.wait(timeout=max(0, deadline - time.monotonic()))
+                require(code == 0, "worldspace_build", "package producer failed: " + "\n".join(_last_lines(log)))
+                return read_json(build_dir / "build.json"), result
+            except subprocess.TimeoutExpired as error:
+                raise WorkerError("worldspace_build_timeout", "Package handoff exceeded job budget") from error
+            finally:
+                if producer.poll() is None:
+                    producer.kill()
+                    producer.wait()
+
     try:
         completed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
                                    errors="replace", timeout=budget)
@@ -2873,6 +3559,24 @@ def command_worldspace_view(args):
                                {"file": worldspace_file, "formId": worldspace_id},
                                "worldspace identity")
     ring = getattr(args, "ring", None) or []
+    overview = getattr(args,"overview",False)
+    object_lod_requested = getattr(args,"object_lod",None)
+    require(not (ring and (overview or object_lod_requested is not None)),
+            "worldspace_lod", "Custom rings cannot select overview or object LOD")
+    require(not getattr(args,"grass",False) or (not starfield and not ring and not overview),"worldspace_grass",
+            "Grass preview uses the native finite Fallout 4/Skyrim LAND pipeline")
+    near_window = None
+    explicit_camera = exterior_camera_argument(getattr(args, "camera", None))
+    if explicit_camera and not starfield and not overview and not ring:
+        grown = near_window_for_camera(grid_min, grid_max, explicit_camera.get("eye"))
+        if grown:
+            near_window = grown
+            grid_min, grid_max = grown["applied"]
+            args.grid = [*grid_min, *grid_max]
+    if overview:
+        require(all(grid_max[i]-grid_min[i]<5 for i in (0,1)),"worldspace_grid","Overview near grid must fit 5x5 cells")
+        require(not any(getattr(args,k,None) is not None for k in ("camera_height","camera_distance","camera_yaw")),
+                "worldspace_lod","Overview accepts an explicit camera, not the local camera knobs")
     if starfield:
         require(not ring, "worldspace_ring", "Starfield BTD has no classic LOD ring")
         terrain = Path(getattr(args, "terrain", None) or os.environ.get("BGS_SCENE_BTD")
@@ -2888,58 +3592,98 @@ def command_worldspace_view(args):
     require(not build_dir.exists(), "worldspace_build",
             "this session already holds a build; use a new session id")
     clock0 = time.time()
-    built = run_worldspace_build(args, data_dir=data_dir, terrain=terrain, game=game,
-                                 file_name=worldspace_file, worldspace_id=worldspace_id,
-                                 build_dir=build_dir)
-    built_seconds = round(time.time() - clock0, 2)
-    job = read_json(build_dir / "job.json")
-    override = exterior_camera_argument(getattr(args, "camera", None))
-    page_summary = None
-    if starfield:
-        camera = override or job["poses"][0]["camera"]
-        camera["fov"] = camera.get("fov") or args.fov or WORLDSPACE_DEFAULT_FOV
-    else:
-        land = read_json(build_dir / "land.json")
-        rows = read_json(build_dir / "roster.json")
-        require(bool(land.get("cells")), "worldspace_terrain",
-                "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
-        page_summary = fill_unresolved_pages(build_dir / "pages.json")
-        camera = worldspace_camera(land, grid_min, grid_max,
-                                   [row for row in rows if row.get("model")], override,
-                                   height=getattr(args, "camera_height", None),
-                                   distance=getattr(args, "camera_distance", None),
-                                   yaw=getattr(args, "camera_yaw", None))
-        if override is None and all(getattr(args, key, None) is None
-                                    for key in ("camera_height", "camera_distance", "camera_yaw")):
-            # The worker can test the actual staged geometry after renderer transforms
-            # and ground contact have been applied. Explicit caller poses stay fixed.
-            bearing = sorted(camera["bearing_candidates"], key=lambda row: (
-                row["near_ratio"] > WORLDSPACE_NEAR_SHARE_LIMIT, -row["ahead"], row["near_ratio"]))[1]
-            eye = camera["eye"]
-            alternate = dict(camera, **_overview_candidate(
-                eye[0], -eye[2], eye[1] - camera["height"], camera["height"],
-                camera["distance"], camera["pitch"], bearing["yaw"]))
-            alternate.update(yaw=bearing["yaw"], near_ratio=bearing["near_ratio"], instances_ahead=bearing["ahead"])
-            job["overview_clearance"] = {"alternate": alternate}
-    job["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
-    job["device"] = {"kind": args.device}
-    job["device_name"] = args.device_name
-    job["poses"] = [{"id": args.session_id, "camera": camera}]
-    if page_summary and page_summary.get("filled"):
-        # The table was rewritten after the chain pinned it: re-pin, or the job's own pin check
-        # (and the renderer) would read a stale byte count.
-        job["terrain_pages"] = pin(build_dir / "pages.json")
-    ring = getattr(args, "ring", None) or []
-    if ring:
-        job["lod_ring"] = ring_bands_from_documents(ring, grid_min, grid_max)
-    job_path = session_dir / "worldspace-job.json"
-    write_new_json(job_path, job)
+    override = explicit_camera
     godot = Path(os.fspath(args.godot or os.environ.get("BGS_SCENE_GODOT") or ""))
     require(str(godot) not in ("", ".") and godot.is_file(), "godot",
             "--godot or BGS_SCENE_GODOT must name the qualified Godot executable")
     product_root = Path(args.product_root).resolve() if args.product_root else Path(__file__).resolve().parent.parent
-    runner = argparse.Namespace(**{**vars(args), "config": job_path, "dry_run": False})
-    result = run_exterior_job(runner, job, layout, godot, product_root)
+    def starfield_camera(plan):
+        if overview and override is None:
+            from starfield_overview import map_camera
+            return map_camera(plan['world_overview']['cell_bounds'], args.width or 1280, args.height or 720)
+        camera = dict(override or plan['poses'][0]['camera'])
+        camera['fov'] = camera.get('fov') or args.fov or WORLDSPACE_DEFAULT_FOV
+        return camera
+
+    stream = starfield and not args.keep_package
+    if stream:
+        page_summary = None
+        def consume(plan, producer, deadline, log):
+            camera = starfield_camera(plan)
+            plan["poses"] = [{"id": args.session_id, "camera": camera}]
+            plan["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
+            plan["device"] = {"kind": args.device}
+            plan["device_name"] = args.device_name
+            runner = argparse.Namespace(**{**vars(args), "dry_run": False})
+            return run_exterior_job(runner, plan, layout, godot, product_root,
+                                    producer=(producer, deadline, log))
+        built, result = run_worldspace_build(args, data_dir=data_dir, terrain=terrain, game=game,
+            file_name=worldspace_file, worldspace_id=worldspace_id, build_dir=build_dir, consume=consume)
+        job = read_json(build_dir / "job.json")
+        camera = starfield_camera(job)
+        built_seconds = round(time.time() - clock0, 2)
+        package = built.get("package") or {}
+        parts = package.get("parts", [package] if package.get("part") else [])
+        require(result["objects"]["package_count"] == len(parts) and
+                all(part.get("handoff", {}).get("released") is True for part in parts),
+                "exterior_stream_receipt", "Capture and producer package receipts disagree")
+        result["released_packages"] = len(parts)
+    else:
+        built = run_worldspace_build(args, data_dir=data_dir, terrain=terrain, game=game,
+                                     file_name=worldspace_file, worldspace_id=worldspace_id,
+                                     build_dir=build_dir)
+        built_seconds = round(time.time() - clock0, 2)
+        job = read_json(build_dir / "job.json")
+        page_summary = None
+        if starfield:
+            camera = starfield_camera(job)
+        else:
+            land = read_json(build_dir / "land.json")
+            rows = read_json(build_dir / "roster.json")
+            require(bool(land.get("cells")), "worldspace_terrain",
+                    "the chain returned no land cell for %s:%s" % (worldspace_file, worldspace_id))
+            page_summary = fill_unresolved_pages(build_dir / "pages.json")
+            water = read_json(build_dir / "water-planes.json") if job.get("water_planes") else None
+            camera = worldspace_camera(land, grid_min, grid_max,
+                                       [row for row in rows if row.get("model")], override,
+                                       height=getattr(args, "camera_height", None),
+                                       distance=getattr(args, "camera_distance", None),
+                                       yaw=getattr(args, "camera_yaw", None), water=water)
+            if overview and override is None:
+                camera = dict(job["poses"][-1]["camera"], source="worldspace-overview")
+                if args.width and args.height:
+                    bounds = job["world_overview"]["render_cell_bounds"]
+                    camera["span"] = 1.08*WORLDSPACE_CELL_UNITS*max(bounds[3]-bounds[1]+1,
+                        (bounds[2]-bounds[0]+1)*args.height/args.width)
+            if override is None and camera.get("bearing_candidates") and all(getattr(args, key, None) is None
+                                        for key in ("camera_height", "camera_distance", "camera_yaw")):
+                # The worker can test the actual staged geometry after renderer transforms
+                # and ground contact have been applied. Explicit caller poses stay fixed.
+                bearing = sorted(camera["bearing_candidates"], key=lambda row: (
+                    row["near_ratio"] > WORLDSPACE_NEAR_SHARE_LIMIT, -row["ahead"], row["near_ratio"]))[1]
+                eye = camera["eye"]
+                alternate = dict(camera, **_overview_candidate(
+                    eye[0], -eye[2], eye[1] - camera["height"], camera["height"],
+                    camera["distance"], camera["pitch"], bearing["yaw"]))
+                alternate.update(yaw=bearing["yaw"], near_ratio=bearing["near_ratio"], instances_ahead=bearing["ahead"])
+                job["overview_clearance"] = {"alternate": alternate}
+        job["resolution"] = {"width": args.width or 1280, "height": args.height or 720}
+        job["device"] = {"kind": args.device}
+        job["device_name"] = args.device_name
+        job["poses"] = [{"id": args.session_id, "camera": camera}]
+        if starfield and not args.keep_package:
+            job["release_packages_on_load"] = True
+        if page_summary and page_summary.get("filled"):
+            # The table was rewritten after the chain pinned it: re-pin, or the job's own pin check
+            # (and the renderer) would read a stale byte count.
+            job["terrain_pages"] = pin(build_dir / "pages.json")
+        ring = getattr(args, "ring", None) or []
+        if ring:
+            job["lod_ring"] = ring_bands_from_documents(ring, grid_min, grid_max)
+        job_path = session_dir / "worldspace-job.json"
+        write_new_json(job_path, job)
+        runner = argparse.Namespace(**{**vars(args), "config": job_path, "dry_run": False})
+        result = run_exterior_job(runner, job, layout, godot, product_root)
     camera = result["frames"][0].get("camera", camera)
     out = Path(godot_session.ordinary_path(str(args.out)))
     out.mkdir(parents=True, exist_ok=True)
@@ -2951,20 +3695,40 @@ def command_worldspace_view(args):
                        "grid": {"min": grid_min, "max": grid_max},
                        "identity": identity.get("object")},
         "camera": camera,
+        "overview": job.get("world_overview"),
+        "near_window": near_window,
+        "object_lod": {"requested":object_lod_requested,"enabled":bool(job.get("object_lod")),
+                        **((result.get("terrain") or {}).get("object_lod") or {})},
         "roster": built.get("roster") or {},
         "land": built.get("land") or {},
         "pages": dict(built.get("pages") or {}, **({"fallback": page_summary}
                                                     if page_summary else {})),
-        "package": built.get("package") or {},
+        "package": {**(built.get("package") or {}), "releasedAfterLoad": result.get("released_packages", 0)},
         "ring": built.get("lod_ring") or job.get("lod_ring") or {},
         "png": {"path": str(png), "bytes": png.stat().st_size},
-        "frames": [{"id": frame["id"], "path": frame["path"], "bytes": frame["bytes"]}
-                   for frame in result["frames"]],
+        "frames": [{k: frame[k] for k in ("id", "path", "bytes", "frame_readbacks", "unstable_frames",
+                                          "warmup_shot", "warmup_readbacks", "matching_readbacks", "readback_errors")
+                    if k in frame} for frame in result["frames"]],
         "timings": {**built.get("timings", {}), "build_s": built_seconds,
-                    "render_s": result.get("elapsed_s")},
-        "btd": built.get("btd"),
+                    "render_s": result.get("elapsed_s"),
+                    "godot_ready_ms": result.get("ready_ms"),
+                    "first_frame_ms": result["frames"][0].get("elapsed_ms"),
+                    "gpu_viewport_ms": result["frames"][0].get("gpu_viewport_ms"),
+                    "cpu_viewport_ms": result["frames"][0].get("cpu_viewport_ms")},
+        "btd": built.get("btd"), "water": built.get("water"),
+        "frozen_cache": built.get("frozen_cache"),
+        "lighting": result["frames"][0].get("lighting"),
+        "video_memory_bytes": result["frames"][0].get("video_memory_bytes"),
         "terrain": result.get("terrain"), "objects": result.get("objects"),
         "data_dir": str(data_dir), "root": str(build_dir / "root"),
+        # Which source the frame's bytes actually came from, and the MO2 winner ledger when the
+        # source is a profile (stock keeps reporting "stock" and no ledger).
+        "asset_source": built.get("asset_source") or "stock",
+        "asset_resolutions": built.get("asset_resolutions"),
+        # A profile whose LOD tiles the native decoder rejects keeps its near terrain and objects
+        # from the profile but takes the ring/object LOD from stock; the reason travels with the
+        # frame instead of living only in the build log.
+        "lod_degradation": built.get("lod_degradation"),
     }
     write_view_receipt(args, out, receipt, worldspace=True)
     return receipt
@@ -3025,6 +3789,8 @@ def command_view(args):
     def timed(name):
         timings[name] = round(time.time() - clock0, 2)
     cell_view = None
+    starfield_lights = None
+    native_shadow_roles = {}
     models = {}
     instances = []
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
@@ -3047,15 +3813,27 @@ def command_view(args):
             rows, roster_source = read_cell_rows(pipe, cell_file, cell_id, roster_pages)
             require(bool(rows), "cell_roster",
                     "the cell roster found no REFR under %s:%s" % (cell_file, cell_id))
-            models, instances, markers, effects = build_cell_scene(rows)
+            actor_stats = {}
+            actor_parts, actors = _actor_parts(pipe, files, args.game, roster_pages, actor_stats)
+            models, instances, markers, effects = build_cell_scene(rows + actor_parts)
             require(bool(models), "cell_roster", "every REFR under the cell is a marker or an effect")
             identity = _xedit_call(pipe, "records.get", {"file": cell_file, "formId": cell_id},
                                    "cell identity")
+            import cell_lights
+            native_shadow_roles = cell_lights.native_interior_shadow_roles(roster_pages, args.game)
+            if args.game == "starfield" and roster_pages and roster_pages[0].get("cell", {}).get("exterior") is False:
+                starfield_lights = cell_lights.collect_starfield_preview(
+                    {**roster_pages[0], "references": [ref for page in roster_pages for ref in page.get("references", [])]},
+                    lambda file, form, path: cell_children(pipe, file, form, path))
             cell_view = {"file": cell_file, "formId": cell_id, "rows": len(rows),
                          "rosterSource": roster_source,
                          "markers": markers, "models": len(models), "instances": len(instances),
                          "rosterSource": roster_source,
                          "identity": identity.get("object")}
+            if actor_stats:
+                cell_view["actorCache"] = actor_stats
+            if actors:
+                cell_view["actors"] = actors
             read = []
             timed("roster")
         else:
@@ -3068,6 +3846,7 @@ def command_view(args):
                                    {"file": read[0]["record"]["file"], "formId": read[0]["record"]["formId"]},
                                    "record identity")
     camera = camera_from_arguments(args)
+    automatic_camera = camera is None
     manifest_value = {
         "schema": SCHEMA_VIEW_MANIFEST,
         "game": args.game,
@@ -3097,8 +3876,14 @@ def command_view(args):
     require(1 <= convergence_rounds <= 100 and 0 < convergence_seconds <= 1800,
             "asset_convergence", "asset limits must be 1..100 rounds and 0..1800 seconds (exclusive zero)")
     convergence_deadline = time.monotonic() + convergence_seconds
-    scan_supported = cell_view is not None and args.game == "starfield" and b"--collect-missing" in exporter.read_bytes()
-    profile = STARFIELD_CELL_BUDGET if scan_supported and getattr(args, "bounded_starfield_cell", False) else None
+    matrix_input = cell_view is not None and exporter_accepts_place_matrix_file(exporter)
+    managed = cell_view is not None and managed_mo2_root(
+        args.asset_source, root, layout['work_root'], args.session_id,
+        matrix_input, os.environ.get('BGS_SCENE_MO2_INDEX'))
+    scan_supported = cell_view is not None and can_scan_cell(exporter, args.game, managed=managed)
+    profile = STARFIELD_CELL_BUDGET if scan_supported and args.game == 'starfield' and getattr(args, "bounded_starfield_cell", False) else None
+    if profile and (len(models) > 512 or len(instances) > 1024):
+        profile = STARFIELD_SET_BUDGET
     require(not getattr(args, "bounded_starfield_cell", False) or profile, "asset_scan",
             "The bounded Starfield cell route requires a dependency-scan-capable exporter")
     stage_times = {}
@@ -3125,7 +3910,11 @@ def command_view(args):
     def freeze_paths(target, paths):
         indexed = all(archive in freezer.searched for archive in freezer.archives)
         extract = freezer.ensure_grouped if args.game == "starfield" and indexed else freezer.ensure
-        return run_stage("freeze", extract, target, [p for p in paths if not indexed or p.lower() in freezer.found],
+        # A prefilled index knows the archive spelling, not the embedded logical path: a
+        # declared dependency resolves through the de-doubled prefix or the role suffix,
+        # so filter with the alias-aware lookup instead of dropping it silently.
+        wanted = paths if not indexed else [p for p in paths if freezer.known(p)]
+        return run_stage("freeze", extract, target, wanted,
                          workers=6 if args.game == "starfield" else 1, deadline=freeze_deadline())
 
     # A scan publishes names, not a package. In the bounded route, publication
@@ -3133,8 +3922,22 @@ def command_view(args):
     scan_deadline = (time.monotonic() + sum(profile[key] for key in ("archive_index", "freeze", "scan"))
                      if profile else convergence_deadline - min(35.0, convergence_seconds * 0.20))
     extraction_deadline = scan_deadline if scan_supported else convergence_deadline
+    rigs, sf_idle = {}, {}
+    if cell_view is not None and args.game == 'starfield' and actors:
+        if b'starfield_rig_v1' in exporter.read_bytes():
+            import starfield_actor_preview
+            rigs = starfield_actor_preview.rig_map(actors)
+        else:
+            for actor in actors:
+                actor['degradations'].append('starfield_actor_rig_export_unavailable')
     if cell_view is not None and args.asset_archive:
         import scene_asset_freeze
+        if rigs and b'starfield_idle_v1' in exporter.read_bytes():
+            # Stock discovery only supplies the mesh/material archive set.
+            # Never reach past a frozen root or a MO2 source to a stock clip.
+            animations = Path(args.asset_archive[0]).parent / 'Starfield - Animations.ba2'
+            if animations.is_file() and animations not in args.asset_archive:
+                args.asset_archive = [*args.asset_archive, animations]
         freezer = scene_asset_freeze.ArchiveIndex(args.bgs_archive, args.asset_archive)
         if profile:
             run_stage("archive_index", freezer.prefill, deadline=time.monotonic() + remaining("archive_index"))
@@ -3142,28 +3945,48 @@ def command_view(args):
             run_stage("archive_index", freezer.prefill)
         assets_root = layout["work_root"] / (args.session_id + "-assets")
         assets_root.mkdir(parents=True, exist_ok=True)
-        freeze_paths(assets_root, models)
+        freeze_paths(assets_root, [*models, *sorted(set(rigs.values()))] if rigs else models)
         root = assets_root
         cell_view["asset_archives"] = [str(path) for path in args.asset_archive]
     if cell_view is not None and args.asset_source and args.root is None and not args.asset_source.startswith("data:"):
         root = layout["work_root"] / (args.session_id + "-assets")
         root.mkdir(parents=True, exist_ok=True)
+    known_missing = set()
     if cell_view is not None:
-        asset_mirror = layout["work_root"] / (args.session_id + "-root")
-        aliases = cell_asset_mirror(root, asset_mirror)
+        if managed:
+            aliases = {}
+            timings['direct_mo2_freeze'] = True
+            # Only trust the current call's resolver report, never an earlier session.
+            report = layout['work_root'] / (args.session_id + '-frozen-resolve.json')
+            if report.is_file():
+                try:
+                    resolved = read_json(report, cap=32 * 1024 * 1024)
+                    if resolved.get('schema') == 'mo2-assets-resolve/v1':
+                        known_missing = {p.lower() for p in resolved.get('missing', []) if isinstance(p, str)}
+                except (ValueError, OSError, WorkerError, godot_session.SessionError):
+                    pass  # The normal dependency lookup still works without the optimization.
+            timings['known_missing'] = len(known_missing)
+        else:
+            asset_mirror = layout["work_root"] / (args.session_id + "-root")
+            aliases = cell_asset_mirror(root, asset_mirror)
+            export_root = asset_mirror
         refr_list = write_cell_refr_list(layout["work_root"] / (args.session_id + ".refr-list"),
                                          instances, aliases)
-        export_root = asset_mirror
         argv[argv.index("--root") + 1] = str(export_root)
         light_list = resolve_light_list(args, pipe, cell_file, cell_id, roster_pages,
                                         args.game or infer_game(pipe), exporter)
         if light_list is not None:
             argv.extend(["--light-list", str(light_list)])
-        if exporter_accepts_place_matrix_file(exporter):
+        poses = {}
+        if matrix_input:
             # One input path for every game: a whole cell does not fit in a Windows command line,
             # and the matrix form keeps the radians conversion in this worker only.
             input_path = layout["work_root"] / (args.session_id + ".scene-input.txt")
-            write_place_matrix_file(input_path, models, instances, model_blocks)
+            faces = {}
+            if args.game == 'fallout4' and actors and b'fo4_facegen_v1' in exporter.read_bytes():
+                faces = {part['model']: actor['appearance'] for actor in actors if actor.get('appearance')
+                         for part in actor['parts'] if part['part'] == 'facegen'}
+            write_place_matrix_file(input_path, models, instances, model_blocks, faces=faces, rigs=rigs)
             argv.extend(["--place-matrix-file", str(input_path)])
             cell_view["scene_input"] = str(input_path)
         elif args.game == "starfield":
@@ -3202,6 +4025,26 @@ def command_view(args):
             argv[argv.index("--root") + 1] = str(export_root)
         if args.asset_source:
             cell_view["asset_source"] = args.asset_source
+        idle_feature = {'fallout4': b'fo4_idle_v1', 'skyrim-ng': b'tes5_idle_v1',
+                        'skyrim-se-classic': b'tes5_idle_v1',
+                        'starfield': b'starfield_idle_v1' if rigs else None}.get(args.game)
+        if idle_feature and actors and '--place-matrix-file' in argv and idle_feature in exporter.read_bytes():
+            def freeze_idle(paths):
+                missing = [p for p in paths if not (Path(export_root)/p).is_file()]
+                if missing and freezer is not None:
+                    freeze_paths(export_root, missing)
+                elif missing and args.asset_source:
+                    materialize_mo2_paths(args.asset_source, missing, export_root, cache_dir=cache_root / 'dependency-index')
+                return Path(export_root)
+            if args.game == 'starfield':
+                import starfield_idle_pose
+                sf_idle = starfield_idle_pose.prepare(actors, freeze_idle)
+            else:
+                import fo4_idle_pose
+                poses = fo4_idle_pose.prepare(actors, freeze_idle, game=args.game)
+            if poses or sf_idle:
+                write_place_matrix_file(input_path, models, instances, model_blocks, faces=faces,
+                                        poses=poses, rigs=rigs, sf_idle=sf_idle)
     for row in read:
         if row["nif"] not in model_ids:
             model_ids[row["nif"]] = _model_id(row["nif"])
@@ -3213,20 +4056,151 @@ def command_view(args):
         instance_id = _resident_instance_id(row["record"]["formId"])
         argv.extend(["--place-matrix", instance_id, model_ids[row["nif"]]])
         argv.extend("%.17g" % value for value in row["placement"])
+    max_part = min(4096, getattr(args, "max_instances", None) or 4096)
+    interior = (cell_view is not None and roster_pages and
+                roster_pages[0].get("cell", {}).get("exterior") is False)
+    by_bytes = plan_interior_by_bytes(args.game, interior, scan_supported, managed)
+    split_cell = interior and (len(instances) > max_part or
+                              (by_bytes and len(models) > (args.max_models or 512)))
+    # The old single-room defaults (512 models, 8192 draws) are smaller than
+    # one spatial part of a large CELL. The native package limits still apply;
+    # always honour an explicitly supplied, more restrictive caller limit.
+    max_models = args.max_models if args.max_models is not None else (4096 if split_cell else 512)
+    max_draws = args.max_draws if args.max_draws is not None else (65536 if split_cell else 8192)
     argv.extend(["--out", str(package_dir), "--work-root", str(layout["work_root"]),
                  "--dataset-id", args.session_id[:48], "--revision", "1",
                  "--source-manifest", str(manifest), "--json",
-                 "--max-scene-models", str(args.max_models),
+                 "--max-scene-models", str(max_models),
                  "--max-scene-instances", str(getattr(args, "max_instances", None) or 4096),
-                 "--max-scene-draws", str(args.max_draws)])
+                 "--max-scene-draws", str(max_draws)])
     degraded = []
-    if cell_view is not None:
+    combined_document = None
+    if split_cell or by_bytes:
+        import starfield_interior_parts as parts
+        require("--place-matrix-file" in argv and b"--collect-missing" in exporter.read_bytes(), "cell_parts_exporter",
+                "Interior part set needs a dependency-scan-capable matrix-file exporter")
+        def ensure_part_dependencies(paths):
+            if freezer is not None:
+                freeze_paths(export_root, paths)
+            elif args.asset_source:
+                run_stage('dependencies', materialize_mo2_paths, args.asset_source, paths, export_root,
+                          cache_dir=cache_root / 'dependency-index')
+        def part_command(i, batch, label):
+            part = package_dir / f"part-{i}"
+            path = layout['work_root'] / f'{args.session_id}-{label}-{i}.txt'
+            write_place_matrix_file(path, {r["logical"]:models[r["logical"]] for r in batch}, batch, model_blocks,
+                                    faces=faces, poses=poses, rigs=rigs, sf_idle=sf_idle)
+            command = list(argv)
+            command[command.index("--out")+1] = str(part)
+            command[command.index("--place-matrix-file")+1] = str(path)
+            command[command.index("--max-scene-instances")+1] = str(max_part)
+            if i and "--light-list" in command:
+                at = command.index("--light-list"); del command[at:at+2]
+            return command
+
+        def discover(i, batch):
+            command = part_command(i, batch, 'discover')
+            sequence = 0
+            def scan_part():
+                nonlocal sequence
+                sequence += 1
+                report = layout['work_root'] / f'{args.session_id}-scan-{i}-{sequence}.json'
+                timeout = remaining('scan') if profile else convergence_deadline - time.monotonic()
+                reply = run_stage('scan', _exporter_payload, exporter, command + ['--collect-missing', str(report)],
+                                  timeout=max(.001, timeout))
+                return _checked_missing_report(reply, read_json(report) if report.is_file() else None)
+            if freezer is not None or args.asset_source:
+                result, _, frozen = materialize_until_complete(scan_part, export_root, ensure_part_dependencies,
+                    attempts=convergence_rounds, deadline=convergence_deadline, known_missing=known_missing)
+                cell_view.setdefault('frozen_dependencies', []).extend(sorted(frozen))
+            else:
+                result = scan_part()
+            return result['data']
+
+        try:
+            batches = parts.discover_batches(instances, discover, export_root,
+                cdb_bytes=Path(args.cdb).stat().st_size if args.cdb else 0,
+                max_instances=max_part, max_models=max_models)
+        except ValueError as exc:
+            raise WorkerError('cell_parts_limit', str(exc)) from None
+        split_cell = len(batches) > 1
+        if split_cell and profile:
+            profile = STARFIELD_SET_BUDGET
+
+    if split_cell or by_bytes:
+        # A single planned part can still overflow the serialized manifest.
+        # Commit a set only after at least two parts were actually published.
+        package_dir.mkdir()
+        part_pins, part_receipts = [], []
+        combined_document = {'counts': {}, 'surfaces': [], 'draws': []}
+        part_raster_notes = []
+        part_idle_notes = []
+        aggregate = {'payload_bytes': 0, 'working_set_estimate_bytes': 0}
+        def export_part(i, batch, fallback):
+            command = part_command(i, batch, 'part')
+            if fallback:
+                command.append('--oversize-model-lod')
+            timeout = remaining('export') if profile else convergence_deadline - time.monotonic()
+            return run_stage('export', _exporter_payload, exporter, command, timeout=max(.001, timeout))
+        def published():
+            try:
+                yield from parts.publish(batches, export_part, degraded=degraded)
+            except ValueError as exc:
+                raise WorkerError('cell_part_export', str(exc)) from None
+        for i, batch, payload, fallback in published():
+            part = package_dir / f'part-{i}'
+            require(payload.get("ok") is True, "cell_part_export", "Interior part %d failed: %s" % (i, json.dumps(payload.get("error"))[:900]))
+            doc_path = part / "scene.json"
+            doc = read_json(doc_path, cap=MAX_SCENE_JSON)
+            part_pins.append({'bytes': doc_path.stat().st_size, 'sha256': _file_digest(doc_path)})
+            try:
+                usage = parts.account(doc, part_pins[-1]['bytes'], aggregate)
+            except ValueError as exc:
+                raise WorkerError('aggregate_budget', str(exc)) from None
+            part_receipts.append({'index': i, 'entered': len(batch), 'manifest_sha256': part_pins[-1]['sha256'],
+                                  'counts': doc['counts'], **usage})
+            if fallback:
+                degraded.append({'logical_nif': batch[0]['logical'], 'reason': 'oversize_model_lod_fallback',
+                                 'instances': len(batch)})
+            # Texture and surface identifiers are only unique inside a part.
+            # Classify before namespacing and retain only the actor membership keys.
+            part_raster_notes.extend(dict(note, part=i) for note in _raster_degradations(doc))
+            for note in _optional_texture_notes(payload):
+                cell_view.setdefault('texture_degraded', []).append(dict(note, part=i))
+            if actors:
+                combined_document['draws'].extend({'instance_id': key} for key in sorted({
+                    draw['instance_id'] for draw in doc['draws'] if draw['instance_id'].startswith('actor-')}))
+                part_idle_notes.extend((payload.get('data') or {}).get('accepted_approximations', []))
+            for k,v in doc["counts"].items():
+                combined_document["counts"][k] = combined_document["counts"].get(k,0)+v
+            if i == 0 and doc.get("cell_lighting"):
+                combined_document["cell_lighting"] = doc["cell_lighting"]
+            for line in _skipped_ledger(payload):
+                logical, code, detail = _split_skip(line)
+                degraded.append({"logical_nif":logical,"reason":code,"detail":detail[:200],"instances":sum(1 for r in batch if r["logical"]==logical)})
+        split_cell = len(part_pins) > 1
+        if split_cell:
+            (package_dir / 'scene-set.json').write_text(json.dumps({'schema': 'bgs-scene-cell-parts/v1',
+                'dataset_id': args.session_id[:48], 'revision': 1, 'game': args.game, 'parts': part_pins}) + '\n', encoding='utf-8')
+            cell_view['package_parts'] = part_receipts
+            cell_view['aggregate_budget'] = aggregate
+        else:
+            package_dir = package_dir / 'part-0'
+        cell_view["degraded"] = degraded
+    elif cell_view is not None:
         # The roster export reports every skipped model as `<nif>:<code>:<message>` and a missing
         # dependency appends its logical path, so freeze those paths and re-export until the
         # skipped set stops naming anything new.
         # Package cache: identical roster + asset bytes + exporter mean an identical package, so
         # a second view of the same room must not spend a minute re-exporting it.
         roster_digest = _file_digest(refr_list)
+        if rigs:
+            roster_digest = _cache_key('starfield-rig-v2', roster_digest, rigs, sf_idle)
+        elif actors and (args.game == 'fallout4' or any('idle' in actor for actor in actors)):
+            # Appearance and idle edits do not change the placement list.
+            roster_digest = _cache_key('facegen-idle-v1', roster_digest,
+                                       [(actor.get('appearance'),actor.get('idle')) for actor in actors],
+                                       _file_digest(input_path) if '--place-matrix-file' in argv else None)
         input_key = _cache_key("package-v2", args.game, _file_digest(exporter), roster_digest,
                                _file_digest(light_list) if light_list is not None else None,
                                _tree_digest(export_root),
@@ -3235,6 +4209,9 @@ def command_view(args):
                                getattr(args, "max_scene_draws", None))
         cached_package = cache_root / "packages" / input_key
         hit = (cached_package / "scene.json").is_file()
+        texture_log = cache_root / 'packages' / (input_key + '.texture-degraded.json')
+        if hit and texture_log.is_file():
+            cell_view['texture_degraded'] = read_json(texture_log)
         timings["cache_hit_package"] = hit
         skipped = []
         if hit:
@@ -3254,7 +4231,8 @@ def command_view(args):
                     freeze_paths(export_root, paths)
                 elif args.asset_source:
                     # Use the call-owned cache, never the resolver's game-root default.
-                    materialize_mo2_paths(args.asset_source, paths, export_root, cache_dir=cache_root / "dependency-index")
+                    run_stage('dependencies', materialize_mo2_paths, args.asset_source, paths, export_root,
+                              cache_dir=cache_root / 'dependency-index')
                 else:
                     raise WorkerError("export",
                                       "the cell needs %s but no --asset-archive/--asset-source was "
@@ -3292,7 +4270,7 @@ def command_view(args):
                 try:
                     scan, _, frozen_paths = materialize_until_complete(
                         run_scan, export_root, ensure_missing, attempts=convergence_rounds,
-                        deadline=scan_deadline)
+                        deadline=scan_deadline, known_missing=known_missing)
                 except WorkerError as error:
                     if error.code not in {"asset_convergence_cap", "scan_budget"}:
                         raise
@@ -3313,10 +4291,15 @@ def command_view(args):
             else:
                 payload, skipped, frozen_paths = materialize_until_complete(
                     run_export, export_root, ensure_missing, attempts=convergence_rounds,
-                    deadline=convergence_deadline)
+                    deadline=convergence_deadline, known_missing=known_missing)
                 convergence = payload.get("asset_convergence") or {}
             package_dir = last_package
+            texture_notes = _optional_texture_notes(payload)
+            if texture_notes:
+                cell_view['texture_degraded'] = texture_notes
             if not convergence:
+                if texture_notes:
+                    write_atomic_json(texture_log, texture_notes)
                 last_package.rename(cached_package)
                 package_dir = cached_package
             for candidate in candidate_paths:
@@ -3332,10 +4315,25 @@ def command_view(args):
     else:
         _run_exporter(exporter, argv)
     timings["export"] = round(time.time() - clock0, 2)
-    scene = package_dir / "scene.json"
-    _scene_document = json.loads(scene.read_text(encoding="utf-8"))
+    if args.asset_source and args.asset_source.startswith('mo2:'):
+        timings['mo2_dependencies_s'] = round(stage_times.get('dependencies', 0), 3)
+        timings['native_scan_s'] = round(stage_times.get('scan', 0), 3)
+        timings['native_export_s'] = round(stage_times.get('export', 0), 3)
+    scene = package_dir / ("scene-set.json" if split_cell else "scene.json")
+    _scene_document = combined_document if split_cell else json.loads(scene.read_text(encoding="utf-8"))
+    if cell_view is not None and cell_view.get("actors"):
+        import tes5_actor_preview
+        tes5_actor_preview.mark_exported(cell_view["actors"], _scene_document)
+        if args.game != 'starfield' and any('idle' in a for a in actors):
+            import fo4_idle_pose
+            if combined_document is not None:
+                fo4_idle_pose.mark_partial(actors, part_idle_notes)
+            else:
+                notes = cached_idle_notes(cache_root, input_key, None if hit else payload,
+                                          publish=package_dir == cached_package)
+                fo4_idle_pose.mark_partial(actors, notes)
     timings["scene_read"] = round(time.time() - clock0, 2)
-    raster_degraded = _raster_degradations(_scene_document)
+    raster_degraded = part_raster_notes if split_cell else _raster_degradations(_scene_document)
     if raster_degraded and cell_view is not None:
         cell_view["raster_degraded"] = raster_degraded
     require(scene.is_file(), "export", "exporter reported success without scene.json")
@@ -3347,6 +4345,8 @@ def command_view(args):
     if camera is None and cell_view is not None:
         if args.game == "starfield" and frame == "interior":
             camera = starfield_cell_camera(instances, rows)
+        elif split_cell and frame == "interior":
+            camera = interior_entry_camera(roster_pages)
         else:
             camera = cached_camera(cache_root, package_dir.name, frame)
     if camera is None:
@@ -3359,12 +4359,22 @@ def command_view(args):
         if overview and cell_bounds is not None:
             camera = overview_camera(cell_bounds, floors, instances)
         elif bounds is None:
-            bounds = package_world_bounds(scene)
+            bounds = instance_bounds(instances) if split_cell else package_world_bounds(scene)
             camera = frame_camera(bounds) if not inside else None
         if inside and camera is None:
             camera = interior_camera(bounds, instances, room_floor_z(instances))
         if camera is not None:
             remember_camera(cache_root, package_dir.name, frame, camera)
+    if automatic_camera and cell_view is not None and frame == 'interior' and camera is not None:
+        import interior_clearance
+        started_clearance = time.monotonic()
+        try:
+            camera, cell_view['clearance'] = interior_clearance.choose(scene, args.game, camera, instances, rows)
+        except (IndexError, KeyError, OSError, ValueError, struct.error) as error:
+            # The camera is advisory. The actual package is still validated by
+            # Godot before any GPU work; do not report a miss as a clear ray.
+            cell_view['clearance'] = {'unavailable': str(error)[:256]}
+        timings['clearance_seconds'] = round(time.monotonic() - started_clearance, 3)
     overview_near_value = 72.0 if frame == "cell" else None
     timings["camera"] = round(time.time() - clock0, 2)
     interior_frame = cell_view is not None and args.frame == "interior"
@@ -3372,7 +4382,7 @@ def command_view(args):
     default_fov = 90.0 if frame == "cell" else (70.0 if args.game == "starfield" else 75.0)
     fov = args.fov if args.fov is not None else (default_fov if projection == "perspective" else None)
     if cell_view is not None:
-        scene_document = read_json(scene)
+        scene_document = _scene_document
         scene_counts = scene_document.get("counts") or {}
         if scene_document.get("cell_lighting"):
             cell_view["cell_lighting"] = "package"
@@ -3391,17 +4401,34 @@ def command_view(args):
         cell_view["height_fog"] = height_fog
     worker_key = (_cache_key("worker-height-fog", package_dir.name, height_fog)
                   if height_fog is not None else package_dir.name)
+    if starfield_lights is not None or _scene_document.get('cell_lighting'):
+        worker_key = _cache_key('room-reflections-v1', worker_key,
+                                os.environ.get('BGS_SCENE_LEGACY_ROOM_REFLECTIONS', ''))
+    if starfield_lights is not None:
+        cell_view["starfield_lighting"] = starfield_lights
+        worker_key = _cache_key("worker-starfield-lights", worker_key, starfield_lights)
+    if native_shadow_roles:
+        worker_key = _cache_key("worker-native-shadows", worker_key, native_shadow_roles)
     start_args = argparse.Namespace(
         work_root=args.work_root, session_id=args.session_id, timeout=args.timeout, scene=scene,
         device=args.device, adapter_index=args.adapter_index, expected_device_name=args.device_name,
         godot=args.godot, product_root=args.product_root, width=args.width, height=args.height,
         msaa=args.msaa, capture_config=None, ready_timeout=args.ready_timeout,
         projection=projection, fov=fov, near=overview_near_value, height_fog=height_fog,
+        starfield_lights=starfield_lights, native_shadow_roles=native_shadow_roles,
         detachable=args.keep_session or getattr(args, "reuse_worker", False),
         camera=json.dumps(camera) if camera is not None else None,
         eye=None, look_at=None, up=None, span=None)
+    if split_cell:
+        start_args.gpu_payload = gpu_memory.payload_bytes(_scene_document.get('counts'))
     view_hint = camera_view_hint(camera, instances, cell_bounds)
     if view_hint is not None and cell_view is not None:
+        measured = (cell_view.get('clearance') or {}).get('after')
+        if measured is not None:
+            # Do not contradict a verified clear ray with the old, unitless
+            # count of origins in front of the viewer (96 m on Starfield).
+            view_hint['view_hint'] = ('camera_against_geometry' if measured['blocked_2m'] else
+                                      'camera_outside_room' if not measured['visible_instances'] else None)
         cell_view["view"] = view_hint
     timings["package_ready"] = round(time.time() - clock0, 2)
     reusable = (live_worker(cache_root, worker_key, args.work_root)
@@ -3414,7 +4441,9 @@ def command_view(args):
                                              eye=None, look_at=None, up=None, span=None))
             shot = command_capture(argparse.Namespace(work_root=args.work_root, session_id=reused,
                                                       timeout=args.timeout))
-        except WorkerError:
+        except WorkerError as error:
+            if error.code == gpu_memory.CODE:
+                raise  # A fresh worker would add pressure, not repair readback.
             reusable = None
         if reusable is not None:
             timings["capture"] = round(time.time() - clock0, 2)
@@ -3434,7 +4463,18 @@ def command_view(args):
             write_view_receipt(args, out_dir, receipt)
             return receipt
     if profile:
+        if profile is STARFIELD_SET_BUDGET:
+            part_count = len(cell_view.get('package_parts') or []) or 1
+            payload_bytes = _scene_document['counts']['payload_bytes']
+            allowance = set_ready_seconds(part_count, payload_bytes, time.time() - clock0, start_args.ready_timeout)
+            profile = dict(profile, godot_ready=allowance)
+            cell_view['ready_policy'] = {'parts': part_count, 'payload_bytes': payload_bytes,
+                                         'base_s': 120, 'per_part_s': 15, 'per_GB_s': 100,
+                                         'parent_s': 1250, 'budget_s': allowance}
         start_args.ready_timeout = min(start_args.ready_timeout, profile["godot_ready"])
+    if args.keep_session and cell_view is not None and asset_mirror is not None:
+        import cell_record_edits
+        start_args.room_source = cell_record_edits.source(args,cell_view,export_root,cache_root,rows)
     started = run_stage("godot_ready", command_start, start_args)
     timings["worker_start"] = round(time.time() - clock0, 2)
     if getattr(args, "reuse_worker", False):
@@ -3453,12 +4493,30 @@ def command_view(args):
     finally:
         if not args.keep_session and not getattr(args, "reuse_worker", False):
             close_part = profile["close"] / 2 if profile else None
-            closed = run_stage("close", command_close, argparse.Namespace(
-                work_root=args.work_root, session_id=args.session_id,
-                timeout=min(args.timeout, close_part) if close_part else args.timeout,
-                exit_timeout=min(args.exit_timeout, close_part) if close_part else args.exit_timeout))
+            primary = sys.exc_info()[1]
+            try:
+                closed = run_stage("close", command_close, argparse.Namespace(
+                    work_root=args.work_root, session_id=args.session_id,
+                    timeout=min(args.timeout, close_part) if close_part else args.timeout,
+                    exit_timeout=min(args.exit_timeout, close_part) if close_part else args.exit_timeout))
+            except (WorkerError, godot_session.SessionError, OSError):
+                if getattr(primary, 'code', None) != gpu_memory.CODE:
+                    raise
+                primary.detail['cleanupUnconfirmed'] = True
     out_dir = Path(godot_session.ordinary_path(str(args.out)))
     out_dir.mkdir(parents=True, exist_ok=True)
+    if 'ready_details' in started and not (args.keep_session or getattr(args, 'reuse_worker', False)):
+        # A one-shot MCP view removes the worker directory. Keep the pinned
+        # roster beside the PNG rather than returning a stale temporary path.
+        detail = started['ready_details']
+        source_detail = layout['worker'] / 'ready-details.json'
+        target_detail = out_dir / (args.session_id + '-ready-details.json')
+        godot_session.guarded(source_detail, 'file')
+        with source_detail.open('rb') as src, target_detail.open('xb') as dst:
+            shutil.copyfileobj(src, dst)
+        require(target_detail.stat().st_size == detail['bytes'] and _file_digest(target_detail) == detail['sha256'],
+                'ready_details', 'published ready detail length/hash mismatch')
+        started['ready_details'] = dict(detail, path=str(target_detail))
     source = layout["worker"] / shot["png"]
     target = out_dir / (args.session_id + "-view.png")
     if source.resolve() != target.resolve():
@@ -3497,7 +4555,9 @@ def command_view(args):
         if not inside_cache:
             shutil.rmtree(package_dir, ignore_errors=True)
         manifest.unlink(missing_ok=True)
-        if asset_mirror is not None:
+        # Resident record edits reuse this session-private frozen mirror.
+        # Whole-session cleanup removes it after the worker has exited.
+        if asset_mirror is not None and not args.keep_session:
             shutil.rmtree(asset_mirror, ignore_errors=True)
         if args.asset_archive:
             shutil.rmtree(layout["work_root"] / (args.session_id + "-assets"), ignore_errors=True)
@@ -3524,6 +4584,7 @@ def _png_from_uncompressed_dds(raw):
     rgb_bits = struct.unpack_from("<I", raw, 88)[0]
     if height == 0 or width == 0 or fourcc != b"\x00\x00\x00\x00" or rgb_bits != 32:
         return None
+    alpha_mask = struct.unpack_from("<I", raw, 104)[0]
     payload = raw[128:]
     stride = width * 4
     if len(payload) < stride * height:
@@ -3537,7 +4598,7 @@ def _png_from_uncompressed_dds(raw):
             row[offset] = red
             row[offset + 1] = green
             row[offset + 2] = blue
-            row[offset + 3] = alpha
+            row[offset + 3] = alpha if alpha_mask else 255
         rows.append(bytes([0]) + bytes(row))
     def chunk(tag, data):
         body = tag + data
@@ -3567,7 +4628,7 @@ def _terrain_cli(explicit=None):
     require(False, "lod_tiles", "no bgs-scene-terrain executable; pass --terrain or set BGS_SCENE_TERRAIN")
 
 
-def command_lod_tiles(args):
+def command_lod_tiles(args, *, extract_page=None):
     """BTR -> flagged LOD ring tile envelopes (`bgs-scene-lod-tiles/v1`) plus their pages.
 
     One subcommand covers every game and level: TES5 levels 4/8/16/32 and the FO4 rings all read
@@ -3612,9 +4673,34 @@ def command_lod_tiles(args):
     textures = {}
     skipped = []
     page_index = None
+    cache = getattr(args,'decoded_cache',None)
+    decoder = None
+    cache_hits = 0
+    if cache:
+        cache.mkdir(parents=True,exist_ok=True)
+        # Native decoder and this file jointly define the wire/output conversion.
+        decoder = hashlib.sha256(terrain.read_bytes()+Path(__file__).read_bytes()).hexdigest()[:24]
     for gx, gy in coords:
         name = "%s.%d.%d.%d" % (args.worldspace, level, gx, gy)
         logical = "meshes/terrain/%s/%s.btr" % (args.worldspace, name)
+        target = tiles_dir / (name + ".json")
+        entry = cache/args.game/decoder/name if cache else None
+        cached_tile = entry/'tile.json' if entry else None
+        cached_meta = entry/'page.json' if entry else None
+        if cached_tile is not None and cached_tile.is_file() and cached_meta.is_file():
+            stored = read_json(cached_meta)
+            src = entry/('diffuse.'+stored['format'])
+            if stored['format'] in ('dds','png') and src.is_file():
+                os.link(cached_tile,target)
+                tiles.append({"tile":name,"logical_path":logical,**pin(target)})
+                page = stored['page']
+                if page not in textures:
+                    target_page = pages_dir / (Path(page).stem+'.'+stored['format'])
+                    os.link(src,target_page)
+                    textures[page] = {"page":page,"format":stored['format'],**pin(target_page)}
+                touch_cache_entry(cached_meta)
+                cache_hits += 1
+                continue
         proc = subprocess.run([str(terrain), "inspect-land", "--game", args.game,
                                "--root", str(root), "--input", logical],
                               capture_output=True, timeout=1800)
@@ -3628,7 +4714,6 @@ def command_lod_tiles(args):
             skipped.append({"tile": name, "logical_path": logical, "reason": "inspect_failed",
                             "detail": text[-300:]})
             continue
-        target = tiles_dir / (name + ".json")
         target.write_text(json.dumps(document, separators=(",", ":")) + "\n", encoding="utf-8")
         tiles.append({"tile": name, "logical_path": logical, **pin(target)})
         data = document.get("data") or {}
@@ -3641,6 +4726,10 @@ def command_lod_tiles(args):
             continue
         source = root / page
         page_format = "dds"
+        if not source.is_file() and extract_page:
+            materialized = extract_page(page)
+            if materialized:
+                source = Path(materialized)
         if not source.is_file() and page.lower().endswith(".dds"):
             # A page that Godot cannot decode straight from DDS (uncompressed surfaces) is
             # shipped as its PNG sibling by the terrain-pages step; accept either form.
@@ -3685,6 +4774,16 @@ def command_lod_tiles(args):
             target_page = pages_dir / (Path(page).stem + Path(source).suffix)
             shutil.copyfile(source, target_page)
         textures[page] = {"page": page, "format": page_format, **pin(target_page)}
+        if entry is not None and not cached_meta.exists():
+            entry.mkdir(parents=True,exist_ok=True)
+            try:
+                if not cached_tile.exists(): os.link(target,cached_tile)
+                saved_page = entry/('diffuse.'+page_format)
+                if not saved_page.exists(): os.link(target_page,saved_page)
+                write_new_json(cached_meta,dict(page=page,format=page_format))
+            except OSError:
+                pass  # Cross-volume is a cold path, not permission to duplicate the cache.
+
     require(tiles, "lod_tiles", "no tile could be produced; the frozen root has no matching BTRs",
             {"skipped": skipped[:5]})
     manifest = {
@@ -3697,6 +4796,7 @@ def command_lod_tiles(args):
         "tiles": tiles,
         "textures": [textures[key] for key in sorted(textures)],
         "skipped": skipped,
+        "cache_hits":cache_hits,
     }
     manifest_path = out / "lod-tiles.json"
     write_new_json(manifest_path, manifest)
@@ -3707,7 +4807,7 @@ def command_lod_tiles(args):
             "manifest": str(manifest_path), "pin": pin(manifest_path)}
 
 
-def command_terrain_pages(args):
+def command_terrain_pages(args, *, extract_page=None):
     """Resolve the document's LTEX ids to pinned DDS pages (the exterior job's page pin)."""
     import terrain_pages
     document = read_json(Path(godot_session.ordinary_path(args.land)))
@@ -3730,6 +4830,9 @@ def command_terrain_pages(args):
         freezer.prefill()
     loose_root = Path(godot_session.ordinary_path(str(args.data_dir))) if args.data_dir else None
 
+    cache = getattr(args,'archive_member_cache',None)
+    metrics = dict(hits=0,extracted=0)
+
     def extract(logical):
         """A material/texture the layer needs: the archives first, then the game's loose files.
 
@@ -3738,10 +4841,30 @@ def command_terrain_pages(args):
         leaves most Commonwealth layers unresolved.
         """
         if freezer is not None:
-            try:
-                return str(freezer.extract(assets, logical))
-            except RuntimeError:
-                pass
+            path = logical.replace('\\','/').lower()
+            if path in freezer.found:
+                cached = cache/path if cache is not None else None
+                target = assets/path
+                if not target.is_file() and cached is not None and cached.is_file():
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    try:
+                        touch_cache_entry(cached)
+                        os.link(cached,target)
+                        metrics['hits'] += 1
+                    except OSError:
+                        pass
+                if target.is_file():
+                    return str(target)
+                try:
+                    actual = freezer.extract(assets,path)
+                    metrics['extracted'] += 1
+                    if cached is not None:
+                        cached.parent.mkdir(parents=True,exist_ok=True)
+                        try: os.link(actual,cached)
+                        except OSError: pass
+                    return str(actual)
+                except RuntimeError:
+                    pass
         if loose_root is not None:
             source = loose_root / logical.replace("\\", "/")
             if source.is_file():
@@ -3754,7 +4877,7 @@ def command_terrain_pages(args):
     with xedit_pipe.XeditPipe(args.xedit_pid) as pipe:
         _xedit_call(pipe, "system.ping", {}, "xEdit session")
         table = terrain_pages.resolve_pages(caller=_xedit_call, pipe=pipe, file_name=file_name,
-                                            document=document, extract=extract, assets_root=assets)
+                                            document=document, extract=extract_page or extract, assets_root=assets)
     out = Path(godot_session.ordinary_path(args.out))
     out.parent.mkdir(parents=True, exist_ok=True)
     write_new_json(out, table)
@@ -3762,7 +4885,7 @@ def command_terrain_pages(args):
     resolved = [row for row in rows.values() if row.get("status") == "resolved"]
     unresolved = {key: row.get("status") for key, row in rows.items() if row.get("status") != "resolved"}
     return {"ok": True, "status": "resolved", "file": file_name, "pages": len(rows),
-            "resolved": len(resolved), "unresolved": unresolved, "out": str(out),
+            "resolved": len(resolved), "unresolved": unresolved, "out": str(out), "archive_members":metrics,
             "pin": pin(out)}
 
 
@@ -3778,6 +4901,8 @@ def command_status(args):
         "pid": control["pid"],
         "alive": pid_alive(control["pid"]),
         "file_status": status["status"],
+        "roomEdits": bool(control.get('room_source')),
+        "record_overlays": control.get('record_overlays',{}),
         "scene": control["scene"],
         "state_revision": int(control["state_revision"]),
         "next_sequence": int(control["next_sequence"]),
@@ -3884,11 +5009,37 @@ def _add_launch_arguments(sub):
                      help="resident inactivity limit (else BGS_SCENE_IDLE_TIMEOUT_SECONDS, default 1800)")
 
 
-def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config_pin):
+def exterior_lighting(args, job):
+    """Resolve one optional, scale-specific exterior rig. Missing means legacy."""
+    supplied = job.get('lighting', {})
+    require(isinstance(supplied,dict), 'exterior_lighting', 'lighting must be an object')
+    preset = getattr(args,'lighting',None) or supplied.get('preset', 'quality' if supplied else 'legacy')
+    require(preset in ('legacy','quality'), 'exterior_lighting', 'expected legacy or quality')
+    if preset=='legacy':
+        return None
+    metres = (job.get('terrain') or {}).get('source')=='btd_surface'
+    values = dict(preset=preset, shadows=True, shadow_size=4096, shadow_distance=160.0 if metres else 11000.,
+                  shadow_bias=.045, normal_bias=1.2, ssao=True, ao_radius=.75 if metres else 52.,
+                  ao_intensity=2.2, tonemap='aces', exposure=1.0)
+    require(supplied.keys() <= values.keys(), 'exterior_lighting', 'unknown light setting')
+    values.update(supplied, preset=preset)
+    require(all(type(values[k]) is bool for k in ('ssao','shadows')) and
+            type(values['shadow_size']) is int and values['shadow_size'] in (1024,2048,4096,8192) and
+            values['tonemap'] in ('aces','filmic','linear'), 'exterior_lighting', 'invalid light settings')
+    for key,lo,hi in [('shadow_distance',1,2000 if metres else 140000),('shadow_bias',0,2),
+                      ('normal_bias',0,5),('ao_radius',.01,8 if metres else 560),
+                      ('ao_intensity',0,8),('exposure',.1,4)]:
+        value = values[key]
+        require(type(value) in (int,float) and lo<=value<=hi, 'exterior_lighting', f'invalid {key}')
+    return values
+
+
+def exterior_job_argv(godot, stage, adapter_index, log_path, config_path, config_pin, lighting=None):
     """Finite exterior-view argv: normal render loop, its own entry script."""
     return [
         str(godot), "--path", str(stage), "--rendering-driver", "d3d12",
-        "--rendering-method", "mobile", "--gpu-index", str(adapter_index),
+        "--rendering-method", "forward_plus" if lighting and lighting['ssao'] else "mobile",
+        "--gpu-index", str(adapter_index),
         "--audio-driver", "Dummy", "--xr-mode", "off", "--accessibility", "disabled",
         "--script", "res://exterior_view.gd", "--log-file", str(log_path), "--",
         "--exterior-view", str(config_path), str(config_pin["bytes"]), config_pin["sha256"],
@@ -3931,14 +5082,58 @@ def validate_exterior_poses(job):
             normalized = world_contract.normalize_camera(pose.get("camera"))
         except world_contract.ContractError as error:
             raise WorkerError("exterior_poses", f"{pose_id}: {error}") from None
-        require(normalized["projection"] == "perspective", "exterior_poses", f"{pose_id}: provide fov")
+        require(normalized["projection"] == "perspective" or isinstance(job.get("world_overview"), dict),
+                "exterior_poses", f"{pose_id}: provide fov (orthographic is for world_overview jobs)")
+        limit = pose.get("object_layer_limit", 3)
+        require(type(limit) is int and 1 <= limit <= 3, "exterior_poses", f"{pose_id}: object_layer_limit must be in 1..3")
         offset = pose.get("ground_offset_bu")
         if "ground_offset_bu" in pose:
             require(isinstance(offset, (int, float)) and not isinstance(offset, bool) and 5 < offset <= 5000,
                     "exterior_poses", f"{pose_id}: ground_offset_bu must be in (5, 5000]")
 
 
-def run_exterior_job(args, job, layout, godot, product_root):
+def exterior_exit_failure(layout, output, exit_code, out=None):
+    """Godot can terminate below GDScript. Persist the last observed state in the parent."""
+    path = output / 'failed.json'
+    failure = {'schema': 'bgs-scene-exterior-view-result/v1', 'ok': False, 'code': 'renderer_exit'}
+    if path.is_file():
+        try:
+            original = read_json(path, 1024 * 1024)
+            if isinstance(original, dict) and original.get('ok') is False:
+                failure.update(original)
+        except (OSError, ValueError, godot_session.SessionError):
+            failure['detail'] = 'renderer failure receipt unreadable'
+    peak = None
+    def last_line(file):
+        nonlocal peak
+        last = None
+        try:
+            with file.open('rb') as source:
+                for line in source:
+                    sample = re.fullmatch(rb'BGS_EXTERIOR_MEMORY ([0-9]{1,19})', line.strip())
+                    if sample:
+                        peak = max(peak or 0, int(sample[1])) or None
+                    elif line.strip():
+                        last = line.strip()[-600:].decode('utf-8', 'replace')
+        except OSError:
+            pass
+        return last
+    failure.update(exit_code=ctypes.c_int32(exit_code).value, last_log=last_line(layout['log']),
+                   last_stderr=last_line(layout['stderr']), last_stdout=last_line(layout['stdout']),
+                   vram_peak_bytes=peak, vram_source='Godot RenderingServer video memory; sampled')
+    # Keep the diagnostic in the error reply even if no writable output survives.
+    try:
+        write_atomic_json(path, failure)
+        if out is not None:
+            dest = Path(godot_session.ordinary_path(str(out)))
+            dest.mkdir(parents=True, exist_ok=True)
+            write_new_json(dest / (layout['session_dir'].name + '-failed.json'), failure)
+    except (OSError, ValueError, godot_session.SessionError) as error:
+        failure['publication_error'] = str(error)[:240]
+    return failure
+
+
+def run_exterior_job(args, job, layout, godot, product_root, *, producer=None):
     """Stage and launch one exterior job shared by exterior-view, view and world-capture."""
     validate_exterior_poses(job)
     exterior_package_pins(job)
@@ -3948,37 +5143,73 @@ def run_exterior_job(args, job, layout, godot, product_root):
     output = layout["job"] / "output"
     output.mkdir(parents=True, exist_ok=True)
     staged = dict(job)
+    lighting = exterior_lighting(args,job)
+    if lighting:
+        staged['lighting'] = lighting
+    else:
+        staged.pop('lighting',None)
     staged["output"] = str(output)
     staged_pin = write_new_json(layout["staged_config"], staged)
     stage_pins = stage_project(product_root, layout["stage"], EXTERIOR_CLOSURE)
     prepare_profile(layout)
     argv = exterior_job_argv(godot, layout["stage"], args.adapter_index, layout["log"],
-                             layout["staged_config"], staged_pin)
+                             layout["staged_config"], staged_pin, lighting)
     if args.dry_run:
         return {"ok": True, "status": "validated", "dry_run": True,
                 "poses": [pose["id"] for pose in job.get("poses", [])],
                 "resolution": job.get("resolution"), "argv": argv, "stage_pins": stage_pins}
+    release_after_load = bool(job.get("release_packages_on_load"))
+    owned = []
+    require(producer is not None or not job.get("package_stream"), "exterior_stream", "Package stream requires an owned producer")
+    if release_after_load:
+        pinned = exterior_package_pins(job)
+        build = (layout["session_dir"] / "build").resolve()
+        owned = [Path(pin["path"]).resolve() for pin in pinned]
+        require(all(p.name == "scene.json" and p.parent.parent == build and
+                    re.fullmatch(r"package-[0-9]+(?:-spill-[0-9]+)?", p.parent.name) for p in owned),
+                "exterior_package_owner", "Refusing to release packages outside the owned build")
+    gpu = gpu_preflight(layout, args, staged, gpu_memory.exterior_payload(staged),
+                        streaming=bool(staged.get('package_stream')))
     started = time.time()
     process = spawn_worker(argv, layout["session_dir"], child_environment(layout), layout["stdout"], layout["stderr"])
     hide_process_windows(process.pid)
+    released = 0
     try:
-        exit_code = process.wait(timeout=args.job_timeout)
+        if producer is not None:
+            building, deadline, build_log = producer
+            while process.poll() is None and time.monotonic() < deadline:
+                code = building.poll()
+                if code not in (None, 0):
+                    raise WorkerError("worldspace_build", "package producer failed: " + "\n".join(_last_lines(build_log)))
+                time.sleep(.05)
+            exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        elif release_after_load:
+            deadline = time.monotonic() + args.job_timeout
+            while (not (output / "packages-loaded").is_file() and process.poll() is None
+                   and time.monotonic() < deadline):
+                time.sleep(0.1)
+            if (output / "packages-loaded").is_file():
+                for pin in owned:
+                    shutil.rmtree(pin.parent)
+                    released += 1
+            exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        else:
+            exit_code = process.wait(timeout=args.job_timeout)
     except subprocess.TimeoutExpired:
         process.kill()
-        process.wait()
+        detail = exterior_exit_failure(layout, output, process.wait(), getattr(args, 'out', None))
         raise WorkerError("timeout", f"exterior job still running after {args.job_timeout:.0f}s; "
-                                     f"log tail: {_last_lines(layout['log'])}", exit_code=EXIT_TIMEOUT)
+                                     f"detail {detail}", exit_code=EXIT_TIMEOUT)
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
     elapsed = time.time() - started
     if exit_code != 0:
-        failed_path = output / "failed.json"
-        detail = {}
-        if failed_path.is_file():
-            try:
-                detail = read_json(failed_path)
-            except WorkerError:
-                detail = {"error": "failed.json unreadable"}
-        raise WorkerError("exterior_failed",
-                          f"exterior job exited {exit_code}; detail {detail}; log tail: {_last_lines(layout['log'])}",
+        detail = exterior_exit_failure(layout, output, exit_code, getattr(args, 'out', None))
+        check_gpu_readback(layout, gpu, detail)
+        raise WorkerError("exterior_failed", f"exterior job exited {detail['exit_code']}; detail {detail}",
                           exit_code=EXIT_PROCESS)
     receipt_path = output / "capture.json"
     require(receipt_path.is_file(), "exterior_receipt", "exterior job wrote no capture.json")
@@ -4001,7 +5232,7 @@ def run_exterior_job(args, job, layout, godot, product_root):
             "worker_pid": process.pid, "worker_exit_code": exit_code,
             "ready_ms": receipt.get("ready_ms"), "viewport": receipt.get("viewport"), "device": receipt.get("device"),
             "receipt": str(receipt_path), "frames": frames,
-            "terrain": receipt.get("terrain"), "objects": receipt.get("objects")}
+            "terrain": receipt.get("terrain"), "objects": receipt.get("objects"), "released_packages": released}
 
 def command_exterior_view(args, job=None):
     """Run the finite exterior-view job: stage, launch, wait for exit, verify the receipt."""
@@ -4025,7 +5256,7 @@ def command_exterior_view(args, job=None):
         require(len(data) == int(pin["bytes"]) and hashlib.sha256(data).hexdigest() == str(pin["sha256"]),
                 "exterior_pin", f"{label} pin does not match the file bytes")
 
-    for key in ("land", "terrain_page", "terrain_pages", "water_planes"):
+    for key in ("land", "terrain_page", "terrain_pages", "water_planes", "object_lod", "grass", "tree_lod", "weather"):
         pin = job.get(key)
         if pin is not None:
             check_pin(key, pin)
@@ -4078,11 +5309,16 @@ def build_parser():
     camera.add_argument("--span")
 
     capture = commands.add_parser("capture", help="capture one frame of the current worker state")
+    capture.add_argument("--fast", action="store_true", help="single colour draw and lossless level-1 PNG; omit for full diagnostic audit")
+    capture.add_argument("--poses", help="JSON list of up to eight absolute poses; requires --fast")
     _add_session_arguments(capture)
 
     records = commands.add_parser("apply-records", help="apply one batch of xEdit record updates to the running worker")
     _add_session_arguments(records)
-    records.add_argument("--batch", required=True, type=Path, help="bgs-scene-record-updates/v1 JSON file")
+    selection = records.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--batch", type=Path, help="bgs-scene-record-updates/v1 JSON file")
+    selection.add_argument('--record', action='append', help='Refresh a winning interior REFR')
+    records.add_argument('--xedit-pid', type=int)
 
     reconnect_parser = commands.add_parser(
         "reconnect", help="attach/refresh/reconnect the resident worker to the current xEdit session")
@@ -4116,12 +5352,14 @@ def build_parser():
     pages.add_argument("--bgs-archive", type=Path, help="bgs-archive executable for --asset-archive")
     pages.add_argument("--data-dir", type=Path,
                        help="game Data directory: loose materials (FO4 .bgsm) the archives do not hold")
+    pages.add_argument("--archive-member-cache",type=Path)
     pages.add_argument("--asset-archive", action="append", type=Path,
                        help="archive searched for the resolved DDS pages (repeatable)")
 
     lod_tiles = commands.add_parser(
         "lod-tiles",
         help="turn BTR tiles into flagged LOD ring tile envelopes plus their pinned pages")
+    lod_tiles.add_argument("--decoded-cache",type=Path)
     lod_tiles.add_argument("--game", required=True,
                            choices=["fallout4", "skyrim-se-classic", "skyrim-ng"])
     lod_tiles.add_argument("--worldspace", required=True,
@@ -4163,10 +5401,13 @@ def build_parser():
     world.add_argument("--dry-run", action="store_true", help="validate config/world/stage only; launch nothing")
 
     stream = commands.add_parser("stream-exterior", help="capture from one resident native exterior with a moving near window")
+    stream.add_argument("--object-lod", action=argparse.BooleanOptionalAction, default=None)
+    stream.add_argument("--grass", action="store_true")
     _add_session_arguments(stream)
     stream.add_argument("--config", type=Path, required=True)
     stream.add_argument("--interactive", action="store_true", help="serve camera and capture on stdin until close/EOF")
-    stream.add_argument("--game", choices=("fallout4", "skyrim-se-classic", "skyrim-ng"), default="fallout4")
+    stream.add_argument("--game", choices=("fallout4", "skyrim-se-classic", "skyrim-ng", "starfield"), default="fallout4")
+    stream.add_argument("--frozen-members", type=Path, help=argparse.SUPPRESS)
     stream.add_argument("--file")
     stream.add_argument("--worldspace", default="0000003C", help="WRLD FormID, optionally FILE:FORMID")
     stream.add_argument("--worldspace-name", help="BTR asset stem; defaults to the WRLD EditorID")
@@ -4213,6 +5454,12 @@ def build_parser():
                            "first; repeat for several levels (default: the chain builds levels 4,16)")
     view.add_argument("--ring-levels", default="4,16",
                       help="far-LOD levels the chain builds when --ring is not given (default 4,16)")
+    view.add_argument("--overview", action="store_true", help="Expand the native terrain to the WRLD map bounds")
+    for cmd in (exterior, stream, view):
+        cmd.add_argument('--lighting', choices=('legacy','quality'),
+                         help='Exterior lighting preset; default legacy, or use the job lighting object')
+    view.add_argument("--object-lod", action=argparse.BooleanOptionalAction, default=None)
+    view.add_argument("--grass", action="store_true")
     view.add_argument("--camera-height", type=float,
                       help="exterior overview eye height above the sampled ground (default 750)")
     view.add_argument("--camera-distance", type=float,
@@ -4223,14 +5470,15 @@ def build_parser():
     view.add_argument("--data-dir", type=Path,
                       help="game Data directory the exterior chain freezes assets from "
                            "(the MCP session supplies it; --asset-source data:<Data> also works)")
+    view.add_argument("--frozen-members", type=Path, help=argparse.SUPPRESS)
     view.add_argument("--terrain", type=Path,
                       help="bgs-scene-terrain executable (else next to --exporter)")
-    view.add_argument("--max-models", type=int, default=512,
-                      help="model ceiling handed to the exporter (default 512)")
+    view.add_argument("--max-models", type=int,
+                      help="model ceiling per package (default 512; large-room parts: 4096)")
     view.add_argument("--max-instances", type=int, default=4096,
                       help="instance ceiling handed to the exporter (default: 4096)")
-    view.add_argument("--max-draws", type=int, default=8192,
-                      help="draw ceiling handed to the exporter (default 8192)")
+    view.add_argument("--max-draws", type=int,
+                      help="draw ceiling per package (default 8192; large-room parts: 65536)")
     view.add_argument("--asset-archive", action="append", type=Path,
                       help="game archive to freeze the cell's assets from; repeat for several")
     view.add_argument("--bounded-starfield-cell", action="store_true",
@@ -4301,6 +5549,11 @@ def command_stream_exterior(args):
     try:
         return run(args)
     except (ValueError, RuntimeError) as error:
+        if getattr(error, 'code', None) == gpu_memory.CODE:
+            # The stream imports this script by module name, which can give its
+            # WorkerError a different identity than the CLI's __main__ class.
+            raise WorkerError(error.code, str(error).removeprefix(error.code + ': '),
+                              exit_code=error.exit_code, detail=error.detail) from None
         raise WorkerError("exterior_stream", str(error)) from None
 
 
@@ -4323,12 +5576,47 @@ HANDLERS = {
 }
 
 
+def serve_interaction():
+    """Private stdio channel, launched by the MCP, not a plugin or network listener."""
+    global _interactive_stdio
+    _interactive_stdio = True
+    parser = build_parser()
+    while raw := sys.stdin.buffer.readline(65537):
+        if len(raw) > 65536 or not raw.endswith(b"\n"):
+            return EXIT_USAGE  # framing lost: never continue from a partial message
+        try:
+            request = godot_session.strict_json(raw)
+            require(isinstance(request, dict) and set(request) == {"id", "argv"} and
+                    godot_session.integer(request["id"], 1), "worker_protocol", "Invalid interaction request")
+            argv = request["argv"]
+            require(isinstance(argv, list) and 1 <= len(argv) <= 20 and all(isinstance(x, str) for x in argv)
+                    and argv[0] in {"camera", "capture"}, "worker_protocol", "Unsupported interaction operation")
+            args = parser.parse_args(argv)
+        except (SystemExit, WorkerError, godot_session.SessionError, ValueError):
+            return EXIT_USAGE  # malformed framing is a transport failure, not a retry
+        try:
+            reply = {"ok": True, "data": {**HANDLERS[args.command](args), "python_client_pid": os.getpid()}}
+        except WorkerError as error:
+            reply = {"ok": False, "code": error.code, "message": str(error), "exitCode": error.exit_code}
+            if error.detail is not None:
+                reply['detail'] = error.detail
+        except godot_session.SessionError as error:
+            reply = {"ok": False, "code": "session", "message": f"session: {error}", "exitCode": EXIT_USAGE}
+        print(json.dumps({"id": request["id"], **reply}, ensure_ascii=True, allow_nan=False), flush=True)
+    return EXIT_OK
+
+
 def main(argv=None):
+    if (sys.argv[1:] if argv is None else argv) == ["--interactive-stdio"]:
+        return serve_interaction()
     args = build_parser().parse_args(argv)
     try:
         result = HANDLERS[args.command](args)
     except WorkerError as error:
-        print(json.dumps({"ok": False, "error": str(error), "code": error.code}, ensure_ascii=True), file=sys.stderr)
+        envelope = {"ok": False, "error": str(error), "code": error.code}
+        if error.detail is not None:
+            envelope['detail'] = error.detail
+        print(json.dumps(envelope, ensure_ascii=True), file=sys.stderr)
         return error.exit_code
     except godot_session.SessionError as error:
         print(json.dumps({"ok": False, "error": f"session: {error}", "code": "session"}, ensure_ascii=True), file=sys.stderr)

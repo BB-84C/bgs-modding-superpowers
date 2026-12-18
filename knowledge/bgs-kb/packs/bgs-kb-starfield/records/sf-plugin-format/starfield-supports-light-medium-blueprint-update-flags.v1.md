@@ -12,7 +12,7 @@ queryKeys: [Starfield medium plugin, blueprint plugin, update plugin, light plug
 severity: high
 sources:
   - kind: tooling-docs
-    ref: D:/TES5Edit-contrib/Core/wbInterface.pas
+    ref: <XEDIT_CHECKOUT>/Core/wbInterface.pas
     sectionPath: wbIsLightSupported / wbIsMediumSupported / wbIsBlueprintSupported / wbIsUpdateSupported
 related: [plugin-format.light-plugin-formid-range.v1]
 lastReviewed: "2026-06-02"

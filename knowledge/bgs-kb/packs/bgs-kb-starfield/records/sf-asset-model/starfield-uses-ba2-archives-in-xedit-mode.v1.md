@@ -12,7 +12,7 @@ queryKeys: [Starfield BA2, SF1 archive extension, xEdit Starfield archives]
 severity: high
 sources:
   - kind: tooling-docs
-    ref: D:/TES5Edit-contrib/xEdit/xeInit.pas
+    ref: <XEDIT_CHECKOUT>/xEdit/xeInit.pas
     sectionPath: SF1 mode initialization
 related: [archive-precedence.bsa-vs-ba2-by-game.v1]
 lastReviewed: "2026-06-02"

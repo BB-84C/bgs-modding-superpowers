@@ -21,6 +21,11 @@ export const LOAD001: Rule = {
     if (!file) return null;
     const loadOrder = ctx.loadOrder ?? [];
     if (loadOrder.includes(file)) return null;
+    // A plugin this session created in memory is live in the daemon even though it is
+    // not part of the load order read at session start; editing it is the point of the
+    // owned-edit workflow (the file is never saved).
+    const created = ctx.createdFiles ?? [];
+    if (created.some((name) => name.toLowerCase() === file.toLowerCase())) return null;
     return {
       ruleId: "LOAD001",
       matched: { file, loadOrderSize: loadOrder.length },

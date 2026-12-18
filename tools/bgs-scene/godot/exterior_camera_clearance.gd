@@ -4,6 +4,8 @@ extends RefCounted
 const MAX_DISTANCE := 600.0
 const SAMPLES := 15
 const LIMIT := 0.20
+const MAX_RISE_BU := 8192.0
+const SOLID_GROUP := &"resident_clearance_solids"
 
 
 static func _vec(a: Array) -> Vector3:
@@ -62,6 +64,118 @@ static func _translate(camera: Dictionary, offset: Vector3) -> Dictionary:
 	result.eye = _array(_vec(camera.eye) + offset)
 	result.look_at = _array(_vec(camera.look_at) + offset)
 	return result
+
+
+## Only ground-relative classic streams opt into this. A shallow view that hits
+## LAND within 512 BU is unusable; clear the slope ahead without changing aim.
+static func over_terrain(camera: Dictionary, height_at: Callable) -> Dictionary:
+	var eye := _vec(camera.eye)
+	var aim := _vec(camera.look_at) - eye
+	var horizontal := Vector2(aim.x, aim.z).length()
+	if horizontal < 1.0 or absf(aim.y) > 0.20 * horizontal:
+		return camera
+	var ray := aim / horizontal
+	var first := 0
+	var lift := 0.0
+	# Half the LAND vertex spacing; do not lift for distant mountain scenery.
+	for distance in range(64, 3073, 64):
+		if first == 0 and distance > 512:
+			return camera
+		var p := eye + ray * float(distance)
+		var floor_y: float = height_at.call(p.x, p.z)
+		if not is_finite(floor_y):
+			break
+		if floor_y >= p.y and first == 0:
+			first = distance
+		lift = maxf(lift, floor_y + 384.0 - p.y)
+	if not first:
+		return camera
+	var shift := minf(ceilf(lift), MAX_RISE_BU)
+	var raised := _translate(camera, Vector3.UP * shift)
+	raised.terrain_clearance = {"message":"镜头被地形遮挡，已自动抬高", "shift_bu":shift,
+		"first_blocked_sample_bu":first, "before":{"eye":camera.eye,"look_at":camera.look_at},
+		"after":{"eye":raised.eye,"look_at":raised.look_at}, "limited":shift < lift}
+	return raised
+
+
+## The box is only a broad phase; a doorway or an arch can have a large
+## enclosing volume and still allow an unobstructed view through its middle.
+static func _blocked_by(eye: Vector3, rays: Array[Vector3], candidates: Array) -> String:
+	var hits := 0
+	var centre := ""
+	for index in rays.size():
+		var end := eye + rays[index]
+		var nearest := INF
+		for item: Dictionary in candidates:
+			var box: AABB = item.box
+			if not box.has_point(eye) and box.intersects_segment(eye,end) == null:
+				continue
+			var node: MeshInstance3D = item.node
+			if not item.has("triangles"):
+				item.triangles = node.mesh.generate_triangle_mesh()
+				item.inverse = node.global_transform.affine_inverse()
+			if item.triangles == null:
+				continue
+			var inv: Transform3D = item.inverse
+			var hit: Dictionary = item.triangles.intersect_segment(inv * eye, inv * end)
+			if hit.is_empty():
+				continue
+			var distance := eye.distance_squared_to(node.global_transform * Vector3(hit.position))
+			if distance < nearest:
+				nearest = distance
+				if index == 0:
+					centre = str(node.get_meta("clearance_ref"))
+		if is_finite(nearest):
+			hits += 1
+		elif index == 0:
+			return ""
+	# Ignore thin poles, incidental edges and transparent gaps.
+	return centre if hits >= 5 else ""
+
+
+## Share the existing vertical budget with LAND. Only current resident nodes
+## participate: removed cells, tombstones and superseded originals are invisible.
+static func over_objects(camera: Dictionary, draws: Array, aspect: float) -> Dictionary:
+	var eye := _vec(camera.eye)
+	var aim := _vec(camera.look_at) - eye
+	var horizontal := Vector2(aim.x, aim.z).length()
+	if horizontal < 1.0 or absf(aim.y) > 0.20 * horizontal:
+		return camera
+	var remaining := maxf(0.0, MAX_RISE_BU - float(camera.get("terrain_clearance",{}).get("shift_bu",0.0)))
+	var radius := Vector3.ONE * MAX_DISTANCE
+	var volume := AABB(eye-radius, radius*2.0 + Vector3.UP*remaining)
+	var candidates := []
+	for node: MeshInstance3D in draws:
+		if not node.is_visible_in_tree():
+			continue
+		var bounds := node.global_transform * node.mesh.get_aabb()
+		if bounds.intersects(volume) and not is_zero_approx(node.global_basis.determinant()):
+			candidates.append({"node":node,"box":bounds})
+	if candidates.is_empty():
+		return camera
+	var forward := aim.normalized()
+	var right := forward.cross(_vec(camera.up)).normalized()
+	var up := right.cross(forward)
+	var extent := tan(deg_to_rad(float(camera.fov))*0.5) * 0.25
+	var rays: Array[Vector3] = [forward * MAX_DISTANCE]
+	for y in range(-1,2):
+		for x in range(-1,2):
+			if x or y:
+				rays.append((forward + (right*x*aspect + up*y)*extent).normalized()*MAX_DISTANCE)
+	var first := _blocked_by(eye, rays, candidates)
+	if first.is_empty():
+		return camera
+	var blocker := first
+	var shift := 0.0
+	while not blocker.is_empty() and shift < remaining:
+		shift = minf(remaining,shift + 256.0)
+		blocker = _blocked_by(eye + Vector3.UP*shift, rays, candidates)
+	var raised := _translate(camera, Vector3.UP*shift)
+	raised.object_clearance = {"instance":first, "shift_bu":shift, "limited":not blocker.is_empty(),
+		"remaining_instance":blocker if not blocker.is_empty() else null,
+		"before":{"eye":camera.eye,"look_at":camera.look_at},"after":{"eye":raised.eye,"look_at":raised.look_at},
+		"message":"镜头被近景物件遮挡，已自动抬高" if blocker.is_empty() else "已达到抬高上限，镜头仍被 %s 遮挡" % blocker}
+	return raised
 
 
 static func choose(camera: Dictionary, alternate: Dictionary, objects: Array, aspect: float) -> Dictionary:

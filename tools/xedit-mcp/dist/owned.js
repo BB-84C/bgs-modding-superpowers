@@ -4,10 +4,11 @@ import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "no
 import { mkdtemp, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
+import { WORLD_EXPORT_TIMEOUT_SECONDS } from "./daemon-adapter.js";
 import { BUILD_REFERENCES_TIMEOUT_SECONDS } from "./tools/build-references.js";
 // In-memory edits an explicit owned-edit launch may perform. Anything that saves or writes
 // files stays denied: this mode exists to look at an edited scene, not to publish changes.
-const STOCK_EDIT = new Set(["elements.set_value", "elements.set_values", "records.create", "records.copy_into", "records.delete", "records.mark_deleted", "files.create"]);
+const STOCK_EDIT = new Set(["elements.set_value", "elements.set_values", "records.create", "records.copy_into", "records.delete", "records.mark_deleted", "files.create", "terrain.set_heights", "terrain.paint_layer"]);
 const STOCK_DENY = /(?:^|\.)(?:save|write|flush|backup)(?:$|_)/;
 const STOCK_READ = new Set([
     "system.ping", "system.describe", "system.capabilities", "session.get_dirty_state",
@@ -19,9 +20,12 @@ const STOCK_READ = new Set([
     // Contract 0.30/0.31 read-only commands. They were missing here, so an owned-edit
     // session refused them as if they were writes and the cell roster fell back to a
     // Pascal script for no reason.
-    "cell.references", "terrain.land_layers", "records.diff_against_master",
+    "cell.references", "terrain.land_layers", "world.large_references", "actor.appearance", "world.cell_summary", "records.subrecord_bytes", "records.diff_against_master",
     // Builds an index in process memory; does not edit or save plugins.
     "system.build_references",
+    // Fresh datasets only below the launch-time export root, never a caller-
+    // selected filename or a plugin write.
+    "world.export_placements", "world.export_terrain",
 ]);
 /**
  * Which commands each Stock route admits. Read-only commands are shared; the editing
@@ -72,6 +76,8 @@ export function ownedReplyMaxBytes(env = process.env) {
 export function ownedReadTimeoutSeconds(env = process.env, command) {
     if (command === "system.build_references")
         return BUILD_REFERENCES_TIMEOUT_SECONDS;
+    if (command === "world.export_placements" || command === "world.export_terrain")
+        return WORLD_EXPORT_TIMEOUT_SECONDS;
     const parsed = Number(env.BGS_XEDIT_OWNED_READ_TIMEOUT_SECONDS);
     return Number.isFinite(parsed) && parsed >= 1 && parsed <= 60 ? Math.floor(parsed) : 60;
 }

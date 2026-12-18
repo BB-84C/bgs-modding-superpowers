@@ -9,7 +9,7 @@ import { AuditLogger } from "../../src/audit.js";
 import type { ToolContext } from "../../src/types.js";
 
 async function _buildCtx(
-  sidecarMock?: (m: string, p: unknown) => Promise<unknown>,
+  sidecarMock?: (m: string, p: unknown, timeoutMs?: number) => Promise<unknown>,
 ): Promise<ToolContext> {
   const root = await createTrackedTempDir("mo2-ar-");
   const ctx: ToolContext = {
@@ -45,6 +45,17 @@ describe("mo2_assets_resolve", () => {
 
   it("registers as T1", () => {
     expect(getTool("mo2_assets_resolve")?.tier).toBe("T1");
+  });
+
+  it.each([false, true])("allows a cold profile scan within the host deadline (archives=%s)", async include_archives => {
+    const ctx = await _buildCtx(async (method, _params, timeoutMs = 60_000) => {
+      expect(method).toBe(include_archives ? "assets.resolve_paths" : "assets.resolve_file");
+      expect(timeoutMs).toBeGreaterThan(60_000);
+      expect(timeoutMs).toBeLessThan(240_000);
+      return {};
+    });
+    const result = await getTool("mo2_assets_resolve")!.handler({ virtual_path: "Data/foo.dds", include_archives }, ctx);
+    expect(result).toMatchObject({ ok: true });
   });
 
   it("returns sidecar_not_ready without sidecar", async () => {

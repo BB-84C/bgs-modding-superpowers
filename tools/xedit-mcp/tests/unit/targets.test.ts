@@ -23,6 +23,16 @@ describe("one xedit server, explicit target boundaries", () => {
     expect(resolveSelection({gameMode:"Fallout4"},stale,client)).toHaveProperty("error");
     expect(resolveSelection({}, {...stale,BGS_XEDIT_REQUIRE_EXPLICIT_TARGET:"1"},client)).toHaveProperty("error");
   });
+  it("uses the host's shared xEdit for an explicit MO2 target with no launcher override", () => {
+    const target = { moRoot:"B:\\New MO2", gameMode:"Fallout4", dataPath:"B:\\New Game\\Data", moProfile:"QA" };
+    const shared = "D:\\one tool\\xEdit.exe";
+    const env = { ...stale, BGS_XEDIT_STOCK_EXECUTABLE: shared };
+    expect(resolveSelection(target,env,client)).toMatchObject({ ...target, launcherPath:shared });
+    expect(resolveSelection({ ...target, launcherPath:"B:\\Explicit\\FO4Edit64.exe" },env,client))
+      .toMatchObject({ launcherPath:"B:\\Explicit\\FO4Edit64.exe" });
+    expect(resolveSelection({},env,client)).toMatchObject({launcherPath:shared});
+  });
+
   it("keeps Stock paths including spaces independent of a running foreign MO2", () => {
     expect(resolveSelection(stock,stale,client)).toMatchObject({...stock,moRoot:undefined,iKnowWhatImDoing:false});
     for (const bad of [{moRoot:"D:\\Old MO2"},{moProfile:"Default"},{iKnowWhatImDoing:true},{starfieldRedPill:true},{pluginsFile:undefined},{dataPath:"relative\\Data"}]) {

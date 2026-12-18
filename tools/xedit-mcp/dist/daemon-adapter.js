@@ -3,6 +3,9 @@ import { writeFile, readFile, mkdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
+// Bulk export streams to a host-owned directory; bound both transports without
+// extending interactive reads. Leave headroom in the 240 s MCP envelope.
+export const WORLD_EXPORT_TIMEOUT_SECONDS = 210;
 /**
  * Production adapter: invokes the xedit-client.ps1 automation call subcommand with
  * file-based request/response. Flags verified against
@@ -25,7 +28,8 @@ export function createPowershellAdapter(opts) {
     };
     return {
         async call({ command, args, requestId, timeoutSeconds: callTimeoutSeconds }) {
-            const callTimeout = resolveTimeout(callTimeoutSeconds);
+            const callTimeout = resolveTimeout(callTimeoutSeconds ??
+                (command === "world.export_placements" || command === "world.export_terrain" ? WORLD_EXPORT_TIMEOUT_SECONDS : undefined));
             const scratch = opts.scratchDir ?? join(tmpdir(), "xedit-mcp-calls");
             await mkdir(scratch, { recursive: true });
             const fileId = randomUUID();

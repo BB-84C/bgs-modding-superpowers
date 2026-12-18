@@ -3,12 +3,35 @@
 
 namespace bgs::scene {
 namespace sfmat {
+void Database::index_material_identities() {
+    if(material_identities)return;
+    // A uint32_t per occupied .mat row, at most one per admitted Object slot.
+    // Retain duplicates; ambiguity is raised only for a queried full identity.
+    std::vector<uint32_t> ids;
+    const auto mat=resource_id("materials/probe.mat")[1];
+    for(uint32_t i=1;i<objects.size();++i)if(has(i)&&objects[i].identity[1]==mat)ids.push_back(i);
+    std::sort(ids.begin(),ids.end(),[&](uint32_t a,uint32_t b){return objects[a].identity<objects[b].identity;});
+    material_identities.emplace(std::move(ids));
+}
+uint32_t Database::material_identity_target(const Identity& identity) const {
+    constexpr auto duplicate="full resource identity has multiple current objects";
+    uint32_t target=0;
+    if(material_identities) {
+        const auto& ids=*material_identities;
+        const auto it=std::lower_bound(ids.begin(),ids.end(),identity,
+            [&](uint32_t id,const Identity& key){return objects[id].identity<key;});
+        if(it!=ids.end()&&objects[*it].identity==identity) {
+            target=*it;
+            check(it+1==ids.end()||objects[*(it+1)].identity!=identity,"ambiguous_material",duplicate);
+        }
+    } else for(uint32_t i=1;i<objects.size();++i)if(has(i)&&objects[i].identity==identity) {
+        check(!target,"ambiguous_material",duplicate);target=i;
+    }
+    return target;
+}
 uint32_t find_material_target(const Database& db,std::string_view logical) {
     check(logical.starts_with("materials/")&&logical.ends_with(".mat"),"unsafe_path","material query must be materials/...mat");
-    const auto identity=resource_id(logical);uint32_t target=0;
-    for(uint32_t i=1;i<db.objects.size();++i) if(db.has(i)&&db.objects[i].identity==identity) {
-        check(!target,"ambiguous_material","full resource identity has multiple current objects");target=i;
-    }
+    const auto target=db.material_identity_target(resource_id(logical));
     check(target!=0,"material_not_found","material resource identity not found in CDB");
     check(db.type(target)=="LayeredMaterial","unsupported_material_type","query does not resolve to LayeredMaterial terminal root");
     return target;

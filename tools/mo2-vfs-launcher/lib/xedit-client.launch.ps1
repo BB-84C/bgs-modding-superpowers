@@ -440,6 +440,15 @@ function Invoke-XeditClientProcessLaunch {
         $nativeTargetArgumentList = if ($normalizedLauncherCommand.PSObject.Properties.Name -contains 'NativeArgumentList') { @(ConvertTo-XeditClientFlatStringArray -Values @($normalizedLauncherCommand.NativeArgumentList)) } else { @(ConvertTo-XeditClientFlatStringArray -Values @($normalizedLauncherCommand.ArgumentList)) }
         $nativeTargetArgumentList = @(ConvertTo-XeditClientFlatStringArray -Values @(@($nativeTargetArgumentList) + @('-automation-serve', ('-P:' + $session.SessionPluginsFilePath))))
 
+        # Only the host chooses the artifact root. The daemon checks every
+        # path component and never accepts a destination file name.
+        $exports = $env:BGS_XEDIT_EXPORT_ROOT
+        if ($exports -and [IO.Path]::IsPathFullyQualified($exports) -and [IO.Directory]::Exists($exports)) {
+            $exports = [IO.Path]::GetFullPath($exports).TrimEnd('\')
+            $nativeTargetArgumentList += ('-automation-export-root:' + $exports)
+            $normalizedLauncherCommand.ArgumentList += ('"-automation-export-root:' + $exports + '"')
+        }
+
         # --data-path (optional) translates to xEdit's -D:<path>\ flag.
         # xEdit's docs Section 2.8.1 require a trailing backslash for -D:. Without
         # this flag, xEdit auto-discovers the game install via the Windows registry
@@ -622,5 +631,3 @@ function Invoke-XeditClientProcessStop {
     } catch { Write-Host $_.Exception.Message; return 1 }
     finally { if ($null -ne $pin) { $pin.Process.Dispose() } }
 }
-
-

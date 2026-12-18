@@ -22,6 +22,10 @@ The supported profile is fixed-world `BTDB` v6: four zero coordinate words and b
 
 Success is the `bgs-scene-starfield-btd-cell/v1` JSON envelope. `data.height_codes` contains exactly 16,384 unmodified unsigned values in file row order (+X within each row, +Y between rows). `cell_xy` gives the centered file convention, `file_cell_xy` gives the zero-based block indices; `location` locates the raw cell header range and selected compressed stream. The file and selected stream/height-plane SHA-256 values allow independent validation. `header_range` and `cell_header_range` are stored interval values, not a calibration. Unsupported version/layout, invalid index, or malformed directory/chunk yields exit 2 and `data:null`. No world Z or world placement, collision, overlay/terrain-shader blend, materials, runtime winner or adjacent-tile stitching is implied.
 
+## Native lower-resolution heights
+
+`inspect-btd-cell --root ABSOLUTE_FROZEN_DATA --input terrain/FILE.btd --x CELL_X --y CELL_Y --lod 1` returns the 128×128 raw height tile containing that cell. Accepted levels are 0 (the unchanged cell response), 1, 2 and 3. Parent responses use `bgs-scene-starfield-btd-height-tile/v1`: `sample_origin_xy` is relative to the first LOD0 sample in the file, not the centered cell origin, and `sample_stride` is 2, 4 or 8. The directory stores coarsest first, with a row-major tile grid at each level. The final parent may include padding; clip samples against the layout's `sample_shape` before constructing geometry. The same range, frame-size and zlib-consumption checks apply to parents as to LOD0.
+
 ## Raw second-plane inspection
 
 ```powershell

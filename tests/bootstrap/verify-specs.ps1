@@ -56,7 +56,7 @@ Assert-ContainsAll -Content $xeditClientDoc -Label 'tools/mo2-vfs-launcher/xedit
     'xedit-client.ps1',
     'MO2-facing outer client for native xEdit automation',
     'It does not own records, conflicts, jobs, scripts, or patch semantics.',
-    'native xEdit in `D:\TES5Edit-contrib`',
+    'native xEdit in `<XEDIT_CHECKOUT>`',
     'session-scoped `plugins.txt` generation',
     'game-mode and launcher normalization',
     'MO2/control-plane launch',

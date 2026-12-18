@@ -1,6 +1,7 @@
 #include "bgs_scene/scene_package.hpp"
 #include "export_profile.hpp"
 #include "bgs_scene/instances.hpp"
+#include "bgs_scene/starfield_geometry.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -41,7 +42,13 @@ private:
         std::string_view budget;
         bool caller;
         uint64_t base;
+        // Counting mode measures the complete serialization without retaining it, so a
+        // caller that overflowed a budget learns the exact size it would need instead of
+        // only the offset where serialization stopped.
+        bool counting{};
+        uint64_t measured{};
         void append(std::string_view part) {
+            if(counting) {measured+=part.size();return;}
             if(part.size()>cap-text.size())throw Error("resource_limit","Bounded manifest serialization exceeded budget",
                 CoreJson::Object{{"name",budget},{"limit",base+cap},{"origin",caller?"caller":"default"},
                     {"observed",base+text.size()},{"requested",base+uint64_t(text.size())+part.size()}});
@@ -92,7 +99,16 @@ public:
     Json& at(size_t i){return std::get<Array>(value_).at(i);}
     void push_back(Json v){std::get<Array>(value_).push_back(std::move(v));}
     std::string dump_bounded(uint64_t cap,std::string_view budget,bool caller,uint64_t base=0)const {
-        Sink sink{{},cap,budget,caller,base};append(sink,0);return std::move(sink.text);
+        Sink sink{{},cap,budget,caller,base};
+        try { append(sink,0); return std::move(sink.text); }
+        catch(const Error& error) {
+            // Only a budget refusal gets the second measuring pass: the caller uses the
+            // complete size to cut the request into packages that do fit.
+            Sink total{{},std::numeric_limits<uint64_t>::max(),budget,caller,base,true};
+            append(total,0);
+            CoreJson context=error.context();context["required"]=base+total.measured;
+            throw Error(error.code(),error.what(),std::move(context));
+        }
     }
     // Only the small public receipt's counts/budgets cross back to core Json.
     CoreJson to_core()const {
@@ -300,7 +316,7 @@ public:
             export_profile::Scope phase(export_profile::Phase::texture_verify);
             require(sha256(t->file->bytes)==t->file->source.sha256,"Texture source/retained bytes mismatch","invalid_lit_binding");
         }
-        require(mask?kind<=1:kind<5,"Unknown texture role/purpose","invalid_lit_binding");
+        require(mask?kind<=uint32_t(ScalarMaskPurpose::decal_opacity):kind<5,"Unknown texture role/purpose","invalid_lit_binding");
         const auto src=source(t->file->source);const auto& s=t->file->source;
         // Keep logical aliases as separate rows so every binding still resolves
         // to its own SourceFile.logical_path; the physical/qualifier key remains.
@@ -408,17 +424,63 @@ public:
         // The v1 draw arm is opaque with an authored cutout mask: alpha and two-sided
         // state are projected instead of refused (the asset evidence names the
         // degradation). A surface that cannot be depth-composited at all stays fatal.
-        require(m.z_test&&m.z_write,"Raster outside opaque v1 subdomain","unsupported_feature");
+        require(m.z_test&&(m.preview_alpha_blend?
+            !i.two_layer&&m.alpha_blend&&!m.alpha_test&&!m.z_write:m.z_write),
+            "Raster outside package depth/blend domain","unsupported_feature");
         Json raster=Json::Object{{"alpha",m.alpha},{"alpha_blend",m.alpha_blend},{"alpha_test",m.alpha_test},{"two_sided",m.two_sided},{"z_test",m.z_test},{"z_write",m.z_write}};
+        // Only an authored reference travels; consumers keep their legacy threshold for
+        // every material that never declared one (that is the accepted TES5 behaviour).
+        if(m.alpha_test_ref_authored) raster["alpha_test_ref"]=static_cast<int>(m.alpha_test_ref);
+        if(m.preview_alpha_blend) {
+            unit(m.alpha);raster["blend_mode"]="alpha_blend";raster["opacity"]=m.alpha;
+            if(m.tes5_dynamic_decal&&(context.game=="skyrim-se-classic"||context.game=="skyrim-ng"))
+                raster["decal"]="color";
+        }
         if(!i.two_layer) {
             require(!i.surface_streams,"Legacy single cannot carry streams","invalid_lit_binding");
             const auto& p=i.material;unit(p.normal_strength);auto bindings=Json::array();
+            if(const auto& decal=p.decal) {
+                require(context.game=="starfield"&&m.preview_alpha_blend&&m.alpha==decal->overall_alpha,
+                        "Decal requires a single-layer Starfield blend","invalid_lit_binding");
+                raster["decal"]=decal->normal_only()?"normal":"color";
+                raster["decal_write_mask"]=decal->write_mask;
+                if(!decal->opacity_path.empty())raster["decal_opacity"]=texture(i.decal_opacity,
+                    decal->opacity_path,true,uint32_t(ScalarMaskPurpose::decal_opacity));
+            }
             for(size_t r=0;r<5;++r)bindings.push_back(binding(p.bindings[r],i.textures[r],r));
             require(source(p.base.source)==source(m.source),"Legacy material/source mismatch","invalid_lit_binding");
             uv_math(s,PbrUvSet::first,p.base.uv_scale,p.base.uv_offset);
             Json result=Json::Object{{"kind","single-layer-v1"},{"raster",raster},{"bindings",bindings},{"normal_strength",p.normal_strength},
-                {"color_transform",transform(p.color_transform)},{"vertex_color_affects_material",false},
+                {"color_transform",transform(p.color_transform)},{"vertex_color_affects_material",s.surface->vertex_rgb},
                 {"uv",Json::Object{{"coordinates",0},{"scale",vec(p.base.uv_scale)},{"offset",vec(p.base.uv_offset)},{"wrap_u",p.base.wrap_u},{"wrap_v",p.base.wrap_v}}}};
+            if(s.surface->vertex_rgb||s.surface->vertex_alpha) {
+                require(context.game!="starfield"&&s.retained->color_count==s.surface->vertices.size(),
+                        "NIF modulation requires a complete colour stream","invalid_lit_binding");
+                if(s.surface->vertex_alpha)result["vertex_alpha_affects_material"]=true;
+            }
+            if(const auto& face=s.surface->facegen) {
+                require(context.game=="fallout4"&&face->texture&&face->texture->file,
+                        "FaceGen modulation requires an FO4 color page","invalid_lit_binding");
+                const auto& path=face->texture->file->source.logical_path;
+                Json layer=Json::Object{{"texture",texture(face->texture,path,false,0)},{"logical_path",path}};
+                if(face->hair_index) {unit(*face->hair_index);layer["hair_index"]=*face->hair_index;}
+                result["facegen"]=std::move(layer);
+            }
+            if(const auto& e=m.emissive) {
+                for(float value:{e->color.x,e->color.y,e->color.z,e->multiplier})
+                    require(std::isfinite(value)&&value>=0,"Invalid emissive parameter","invalid_lit_binding");
+                Json emitted=Json::Object{{"color",Json::Array{e->color.x,e->color.y,e->color.z}},{"multiplier",e->multiplier}};
+                if(!e->logical_texture.empty())emitted["texture"]=texture(s.surface->emissive_texture,e->logical_texture,false,0);
+                else require(!s.surface->emissive_texture,"Unexpected emissive texture","invalid_lit_binding");
+                result["emissive"]=std::move(emitted);
+            }
+            if(const auto& lut=s.surface->fo4_palette_texture) {
+                require(context.game=="fallout4"&&m.fo4_palette&&s.surface->diffuse,"Unexpected FO4 lookup table","invalid_lit_binding");
+                const auto& pmap=*m.fo4_palette;
+                unit(pmap.row);
+                result["fo4_palette"]=Json::Object{{"texture",texture(lut,pmap.logical_texture,false,0)},
+                    {"row",pmap.row},{"alpha",pmap.alpha},{"bgra",lut->swizzled}};
+            }
             if(const auto& h=m.tes5_specular) {
                 require(context.game=="skyrim-se-classic"||context.game=="skyrim-ng",
                         "TES5 specular source on non-TES5 material","invalid_lit_binding");
@@ -432,15 +494,29 @@ public:
             return result;
         }
         const auto& p=*i.two_layer;auto layers=Json::array();
-        for(const auto& layer:p.layers){const auto& l=layer.projection;unit(l.normal_strength);auto bindings=Json::array();
+        auto layer_json=[&](const PbrLayerInputs& layer) {
+            const auto& l=layer.projection;unit(l.normal_strength);auto bindings=Json::array();
             for(size_t r=0;r<5;++r)bindings.push_back(binding(l.bindings[r],layer.textures[r],r));
-            layers.push_back(Json::Object{{"bindings",bindings},{"uv",uv(l.uv,s)},{"normal_strength",l.normal_strength},{"color_transform",transform(l.color_transform)}});}
-        const auto& b=p.blender;unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
-        require(uint32_t(b.vertex_channel)<=3&&uint32_t(b.normal_mode)<=1,"Unknown blend mode/channel","invalid_lit_binding");
-        require(!b.use_vertex_mask||!s.retained->streams->rgba8.empty(),"Vertex mask selects absent RGBA","invalid_lit_binding");
-        Json blender=Json::Object{{"position",b.position},{"effective_contrast_uniform",b.effective_contrast_uniform},{"mask_intensity",b.mask_intensity},
-            {"vertex_channel",uint32_t(b.vertex_channel)},{"use_vertex_mask",b.use_vertex_mask},{"use_detail_mask",b.use_detail_mask},{"normal_mode",uint32_t(b.normal_mode)},
-            {"channels",Json::Object{{"color",b.channels.color},{"normal",b.channels.normal},{"roughness",b.channels.roughness},{"metalness",b.channels.metalness},{"occlusion",b.channels.occlusion}}}};
+            return Json::Object{{"bindings",bindings},{"uv",uv(l.uv,s)},{"normal_strength",l.normal_strength},{"color_transform",transform(l.color_transform)}};
+        };
+        for(const auto& layer:p.layers)layers.push_back(layer_json(layer));
+        auto blender_json=[&](const PositionContrastProjection& b) {
+            unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
+            require(uint32_t(b.vertex_channel)<=3&&uint32_t(b.normal_mode)<=1,"Unknown blend mode/channel","invalid_lit_binding");
+            require(!b.use_vertex_mask||!s.retained->streams->rgba8.empty(),"Vertex mask selects absent RGBA","invalid_lit_binding");
+            return Json::Object{{"position",b.position},{"effective_contrast_uniform",b.effective_contrast_uniform},{"mask_intensity",b.mask_intensity},
+                {"vertex_channel",uint32_t(b.vertex_channel)},{"use_vertex_mask",b.use_vertex_mask},{"use_detail_mask",b.use_detail_mask},{"normal_mode",uint32_t(b.normal_mode)},
+                {"channels",Json::Object{{"color",b.channels.color},{"normal",b.channels.normal},{"roughness",b.channels.roughness},{"metalness",b.channels.metalness},{"occlusion",b.channels.occlusion}}}};
+        };
+        Json blender=blender_json(p.blender);
+        if(const auto& third=p.third_layer) {
+            layers.push_back(layer_json(third->layer));
+            return Json::Object{{"kind","fixed-opaque-n-layer-v1"},{"raster",raster},{"layers",layers},
+                {"blends",Json::Array{
+                    Json::Object{{"blender",blender},{"blender_mask",mask(p.blender_mask,ScalarMaskPurpose::blender,s)}},
+                    Json::Object{{"blender",blender_json(third->blender)},{"blender_mask",mask(third->mask,ScalarMaskPurpose::blender,s)}}}},
+                {"detail_mask",mask(p.detail_mask,ScalarMaskPurpose::global_detail,s)},{"detail_enabled",p.detail_enabled}};
+        }
         return Json::Object{{"kind","fixed-opaque-two-layer-v1"},{"raster",raster},{"layers",layers},{"blender",blender},
             {"blender_mask",mask(p.blender_mask,ScalarMaskPurpose::blender,s)},{"detail_mask",mask(p.detail_mask,ScalarMaskPurpose::global_detail,s)},{"detail_enabled",p.detail_enabled}};
     }
@@ -521,7 +597,8 @@ void Package::prepare() {
             // Starfield material data lives in the explicit CDB; every other
             // adapter's surface material is the same NIF that carries geometry.
             if(loaded.explicit_cdb)
-                require(mat==cdb_id,"Surface material does not originate in explicit CDB","invalid_lit_binding");
+                require(mat==(r.logical_material==starfield_unnamed_preview_material?nif:cdb_id),
+                    "Surface material does not originate in its qualified NIF or CDB","invalid_lit_binding");
             else if(mat!=nif) {
                 // Fallout 4 is the native adapter whose material is a separate local BGSM
                 // resolved beside the NIF. That file is one of this asset's own required
@@ -630,7 +707,7 @@ void Package::describe_payloads() {
         require(offset==row.payload_bytes,"Planned mip bytes differ from admission","internal_error");
         const auto fid="tex-"+row.id;record(fid,"textures/"+row.id+".bc",offset);
         textures.push_back(Json::Object{{"texture_id",row.id},{"source_id",row.source},
-            {"qualifier",Json::Object{{"kind",row.mask?"scalar-mask":"lit-role"},{"value",row.mask?(row.kind==0?"blender":"global_detail"):roles[row.kind]}}},
+            {"qualifier",Json::Object{{"kind",row.mask?"scalar-mask":"lit-role"},{"value",row.mask?(row.kind==0?"blender":row.kind==1?"global_detail":"decal_opacity"):roles[row.kind]}}},
             {"source_format",row.format},{"srgb_tagged",t.srgb_tagged},{"header_bytes",t.header_bytes},{"dxgi_format",t.dxgi_format},
             {"width",t.width},{"height",t.height},{"mip_count",t.mips.size()},{"domain",row.domain},{"image_format",row.image},
             {"channels",row.channels},{"file_id",fid},{"mips",std::move(mips)}});

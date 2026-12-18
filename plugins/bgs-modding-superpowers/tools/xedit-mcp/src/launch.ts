@@ -15,7 +15,7 @@ import { createPowershellAdapter, type DaemonAdapter } from "./daemon-adapter.js
  * `launchDaemon` to spawn the xEdit-as-tool inside that MO2 session.
  */
 export interface LaunchOptions {
-  launchMode?: "mo2" | "stock-read-only";
+  launchMode?: "mo2" | "stock-read-only" | "stock-owned-edit";
   /** Absolute path to tools/mo2-vfs-launcher/xedit-client.ps1. */
   clientScript: string;
   /** Absolute path to xEdit.exe; typically under `<MO2_Root>/tools/xEdit/`. */
@@ -69,6 +69,13 @@ export interface LaunchOptions {
    * upstream save-unlock trio (-ItJustWorksTM -ThisIsFine -GiveMeTheRedPill).
    */
   starfieldRedPill?: boolean;
+  /**
+   * Default false. Passes xEdit's `-buildrefs`, which makes the daemon build its
+   * reference table at startup; without it `records.referenced_by` refuses with
+   * `references_not_built`. The build costs startup time (a large load order can
+   * spend minutes here), so the default stays off and the caller opts in per launch.
+   */
+  buildRefs?: boolean;
   /** Post-launch budget for daemon-ready + plugins-loaded; defaults to 180 seconds. */
   readyTimeoutMs?: number;
   /** PowerShell executable; defaults to "pwsh". */
@@ -77,7 +84,10 @@ export interface LaunchOptions {
 
 export interface LaunchedDaemon {
   pid: number;
+  createdUtcTicks?: string;
   readOnly?: boolean;
+  /** Owned-edit session: in-memory edits are discarded on close, never saved. */
+  discardEdits?: boolean;
   owner?: Record<string, unknown>;
   adapter: DaemonAdapter;
   stop: (force?: boolean) => Promise<void>;
@@ -225,6 +235,11 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
     if (opts.starfieldRedPill === false) {
       launchArgs.push("--no-starfield-redpill", "1");
     }
+    if (opts.buildRefs) {
+      // Value-less switch: "1" mirrors the other PS-side sentinels; the client
+      // appends xEdit's own -buildrefs to the spawned argv.
+      launchArgs.push("--build-refs", "1");
+    }
     let launchError: PwshExitError | undefined;
     const launchOut = await runPwshCapture(pwsh, launchArgs).catch(error => {
       if (!(error instanceof PwshExitError)) throw error;
@@ -236,7 +251,10 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
     const image = /^xedit-executable-path: (.+)\r?$/m.exec(launchOut)?.[1]?.trim();
     const ticks = /^xedit-created-utc-ticks: (\d{18})\r?$/m.exec(launchOut)?.[1];
     if (!launchedPid || !image || !ticks) throw launchError ?? new Error("xedit-client launch did not supply its process identity");
-    const original = identity = { pwsh, clientScript: opts.clientScript, pid: launchedPid, launcherPath: image, createdUtcTicks: ticks, timeoutMs: 10_000 };
+    // The client spends up to 20 s inside a normal close (Starfield xEdit needs
+    // well over the old 5 s window to release an 11 GB load), so the script call
+    // budget must exceed that or a healthy stop reports "exit not confirmed".
+    const original = identity = { pwsh, clientScript: opts.clientScript, pid: launchedPid, launcherPath: image, createdUtcTicks: ticks, timeoutMs: 30_000 };
     if (launchError) throw new RetainedLaunchError(launchError, "failed launch retained without closing", original);
 
     // process launch has already consumed its own PowerShell readiness budget.
@@ -304,7 +322,7 @@ export async function launchDaemon(opts: LaunchOptions): Promise<LaunchedDaemon>
     // appropriate assertion with the empty envelope captured as semantic-RED evidence.
 
     return {
-      pid: launchedPid,
+      pid: launchedPid, createdUtcTicks: ticks,
       adapter,
       waitForExit: (timeoutMs: number) => waitForManagedProcessExit({ ...original, timeoutMs }),
       stop: (force) => stopManagedProcess(original, force),

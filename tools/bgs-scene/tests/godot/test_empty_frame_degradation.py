@@ -17,7 +17,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WORKER = HERE.parent.parent / "scripts" / "bgs_scene_worker.py"
 FIXTURE = Path(os.environ.get("BGS_SCENE_FIXTURE_DIR",
-                              r"D:\RE\.dsh\tools\bgs-scene-fixtures\starfield-table"))
+                              str(HERE / "fixtures" / "starfield-table")))
 
 EMPTY_CAMERA = {"eye": [0.0, 0.0, 60000.0], "look_at": [0.0, 0.0, 66000.0],
                 "up": [0.0, 1.0, 0.0], "span": 256.0}

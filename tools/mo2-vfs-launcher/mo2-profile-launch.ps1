@@ -41,8 +41,32 @@ function Request-NormalClose($Process) {
 }
 function Invoke-Slot([string]$Verb, [string]$Holder) {
     $extra = if ($Verb -eq 'acquire') { @('--minutes', '480', '--note', 'Managed MO2 profile launch') } else { @() }
-    $output = & python -B $slot $Verb mo2 --holder $Holder @extra 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "MO2 slot $Verb failed: $($output -join ' ')" }
+    $PSNativeCommandUseErrorActionPreference = $false
+    # A reader can briefly deny Delete sharing on the Windows lease file.
+    # Retrying through the holder-checked API is safe; do not force release,
+    # retry another owner's refusal, or re-acquire after a failed release.
+    $delays = if ($Verb -eq 'release') { @(100, 200, 400, 800) } else { @() }
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            $output = & python -B $slot $Verb mo2 --holder $Holder @extra 2>&1
+            $code = $LASTEXITCODE
+            $detail = $output -join ' '
+        } catch {
+            $code = -1
+            $detail = $_.Exception.Message
+        }
+        if ($code -eq 0) {
+            if ($Verb -eq 'release') { return @{released=$true; attempts=$attempt; error=$null} }
+            return
+        }
+        if ($attempt -le $delays.Count -and $code -eq 1 -and $detail -match '\[WinError 32\]') {
+            Start-Sleep -Milliseconds $delays[$attempt - 1]
+            continue
+        }
+        $message = "MO2 slot $Verb failed (exit $code): $detail"
+        if ($Verb -eq 'release') { return @{released=$false; attempts=$attempt; error=$message} }
+        throw $message
+    }
 }
 
 try {
@@ -229,11 +253,20 @@ public static class BgsMo2ProfileWorker {
         Set-Mo2SelectedProfile $ini $current $original
         $restoration = 'restored'
     } elseif ($changed) { $restoration = 'kept' }
-    if ($held) { Invoke-Slot release $holder }
-    Write-JsonFile $doneFile @{ok=$true; restoration=$restoration; slotReleased=$held}
+    $release = if ($held) { Invoke-Slot release $holder } else { @{released=$false; attempts=0; error=$null} }
+    $terminal = @{ok=(!$release.error); restoration=$restoration; slotReleased=$release.released;
+        slotReleaseAttempts=$release.attempts; slotReleaseError=$release.error; slotHolder=$holder;
+        leaseToken=$Token}
+    if ($release.error) { $terminal.error = $release.error }
+    Write-JsonFile $doneFile $terminal
     if (!(Test-Path -LiteralPath $readyFile)) {
-        Write-JsonFile $readyFile @{ok=$false; error=$failure; launch=$launch; restoration=$restoration}
+        $ready = $terminal.Clone()
+        $ready.ok = $false
+        $ready.error = $failure
+        $ready.launch = $launch
+        Write-JsonFile $readyFile $ready
     }
+    if ($release.error) { exit 1 }
 } catch {
     $errorResult = @{ok=$false; error=$_.Exception.Message; leaseToken=$Token}
     if ($Action -eq 'Worker' -and $dir) {

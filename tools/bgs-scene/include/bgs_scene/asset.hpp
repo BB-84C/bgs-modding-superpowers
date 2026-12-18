@@ -2,6 +2,7 @@
 #include "bgs_scene/core.hpp"
 
 #include <array>
+#include <map>
 #include <optional>
 
 namespace bgs::scene {
@@ -25,7 +26,7 @@ void expand_bounds(Aabb& bounds, Vec3 point);
 // Every BCn family the reader classifies. UNORM and SRGB variants share a value
 // because the payload is the authored source slice either way; srgb_tagged
 // records which one the file declared.
-enum class TextureFormat { Bc1, Bc2, Bc3, Bc4Unorm, Bc5Snorm, Bc6h, Bc7, Rgba8 };
+enum class TextureFormat { Bc1, Bc2, Bc3, Bc4Unorm, Bc5Snorm, Bc6h, Bc7, Rgba8, Bc5Unorm };
 struct MipLevel { uint32_t width{}, height{}, row_pitch{}; size_t offset{}, size_bytes{}; };
 struct DdsTexture {
     std::shared_ptr<const FileData> file;
@@ -50,13 +51,50 @@ struct Tes5Specular {
     Vec3 color;
     float strength{};
 };
+struct LocalEmission {
+    Vec3 color{1,1,1};
+    float multiplier{1};
+    std::string logical_texture;
+};
+struct Fo4Palette {
+    std::string logical_texture;
+    float row{}; // BGSM grayscale-to-palette row selector; zero is a valid row.
+    bool alpha{}; // BGEM decal coverage, not base color.
+};
 struct LocalMaterial {
     SourceFile source; std::string diffuse_logical, root_template;
     Vec2 uv_scale{1,1}, uv_offset{};
     bool wrap_u{true}, wrap_v{true}; float alpha{1};
     bool alpha_blend{}, alpha_test{}, two_sided{}, z_write{true}, z_test{true};
+    // Authored cutout reference in 0..255 when the local material declares one
+    // (BGSM iAlphaTestRef). Absent keeps the consumer's legacy 0.5 threshold, so
+    // every material that never authored a reference keeps its accepted pixels.
+    bool alpha_test_ref_authored{};
+    uint8_t alpha_test_ref{128};
     Json metadata;
     std::optional<Tes5Specular> tes5_specular;
+    // Opt-in package blend; old raster flags alone keep legacy semantics.
+    bool preview_alpha_blend{};
+    bool missing_diffuse_placeholder{}; // preview export only; no fabricated texture source
+    std::optional<LocalEmission> emissive;
+    // TES5 BSLighting environment-map arm, with decal flags clear.
+    bool tes5_transmissive_candidate{};
+    bool tes5_dynamic_decal{}; // BSLighting Decal + Dynamic Decal; not a Starfield WriteMask
+    std::optional<Fo4Palette> fo4_palette;
+};
+// Optional xEdit appearance data for one FO4 FaceGen NIF. Paths are logical
+// Data paths. A CLFM entry carries either a LUT coordinate or a literal RGB.
+using Fo4IdlePose = std::map<std::string,Mat4>; // lower-case bone name -> model-space delta
+struct Fo4FaceGen {
+    std::string skeleton,base,lut;
+    bool hair_top_covered{};
+    std::optional<float> index;
+    std::optional<std::array<float,3>> rgb;
+    std::shared_ptr<const Fo4IdlePose> idle;
+};
+struct Fo4ColorLayer {
+    std::shared_ptr<const DdsTexture> texture;
+    std::optional<float> hair_index; // absent: base complexion; present: lookup row
 };
 struct Surface {
     uint32_t block_index{}; std::string name; Mat4 world;
@@ -70,6 +108,14 @@ struct Surface {
     // authored position+frame only and are textured by world position in the game). The
     // stored vertex UVs are then zero, not decoded: a consumer derives its own mapping.
     bool uv_absent{};
+    std::shared_ptr<const DdsTexture> emissive_texture;
+    std::shared_ptr<const DdsTexture> fo4_palette_texture;
+    std::optional<Fo4ColorLayer> facegen;
+    std::optional<std::array<float,3>> hair_rgb;
+    // NIF BSVertexData packs RGBA in this order. Application of RGB and
+    // alpha is independent; an authored stream alone enables neither.
+    std::vector<std::array<uint8_t,4>> rgba8;
+    bool vertex_rgb{},vertex_alpha{};
 };
 struct LoadedAsset {
     std::string game; SourceFile nif; std::vector<Surface> surfaces;
@@ -78,8 +124,10 @@ struct LoadedAsset {
 };
 // Asset lane owns definitions. Foundation intentionally does NOT provide stubs.
 LoadedAsset load_fo4_asset(ResourceProvider&, std::string_view logical_nif);
+LoadedAsset load_fo4_asset(ResourceProvider&, std::string_view logical_nif,const Fo4FaceGen* face);
 LoadedAsset load_skyrim_se_classic_asset(ResourceProvider&, std::string_view logical_nif);
 LoadedAsset load_skyrim_ng_asset(ResourceProvider&, std::string_view logical_nif);
+LoadedAsset load_skyrim_actor_asset(ResourceProvider&,std::string_view logical_nif,std::string_view game,const Fo4IdlePose&);
 
 // Explicit CPU-only BS100 BTR land stream, not a LoadedAsset/renderable material.
 // Vertices/UVs and winding are in source storage order; no tile/world placement.
@@ -96,6 +144,9 @@ struct SkyrimTerrainLand {
     bool has_water{};
     uint32_t water_root{};
     std::vector<uint32_t> water_shapes;
+    // Set when the authored WATER child exists but its payload is not one of the qualified
+    // layouts: the land tile is still usable, so the water branch is recorded and dropped.
+    std::string water_ignored;
 };
 SkyrimTerrainLand load_skyrim_terrain_land(ResourceProvider&, std::string_view game, std::string_view logical_btr);
 Json skyrim_terrain_land_to_json(const SkyrimTerrainLand&);
@@ -136,6 +187,12 @@ struct Fo4TerrainLand {
     bool has_water{};
     uint32_t water_root{};
     std::vector<uint32_t> water_shapes, water_effects;
+    // Set when the authored WATER child exists but its payload is not one of the qualified
+    // layouts: the land tile is still usable, so the water branch is recorded and dropped.
+    std::string water_ignored;
+    // FO4 LOD generated by xLODGen carries blocks and chunk children outside the stock binding.
+    // They are not interpreted (nothing is guessed from them) but they no longer cost the tile.
+    std::vector<std::string> ignored_blocks, ignored_children;
 };
 Fo4TerrainLand load_fo4_terrain_land(ResourceProvider&, std::string_view logical_btr);
 Json fo4_terrain_land_to_json(const Fo4TerrainLand&);
@@ -202,11 +259,17 @@ struct Fo4ObjectLod {
     std::vector<Fo4ObjectLodPart> parts;
     Json blocks;
     std::vector<Fo4ObjectLodOmittedPart> omitted_parts;
+    // xLODGen appends one authored vertex-colour lane to its object LOD vertex
+    // descriptor. This projection publishes XYZ/UV/indices only, so the lane is
+    // dropped (nothing is guessed from it) and the affected shapes are recorded.
+    std::vector<uint32_t> ignored_vertex_colors;
 };
 Fo4ObjectLod load_fo4_object_lod(ResourceProvider&, std::string_view logical_bto);
 Json fo4_object_lod_to_json(const Fo4ObjectLod&);
 // Bounded BS100 object geometry and authored atlas metadata; preserve the explicit input edition.
 Json inspect_skyrim_object_lod(ResourceProvider&, std::string_view game, std::string_view logical_bto);
+// Partial projection: retain authored stock normals or emit per-shape generator bindings.
+Json inspect_skyrim_object_lod_partial(ResourceProvider&, std::string_view game, std::string_view logical_bto);
 // Explicit Classic-only CPU diagnostic; not an ordinary object-LOD packet.
 Json inspect_skyrim_classic_object_geometry(ResourceProvider&, std::string_view logical_bto);
 Json inspect_fo4_model_geometry(ResourceProvider&, std::string_view logical_nif, uint32_t block);

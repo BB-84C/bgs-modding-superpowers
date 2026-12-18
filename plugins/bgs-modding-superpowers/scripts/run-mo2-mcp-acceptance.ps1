@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
-  [string]$Mo2Root = "B:\WastelandBlues 2.0",
-  [string]$Profile = "BB84自用",
+  [Parameter(Mandatory)] [string]$Mo2Root,
+  [Parameter(Mandatory)] [string]$Profile,
+  [string]$HarnessMo2Root = $env:BGS_MO2_HARNESS_ROOT,
   [ValidateSet("all", "live", "closed")] [string]$Mode = "all"
 )
 
@@ -49,7 +50,9 @@ try {
     # Live suite mixes realEnv (WL2) tests and harnessEnv (.artifacts/mo2) tests
     # in the same vitest run -- both MO2 launchers must be alive simultaneously.
     Ensure-Mo2Alive -Root $Mo2Root
-    Ensure-Mo2Alive -Root "D:\awesome-bgs-mod-master\.artifacts\mo2"
+    if (!$HarnessMo2Root -or ![IO.Path]::IsPathFullyQualified($HarnessMo2Root)) { throw "Specify -HarnessMo2Root or BGS_MO2_HARNESS_ROOT for live acceptance." }
+    $env:BGS_MO2_HARNESS_ROOT = $HarnessMo2Root
+    Ensure-Mo2Alive -Root $HarnessMo2Root
     npx vitest run tests/acceptance-live.test.ts
     $liveExit = $LASTEXITCODE
   }

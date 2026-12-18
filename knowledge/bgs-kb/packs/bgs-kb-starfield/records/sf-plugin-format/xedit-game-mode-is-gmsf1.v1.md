@@ -12,10 +12,10 @@ queryKeys: [gmSF1, SF1Edit, xEdit Starfield mode, Starfield xEdit]
 severity: critical
 sources:
   - kind: tooling-docs
-    ref: D:/TES5Edit-contrib/Core/wbInterface.pas
+    ref: <XEDIT_CHECKOUT>/Core/wbInterface.pas
     sectionPath: TwbGameMode enum
   - kind: tooling-docs
-    ref: D:/TES5Edit-contrib/xEdit/xeInit.pas
+    ref: <XEDIT_CHECKOUT>/xEdit/xeInit.pas
     sectionPath: isMode('SF1')
 lastReviewed: "2026-06-02"
 schemaVersion: 1

@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
+#include <iomanip>
 #include <map>
 #include <set>
 #include <sstream>
@@ -32,8 +33,12 @@ float number(const std::string& text) {
 struct Request {
     ScenePackageLimits limits;ScenePackageContext context;
     std::vector<LitModelSpec> models;std::vector<LitInstanceSpec> instances;
+    std::map<std::string,Fo4FaceGen> facegen;
+    std::map<std::string,std::string> starfield_rigs;
+    std::map<std::string,std::map<std::string,Mat4>> starfield_idle;
     fs::path root,cdb,out,work,source_manifest;std::vector<fs::path> protected_roots;
     std::optional<uint32_t> member_block,member_slot;
+    bool oversize_model_lod{};
     std::optional<fs::path> refr_list;
     std::optional<fs::path> place_matrix_file;
     std::optional<fs::path> light_list,missing_report;
@@ -203,10 +208,13 @@ void read_refr_list(const fs::path& path,std::vector<LitModelSpec>& models,std::
 // caller keeps whatever placement convention it already uses.
 void read_placement_file(const fs::path& path,std::vector<LitModelSpec>& models,
                          std::vector<LitInstanceSpec>& instances,uint32_t max_models,
-                         uint32_t max_instances) {
+                         uint32_t max_instances,std::map<std::string,Fo4FaceGen>& facegen,
+                         std::map<std::string,std::string>& starfield_rigs,
+                         std::map<std::string,std::map<std::string,Mat4>>& starfield_idle) {
     std::ifstream input(path,std::ios::binary);
     if(!input)throw Error("io_error","Cannot open the placement matrix file",Json::Object{{"path",path_to_utf8(path)}});
     std::set<std::string> model_ids,instance_ids;
+    std::map<std::string,std::shared_ptr<Fo4IdlePose>> poses;
     std::string line;size_t line_number=0;
     while(std::getline(input,line)) {
         ++line_number;
@@ -234,6 +242,98 @@ void read_placement_file(const fs::path& path,std::vector<LitModelSpec>& models,
             LitModelSpec model;model.id=first;model.logical_nif=rest;model.root_block=uint32_t(root);
             models.push_back(std::move(model));
             continue;
+        }
+        if(kind=="idle_bone") {
+            if(first.size()>16 || (!poses.contains(first)&&poses.size()>=8))
+                throw Error("resource_limit","Too many distinct idle rigs");
+            auto& pose=poses[first];
+            if(!pose)pose=std::make_shared<Fo4IdlePose>();
+            std::string bone,token;
+            if(integer(second,"idle bone index",1023,true)!=pose->size() || !(stream>>std::quoted(bone)) ||
+               bone.empty()||bone.size()>128||pose->contains(bone))
+                throw Error("invalid_arguments","Invalid idle bone identity");
+            Mat4 delta;
+            for(int i=0;i<12;++i) {
+                if(!(stream>>token))throw Error("invalid_arguments","Idle delta requires a 3x4 affine matrix");
+                delta.m[i]=number(token);
+                if(std::abs(delta.m[i])>(i%4==3?10000.f:1.001f))
+                    throw Error("invalid_arguments","Idle delta exceeds rigid pose limits");
+            }
+            if(stream>>token)throw Error("invalid_arguments","Unexpected idle bone suffix");
+            pose->emplace(std::move(bone),delta);continue;
+        }
+        if(kind=="idle") {
+            const auto model=std::find_if(models.begin(),models.end(),[&](const auto& m){return m.id==first;});
+            std::string extra;
+            if(model==models.end()||!poses.contains(second)||stream>>extra)
+                throw Error("invalid_arguments","Unknown idle model or rig");
+            auto& actor=facegen[normalize_logical_path(model->logical_nif)];
+            if(actor.idle)throw Error("invalid_arguments","Duplicate idle assignment");
+            actor.idle=poses.at(second);
+            continue;
+        }
+        // rig <model> <RACE skeleton NIF ... rest of line>
+        if(kind=="rig") {
+            const auto model=std::find_if(models.begin(),models.end(),[&](const auto& m){return m.id==first;});
+            if(model==models.end())throw Error("invalid_arguments","Unknown actor rig model");
+            std::string rest;std::getline(stream,rest);second+=rest;
+            second.erase(second.find_last_not_of(" \t\r")+1);
+            const auto path=normalize_logical_path(second);
+            if(!path.starts_with("meshes/")||!path.ends_with(".nif"))
+                throw Error("invalid_arguments","Expected a logical skeleton NIF");
+            if(!starfield_rigs.emplace(normalize_logical_path(model->logical_nif),path).second)
+                throw Error("invalid_arguments","Duplicate actor rig binding");
+            continue;
+        }
+        if(kind=="sf_idle") {
+            // Rig paths are the two human v5 skeletons; names may have spaces.
+            const auto rig=normalize_logical_path(first);
+            if(rig!="meshes/actors/human/characterassets/skeleton.nif"&&
+               rig!="meshes/actors/human/characterassets/female/skeleton.nif")
+                throw Error("invalid_arguments","Unsupported Starfield idle rig");
+            auto& pose=starfield_idle[rig];
+            std::string bone,token;
+            stream.clear();stream.seekg(0);stream>>kind>>first;
+            if(!(stream>>std::quoted(bone))||bone.empty()||bone.size()>127||pose.size()>=256||pose.contains(bone))
+                throw Error("invalid_arguments","Invalid Starfield idle bone");
+            Mat4 delta;
+            for(size_t i=0;i<12;++i) {
+                if(!(stream>>token))throw Error("invalid_arguments","Expected Starfield idle delta");
+                delta.m[i]=number(token);
+                if(std::abs(delta.m[i])>(i%4==3?2.f:1.001f))throw Error("invalid_arguments","Invalid idle delta range");
+            }
+            if(stream>>token)throw Error("invalid_arguments","Unexpected Starfield idle field");
+            pose.emplace(std::move(bone),delta);continue;
+        }
+        // facegen <model> <row|rgb R G B|none> <hair-top-covered> "rig" "base" "lut"
+        if(kind=="facegen") {
+            const auto model=std::find_if(models.begin(),models.end(),[&](const auto& m){return m.id==first;});
+            if(model==models.end())throw Error("invalid_arguments","Unknown FaceGen model");
+            auto logical=normalize_logical_path(model->logical_nif);
+            if(!logical.starts_with("meshes/actors/character/facegendata/facegeom/")||facegen.contains(logical))
+                throw Error("invalid_arguments","Expected a unique FaceGeom model");
+            Fo4FaceGen face;
+            if(second=="rgb") {
+                std::array<float,3> rgb{};
+                for(float& v:rgb){std::string s;stream>>s;v=float(integer(s,"hair RGB",255,true))/255.f;}
+                face.rgb=rgb;
+            } else if(second!="none") {
+                face.index=number(second);
+                if(*face.index<0||*face.index>1)throw Error("invalid_arguments","Invalid CLFM remapping index");
+            }
+            std::string extra,covered;
+            stream>>covered;face.hair_top_covered=integer(covered,"hair top covered",1,true)!=0;
+            if(!(stream>>std::quoted(face.skeleton)>>std::quoted(face.base)>>std::quoted(face.lut))||stream>>extra)
+                throw Error("invalid_arguments","Expected skeleton, base and lookup paths");
+            auto validate=[](std::string& path,std::string_view prefix,std::string_view suffix){
+                if(path.empty())return;
+                path=normalize_logical_path(path);
+                if(!path.starts_with(prefix)||!path.ends_with(suffix))throw Error("invalid_arguments","Invalid FaceGen asset kind");
+            };
+            validate(face.skeleton,"meshes/",".nif");validate(face.lut,"textures/",".dds");
+            if(face.base.ends_with(".bgsm"))validate(face.base,"materials/",".bgsm");
+            else validate(face.base,"textures/",".dds");
+            facegen.emplace(logical,std::move(face));continue;
         }
         if(kind=="place") {
             if(instances.size()>=max_instances)throw Error("resource_limit","Instance groups exceed the configured limit",Json::Object{{"limit",int64_t(max_instances)}});
@@ -299,6 +399,7 @@ Request parse(const std::vector<std::string>& args) {
         if(flag=="--light-list"){if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});r.light_list=fs::absolute(path_from_utf8(take()));continue;}
         if(!seen.insert(flag).second)throw Error("invalid_arguments","Duplicate option",Json::Object{{"argument",flag}});
         if(flag=="--json")continue;
+        if(flag=="--oversize-model-lod"){r.oversize_model_lod=true;continue;}
         if(auto b=bytes.find(flag);b!=bytes.end()){*b->second.first=integer(take(),flag);r.context.caller_limit_names.push_back(b->second.second);continue;}
         if(auto c=counts.find(flag);c!=counts.end()){*c->second.first=uint32_t(integer(take(),flag,UINT32_MAX));r.context.caller_limit_names.push_back(c->second.second);continue;}
         if(flag=="--game"){const auto& g=take();if(g!="starfield"&&g!="fallout4"&&g!="skyrim-se-classic"&&g!="skyrim-ng")throw Error("unsupported_game","Unknown scene adapter id",Json::Object{{"game",g}});r.context.game=g;}
@@ -341,7 +442,19 @@ Request parse(const std::vector<std::string>& args) {
             throw Error("invalid_arguments",
                 "--place-matrix-file cannot be combined with --refr-list or --model/--place-matrix");
         read_placement_file(*r.place_matrix_file,r.models,r.instances,
-                            r.limits.scene.max_models,r.limits.scene.max_instances);
+                            r.limits.scene.max_models,r.limits.scene.max_instances,r.facegen,r.starfield_rigs,r.starfield_idle);
+        if((!r.starfield_rigs.empty()||!r.starfield_idle.empty())&&r.context.game!="starfield")
+            throw Error("unsupported_arguments","rig rows require starfield");
+        if(r.context.game=="fallout4") {
+            for(auto& [path,actor]:r.facegen)if(actor.idle&&actor.skeleton.empty())
+                actor.skeleton="meshes/actors/character/characterassets/skeleton.nif";
+        } else if(!r.facegen.empty()) {
+            if(r.context.game!="skyrim-ng"&&r.context.game!="skyrim-se-classic")
+                throw Error("unsupported_arguments","idle inputs require Fallout 4 or Skyrim SE");
+            for(const auto& [path,actor]:r.facegen)
+                if(!actor.idle||!actor.base.empty()||!actor.lut.empty()||actor.rgb||actor.index||actor.hair_top_covered)
+                    throw Error("unsupported_arguments","facegen rows require fallout4");
+        }
     }    // A member selection picks one geometry block out of the CDB-driven external
     // mesh; the NIF-embedded adapters always load their whole NIF.
     if(r.context.game!="starfield"&&r.member_block.has_value())
@@ -353,6 +466,8 @@ Request parse(const std::vector<std::string>& args) {
         const LitModelSpec d{r.context.dataset_id,"meshes/dataset.nif",0};const LitInstanceSpec p{"dataset",r.context.dataset_id,Mat4{}};
         validate_lit_scene_request(std::span(&d,1),std::span(&p,1));
     }
+    if(r.oversize_model_lod&&(r.models.size()!=1||r.member_block||r.missing_report))
+        throw Error("invalid_arguments","--oversize-model-lod requires one isolated model, not a scan or member selection");
     if(r.member_block.has_value()!=r.member_slot.has_value()||
         (r.member_block&&(r.models.size()!=1||r.instances.size()!=1||r.instances.front().transform.m!=identity_matrix().m)))
         throw Error("invalid_arguments","Use --member-block with --member-slot 0, one model and one identity preview placement");
@@ -378,8 +493,9 @@ int scan_missing(const Request& r,const fs::path& exe) {
         const auto cdb_name=path_to_utf8(r.cdb.filename());
         const auto cdb=cdb_provider.contains(cdb_name)?cdb_provider.read(cdb_name):std::shared_ptr<const FileData>{};
         report=collect_starfield_missing_assets(provider,cdb.get(),r.models,r.limits.scene.object_limits,
-            r.member_block,contains,cdb?std::string{}:"materials/"+cdb_name);
-    } else report=collect_classic_missing_assets(provider,r.context.game,r.models,r.limits.scene.object_limits,contains);
+            r.member_block,contains,cdb?std::string{}:"materials/"+cdb_name,r.starfield_rigs);
+    } else report=collect_classic_missing_assets(provider,r.context.game,r.models,r.limits.scene.object_limits,
+                                                 contains,r.facegen);
     const auto text=report.data.dump()+"\n";
     if(text.size()>r.limits.max_manifest_bytes||text.size()>MAXDWORD)
         throw Error("resource_limit","Missing-assets report exceeds manifest budget");
@@ -408,6 +524,12 @@ int wmain(int argc,wchar_t** argv) {
                 {"usage","export-scene-package --game starfield|fallout4|skyrim-se-classic|skyrim-ng --root ROOT [--cdb FILE required for starfield, rejected otherwise] --model ID LOGICAL_NIF ROOT_BLOCK --place-matrix INSTANCE MODEL M00 ... M33 [repeat groups] | --refr-list FILE | --place-matrix-file FILE --out NEW_DIR --work-root OWNED_ROOT --dataset-id ID --revision N --source-manifest FILE [--protected-root ROOT] [--max-scene-models N] [--max-scene-instances N] [--max-scene-draws N] [--max-scene-input-bytes N] [--max-scene-geometry-bytes N] [--max-object-surfaces N] [--max-object-input-bytes N] [--max-object-geometry-bytes N] [--max-source-file-bytes N] [--max-textures N] [--max-decoded-texture-bytes N] [--max-decode-scratch-bytes N] [--max-manifest-bytes N] [--max-output-bytes N] [--max-working-set-estimate-bytes N] [--working-set-headroom-bytes N] [--json]"},
                 {"collect_missing","--collect-missing NEW_JSON beneath --work-root; no package; exit 0=complete, 3=missing, 2=error"},
                  {"collect_missing_games",Json::Array{"starfield","fallout4","skyrim-se-classic","skyrim-ng"}},
+                 {"starfield_rig_v1","--place-matrix-file: rig MODEL SKELETON_NIF"},
+                 {"starfield_idle_v1","--place-matrix-file: sf_idle SKELETON_NIF BONE 3x4"},
+                 {"oversize_model_lod_fallback","--oversize-model-lod: isolated model only; highest-detail geometry without texture pages"},
+                 {"fo4_facegen_v1","--place-matrix-file: facegen MODEL (none|INDEX|rgb R G B) HAIR_TOP_COVERED \"SKELETON\" \"BASE\" \"LUT\""},
+                 {"fo4_idle_v1","--place-matrix-file: idle_bone RIG INDEX NAME 3x4; idle MODEL RIG"},
+                 {"tes5_idle_v1","--place-matrix-file: idle_bone RIG INDEX NAME 3x4; idle MODEL RIG"},
                  {"non_starfield_domain","geometry plus the surface NIF embedded slot-0 diffuse; no separate material source, an empty shading-frame stream, and ROOT_BLOCK 0 selects the whole NIF"}}).dump()<<"\n";return 0;
         }
         if(args.empty()||args[0]!="export-scene-package")throw Error("invalid_arguments","Expected export-scene-package or help");
@@ -425,6 +547,15 @@ int wmain(int argc,wchar_t** argv) {
         FrozenRootProvider provider(r.root,r.limits.max_source_file_bytes);r.context.frozen_root=provider.root();
         LitExportLoadPolicy policy{r.limits.max_working_set_estimate_bytes,r.limits.working_set_headroom_bytes,
             r.limits.max_manifest_bytes,r.limits.max_decode_scratch_bytes,r.limits.max_source_file_bytes};
+        // The published CPU package is consumed through typed bindings only, so
+        // this one caller may take the compact per-request projection instead of
+        // the full inspection replay tree. Public API/diagnostic callers below
+        // leave this false and keep the complete single-batch evidence.
+        policy.package_only=starfield;
+        policy.facegen=std::move(r.facegen);
+        policy.starfield_rigs=std::move(r.starfield_rigs);
+        policy.starfield_idle=std::move(r.starfield_idle);
+        policy.oversize_model_lod=r.oversize_model_lod;
         // Only the starfield adapter reads a separate material CDB; the other
         // adapters take geometry and material from each surface NIF.
         LitExportScene scene;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { resolveSelection, resolveStockApproval } from "../../src/targets.js";
 
-const CLIENT = "C:\\RE\\tools\\mo2-vfs-launcher\\xedit-client.ps1";
+const CLIENT = "C:\\Fixture Workspace\\tools\\mo2-vfs-launcher\\xedit-client.ps1";
 
 function makeData(files: string[]): string {
   const root = mkdtempSync(join(tmpdir(), "xedit-targets-"));
@@ -30,11 +30,11 @@ describe("explicit launch target resolution", () => {
     const scratch = mkdtempSync(join(tmpdir(), "xedit-state-"));
     const resolved = resolveSelection(
       { launchMode: "stock-read-only", gameMode: "SkyrimSE", dataPath: data },
-      env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\RE\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: scratch }),
+      env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\Fixture Workspace\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: scratch }),
       CLIENT,
     );
     expect(resolved).not.toHaveProperty("error");
-    expect((resolved as { launcherPath: string }).launcherPath.toLowerCase()).toBe("c:\\re\\xedit.exe");
+    expect((resolved as { launcherPath: string }).launcherPath.toLowerCase()).toBe("c:\\fixture workspace\\xedit.exe");
   });
 
   it("generates an official roster when pluginsFile is omitted", () => {
@@ -42,7 +42,7 @@ describe("explicit launch target resolution", () => {
     const scratch = mkdtempSync(join(tmpdir(), "xedit-state-"));
     const resolved = resolveSelection(
       { launchMode: "stock-read-only", gameMode: "SkyrimSE", dataPath: data },
-      env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\RE\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: scratch }),
+      env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\Fixture Workspace\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: scratch }),
       CLIENT,
     ) as { pluginsFile: string };
     expect(resolved.pluginsFile.toLowerCase()).toContain("generated-rosters");
@@ -58,7 +58,7 @@ describe("explicit launch target resolution", () => {
     writeFileSync(explicit, "*Skyrim.esm\r\n");
     const resolved = resolveSelection(
       { launchMode: "stock-owned-edit", gameMode: "SkyrimSE", dataPath: data, pluginsFile: explicit, iKnowWhatImDoing: true },
-      env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\RE\\xEdit.exe" }),
+      env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\Fixture Workspace\\xEdit.exe" }),
       CLIENT,
     ) as { pluginsFile: string };
     expect(resolved.pluginsFile.toLowerCase()).toBe(explicit.toLowerCase());
@@ -66,9 +66,9 @@ describe("explicit launch target resolution", () => {
 
   it("names the field that is missing instead of one generic sentence", () => {
     const data = makeData(["Skyrim.esm"]);
-    const noGame = resolveSelection({ launchMode: "stock-read-only", dataPath: data }, env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\RE\\xEdit.exe" }), CLIENT);
+    const noGame = resolveSelection({ launchMode: "stock-read-only", dataPath: data }, env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\Fixture Workspace\\xEdit.exe" }), CLIENT);
     expect((noGame as { error: string }).error).toMatch(/No gameMode/);
-    const noData = resolveSelection({ launchMode: "stock-read-only", gameMode: "SkyrimSE" }, env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\RE\\xEdit.exe" }), CLIENT);
+    const noData = resolveSelection({ launchMode: "stock-read-only", gameMode: "SkyrimSE" }, env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\Fixture Workspace\\xEdit.exe" }), CLIENT);
     expect((noData as { error: string }).error).toMatch(/No dataPath/);
     const noExe = resolveSelection({ launchMode: "stock-read-only", gameMode: "SkyrimSE", dataPath: data }, env(), CLIENT);
     expect((noExe as { error: string }).error).toMatch(/No xEdit executable/);
@@ -78,7 +78,7 @@ describe("explicit launch target resolution", () => {
     const data = makeData(["Fallout4.esm"]);
     const resolved = resolveSelection(
       { launchMode: "stock-read-only", gameMode: "Oblivion", dataPath: data },
-      env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\RE\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: mkdtempSync(join(tmpdir(), "xedit-state-")) }),
+      env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\Fixture Workspace\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: mkdtempSync(join(tmpdir(), "xedit-state-")) }),
       CLIENT,
     );
     expect((resolved as { error: string }).error).toMatch(/Cannot synthesize a roster/);
@@ -89,7 +89,7 @@ describe("buildRefs opt-in", () => {
   it("is off unless the caller asks for it", () => {
     const data = makeData(["Skyrim.esm"]);
     const scratch = mkdtempSync(join(tmpdir(), "xedit-state-"));
-    const envs = env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\RE\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: scratch });
+    const envs = env({ BGS_XEDIT_STOCK_EXECUTABLE: "C:\\Fixture Workspace\\xEdit.exe", BGS_XEDIT_STOCK_STATE_DIR: scratch });
     const off = resolveSelection({ launchMode: "stock-read-only", gameMode: "SkyrimSE", dataPath: data }, envs, CLIENT);
     expect((off as { buildRefs: boolean }).buildRefs).toBe(false);
     const on = resolveSelection({ launchMode: "stock-read-only", gameMode: "SkyrimSE", dataPath: data, buildRefs: true }, envs, CLIENT);

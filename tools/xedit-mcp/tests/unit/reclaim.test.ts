@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { readOwnedReceipts, reclaimOrphanedOwnedDaemons, sweepStaleXeditSessions } from "../../src/reclaim.js";
+import { adoptOrphanedOwnedSessions } from "../../src/adoption.js";
 
 function sandbox() {
   const root = mkdtempSync(join(tmpdir(), "xedit-reclaim-"));
@@ -63,6 +64,26 @@ describe("owned daemon reclamation", () => {
     expect(existsSync(join(box.registry, `${matches[2]}.json`))).toBe(true);
     expect(existsSync(join(box.registry, `${matches[3]}.json`))).toBe(true);
   });
+  it.each(["stock-read-only", "stock-owned-edit"])("never attempts adoption of a live peer's %s session", async mode => {
+    const box = sandbox();
+    const id = "xs_00000001";
+    box.receipt("xedit-client-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", process.pid);
+    box.record(id, process.pid, mode, OTHER_HOST);
+    const path = join(box.registry, `${id}.json`);
+    const before = readFileSync(path);
+    const result = await adoptOrphanedOwnedSessions(() => { throw Error("live session was stolen"); }, box.env);
+    expect(result.adopted).toEqual([]);
+    expect(result.failed).toEqual([]);
+    expect(result.skipped).toEqual([{sessionId:id,reason:`owned by live MCP host ${OTHER_HOST}`}]);
+    expect(readFileSync(path)).toEqual(before);
+  });
+  it("still tries to attest an orphan when the previous host has exited", async () => {
+    const box = sandbox();
+    box.record("xs_00000002", process.pid, "stock-owned-edit", 0x7ffffffe);
+    const result = await adoptOrphanedOwnedSessions(() => { throw Error("missing receipt"); }, box.env);
+    expect(result.skipped[0].reason).toBe("no ready owned receipt for this pid");
+  });
+
   it("reads only well-formed receipts", () => {
     const box = sandbox();
     box.receipt("xedit-client-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1234);

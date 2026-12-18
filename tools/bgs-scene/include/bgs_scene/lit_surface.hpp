@@ -14,12 +14,23 @@ struct LitBinding {
     // Shader-domain values: linear RGB, signed tangent normal XYZ, or linear R.
     std::array<float,4> constant{0,0,0,1};
     Json evidence;
+    // Source-qualified standalone RGB for an export-only failed texture role.
+    std::optional<std::array<float,3>> preview_base_color;
 };
 enum class LitColorOperation : uint32_t { identity=0, multiply=1, lerp=2 };
 struct LitColorTransform {
     LitColorOperation operation{LitColorOperation::identity};
     std::array<float,4> linear_tint{1,1,1,0};
     Json evidence;
+};
+// Single-layer mesh decals use the layer UVs and a separate linear-R page.
+struct StarfieldDecal {
+    uint32_t write_mask{};
+    float overall_alpha{1};
+    std::string opacity_path;
+    // The auxiliary 0x100 write is not RGB. Keep the full authored mask
+    // for the receipt, but only project the verified normal channel here.
+    bool normal_only() const {return write_mask==0x30u||write_mask==0x130u;}
 };
 struct StarfieldLitMaterial {
     LocalMaterial base;
@@ -28,6 +39,7 @@ struct StarfieldLitMaterial {
     Json evidence;
     LitColorTransform color_transform;
     std::string degradation_reason; // export-only; strict preview leaves it empty
+    std::optional<StarfieldDecal> decal;
 };
 
 // Owned reference-expression values, not game-runtime observations. Defaults
@@ -54,7 +66,7 @@ struct PbrLayerInputs {
 };
 
 // Masks are separate purposes, never additional LitRole slots or AO aliases.
-enum class ScalarMaskPurpose : uint32_t { blender=0, global_detail=1 };
+enum class ScalarMaskPurpose : uint32_t { blender=0, global_detail=1, decal_opacity=2 };
 enum class ScalarMaskKind : uint32_t { texture, authored_constant, reference_one };
 struct ScalarMaskProjection {
     ScalarMaskPurpose purpose{ScalarMaskPurpose::blender};
@@ -83,6 +95,13 @@ struct PositionContrastProjection {
     TwoLayerNormalMode normal_mode{TwoLayerNormalMode::additive_xy};
     Json evidence;
 };
+// Export-only suffix; the fixed two-layer arm remains byte-compatible.
+inline constexpr unsigned starfield_preview_layer_cap=3;
+template<class Layer,class Mask> struct ThirdLayer {
+    Layer layer;
+    PositionContrastProjection blender;
+    Mask mask;
+};
 struct OpaqueTwoLayerProjection {
     LocalMaterial raster; // Source/raster/depth only; never a composite diffuse.
     std::array<PbrLayerProjection,2> layers;
@@ -91,6 +110,7 @@ struct OpaqueTwoLayerProjection {
     ScalarMaskProjection detail_mask;
     bool detail_enabled{false}; // Requires root constructor/handler qualification.
     Json evidence;
+    std::optional<ThirdLayer<PbrLayerProjection,ScalarMaskProjection>> third_layer;
 };
 struct OpaqueTwoLayerInputs {
     std::array<PbrLayerInputs,2> layers;
@@ -99,6 +119,7 @@ struct OpaqueTwoLayerInputs {
     ScalarMaskInputs detail_mask;
     bool detail_enabled{false};
     Json evidence;
+    std::optional<ThirdLayer<PbrLayerInputs,ScalarMaskInputs>> third_layer;
 };
 using StarfieldSurfaceProjection =
     std::variant<StarfieldLitMaterial, OpaqueTwoLayerProjection>;

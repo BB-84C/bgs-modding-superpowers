@@ -105,6 +105,56 @@ def _resolver(root: Path, archives: dict[str, dict[str, bytes]] | None = None) -
     return AssetResolver.from_instance(root=root, reader=reader)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(('game', 'master', 'first', 'second', 'ccc', 'suffix'), [
+    ('Fallout 4', 'Fallout4.esm', 'DLCRobot.esm', 'DLCworkshop02.esm', 'Fallout4.ccc', ' - Main.ba2'),
+    ('Skyrim Special Edition', 'Skyrim.esm', 'Dawnguard.esm', 'Dragonborn.esm', 'Skyrim.ccc', '.bsa'),
+])
+def test_implicit_plugins_attach_only_present_dlc_and_ordered_ccc_before_user_mods(
+        tmp_path, game, master, first, second, ccc, suffix):
+    game_dir = tmp_path / 'game'
+    data = game_dir / 'Data'
+    profile = tmp_path / 'profiles' / 'Default'
+    mod = tmp_path / 'mods' / 'Enabled'
+    for folder in (data, profile, mod):
+        folder.mkdir(parents=True)
+    (tmp_path / 'ModOrganizer.ini').write_text(
+        f'[General]\ngameName={game}\ngamePath={game_dir}\nselected_profile=Default\n', encoding='utf8')
+    (profile / 'modlist.txt').write_text('+Enabled\n-Disabled\n')
+    (profile / 'plugins.txt').write_text(f'*User.esp\n*{first.upper()}\nDisabled.esp\n')
+    (profile / 'loadorder.txt').write_text('Disabled.esp\nUser.esp\n')
+    (profile / 'Skyrim.ini').write_text('[Archive]\nsResourceArchiveList=Initial' + suffix + '\n')
+    (game_dir / ccc).write_text('# installed creations\nCCLAST.ESL\nccFirst.esm\nccAbsent.esl\nccLast.esl\n',
+                                encoding='utf-8-sig')
+    for plugin in (master, second, first, 'ccFirst.esm', 'Disabled.esp'):
+        (data / plugin).touch()
+    for plugin in ('ccLast.esl', 'User.esp'):
+        (mod / plugin).touch()
+    inactive = tmp_path / 'mods' / 'Disabled'
+    inactive.mkdir()
+    (inactive / 'ccAbsent.esl').touch()
+    stems = ['Initial', first[:-4], second[:-4], 'ccLast', 'ccFirst', 'User']
+    logical = 'meshes/test.nif'
+    archives = {}
+    for stem in [*stems, 'ccAbsent', 'Disabled']:
+        (data / (stem + suffix)).touch()
+        archives[stem + suffix] = {logical: stem.encode()}
+    (mod / (second[:-4] + suffix)).touch()  # same-name archive replacement
+    def resolve():
+        return AssetResolver.from_instance(root=tmp_path, reader=FakeArchiveReader(archives),
+                                           cache_dir=tmp_path / 'cache')
+    r = resolve()
+    assert r.profile.enabled_plugins == [master, first, second, 'ccLast.esl', 'ccFirst.esm', 'User.esp']
+    assert [s.name for s in r.archive_sources] == [stem + suffix for stem in stems]
+    assert r.archive_sources[2].source_mod == 'Enabled'
+    assert r.resolve([logical])[0].winner.archive == 'User' + suffix
+    (profile / 'plugins.txt').write_text('Disabled.esp\n')
+    assert resolve().resolve([logical])[0].winner.archive == 'ccFirst' + suffix
+    (game_dir / ccc).write_text('ccFirst.esm\nccLast.esl\n')
+    assert resolve().resolve([logical])[0].winner.archive == 'ccLast' + suffix
+    (game_dir / ccc).unlink()
+    assert resolve().resolve([logical])[0].winner.archive == second[:-4] + suffix
+
+
 def test_instance_ini_bytearray_is_unwrapped(instance: Path) -> None:
     parsed = read_instance(instance)
     assert parsed.game_name == "Skyrim Special Edition"
@@ -141,6 +191,15 @@ def test_loose_file_beats_archive_entry(instance: Path) -> None:
     assert resolved.winner.mod == "ModOverrides"
     assert resolved.winner.loose_path is not None
     assert resolved.winner.loose_path.read_bytes() == b"LOOSE-DDS"
+
+
+def test_collect_losers_includes_archives_shadowed_by_loose_files(instance: Path) -> None:
+    resolver = _resolver(instance)
+    key = 'textures/clutter/loose_beats_archive.dds'
+    [fast] = resolver.resolve([key])
+    [chain] = resolver.resolve([key], collect_losers=True)
+    assert fast.winner == chain.winner and not fast.losers
+    assert [row['archive'] for row in chain.losers] == ['Skyrim - Textures0.bsa']
 
 
 def test_later_plugin_attached_archive_wins_over_earlier(instance: Path) -> None:
@@ -216,7 +275,7 @@ def test_stats_count_sources(instance: Path) -> None:
         "missing": 1,
         "from_loose": 1,
         "from_archive": 1,
-        "overridden": 1,
+        "overridden": 2,  # loose over vanilla, plus the two archives sharing a NIF
         "materialized": 0,
         "errors": 0,
     }
@@ -361,7 +420,8 @@ def test_index_cache_reuses_unchanged_mods_and_archives(tmp_path: Path) -> None:
 
     # Touching the profile invalidates the index (a mod was enabled/disabled).
     (profile / "modlist.txt").write_text("+Replacer\n", encoding="utf-8")
-    import os, time
+    import os
+    import time
 
     os.utime(profile / "modlist.txt", (time.time() + 5, time.time() + 5))
     rebuilt = AssetResolver.from_instance(root=root, reader=reader, cache_dir=cache_dir)  # type: ignore[arg-type]

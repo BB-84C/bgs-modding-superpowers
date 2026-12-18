@@ -78,8 +78,9 @@ Wire node(uint32_t name, const std::vector<uint32_t>& children,
     for (auto child : children) w.u32(child); return w;
 }
 Wire geom(uint32_t name, std::string path = "geometries/synthetic/a.mesh",
-          const std::array<float,13>& transform = identity, bool all_slots = false) {
-    Wire w = av(name, transform);
+          const std::array<float,13>& transform = identity, bool all_slots = false,
+          const std::vector<uint32_t>& extras = {}) {
+    Wire w = av(name, transform, extras);
     w.mark("tail"); for (float value : std::array<float,4>{0,0,0,1}) w.f32(value);
     w.mark("bounds"); for (float value : std::array<float,6>{0,0,0,1,1,1}) w.f32(value);
     w.mark("skin"); w.u32(none); w.mark("shader"); w.u32(5); w.mark("alpha"); w.u32(none);
@@ -138,10 +139,28 @@ NifBuilder fixture() {
     return b;
 }
 
+void static_preview_nodes() {
+    NifBuilder b;b.bs=175;
+    b.strings={"root","a","b","switch","meta","materials/synthetic/one.mat"};
+    b.add("NiNode",node(0,{3,none,4}));b.add("BSGeometry",geom(1));b.add("BSGeometry",geom(2));
+    auto sw=node(3,{1,2});sw.u16(3);sw.u32(1);b.add("NiSwitchNode",sw);
+    auto empty=node(4,{});empty.u8(1);empty.u8(1);empty.u8(0);b.add("BSBlastNode",empty);
+    b.add("BSLightingShaderProperty",net(5));const auto f=file(b.build());
+    const auto draw=read_starfield_diagnostic_binding(f,0,true);
+    check(draw.geometries.size()==1&&draw.geometries[0].block==2,"active switch keeps exactly its authored geometry");
+    check(read_starfield_geometry_binding(f,2,0,true).geometry_block==2,"selected and retained node walks agree");
+    rejects("unsupported_membership",[&]{read_starfield_diagnostic_binding(f,0);});
+    b.blocks[4].bytes.pop_back();rejects("unsupported_membership",[&]{read_starfield_diagnostic_binding(file(b.build()),0,true);});
+}
 void retained_batch_and_old_control() {
+    static_preview_nodes();
     ++cases; auto b = fixture(); const auto f = file(b.build()); const auto bytes = f.bytes;
     const auto old = read_starfield_geometry_binding(f, 1, 0);
     const Json old_json = starfield_geometry_binding_to_json(old);
+    const auto compact = read_starfield_geometry_binding(f, 1, 0, true);
+    check(compact.metadata.dump().size() < 128 && compact.name == old.name &&
+          compact.logical_material == old.logical_material && compact.nif_root_transform.m == old.nif_root_transform.m,
+          "export binding preserves typed facts without copying the whole block table per geometry");
     const auto binding = read_starfield_diagnostic_binding(f, 0);
     check(binding.geometries.size() == 3, "all retained draws, not first draw");
     check(binding.geometries[0].block == 1 && binding.geometries[1].block == 2 && binding.geometries[2].block == 8,
@@ -276,6 +295,53 @@ void necessary_failures() {
     catch (const Error& error) { check(error.code() == "malformed_graph", "explicit root required"); }
 }
 
+void external_actor_palette() {
+    ++cases; NifBuilder rig; rig.bs = 175;
+    rig.strings = {"Root", "L_Hand", "R_Hand"};
+    auto left = identity, right = identity; left[0] = -1; right[0] = 1;
+    rig.add("NiNode", node(0, {1, 2}, root_transform));
+    rig.add("NiNode", node(1, {}, left)); rig.add("NiNode", node(2, {}, right));
+    const auto skeleton = file(rig.build());
+    NifBuilder garment; garment.bs = 175;
+    garment.strings = {"Root", "Sleeves", "SkinBMP", "materials/test.mat"};
+    garment.add("NiNode", node(0, {1}));
+    auto surface = geom(1, "sleeve", geometry_transform, false, {2}); surface.patch("skin", 3);
+    garment.add("BSGeometry", surface);
+    Wire names; names.u32(2); names.u32(2); Wire::text(names, "R_Hand"); Wire::text(names, "L_Hand");
+    garment.add("SkinAttach", names);
+    Wire skin; for (auto v : {0u, 4u, 2u, none, none, 0u}) skin.u32(v);
+    garment.add("BSSkin::Instance", skin);
+    Wire data; data.u32(2);
+    for (float delta : {0.5f, -0.5f}) {
+        for (int i=0;i<4;++i) data.f32(0);
+        for (int i=3;i<12;++i) data.f32(identity[i]);
+        data.f32(delta); data.f32(0); data.f32(0); data.f32(1);
+    }
+    garment.add("BSSkin::BoneData", data); garment.add("BSLightingShaderProperty", net(3));
+    const auto nif = file(garment.build());
+    const auto b = read_starfield_geometry_binding(nif, 1, 0, true, &skeleton);
+    check(b.race_skeleton_bound && b.bind_skin_transforms.size() == 2, "SkinAttach resolves both external bones");
+    // Reversed palette order, non-identity root, per-bone translations, and
+    // non-identity mesh transform: no guessed lift or double placement passes.
+    point(multiply(b.nif_root_transform, b.bind_skin_transforms[0]), {}, {10,23,30});
+    point(multiply(b.nif_root_transform, b.bind_skin_transforms[1]), {}, {10,17,30});
+    check(read_starfield_geometry_binding(nif, 1, 0, true).bind_skin_transforms.empty(), "no invented rig");
+    // Apply one parent-space translation and an additive local rotation;
+    // the opposite sleeve keeps the original authored bind despite palette order.
+    Mat4 shift; shift.m[3]=1;shift.m[0]=0;shift.m[1]=-1;shift.m[4]=1;shift.m[5]=0;
+    const std::map<std::string,Mat4> idle{{"R_Hand",shift}};
+    const auto posed=read_starfield_geometry_binding(nif,1,0,true,&skeleton,&idle);
+    check(posed.race_skeleton_bound&&posed.bind_skin_transforms.size()==2,"pose retains the race palette");
+    point(multiply(posed.nif_root_transform,posed.bind_skin_transforms[0]),{},{9,24,30});
+    point(multiply(posed.nif_root_transform,posed.bind_skin_transforms[1]),{},{10,17,30});
+    for (const auto replacement : {"Missing", "R_Hand"}) {
+        rig.strings[1] = replacement; const auto other = file(rig.build());
+        const auto unresolved = read_starfield_geometry_binding(nif, 1, 0, true, &other);
+        check(!unresolved.race_skeleton_bound && unresolved.bind_skin_transforms.empty(),
+              "unresolved or ambiguous race bone never leaves a partial palette");
+    }
+}
+
 void material_independence_and_tail_completeness() {
     ++cases; auto b = fixture();
     b.blocks[2].patch("flags", 0xFu); b.blocks[2].patch("shader", none); b.blocks[2].patch("alpha", 5);
@@ -301,7 +367,7 @@ void material_independence_and_tail_completeness() {
 int main() {
     try {
         retained_batch_and_old_control(); transforms_and_retained_not_visited();
-        necessary_failures(); material_independence_and_tail_completeness();
+        necessary_failures(); material_independence_and_tail_completeness(); external_actor_palette();
         std::cout << "{\"ok\":true,\"cases\":" << cases << ",\"checks\":" << checks << "}\n";
         return 0;
     } catch (const std::exception& error) {

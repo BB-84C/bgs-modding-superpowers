@@ -17,7 +17,7 @@ from mo2_assets_engine.cli.app import app
 HARNESS_PROFILE = Path(
     os.environ.get(
         "BGS_MO2_ROOT",
-        r"D:\awesome-bgs-mod-master\.artifacts\mo2",
+        str(Path(__file__).resolve().parent / "fixtures" / "mo2-harness"),
     )
 ) / "profiles" / "Default"
 
@@ -26,7 +26,7 @@ HARNESS_MODS = HARNESS_PROFILE.parent.parent / "mods"
 
 pytestmark = pytest.mark.skipif(
     not (HARNESS_PROFILE / "modlist.txt").exists(),
-    reason="MO2 harness profile not present; run on a dev box with .artifacts/mo2",
+    reason="MO2 harness profile not present; set BGS_MO2_ROOT to an explicit harness root",
 )
 
 

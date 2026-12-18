@@ -112,7 +112,15 @@ test("support matrix and the read-only path stay documented", () => {
   assert.match(skill, /rosterSource/, "the skill must document how the receipt reports the roster path");
   const ng = skill.split("| TES5 NG")[1].split("\n")[0];
   assert.ok(ng.includes("✅"), "TES5 NG must be marked verified once it has been");
-  assert.ok(ng.includes("apply_records") || ng.includes("⚠️"), "NG must state what is not yet exercised");
+  assert.match(ng, /scene_apply_records/, "NG must document the verified REFR update route");
+  assert.match(ng, /mounted LAND refresh only in `stock-owned-edit` streams/i, "limit terrain refresh to mounted LAND in owned streams");
+  assert.match(ng, /not distant LOD/i, "do not promise distant LOD edits");
+  assert.match(skill, /affected:writeResult\.affected/);
+  assert.match(skill, /Do not mix REFR and LAND updates/);
+  assert.match(skill, /Starfield overview requires xEdit 0\.48\+.*BGS_XEDIT_EXPORT_ROOT/);
+  assert.match(skill, /T3 full-control.*Never raise the ceiling/i);
+  assert.ok(existsSync(join(repo, "tools", "bgs-mod-compare", "compare.py")));
+  assert.ok(existsSync(join(repo, "skills", "comparing-bgs-mod-visuals", "SKILL.md")));
 });
 
 test("support matrix names all four games, not just one", () => {
@@ -142,7 +150,7 @@ test("documented call arguments match the tool schemas", () => {
     [scene, "scene_view", ["cell", "record", "out"]],
     [scene, "scene_start", ["cell", "record", "preset", "package"]],
     [scene, "scene_camera", ["look_at", "orbit", "move", "preset", "camera"]],
-    [scene, "scene_apply_records", ["records"]],
+    [scene, "scene_apply_records", ["records", "affected"]],
     [xedit, "xedit_start", ["launchMode", "gameMode", "iKnowWhatImDoing", "moProfile", "moRoot"]],
     [xedit, "xedit_find_record", ["editorId", "signature"]],
     [xedit, "xedit_find_records_by_pattern", ["signatures", "file", "limit"]],

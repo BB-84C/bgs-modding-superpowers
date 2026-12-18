@@ -42,6 +42,23 @@ def _run(argv, timeout=1800):
     return completed
 
 
+def _ci_glob(text):
+    """Case-insensitive glob spelling for one path segment.
+
+    bgs-archive matches a filter literally, and Fallout 4 texture members are
+    CamelCase (``0002268A_d.DDS``) while logical paths are lower case. A bracket
+    class per ASCII letter keeps one lazy ``list --filter`` lookup instead of
+    probing every case variant.
+    """
+    out = []
+    for character in text:
+        if character.isascii() and character.isalpha():
+            out.append("[" + character.lower() + character.upper() + "]")
+        else:
+            out.append(character)
+    return "".join(out)
+
+
 class ArchiveIndex:
     """Find and extract logical paths from a set of archives, using list --filter lookups."""
 
@@ -56,16 +73,58 @@ class ArchiveIndex:
         self.spelling = {}
         self.searched = set()
 
+    @staticmethod
+    def _member_aliases(wanted):
+        """Archive member spellings for a logical path.
+
+        Fallout 4 character NIFs write embedded texture paths as ``Data\\Textures\\...``,
+        which normalize to a doubled ``textures/data/textures/`` prefix while the archive
+        member omits the leading segment. Try the exact spelling first, then the
+        de-doubled one; the caller still writes the byte at the logical path the
+        exporter asks for.
+        """
+        yield wanted
+        for prefix in ("textures/data/", "data/"):
+            if wanted.startswith(prefix) and len(wanted) > len(prefix):
+                yield wanted[len(prefix):]
+        # Embedded NIF texture sets name the cover page without its role suffix
+        # (Actors\Character\Eyes\EyeBlue.dds), while the shipped file carries _d.
+        if wanted.endswith(".dds"):
+            stem = wanted[:-4]
+            if not stem.endswith(("_d", "_n", "_s", "_g", "_m", "_msn", "_e", "_f", "_p")):
+                yield stem + "_d.dds"
+                for prefix in ("textures/data/", "data/"):
+                    if stem.startswith(prefix) and len(stem) > len(prefix):
+                        yield stem[len(prefix):] + "_d.dds"
+
+    def _locate_with_alias(self, wanted):
+        for candidate in self._member_aliases(wanted):
+            archive = self.locate(candidate)
+            if archive is not None:
+                return candidate, archive
+        return None, None
+
+    def known(self, logical_path):
+        """True when the index carries this path under its own or an alias spelling.
+
+        A prefilled index lists archive spellings, so a logical path that only resolves
+        through the de-doubled prefix or the role suffix must still count as known: the
+        caller uses this to skip lookups, not to refuse the request.
+        """
+        wanted = logical_path.replace("\\", "/").lower()
+        return any(alias in self.found for alias in self._member_aliases(wanted))
+
     def locate(self, logical_path):
         wanted = logical_path.replace("\\", "/").lower()
         if wanted in self.found:
             return self.found[wanted]
         basename = wanted.rsplit("/", 1)[-1]
+        pattern = "*" + (_ci_glob(basename) if not any(c in basename for c in "*?[]{}") else basename) + "*"
         for archive in self.archives:
             key = (archive, basename)
             if key in self.searched:
                 continue
-            completed = _run([self.bgs_archive, "list", archive, "--filter", "*" + basename + "*",
+            completed = _run([self.bgs_archive, "list", archive, "--filter", pattern,
                               "--json", "--allow-game-data"])
             if completed.returncode != 0:
                 self.searched.add(key)
@@ -84,17 +143,24 @@ class ArchiveIndex:
 
     def extract(self, root, logical_path, *, timeout=1800):
         """Extract one logical path into root, returning the absolute target path."""
-        archive = self.locate(logical_path)
+        wanted = logical_path.replace("\\", "/").lower()
+        member, archive = self._locate_with_alias(wanted)
         if archive is None:
             raise RuntimeError("no archive under the configured set carries " + logical_path)
-        wanted = logical_path.replace("\\", "/").lower()
-        filter_path = self.spelling.get(wanted, logical_path)
+        filter_path = self.spelling.get(member, member)
         completed = _run([self.bgs_archive, "extract", archive, "--filter", filter_path,
                           "--out", str(root), "--allow-game-data"], timeout=timeout)
         if completed.returncode != 0:
             raise RuntimeError("extract failed for " + logical_path + ": " +
                                (completed.stderr or completed.stdout)[:300])
         target = Path(root) / logical_path.replace("\\", "/")
+        if not target.is_file() and member != wanted:
+            # The bytes landed under the archive spelling; the exporter looks them up
+            # under its own embedded logical path, so mirror them there.
+            source = Path(root) / member
+            if source.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source.replace(target)
         if not target.is_file():
             raise RuntimeError("extract reported success but " + str(target) + " is missing")
         return target

@@ -71,6 +71,32 @@ def test_windows_file_picker_uses_visible_utf8_process_and_accepts_chinese_path(
     assert "$dialog.ShowDialog($owner)" in script
 
 
+def test_windows_file_picker_passes_configured_initial_directory(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BGS_MODDING_SUPERPOWERS_HOME", str(tmp_path))
+    from bgs_translator.web import app as web_app
+
+    preferred = tmp_path / "mod files"
+    preferred.mkdir()
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    plugin = selected / "fixture.esp"
+    plugin.touch()
+    monkeypatch.setenv("BGS_TRANSLATOR_PLUGIN_DIR", str(preferred))
+    invocation = {}
+
+    def fake_run(command, **kwargs):
+        invocation.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout='{"canceled":true,"path":""}', stderr=None)
+
+    monkeypatch.setattr(web_app.subprocess, "run", fake_run)
+    assert web_app._select_plugin_file()["canceled"] is True
+    assert invocation["env"]["XTL_FILE_DIALOG_INITIAL_DIR"] == str(preferred)
+    assert web_app._select_plugin_file(str(plugin))["canceled"] is True
+    assert invocation["env"]["XTL_FILE_DIALOG_INITIAL_DIR"] == str(selected)
+    monkeypatch.delenv("BGS_TRANSLATOR_PLUGIN_DIR")
+    assert web_app._plugin_dialog_initial_dir("") is None
+
+
 def test_windows_file_picker_timeout_becomes_json_500(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("BGS_MODDING_SUPERPOWERS_HOME", str(tmp_path))
     from bgs_translator.web import app as web_app

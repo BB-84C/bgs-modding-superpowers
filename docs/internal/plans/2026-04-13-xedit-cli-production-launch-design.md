@@ -14,7 +14,7 @@ Make `xedit-cli` production-ready enough to launch xEdit itself from a caller-pr
 
 Production readiness here means:
 
-- the caller gives `xedit-cli` a launcher path such as `B:\WastelandBlues 2.0\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat`
+- the caller gives `xedit-cli` a launcher path such as `<MO2_ROOT>\Stock Game\Fallout 4\Tools\FO4Edit\runFO4EditCN.bat`
 - `xedit-cli` launches the process itself
 - `xedit-cli` returns the real Windows PID and enough metadata for later lifecycle commands
 - the CLI can manage multiple concurrent xEdit processes by raw PID

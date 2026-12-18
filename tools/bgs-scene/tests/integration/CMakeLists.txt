@@ -2,6 +2,15 @@
 add_executable(bgs_scene_asset_tests ../assets/asset_tests.cpp)
 target_link_libraries(bgs_scene_asset_tests PRIVATE bgs_scene_assets)
 bgs_scene_native_settings(bgs_scene_asset_tests)
+if(BGS_SCENE_TEST_WORK_ROOT)
+    add_test(NAME bgs_scene_fo4_authored_glass_tests COMMAND bgs_scene_asset_tests
+        "${BGS_SCENE_TEST_WORK_ROOT}/fo4-authored-glass" --case authored-glass)
+    add_test(NAME bgs_scene_fo4_authored_palette_tests COMMAND bgs_scene_asset_tests
+        "${BGS_SCENE_TEST_WORK_ROOT}/fo4-authored-palette" --case authored-palette)
+    # Run the whole synthetic driver as well as the focused material cases.
+    add_test(NAME bgs_scene_asset_regression_tests COMMAND bgs_scene_asset_tests
+        "${BGS_SCENE_TEST_WORK_ROOT}/assets-synthetic")
+endif()
 add_executable(bgs_scene_render_tests ../render/render_tests.cpp)
 target_link_libraries(bgs_scene_render_tests PRIVATE bgs_scene_render)
 bgs_scene_native_settings(bgs_scene_render_tests)

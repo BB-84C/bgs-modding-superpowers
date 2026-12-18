@@ -52,6 +52,11 @@ export function xeditSessionTool(opts: XeditSessionToolOptions): XeditSessionToo
             consentEnabled: !!ctx.consentEnabled,
             mcpModeActive: !!ctx.mcpModeActive,
             dirty: dirty.dirty === true,
+            // Absent on daemons whose contract does not report it: null is "unknown",
+            // not "not built". records.referenced_by tells you the difference at use time.
+            referencesBuilt: ctx.capabilities?.referencesBuilt ?? null,
+            referencesSource: ctx.capabilities?.referencesSource ?? "not_reported",
+            buildRefsOption: ctx.capabilities?.buildRefsOption ?? null,
           },
           dirty: {
             files: dirtyFileNames(dirty.dirtyFiles),

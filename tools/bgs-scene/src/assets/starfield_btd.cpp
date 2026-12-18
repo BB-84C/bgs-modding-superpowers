@@ -51,7 +51,8 @@ Json world_block(int32_t x, int32_t y, double lo, double hi, int32_t ox, int32_t
     throw Error("malformed_input", std::move(message), Json::Object{{"field",field},{"source_offset",offset}});
 }
 enum class Plane { Height, Surface, Layout };
-Json decode(std::span<const uint8_t> file,int32_t x,int32_t y,Plane plane) {
+Json decode(std::span<const uint8_t> file,int32_t x,int32_t y,Plane plane,int32_t lod) {
+    if(lod<0||lod>3) throw Error("invalid_arguments","BTDB LOD must be 0 through 3");
     Reader r(file,"Starfield BTDB");
     if(r.string(4)!="BTDB" || r.u32()!=6) throw Error("unsupported_format","Expected Starfield BTDB version 6");
     const auto lo=r.f32(), hi=r.f32();
@@ -95,7 +96,11 @@ Json decode(std::span<const uint8_t> file,int32_t x,int32_t y,Plane plane) {
         {"version",6},{"sample_shape",Json::Array{w,h}},{"cell_shape",Json::Array{gx,gy}},
         {"file_cell_origin_xy",Json::Array{ox,oy}},{"header_range",Json::Array{lo,hi}},
         {"directory_entries_by_lod",Json::Array{band(8),band(4),band(2),cells}}};
-    const size_t index=parents+cell;const auto c=chunks[index];const auto offset=streams+c.offset;
+    const size_t stride=size_t{1}<<lod;
+    size_t first=0;
+    for(size_t s=8;s>stride;s/=2) first+=band(s);
+    const size_t index=first+(v/stride)*((gx+stride-1)/stride)+u/stride;
+    const auto c=chunks[index];const auto offset=streams+c.offset;
     // Reserve one extra byte to distinguish an overlong decoded stream safely.
     std::array<uint8_t,frame_bytes+1> inflated{};
     auto size=static_cast<uLongf>(inflated.size());auto consumed=static_cast<uLong>(c.count);
@@ -106,6 +111,14 @@ Json decode(std::span<const uint8_t> file,int32_t x,int32_t y,Plane plane) {
     const auto raw=std::span<const uint8_t>(inflated).subspan(surface?height_bytes:0,height_bytes);
     Reader words(raw,"BTDB-LOD0-words");Json::Array codes;codes.reserve(side*side);
     while(words.remaining())codes.emplace_back(words.u16());
+    if(lod>0) {
+        return Json::Object{{"schema","bgs-scene-starfield-btd-height-tile/v1"},{"game","starfield"},{"version",6},
+            {"lod",lod},{"sample_stride",static_cast<int32_t>(stride)},
+            {"sample_origin_xy",Json::Array{(u/stride)*stride*side,(v/stride)*stride*side}},
+            {"header_range",Json::Array{lo,hi}},{"sample_shape",Json::Array{side,side}},
+            {"location",Json::Object{{"chunk_index",index},{"compressed_offset",offset},{"compressed_bytes",c.count}}},
+            {"height_codes",Json(std::move(codes))}};
+    }
     if(surface) {
         Reader ids(ltex,"BTDB raw LTEX IDs");Json::Array ltex_ids;ltex_ids.reserve(n);
         while(ids.remaining())ltex_ids.emplace_back(ids.u32());
@@ -141,13 +154,13 @@ Json decode(std::span<const uint8_t> file,int32_t x,int32_t y,Plane plane) {
         {"height_codes",Json(std::move(codes))},{"world",world_block(x,y,lo,hi,ox,oy)},
         {"scope","Raw fixed-scene BTD height codes with the native world frame; no placement, collision, material or blending"}};
 }
-Json inspect_cell(ResourceProvider& provider,std::string_view key,int32_t x,int32_t y,Plane plane) {
+Json inspect_cell(ResourceProvider& provider,std::string_view key,int32_t x,int32_t y,Plane plane,int32_t lod=0) {
     const auto logical=normalize_logical_path(key);
     if(!logical.starts_with("terrain/")||!logical.ends_with(".btd"))
         throw Error("unsupported_format","Expected a logical terrain/... .btd key");
     Json result;
     auto visit=[&](const SourceFile& source,std::span<const uint8_t> bytes){
-        result=decode(bytes,x,y,plane);
+        result=decode(bytes,x,y,plane,lod);
         result["source"]=Json::Object{{"logical_path",source.logical_path},{"physical_path",path_to_utf8(source.physical_path)},
              {"size",source.size},{"sha256",source.sha256}};
     };
@@ -163,6 +176,9 @@ Json inspect_cell(ResourceProvider& provider,std::string_view key,int32_t x,int3
 }
 Json inspect_starfield_btd_layout(ResourceProvider& p,std::string_view key) {
     return inspect_cell(p,key,0,0,Plane::Layout);
+}
+Json inspect_starfield_btd_height_lod(ResourceProvider& p,std::string_view key,int32_t x,int32_t y,int32_t lod) {
+    return inspect_cell(p,key,x,y,Plane::Height,lod);
 }
 Json inspect_starfield_btd_cell(ResourceProvider& p,std::string_view key,int32_t x,int32_t y) {
     return inspect_cell(p,key,x,y,Plane::Height);

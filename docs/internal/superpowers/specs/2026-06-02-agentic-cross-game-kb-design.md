@@ -4,7 +4,7 @@
 - **Roadmap entry:** `docs/internal/roadmap.md`, dated entry `2026-06-02 — Agentic cross-game KB architecture`.
 - **Source survey reference:** `docs/internal/roadmap.md` § `Appendix: BGS modding source list (KB-4 fan-out research targets)`.
 - **Related skills:** `skills/xedit-automation/`, `skills/xedit-conflict-audit/`, `skills/writing-bgs-load-order/`, `skills/setting-up-bgs-modding-environment/`.
-- **Sister project:** `D:\TES5Edit-contrib\` (forked xEdit with automation daemon); MCP harness at `tools/xedit-mcp/`.
+- **Sister project:** `<XEDIT_CHECKOUT>\` (forked xEdit with automation daemon); MCP harness at `tools/xedit-mcp/`.
 
 ## 1. Goal
 

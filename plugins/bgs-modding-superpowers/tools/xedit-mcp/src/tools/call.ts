@@ -209,8 +209,25 @@ export function makeCallHandler(opts: CallOptions) {
     if (env.ok && r.warnings.length) {
       env.warnings.push(...r.warnings);
     }
+    // References were never built for this daemon: name the opt-in launch flag rather
+    // than leaving the caller to guess why referenced_by refuses.
+    if (!env.ok && env.detail?.daemonCode === "references_not_built") {
+      env.hint = "This daemon was launched without xEdit's -buildrefs, so it has no reference table. "
+        + "Call xedit_restart({ buildRefs: true }) (or xedit_start({ buildRefs: true }) for a fresh session) "
+        + "to build it; the build adds startup time.";
+    }
     if (env.ok && command === "session.save") {
       opts.onSuccessfulSessionSave?.(env.data);
+    }
+    // A named element path comes back as the daemon's index locator. Echo the name the
+    // caller used so a receipt can be read without reverse-mapping the indices.
+    if (env.ok && command.startsWith("elements.") && typeof (args as Record<string, unknown>).path === "string") {
+      const data = env.data && typeof env.data === "object" && !Array.isArray(env.data) ? env.data as Record<string, unknown> : {};
+      env.data = {
+        ...data,
+        requestedPath: (args as Record<string, unknown>).path,
+        pathNote: "locator is the daemon's index path; requestedPath is the name passed to this call",
+      };
     }
     const audit = {
       audit: opts.audit,

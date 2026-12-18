@@ -18,11 +18,13 @@ struct StarfieldMembershipView {
     std::vector<uint32_t> visited_blocks, retained_blocks;
     std::vector<StarfieldMembershipSlots> derived_nodes;
     std::vector<StarfieldMembershipDetach> detached_edges;
+    // Export-preview only: raw block IDs skipped during root BSX lookup.
+    std::vector<uint32_t> ignored_root_extras;
 };
 // Explicit footer root. Conditional normal/stable mode, canonical ASCII
 // interning and the qualified NiNode detach path. Raw graph is immutable.
 // No root-RST normalization or world/visibility/material policy is applied.
 StarfieldMembershipView build_starfield_normal_membership(const StarfieldRawGraph& graph,
-    uint32_t root_block);
+    uint32_t root_block, bool preview_ignore_root_extras = false);
 Json starfield_membership_to_json(const StarfieldMembershipView& view);
 } // namespace bgs::scene

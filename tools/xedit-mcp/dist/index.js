@@ -22,7 +22,7 @@ const LAUNCH_OVERRIDE_PROPERTIES = {
     },
     launcherPath: {
         type: "string",
-        description: "Absolute path to xEdit.exe. Override the default <moRoot>/tools/xEdit/xEdit.exe.",
+        description: "Absolute path to xEdit.exe. Omit to use the host-configured shared runtime when available; MO2 can fall back to its local tools/xEdit/xEdit.exe.",
     },
     gameMode: {
         type: "string",
@@ -74,7 +74,7 @@ export function annotateSessionId(result, sessionId) {
 export const TOOL_DEFINITIONS = [
     {
         name: "xedit_status",
-        description: "Returns the current xEdit daemon lifecycle state without blocking. status is one of 'not_started' | 'starting' | 'ready' | 'failed'. Use this to poll while waiting for a launch.",
+        description: "Returns the current xEdit daemon lifecycle state. status is one of 'not_started' | 'starting' | 'ready' | 'failed'. Poll while waiting for a launch. On an unexpected daemon exit the retiring session reports unexpectedExit with timestamp, exit code (null if unavailable) and last native command/receipt; no command inputs are logged.",
         inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
     {
@@ -531,7 +531,7 @@ export async function main() {
                 }, true);
             };
             if (requested && deadIds.includes(requested)) {
-                return retire(requested, "session_dead", `Session ${requested}: the xEdit daemon exited unexpectedly; the session is retired.`);
+                return retire(requested, "session_dead", `Session ${requested}: the xEdit daemon exited unexpectedly; the session is retired.`, sessions.get(requested)?.statusFields());
             }
             if (requested && failedIds.includes(requested)) {
                 const failed = sessions.get(requested);
@@ -580,9 +580,16 @@ export async function main() {
         const args = (req.params.arguments ?? {});
         if (name !== "xedit_status" && name !== "xedit_start")
             return callTool(name, args);
-        const stale = [...staleAtStartup.splice(0), ...sweepStaleXeditSessions()];
-        for (const row of stale)
-            sessions.delete(row.id);
+        const stale = await Promise.all([...staleAtStartup.splice(0), ...sweepStaleXeditSessions()].map(async (row) => {
+            const owner = sessions.get(row.id);
+            const daemon = owner?.daemonRef;
+            if (!owner || !daemon || daemon.pid !== row.pid)
+                return { ...row, unexpectedExit: undefined };
+            const unexpectedExit = await owner.terminalEvidence();
+            if (sessions.get(row.id) === owner && owner.daemonRef === daemon)
+                sessions.delete(row.id);
+            return { ...row, ...(unexpectedExit ? { unexpectedExit } : {}) };
+        }));
         const requested = stale.find(row => row.id === args.session);
         if (name === "xedit_status" && requested) {
             return jsonResult({ ok: false, tool: name, code: "session_dead", sessionId: requested.id,

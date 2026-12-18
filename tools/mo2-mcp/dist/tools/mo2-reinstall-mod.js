@@ -17,7 +17,7 @@
  * archive was added from outside the downloads tree). Previously this tool
  * did `join(downloadsDir, installFile)` unconditionally; node:path.join on an
  * absolute second arg produces a garbage concatenated path like
- * `C:\downloads\F:\Fallout 4 Mods\...` on Windows, and existsSync then
+ * `C:\downloads\D:\mods\...` on Windows, and existsSync then
  * misreported "archive_not_in_downloads" for archives that were actually
  * present at an absolute location. The fix is path.isAbsolute-gated. Error
  * code is now `archive_missing` (uniform) since absolute paths are legitimate.

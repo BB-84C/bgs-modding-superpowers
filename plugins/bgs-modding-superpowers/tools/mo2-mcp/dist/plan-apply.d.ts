@@ -8,6 +8,8 @@ export interface PlanRecord {
     args: Record<string, unknown>;
     diff: string;
     affectedFiles: string[];
+    /** Optional plan-time advisories (e.g. "this tool item is a .bat wrapper"). */
+    warnings?: string[];
     lease: Lease;
     leaseLockTargetHashes: string[];
     binding?: BoundContext;
@@ -53,6 +55,12 @@ export interface PlanApplyHandler {
         diff: string;
         affectedFiles: string[];
         targets: LeaseTarget[];
+        /**
+         * Plan-time advisories the caller must see before applying (e.g. "this MO2
+         * tool item is a batch wrapper, so launching it spawns nothing"). Surfaced as
+         * `warnings` in both the plan and the apply result.
+         */
+        warnings?: string[];
     }>;
     applyMutation(plan: PlanRecord, ctx: ToolContext): Promise<Record<string, unknown>>;
 }
@@ -65,6 +73,7 @@ export interface PlanModeOk {
         lease_token: string;
         diff: string;
         affected_files: string[];
+        warnings: string[];
         expires_at: string;
         snapshot_id?: string;
     };

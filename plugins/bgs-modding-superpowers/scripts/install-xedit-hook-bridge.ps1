@@ -1,7 +1,7 @@
 #
 # RETIRED 2026-08-01
 #
-# This installer is superseded by native xeAutomation* in D:\TES5Edit-contrib
+# This installer is superseded by native xeAutomation* in <XEDIT_CHECKOUT>
 # through xEdit.exe -automation-serve. It is retained only as a historical
 # artifact; see tools\xedit-hook-bridge\RECOVERY.md. Normal use must not deploy
 # xEditHookBridge.dll.

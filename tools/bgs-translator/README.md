@@ -13,7 +13,7 @@ pipx install bgs-translator
 Development checkout:
 
 ```powershell
-cd D:\awesome-bgs-mod-master\tools\bgs-translator
+cd <REPO_ROOT>\tools\bgs-translator
 pipx install -e .
 ```
 
@@ -93,14 +93,14 @@ xtl gui
 User guides:
 
 ```text
-D:\awesome-bgs-mod-master\tools\bgs-translator\USER-GUIDE.zh-cn.md
-D:\awesome-bgs-mod-master\tools\bgs-translator\USER-GUIDE.en.md
+<REPO_ROOT>\tools\bgs-translator\USER-GUIDE.zh-cn.md
+<REPO_ROOT>\tools\bgs-translator\USER-GUIDE.en.md
 ```
 
 The product requirements and chunk plans live in:
 
 ```text
-D:\awesome-bgs-mod-master\docs\plans\translator-tool\
+<REPO_ROOT>\docs\plans\translator-tool\
 ```
 
 Start with `00-overview.md`; `AMENDMENTS.md` overrides earlier PRD notes where implementation spikes found corrections.
@@ -114,3 +114,5 @@ Known release gates include bgs-kb localization pack publishing, manual xTransla
 ## License
 
 MIT. Authored by BB-84C as part of `bgs-modding-superpowers`.
+
+The native plugin file picker accepts an optional `BGS_TRANSLATOR_PLUGIN_DIR` environment variable. It must name an existing directory; the current selection takes precedence. Without it, the picker uses its normal starting location.

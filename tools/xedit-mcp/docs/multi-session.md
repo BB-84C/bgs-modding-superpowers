@@ -1,6 +1,6 @@
 # xedit-mcp multi-session design (2026-12-09)
 
-Status: implemented (steps 1-5, 2026-12-10). Smoke: `D:\RE\.dsh\artifacts\dsh-multi-session-smoke\smoke3.log` (15/15). Driver: in DSH the profile has **one** `bgs-xedit-mcp`
+Status: implemented (steps 1-5, 2026-12-10). Smoke: `<WORKSPACE>\.dsh\artifacts\dsh-multi-session-smoke\smoke3.log` (15/15). Driver: in DSH the profile has **one** `bgs-xedit-mcp`
 server process shared by every session/workspace, so `xedit_start` in two places overwrites one
 global launch state. Symptoms observed live: `xedit_status` reports `ready` for a dead pid,
 `xedit_read_record` refused by `LOAD001` (target file not in the *other* game's load order),

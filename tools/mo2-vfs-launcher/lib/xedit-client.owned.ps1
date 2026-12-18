@@ -16,7 +16,7 @@ public static class XeditOwnedNative {
 
 function Get-XeditClientOwnedFullPath([string]$Path) {
     # A caller that pastes a Windows path often brings a wrapping quote, trailing
-    # space or a doubled separator along ("C:\Softwares\...\Data\", '\"C:\...\Data\"').
+    # space or a doubled separator along ("<APPLICATIONS_ROOT>\...\Data\", '\"C:\...\Data\"').
     # Normalize those before the fully-qualified test instead of refusing a path
     # that is in fact absolute; the error still names what was rejected.
     $candidate = $Path
@@ -60,6 +60,41 @@ function Get-XeditClientOwnedPluginLines([string]$Path, [string]$ExpectedHash) {
     return Resolve-XeditClientPluginLinesFromValues -PluginLines ($text -split '\r?\n')
 }
 
+function Get-XeditClientOwnedProcessImagePath($Process, [int]$BudgetMs = 2000) {
+    # Process.Start returns before the loader has published the main module, so the
+    # first MainModule read can be empty even though the process is alive and correct.
+    # Measured 2026-12-12 on the shared xEdit: one empty FileName at ~7 ms after Start,
+    # readable again by ~12 ms (about one start in eight). The single unchecked read
+    # used to turn that race into "Invalid owned lifecycle path ... '<empty>'" and a
+    # refused launch, so retry inside a bounded identity budget instead.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $last = 'no main module read'
+    while ($true) {
+        if ($Process.HasExited) { throw 'Cannot pin live process identity' }
+        try {
+            $image = $Process.MainModule.FileName
+            if (-not [string]::IsNullOrWhiteSpace($image)) { return $image }
+            $last = 'empty main module path'
+        }
+        catch { $last = $_.Exception.Message }
+        if ($watch.ElapsedMilliseconds -ge $BudgetMs) { throw "Cannot pin live process identity: $last" }
+        Start-Sleep -Milliseconds 25
+    }
+}
+
+function Get-XeditClientOwnedProcessStartTicks($Process, [int]$BudgetMs = 2000) {
+    # The same early-start window can make StartTime unreadable for a moment.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $last = 'no start time read'
+    while ($true) {
+        if ($Process.HasExited) { throw 'Cannot pin live process identity' }
+        try { return $Process.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) }
+        catch { $last = $_.Exception.Message }
+        if ($watch.ElapsedMilliseconds -ge $BudgetMs) { throw "Cannot pin live process identity: $last" }
+        Start-Sleep -Milliseconds 25
+    }
+}
+
 function Open-XeditClientOwnedProcess([int]$ProcessId, [string]$Image, [string]$CreatedTicks) {
     try { $process = [Diagnostics.Process]::GetProcessById($ProcessId) }
     catch [ArgumentException] { return $null }
@@ -68,8 +103,8 @@ function Open-XeditClientOwnedProcess([int]$ProcessId, [string]$Image, [string]$
         # / waiting on it. Do not reacquire a process for the close or the wait.
         $null = $process.SafeHandle
         if ($process.HasExited) { throw 'Cannot pin live process identity' }
-        $observedImage = Get-XeditClientOwnedFullPath $process.MainModule.FileName
-        $observedTicks = $process.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)
+        $observedImage = Get-XeditClientOwnedFullPath (Get-XeditClientOwnedProcessImagePath $process)
+        $observedTicks = Get-XeditClientOwnedProcessStartTicks $process
         if ($observedImage -ine $Image -or ($CreatedTicks -and $observedTicks -cne $CreatedTicks) -or $process.HasExited) {
             throw 'Owned process image/creation identity does not match'
         }
@@ -150,6 +185,9 @@ function Invoke-XeditClientOwnedDaemonCall([Diagnostics.Process]$Process, [strin
 function Assert-XeditClientOwnedDaemon([Diagnostics.Process]$Process, [string]$DataPath, [string]$Mode, [int]$TimeoutMs, [switch]$RequireClean, [switch]$MutationConsent) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $describe = Invoke-XeditClientOwnedDaemonCall $Process 'system.describe' $TimeoutMs
+    # An early describe can answer before it carries a Data path; say that plainly and
+    # let the readiness loop retry instead of surfacing a bogus "<empty>" path refusal.
+    if ([string]::IsNullOrWhiteSpace([string]$describe.dataPath)) { throw 'Native describe has no Data path yet' }
     if ($describe.gameMode -cne $Mode -or (Get-XeditClientOwnedFullPath $describe.dataPath) -ine $DataPath) { throw 'Native game mode/Data identity not confirmed' }
     $caps = Invoke-XeditClientOwnedDaemonCall $Process 'system.capabilities' ($TimeoutMs - $watch.ElapsedMilliseconds)
     foreach ($consent in @($caps.supports.elementsMutation.iKnowWhatImDoing, $caps.supports.scripts.execution.iKnowWhatImDoing)) {
@@ -288,6 +326,13 @@ function Invoke-XeditClientProcessLaunchOwned([string[]]$Arguments) {
         $receiptPath = Join-Path $sp 'owner-lifecycle.json';$psi = [Diagnostics.ProcessStartInfo]::new($img)
         $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sp; $psi.CreateNoWindow = $true
         foreach ($arg in @($mode,'-automation-serve') + $(if ($mutationConsent) { @('-IKnowWhatImDoing') } else { @('-View') }) + $(if ($buildRefs) { @('-buildrefs') } else { @() }) + @('-DontCache',('-D:'+$data+'\'),('-P:'+$session.SessionPluginsFilePath),"-T:$sp","-B:$sp\backup","-O:$sp\output","-S:$sp\scripts","-M:$sp\profile","-G:$sp\saves","-I:$sp\local.ini","-CustomIni:$sp\local-custom.ini","-R:$sp\xedit.log")) { $psi.ArgumentList.Add($arg) }
+        # Distinguish a private, non-persisting Stock daemon from MO2 edit mode.
+        if ($mutationConsent) { $psi.ArgumentList.Add('-automation-stock-owned-edit') }
+        # This flag is host-owned, never a client-supplied command argument.
+        $exports = $env:BGS_XEDIT_EXPORT_ROOT
+        if ($exports -and [IO.Path]::IsPathFullyQualified($exports) -and [IO.Directory]::Exists($exports)) {
+            $psi.ArgumentList.Add('-automation-export-root:' + [IO.Path]::GetFullPath($exports).TrimEnd('\'))
+        }
         $residual = 'unknown'; $process = [Diagnostics.Process]::Start($psi)
         if ($null -eq $process) { throw 'No owned process handle' }
         $pin = Open-XeditClientOwnedProcess -ProcessId $process.Id -Image $img
@@ -346,10 +391,10 @@ function Assert-XeditClientOwnedReadRequest($Request, [bool]$MutationConsent = $
         throw 'Invalid owned read envelope'
     }
     # Reads and the in-memory reference index must pass both this policy and xedit-mcp's STOCK_READ.
-    $allowed = @('system.ping','system.describe','system.capabilities','system.build_references','session.get_dirty_state','files.list','files.get','files.get_header','files.get_masters','records.find_by_editor_id','records.find_by_form_id','records.get','records.list','records.base_record','records.winning_override','records.conflict_status','records.referenced_by','records.references','records.children','records.master_or_self','records.apply_filter','records.diff_against_master','elements.get','elements.children','cell.references','terrain.land_layers')
+    $allowed = @('system.ping','system.describe','system.capabilities','system.build_references','session.get_dirty_state','files.list','files.get','files.get_header','files.get_masters','records.find_by_editor_id','records.find_by_form_id','records.get','records.list','records.base_record','records.winning_override','records.conflict_status','records.referenced_by','records.references','records.children','records.master_or_self','records.apply_filter','records.diff_against_master','elements.get','elements.children','cell.references','terrain.land_layers','world.large_references','actor.appearance','world.cell_summary','world.export_placements','world.export_terrain','records.subrecord_bytes')
     # An owned-edit session may also change records in memory. Saving/writing stays impossible:
     # only this fixed edit set is admitted, and the daemon never receives a save command.
-    $allowedEdit = @('elements.set_value','elements.set_values','records.create','records.copy_into','records.delete','records.mark_deleted','files.create')
+    $allowedEdit = @('elements.set_value','elements.set_values','records.create','records.copy_into','records.delete','records.mark_deleted','files.create','terrain.set_heights','terrain.paint_layer')
     if ($Request.command -cnotin $allowed) {
         if (-not $MutationConsent -or $Request.command -cnotin $allowedEdit) { throw 'Not an allowed owned Stock read command' }
     }
@@ -385,8 +430,9 @@ function Invoke-XeditClientAutomationReadOwned([string[]]$Arguments) {
         # The receipt decides whether this session may edit in memory; a read-only
         # receipt still rejects every edit command.
         Assert-XeditClientOwnedReadRequest $request ([bool]$receipt.mutationConsent)
-        if ($timeout -gt 60 -and $request.command -cne 'system.build_references') {
-            throw 'Only system.build_references may exceed the 60-second owned read budget'
+        if ($timeout -gt 60 -and $request.command -cne 'system.build_references' -and
+            !($request.command -cin @('world.export_placements', 'world.export_terrain') -and $timeout -le 210)) {
+            throw 'Command exceeds its owned read budget'
         }
         # Serialize the checked object, not untrusted file bytes (including duplicate keys).
         $wire = $request | ConvertTo-Json -Compress -Depth 8

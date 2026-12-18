@@ -12,6 +12,9 @@ uses, so an FO4 landscape material that goes through BGSM still ends up as one D
 import hashlib
 import json
 import re
+from pathlib import Path
+
+from xedit_form_ids import file_slots, owner_slot
 
 TXST_REF = re.compile(r'\[TXST:([0-9A-Fa-f]+)\]')
 DDS_PATH = re.compile(r'(?i)((?:textures[\\/])?[^\s]+\.dds)')
@@ -24,9 +27,18 @@ def _call(pipe, caller, command, args, label):
 
 
 def _children(caller, pipe, form_id, file_name, path=''):
-    reply = _call(pipe, caller, 'elements.children',
-                  {'file': file_name, 'formId': form_id, 'path': path},
-                  'children of %s' % form_id)
+    try:
+        reply = _call(pipe, caller, 'elements.children',
+                      {'file': file_name, 'formId': form_id, 'path': path},
+                      'children of %s' % form_id)
+    except Exception as error:
+        # One unreadable record must not abort the whole frame: the page table already
+        # carries an unresolved status for missing texture declarations, so a record the
+        # session cannot resolve degrades to "no texture declared" instead, and the count
+        # of such records stays visible in the page table.
+        if 'record_not_found' in str(error):
+            return []
+        raise
     return reply.get('children') or []
 
 
@@ -45,7 +57,7 @@ BGSM_DDS = re.compile(rb'(?i)([\x20-\x7e]{3,200}?\.dds)')
 def _bgsm_dds_paths(path):
     """Every DDS path a local BGSM declares, in file order (diffuse, normal, specular, ...)."""
     try:
-        blob = open(path, 'rb').read()
+        blob = Path(path).read_bytes()
     except OSError:
         return []
     out = []
@@ -142,7 +154,7 @@ def normalise_dds(path):
     import os
     import struct
     path = os.fspath(path)
-    raw = open(path, 'rb').read()
+    raw = Path(path).read_bytes()
     if not raw.startswith(DDS_MAGIC) or len(raw) < DDS_HEADER:
         return path
     height, width = struct.unpack_from('<II', raw, 12)
@@ -253,6 +265,37 @@ def normalize_texture(value):
     return path
 
 
+def canonicalize_land_textures(document):
+    """Key both the pinned LAND and the page cache by the resolved load-order ID.
+
+    xEdit's texture.formId is file-local. Different LAND overrides can reuse it for
+    unrelated LTEX records. A null canonical link must not pick up a namesake.
+    """
+    for cell in document.get('cells', []):
+        for layer in cell.get('layers', []):
+            texture = layer.get('texture') or {}
+            if 'canonicalFormId' in texture:
+                texture.setdefault('fileFormId', texture.get('formId'))
+                texture['formId'] = str(texture['canonicalFormId'] or '').upper()
+
+
+def _winning_texture_set(caller, pipe, slots, txst):
+    owner = slots.get(owner_slot(txst, slots))
+    if not owner:
+        return None
+    try:
+        result = _call(pipe, caller, 'records.winning_override', {'file': owner, 'formId': txst},
+                       'texture set %s' % txst)
+    except Exception as error:
+        if 'record_not_found' in str(error):
+            return None
+        raise
+    record, locator = result['object'], result['locator']
+    if record.get('signature') != 'TXST' or record.get('isDeleted') or locator.get('formId') != txst:
+        return None
+    return locator.get('file')
+
+
 def collect_ltex_ids(document):
     ids = []
     for cell in document.get('cells', []):
@@ -286,6 +329,9 @@ def resolve_pages(*, caller, pipe, file_name, document, extract, assets_root):
     """
     pages = {}
     resolved = {}
+    linked = (document.get('grass') or {}).get('ltex') or {}
+    slots = None
+    winners = {}
     for ltex_id in collect_ltex_ids(document):
         editor = ''
         for cell in document.get('cells', []):
@@ -296,10 +342,28 @@ def resolve_pages(*, caller, pipe, file_name, document, extract, assets_root):
                     break
             if editor:
                 break
-        txst = ltex_texture_set(caller, pipe, file_name, ltex_id)
-        value = txst_diffuse(caller, pipe, file_name, txst) if txst else ''
+        # includeGrass supplies the winning LTEX even when grass drawing is off.
+        # Its TNAM is a separate link; the TXST may itself have an override.
+        link = linked.get(ltex_id)
+        ltex_file = file_name
+        if link is not None:
+            ltex_file = link.get('sourceFile') if link.get('status') == 'resolved' else None
+            if not ltex_file:
+                pages[ltex_id] = dict(ltex=ltex_id, editorId=editor, status='unresolved LTEX')
+                continue
+        txst = ltex_texture_set(caller, pipe, ltex_file, ltex_id)
+        txst_file = file_name
+        if txst and link is not None:
+            if slots is None:
+                slots = file_slots(_call(pipe, caller, 'files.list', {}, 'texture slots')['files'])
+            if txst not in winners:
+                winners[txst] = _winning_texture_set(caller, pipe, slots, txst)
+            txst_file = winners[txst]
+        value = txst_diffuse(caller, pipe, txst_file, txst) if txst and txst_file else ''
         logical = normalize_texture(value)
         row = {'ltex': ltex_id, 'editorId': editor, 'txst': txst, 'slot': value, 'logical': logical}
+        if link is not None:
+            row.update(ltex_file=ltex_file, txst_file=txst_file if txst else None)
         if not logical:
             row['status'] = 'no texture declared'
             pages[ltex_id] = row
@@ -324,12 +388,12 @@ def resolve_pages(*, caller, pipe, file_name, document, extract, assets_root):
             pages[ltex_id] = row
             continue
         path = normalise_dds(path)
-        raw = open(path, 'rb').read()
+        raw = Path(path).read_bytes()
         page = {'page': page_name(ltex_id, editor), 'path': path, 'bytes': len(raw),
                 'sha256': hashlib.sha256(raw).hexdigest(), 'logical': logical}
         # Normal map: TES5 TXST `TX01`, or the FO4 BGSM's `_n.dds` slot (BGSM strings are
         # ordered diffuse, normal, specular).
-        normal_value = txst_normal(caller, pipe, file_name, txst) if txst else ''
+        normal_value = txst_normal(caller, pipe, txst_file, txst) if txst else ''
         normal_logical = normalize_texture(normal_value) if normal_value else ''
         if not normal_logical and row.get('bgsm') and material_path:
             normal_logical = bgsm_normal(material_path)
@@ -337,7 +401,7 @@ def resolve_pages(*, caller, pipe, file_name, document, extract, assets_root):
             normal_source = extract(normal_logical)
             if normal_source:
                 normal_path = normalise_dds(normal_source)
-                normal_blob = open(normal_path, 'rb').read()
+                normal_blob = Path(normal_path).read_bytes()
                 page['normal_logical'] = normal_logical
                 page['normal_page'] = str(page['page']) + '_n'
                 page['normal_path'] = normal_path

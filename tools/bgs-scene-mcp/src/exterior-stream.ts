@@ -2,7 +2,13 @@ import { spawn } from "node:child_process";
 import { openSync, closeSync, fstatSync, readSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import type { WorkerConfig } from "./worker.js";
+import { classifyWorkerFailure, type WorkerConfig } from "./worker.js";
+
+/** Carry the diagnostic through both asynchronous startup and resident requests. */
+export class StreamGpuError extends Error {
+  readonly code = "gpu_memory_unavailable";
+  constructor(message: string, readonly detail: unknown) { super(message); }
+}
 
 type Reply = Record<string, unknown>;
 export type StreamCamera = { eye: number[]; look_at: number[]; up: number[]; fov: number };
@@ -23,6 +29,34 @@ export function streamCamera(value: unknown): StreamCamera {
   const cross = [y * up[2] - z * up[1], z * up[0] - x * up[2], x * up[1] - y * up[0]];
   if (Math.hypot(...cross) <= .001) throw new Error("streaming camera direction cannot be parallel to up");
   return { eye, look_at, up, fov };
+}
+
+/** Only selectors cross the controller boundary. The worker reads LAND data from
+ * its original daemon; a client cannot inject geometry or opt into edit mode. */
+export function streamRecordUpdate(args: Reply, allowLand: boolean): Reply {
+  const { records, affected } = args;
+  if (args.batch !== undefined || args.batchPath !== undefined || args.xeditSession !== undefined ||
+      (records !== undefined) === (affected !== undefined)) {
+    throw new Error("Specify either records or affected on the original exterior stream; no batches or rebinding.");
+  }
+  if (affected !== undefined) {
+    if (!allowLand) throw new Error("LAND refresh requires a Fallout 4 or Skyrim stock-owned-edit stream.");
+    const form = (id: unknown) => typeof id === "string" && /^[0-9a-f]{8}$/i.test(id);
+    const file = (s: unknown) => typeof s === "string" && /^[^:/\\\x00-\x1f]+\.(esm|esp|esl)$/i.test(s);
+    if (!Array.isArray(affected) || affected.length < 1 || affected.length > 16 || affected.some(row =>
+      !row || typeof row !== "object" || Object.keys(row).some(k => !["grid", "cell", "land", "sourceFile", "previousSourceFile"].includes(k)) ||
+      !Array.isArray(row.grid) || row.grid.length !== 2 || row.grid.some((n: number) => !Number.isInteger(n) || n < -32768 || n > 32767) ||
+      !form(row.cell) || !form(row.land) || !file(row.sourceFile) ||
+      (row.previousSourceFile !== undefined && !file(row.previousSourceFile)))) {
+      throw new Error("Expected 1..16 entries from the terrain write's affected array.");
+    }
+    return { affected, allow_land: true };
+  }
+  if (!Array.isArray(records) || records.length < 1 || records.length > 16 ||
+      records.some(r => typeof r !== "string" || !/^[^:/\\\x00-\x1f]+\.(?:esm|esp|esl):(?:0x)?[0-9a-f]{1,8}$/i.test(r))) {
+    throw new Error("An exterior stream accepts 1..16 FILE:FORMID records.");
+  }
+  return allowLand ? { records, allow_land: true } : { records };
 }
 
 function waitFor<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -56,25 +90,32 @@ export class ExteriorStream {
   private inflight = new Map<number, { resolve: (r: Reply) => void; reject: (e: Error) => void }>();
   private tail: Promise<unknown> = Promise.resolve();
   private readonly child;
+  private readonly requestTimeoutMs: number;
   readonly ready: Promise<Reply>;
   readonly exited: Promise<number | null>;
 
   constructor(config: WorkerConfig, input: {
     worldspace: string; dataDir: string; xeditPid: number; exporter: string; terrain?: string;
-    game: "fallout4" | "skyrim-se-classic" | "skyrim-ng"; assetSource?: string;
-    archive: string; grid: number[]; camera: StreamCamera; size: number;
+    game: "fallout4" | "skyrim-se-classic" | "skyrim-ng" | "starfield"; assetSource?: string; frozenMembers?: string;
+    archive: string; grid: number[]; camera: StreamCamera; size: number; objectLod?: boolean; grass?: boolean;
+    lighting?: "legacy" | "quality";
   }) {
+    this.requestTimeoutMs = input.game === "starfield" ? Math.max(50_000, config.jobTimeoutSeconds * 1_000) : 50_000;
     if (!config.godot) throw new Error("streaming requires BGS_SCENE_GODOT");
     const path = join(config.workRoot, "stream.json");
     writeFileSync(path, JSON.stringify({ schema: "bgs-scene-exterior-stream/v1", grid: input.grid,
-      window_size: input.size, poses: [{ id: "initial", camera: input.camera, ground_offset_bu: 180 }] }), { flag: "wx" });
+      window_size: input.size, poses: [{ id: "initial", camera: input.camera, ...(input.game === "starfield" ? {} : {ground_offset_bu:180}) }] }), { flag: "wx" });
     const err = openSync(join(config.workRoot, "stream.stderr.log"), "wx");
     try {
       this.child = spawn(config.python, ["-X", "utf8", "-B", config.script, "stream-exterior", "--interactive",
         "--config", path, "--work-root", config.workRoot, "--session-id", config.sessionId, "--game", input.game,
         ...(input.assetSource ? ["--asset-source", input.assetSource] : []),
+        ...(input.frozenMembers ? ["--frozen-members", input.frozenMembers] : []),
+        ...(input.objectLod === undefined ? [] : [input.objectLod ? "--object-lod" : "--no-object-lod"]),
+        ...(input.grass ? ["--grass"] : []),
+        ...(input.lighting ? ["--lighting", input.lighting] : []),
         "--xedit-pid", String(input.xeditPid), "--worldspace", input.worldspace, "--data-dir", input.dataDir,
-        "--exporter", input.exporter, "--terrain", input.terrain || join(dirname(input.exporter), "bgs-scene-terrain.exe"),
+        "--exporter", input.exporter, "--terrain", input.terrain || join(dirname(input.exporter), input.game === "starfield" ? "bgs-scene-btd.exe" : "bgs-scene-terrain.exe"),
         "--bgs-archive", input.archive, "--godot", config.godot, "--product-root", config.productRoot,
         "--device-name", config.deviceName, "--adapter-index", String(config.adapterIndex),
         "--width", String(config.width ?? 1280), "--height", String(config.height ?? 720)],
@@ -93,11 +134,15 @@ export class ExteriorStream {
         if (!promise) return;
         this.inflight.delete(reply.seq);
         if (reply.ok === true) promise.resolve(reply);
+        else if (reply.code === "gpu_memory_unavailable") promise.reject(new StreamGpuError(String(reply.error), reply.detail));
         else promise.reject(new Error(String(reply.error ?? "stream worker refused the request")));
       });
       this.child.once("error", reject);
       this.exited.then(code => {
-        const error = new Error(`exterior controller exited (${code}); see stream.stderr.log`);
+        const failure = classifyWorkerFailure(code ?? -1, "", streamStderrTail(config.workRoot) ?? "");
+        const error = failure.code === "gpu_memory_unavailable"
+          ? new StreamGpuError(failure.message, failure.detail)
+          : new Error(`exterior controller exited (${code}); see stream.stderr.log`);
         reject(error);
         for (const p of this.inflight.values()) p.reject(error);
         this.inflight.clear();
@@ -116,7 +161,7 @@ export class ExteriorStream {
       const seq = ++this.seq;
       const reply = new Promise<Reply>((resolve, reject) => this.inflight.set(seq, { resolve, reject }));
       this.child.stdin!.write(JSON.stringify({ ...fields, seq, op }) + "\n");
-      try { return await waitFor(reply, 50_000, `exterior stream ${op} timed out`); }
+      try { return await waitFor(reply, this.requestTimeoutMs, `exterior stream ${op} timed out`); }
       finally { this.inflight.delete(seq); }
     });
     this.tail = request.catch(() => undefined);

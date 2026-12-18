@@ -15,6 +15,8 @@ window/size/no_focus=true
 renderer/rendering_method="mobile"
 renderer/rendering_method.mobile="mobile"
 rendering_device/driver.windows="d3d12"
+; Large interior part sets retain thousands of independent material bindings.
+rendering_device/d3d12/max_resource_descriptors=524288
 rendering_device/fallback_to_d3d12=false
 rendering_device/fallback_to_vulkan=false
 rendering_device/fallback_to_opengl3=false

@@ -100,6 +100,8 @@ export interface Finding {
 export interface ToolContext {
   daemonPid?: number;
   loadOrder?: string[];
+  /** Plugins this session created in memory; they are read-only until saved. */
+  createdFiles?: string[];
   consentEnabled?: boolean;
   mcpModeActive?: boolean;
   capabilities?: CapabilitiesSnapshot;
@@ -112,6 +114,16 @@ export interface CapabilitiesSnapshot {
   gameMode: string;
   commands: string[];
   supports?: Record<string, unknown>;
+  /**
+   * Whether the daemon built its reference table at startup (native -buildrefs).
+   * `undefined` means the daemon's contract does not report it (0.33 and older),
+   * which is not the same as `false`.
+   */
+  referencesBuilt?: boolean | null;
+  /** Which field the value came from, so a receipt can name its evidence. */
+  referencesSource?: string;
+  /** True when the daemon advertises the opt-in reference build at startup. */
+  buildRefsOption?: boolean;
   fetchedAt: string;
 }
 

@@ -675,4 +675,4 @@ Continue in `2026-06-14-mo2-mcp-S5b-mod-ops-and-profile-lifecycle.md`:
 - S5.11 mo2_create_profile
 - S5.12 mo2_clone_profile
 - S5.13 mo2_rename_profile
-- S5.14 final v1 acceptance gate against `B:\WastelandBlues 2.0`
+- S5.14 final v1 acceptance gate against `<MO2_ROOT>`

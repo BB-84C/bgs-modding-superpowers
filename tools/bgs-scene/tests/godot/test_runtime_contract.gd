@@ -10,7 +10,9 @@ var failures: Array = []
 func methods(script: Script, expected: Dictionary) -> void:
 	var actual: Dictionary = {}
 	for entry in script.get_script_method_list():
-		actual[entry.name] = entry.args.size()
+		# Check the arity a caller must supply. camera_only and compact are
+		# optional fast paths, not new required arguments for existing users.
+		actual[entry.name] = entry.args.size() - entry.default_args.size()
 	for name in expected:
 		if not actual.has(name) or actual[name] != expected[name]:
 			failures.append({"method":name,"expected_arity":expected[name],"actual_arity":actual.get(name)})

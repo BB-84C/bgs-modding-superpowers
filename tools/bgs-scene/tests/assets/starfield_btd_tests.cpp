@@ -65,6 +65,14 @@ int main(){try{
     auto layout=inspect_starfield_btd_layout(city,key);
     need(layout["file_cell_origin_xy"]==Json(Json::Array{-4,-7}),"larger rectangular grid origin");
     need(layout["directory_entries_by_lod"]==Json(Json::Array{size_t(4),size_t(12),size_t(35),size_t(126)}),"ceil per axis, per LOD");
+    for (int level=1;level<=3;++level) {
+        auto coarse=inspect_starfield_btd_height_lod(city,key,4,6,level);
+        // The 9x14 grid's final partial block lies at a different offset per band.
+        const size_t index=level==1?50:level==2?15:3;
+        need(coarse["location"]["chunk_index"]==Json(index),"wrong parent band or tile");
+        need(coarse["lod"]==Json(level)&&coarse["sample_stride"]==Json(1<<level),"wrong sample interval");
+        need(coarse["height_codes"]==v["height_codes"],"raw parent samples changed");
+    }
     auto last=inspect_starfield_btd_surface_cell(city,key,4,6);
     need(last["file_cell_xy"]==Json(Json::Array{size_t(8),size_t(13)})&&
          last["location"]["chunk_index"]==Json(size_t(176)),"rectangular last cell uses exact directory entry");

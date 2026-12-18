@@ -38,7 +38,7 @@ These are bounded investigations that resolve genuine unknowns the design has as
 - `sanitizeFormID` exact behavior (assumed `& 0x00FFFFFF`; not source-confirmed)
 
 **Procedure**:
-1. Open one of the user-provided fixture SSTs from `D:\SteamLibrary\steamapps\common\Starfield\Tools\xTranslator-313-1-4-5-alpha-1694868294\_xTranslator\UserDictionaries\Starfield\`
+1. Open one of the user-provided fixture SSTs from `<STARFIELD_ROOT>\Tools\xTranslator-313-1-4-5-alpha-1694868294\_xTranslator\UserDictionaries\Starfield\`
 2. Hex-dump (xxd or HxD)
 3. Identify entry boundaries by listIndex byte (`0x00`, `0x01`, or `0x02` always begins an entry)
 4. Measure `sParams` width — count bytes between colabId and `src_size`. Should be 4 if cardinal, 1 if `{$MINENUMSIZE 1}`.
@@ -57,11 +57,11 @@ These are bounded investigations that resolve genuine unknowns the design has as
 **Why**: End-to-end validation that our parser + extractor + SST writer produces a file that xTranslator v1.6.0 loads with no warnings and content matching what xTranslator's own extractor would produce.
 
 **Procedure**:
-1. Run `xtl project init` against `D:\Starfield MO2\mods\adwryos-cc\adwryos.esm`
+1. Run `xtl project init` against `<MO2_ROOT>\mods\adwryos-cc\adwryos.esm`
 2. Run `xtl batch plan` (no actual LLM dispatch — use a stub that returns source verbatim as dest)
 3. Run `xtl batch run`
 4. Run `xtl project export --format sst`
-5. Open `D:\SteamLibrary\steamapps\common\Starfield\Tools\xTranslator-...\` xTranslator
+5. Open `<STARFIELD_ROOT>\Tools\xTranslator-...\` xTranslator
 6. Open `adwryos.esm`, then open our emitted SST
 7. Verify entry count matches xTranslator's own count
 8. Verify per-signature counts (WEAP, ARMO, INFO, BOOK, etc.) match
@@ -162,8 +162,8 @@ For every batch run:
 
 | Fixture | Path | Purpose |
 |---|---|---|
-| adwryos plugin | `D:\Starfield MO2\mods\adwryos-cc\adwryos.esm` | Starfield parser + SST emit round-trip |
-| Starfield xTranslator SSTs | `D:\SteamLibrary\steamapps\common\Starfield\Tools\xTranslator-313-1-4-5-alpha-1694868294\_xTranslator\UserDictionaries\Starfield\` | Reference dictionaries; binary diff target |
+| adwryos plugin | `<MO2_ROOT>\mods\adwryos-cc\adwryos.esm` | Starfield parser + SST emit round-trip |
+| Starfield xTranslator SSTs | `<STARFIELD_ROOT>\Tools\xTranslator-313-1-4-5-alpha-1694868294\_xTranslator\UserDictionaries\Starfield\` | Reference dictionaries; binary diff target |
 | (TODO) Skyrim SE test plugin | TBD | Skyrim parser correctness |
 | (TODO) Morrowind test plugin | TBD | TES3 parser + ESP-ESM TES3 SST verification |
 | (TODO) BSA-internal test plugin | TBD | Future: BSA extraction handling |

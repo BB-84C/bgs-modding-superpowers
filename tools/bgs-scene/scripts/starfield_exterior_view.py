@@ -172,7 +172,7 @@ def btd_layer_weights(word, palette, slots):
     return bytes(packed), invalid
 
 
-def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FULL_GRID):
+def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FULL_GRID, *, cells=None):
     """Read the admitted BTDB height plane without making a mesh."""
     x0, y0, x1, y1 = grid
     if not (x0 <= x1 and y0 <= y1 and x1-x0 < 32 and y1-y0 < 32):
@@ -182,13 +182,16 @@ def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FUL
     heights = [0.0] * (width * height)
     for cx in range(x0, x1 + 1):
         for cy in range(y0, y1 + 1):
-            p = subprocess.run([str(btd_exe), "inspect-btd-cell", "--root", str(root),
-                                "--input", logical, "--x", str(cx), "--y", str(cy)],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
-            out = json.loads((p.stdout or "{}").strip().splitlines()[-1])
-            if not out.get("ok"):
-                raise SystemExit("btd cell %d,%d: %s" % (cx, cy, json.dumps(out.get("error"))[:300]))
-            data = out["data"]
+            if cells is None:
+                p = subprocess.run([str(btd_exe), "inspect-btd-cell", "--root", str(root),
+                                    "--input", logical, "--x", str(cx), "--y", str(cy)],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+                out = json.loads((p.stdout or "{}").strip().splitlines()[-1])
+                if not out.get("ok"):
+                    raise SystemExit("btd cell %d,%d: %s" % (cx, cy, json.dumps(out.get("error"))[:300]))
+                data = out["data"]
+            else:
+                data=cells[cx,cy]
             codes = data["height_codes"]
             lo = float(data["header_range"][0])
             hi = float(data["header_range"][1])
@@ -201,8 +204,16 @@ def terrain_height_samples(btd_exe: Path, root: Path, logical: str, grid=BTD_FUL
     return heights, width, height
 
 
-def adaptive_btd_mesh(heights, width, height, near, *, origin, step, stride=4):
-    """Keep full-resolution near faces; stitch a downsampled ring over authored samples."""
+def adaptive_btd_mesh(heights, width, height, near, *, origin, step, stride=4,
+                      parent=None, band_width=BTD_SAMPLES, horizon=0, bands=None):
+    """Clip successive grids to rectangular annuli and share every finer seam vertex.
+
+    Parent heights are direct BTDB samples. The optional outer apron derives its
+    relief from perimeter statistics only; no interior feature is projected out.
+    """
+    import math
+    if band_width < 1 or horizon < 0:
+        raise ValueError('invalid BTD ring extent')
     if len(heights) != width * height or stride < 2:
         raise ValueError("invalid BTD height or ring stride")
     nx0, ny0, nx1, ny1 = near
@@ -210,12 +221,58 @@ def adaptive_btd_mesh(heights, width, height, near, *, origin, step, stride=4):
         raise ValueError("invalid BTD near footprint")
     positions, uvs, indices = [], [], []
     known = {}
+    level = 0
+
+    if horizon:
+        border = [heights[i*width+j] for i in (0,height-1) for j in range(width)]
+        border.extend(heights[i*width+j] for i in range(1,height-1) for j in (0,width-1))
+        mean_border = sum(border)/len(border)
+        roughness = min(55., max(16.,math.sqrt(sum((h-mean_border)**2 for h in border)/len(border))))
+
+    def hill(x,y,period):
+        # Continuous, deterministic value noise in metres, not tiled terrain.
+        def corner(i,j):
+            v = (i*0x45D9F3B + j*0x27D4EB2D) & 0xffffffff
+            v = ((v ^ (v >> 16))*0x45D9F3B) & 0xffffffff
+            return ((v ^ (v >> 16)) & 0xffff)/32767.5-1.
+        x,y=x/period,y/period
+        ix,iy=math.floor(x),math.floor(y)
+        u,v=x-ix,y-iy
+        u,v=u*u*(3-2*u),v*v*(3-2*v)
+        lo=corner(ix,iy)*(1-u)+corner(ix+1,iy)*u
+        hi=corner(ix,iy+1)*(1-u)+corner(ix+1,iy+1)*u
+        return lo*(1-v)+hi*v
+
+    def elevation(x, y):
+        if level > 3:
+            edge_x, edge_y = min(width-1,max(0,x)), min(height-1,max(0,y))
+            distance = math.hypot(x-edge_x,y-edge_y) * step
+            edge = heights[edge_y * width + edge_x]
+            # Ease out of the edge over about two cells. Only the boundary
+            # height is local; hills further out depend on mean and variance.
+            t = min(1., distance / 230.)
+            blend = t*t*(3.-2.*t)
+            a,b = x*step,y*step
+            relief = (hill(a,b,470.) + .62*hill(a-125.,b+132.,227.)
+                      + .37*hill(a+246.,b,83.) + .16*hill(a,b-191.,41.))
+            # Let short-wavelength changes die out rapidly rather than dragging
+            # an individual ridge perpendicular to the border for 230 metres.
+            radius = min(int(distance/step*.8), 100)
+            if radius:
+                taps = [heights[min(height-1,max(0,edge_y+(dy*radius)//4))*width+
+                                min(width-1,max(0,edge_x+(dx*radius)//4))]
+                        for dx,dy in (((0,i) if edge_x!=x else (i,0)) for i in range(-4,5))]
+                edge = sum(taps)/len(taps)
+            return edge + blend*(mean_border-edge) + min(1.,distance/80.)*roughness*relief
+        if level and parent and not (x % (1<<level) or y % (1<<level)):
+            return parent(level,x,y)
+        return heights[y * width + x]
 
     def vertex(x, y):
         if (x, y) not in known:
             known[x, y] = len(known)
             X, Y = origin[0] + x * step, origin[1] + y * step
-            positions.extend((X, heights[y * width + x], -Y))
+            positions.extend((X, elevation(x,y), -Y))
             uvs.extend((X / BTD_CELL_UNITS, Y / BTD_CELL_UNITS))
         return known[x, y]
 
@@ -227,41 +284,62 @@ def adaptive_btd_mesh(heights, width, height, near, *, origin, step, stride=4):
         for x in range(nx0, nx1):
             quad(x,y,x+1,y+1)
     near_triangles = len(indices) // 3
-    xs = sorted({*range(0,width-1,stride),width-1,nx0,nx1})
-    ys = sorted({*range(0,height-1,stride),height-1,ny0,ny1})
-    for y0,y1 in zip(ys,ys[1:]):
-        for x0,x1 in zip(xs,xs[1:]):
-            in_x = nx0 <= x0 and x1 <= nx1
-            in_y = ny0 <= y0 and y1 <= ny1
-            if in_x and in_y:
-                continue
-            south = in_x and y0 == ny1 and x1-x0 > 1
-            east = in_y and x1 == nx0 and y1-y0 > 1
-            north = in_x and y1 == ny0 and x1-x0 > 1
-            west = in_y and x0 == nx1 and y1-y0 > 1
-            if not any((south,east,north,west)):
-                quad(x0,y0,x1,y1)
-                continue
-            # Preserve all near-edge samples on the adjoining coarse quad. A fan
-            # uses a true interior height; for a one-sample transition strip,
-            # use the opposite coarse corner as the anchor instead.
-            boundary = [(x,y0) for x in (range(x0,x1) if south else [x0])]
-            boundary += [(x1,y) for y in (range(y0,y1) if east else [y0])]
-            boundary += [(x,y1) for x in (range(x1,x0,-1) if north else [x1])]
-            boundary += [(x0,y) for y in (range(y1,y0,-1) if west else [y1])]
-            if x1-x0 > 1 and y1-y0 > 1:
-                anchor = vertex((x0+x1)//2,(y0+y1)//2)
-                edges = list(zip(boundary,boundary[1:]+boundary[:1]))
-            else:
-                anchor_point = (x0 if east else x1, y1 if south else y0)
-                if west: anchor_point = (x1,y0)
-                if north: anchor_point = (x0,y0)
-                i = boundary.index(anchor_point)
-                boundary = boundary[i:]+boundary[:i]
-                anchor = vertex(*boundary[0]); edges = list(zip(boundary[1:],boundary[2:]))
-            for a,b in edges:
-                if a != b:
-                    indices.extend((anchor,vertex(*a),vertex(*b)))
+    def axis(lo, hi, pitch, a, b):
+        return sorted({lo, hi, a, b, *range(lo + (-lo % pitch), hi, pitch)})
+
+    def ring(inner, outer, pitch):
+        left, bottom, right, top = inner
+        xs = axis(outer[0],outer[2],pitch,left,right)
+        ys = axis(outer[1],outer[3],pitch,bottom,top)
+        start = len(indices)
+        for y0,y1 in zip(ys,ys[1:]):
+            for x0,x1 in zip(xs,xs[1:]):
+                in_x = left <= x0 and x1 <= right
+                in_y = bottom <= y0 and y1 <= top
+                if in_x and in_y:
+                    continue
+                # A coarse face adjacent to a finer edge is split along every existing
+                # edge sample. Fan from the opposite corner, including one-sample strips.
+                if in_x and y0 == top:
+                    seam = [(x,y0) for x in range(x0,x1+1) if (x,y0) in known]
+                    anchor, tail = (x1,y1), (x0,y1)
+                elif in_x and y1 == bottom:
+                    seam = [(x,y1) for x in range(x1,x0-1,-1) if (x,y1) in known]
+                    anchor, tail = (x0,y0), (x1,y0)
+                elif in_y and x0 == right:
+                    seam = [(x0,y) for y in range(y1,y0-1,-1) if (x0,y) in known]
+                    anchor, tail = (x1,y0), (x1,y1)
+                elif in_y and x1 == left:
+                    seam = [(x1,y) for y in range(y0,y1+1) if (x1,y) in known]
+                    anchor, tail = (x0,y1), (x0,y0)
+                else:
+                    quad(x0,y0,x1,y1)
+                    continue
+                # Order around this quad is tail -> seam -> anchor (counterclockwise).
+                for a,b in zip([tail]+seam,seam):
+                    indices.extend((vertex(*anchor),vertex(*a),vertex(*b)))
+        if bands is not None and len(indices)>start:
+            bands.append(dict(lod=level if level<=3 else None, stride=pitch, inner=inner,
+                              outer=outer, triangles=(len(indices)-start)//3,
+                              source='preview-edge-extension' if level>3 else 'BTDB'))
+
+    if parent:
+        for level in (1,2,3):
+            radius = band_width*level if level<3 else max(width,height)
+            outer = (max(0,nx0-radius),max(0,ny0-radius),min(width-1,nx1+radius),min(height-1,ny1+radius))
+            if outer != near:
+                ring(near,outer,1<<level)
+                near = outer
+    else:
+        ring(near,(0,0,width-1,height-1),stride)
+    level = 4
+    margin, pitch = 0, 16
+    near = (0,0,width-1,height-1)
+    while margin < horizon:
+        margin = min(horizon,margin+16*pitch)
+        outer = (-margin,-margin,width-1+margin,height-1+margin)
+        ring(near,outer,pitch)
+        near, pitch = outer, pitch*2
     blob = (struct.pack("<II", len(known), len(indices)//3)
             +struct.pack("<%df"%len(positions),*positions)+struct.pack("<%df"%len(uvs),*uvs)
             +struct.pack("<%dI"%len(indices),*indices))

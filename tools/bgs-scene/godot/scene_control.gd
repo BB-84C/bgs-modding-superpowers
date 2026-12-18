@@ -10,7 +10,8 @@ const LIMIT_BOUNDS = {"poll_ms": [1, 1000], "max_requests": [1, 100000],
 	"max_request_bytes": [1, 1048576], "max_response_bytes": [4096, 16777216],
 	"max_captures": [1, 100000], "max_session_output_bytes": [1048576, Validation.MAX_U]}
 const PREPARE_KEYS = ["ok", "error", "action", "sequence", "request_id",
-	"request_sha256", "before_state_revision", "candidate_state"]
+	"request_sha256", "before_state_revision", "candidate_state", "compact", "fast", "poses", "records"]
+const MAX_CAPTURE_POSES := 8
 const ACTIONS = ["state.get", "state.apply", "capture", "session.close"]
 # Per diagnostic string, including JSON quotes/escaping; leave room at 4096 bytes.
 const MAX_REJECTION_DIAGNOSTIC_BYTES = 256
@@ -95,7 +96,7 @@ func configure(session_id: Variant, scene_identity: Variant, initial_state: Vari
 func prepare(raw: PackedByteArray, expected_sequence: int) -> Dictionary:
 	var p = {"ok": false, "error": {}, "action": null, "sequence": expected_sequence,
 		"request_id": null, "request_sha256": Validation.new().sha(raw),
-		"before_state_revision": _state_revision, "candidate_state": _state.duplicate(true)}
+		"before_state_revision": _state_revision, "candidate_state": _state.duplicate(true), "compact": false, "fast": false, "poses": [], "records": []}
 	if not _configured: return _deny(p, _error("$session", "not_configured", "Configure the model first"))
 	if _closed: return _deny(p, _error("$session", "closed", "Session already closed"))
 	if _next_sequence > _limits.max_requests: return _deny(p, _error("$sequence", "request_limit", "Request quota consumed; worker must terminate"))
@@ -123,11 +124,32 @@ func prepare(raw: PackedByteArray, expected_sequence: int) -> Dictionary:
 	if not r.payload is Dictionary: return _deny(p, _error("$/payload", "record_keys", "Payload must be an object"))
 	var payload = r.payload
 	var keys: Array = []
-	if p.action in ["state.apply", "capture"]: keys.append("expected_state_revision")
+	if p.action in ["state.apply", "capture"]:
+		keys.append("expected_state_revision")
+		if payload.has("compact"):
+			keys.append("compact")
+			if typeof(payload.compact) != TYPE_BOOL:
+				return _deny(p, _error("$/payload/compact", "record_keys", "Expected boolean receipt preference"))
+			p.compact = payload.compact
+	if p.action == "capture" and payload.has("fast"):
+		keys.append("fast")
+		if typeof(payload.fast) != TYPE_BOOL:
+			return _deny(p, _error("$/payload/fast", "record_keys", "Expected boolean capture preference"))
+		p.fast = payload.fast
+	if p.action == "capture" and payload.has("poses"):
+		keys.append("poses")
+		if not p.fast or not p.compact:
+			return _deny(p,_error("$/payload/poses","capture_poses","Poses require fast capture with compact receipts"))
 	if p.action == "state.apply":
 		if payload.has("camera"): keys.append("camera")
 		if payload.has("placements"): keys.append("placements")
-		if keys.size() == 1: return _deny(p, _error("$/payload", "record_keys", "Absolute apply needs camera and/or placements"))
+		if payload.has("records"):
+			keys.append("records")
+			if not p.compact or payload.has("camera") or payload.has("placements") \
+				or not payload.records is Array or payload.records.is_empty() or payload.records.size()>16:
+				return _deny(p, _error("$/payload/records", "records", "Expected a separate compact batch of 1..16 record edits"))
+			p.records=payload.records
+		if not payload.has("camera") and not payload.has("placements") and not payload.has("records"): return _deny(p, _error("$/payload", "record_keys", "Absolute apply needs camera and/or placements"))
 	if not v.keys(payload, keys, "$/payload"): return _deny(p, v.error)
 	if p.action in ["state.apply", "capture"]:
 		var revision = v.u(payload.expected_state_revision)
@@ -146,11 +168,37 @@ func prepare(raw: PackedByteArray, expected_sequence: int) -> Dictionary:
 					return _deny(p, _error("$/payload/placements", "instance", "Unknown instance"))
 				if not _state.placements.has(id): return _deny(p, _error("$/payload/placements/" + str(id), "instance", "Unknown instance"))
 				candidate.placements[id] = payload.placements[id]
-		var normalized = _validate_state(candidate, _state.placements, _draw_sources)
+		var normalized = _validate_candidate(candidate)
 		if not normalized.ok: return _deny(p, normalized.error)
 		p.candidate_state = normalized.state
+	if payload.has("poses"):
+		p.poses = _capture_poses(v,payload.poses)
+		if not v.error.is_empty(): return _deny(p,v.error)
 	p.ok = true
 	return p
+
+
+func _capture_poses(v: RefCounted, value: Variant) -> Array:
+	var path := "$/payload/poses"
+	if not value is Array or value.is_empty() or value.size() > MAX_CAPTURE_POSES:
+		v.fail(path,"capture_poses","Expected 1 to %d ordered poses"%MAX_CAPTURE_POSES); return []
+	var poses: Array = []
+	for i in range(value.size()):
+		var row = value[i]
+		var q := path+"/%d"%i
+		var keys := ["eye","look_at"]
+		if row is Dictionary and row.has("fov"): keys.append("fov")
+		if not v.keys(row,keys,q): return []
+		var cam := _camera(v,{"eye":row.eye,"look_at":row.look_at,"up":_state.camera.up,"span":_state.camera.span})
+		if not v.error.is_empty():
+			v.error.path=q+str(v.error.path).trim_prefix("$state/camera"); return []
+		var fov: Variant = null
+		if row.has("fov"):
+			if not v.f(row.fov) or row.fov < 1 or row.fov > 179:
+				v.fail(q+"/fov","capture_poses","Perspective FOV must be 1 to 179 degrees"); return []
+			fov=v.fp(float(row.fov))
+		poses.append({"camera":cam,"fov":fov})
+	return poses
 
 
 func commit(prepared: Dictionary, outcome: Dictionary) -> Dictionary:
@@ -161,7 +209,7 @@ func commit(prepared: Dictionary, outcome: Dictionary) -> Dictionary:
 	if _closed: return _commit_error(prepared, _error("$session", "closed", "Session already closed"))
 	if _next_sequence > _limits.max_requests: return _commit_error(prepared, _error("$sequence", "request_limit", "Request quota consumed"))
 	if not v.keys(prepared, PREPARE_KEYS, "$prepared"): return _commit_error(prepared, v.error)
-	if typeof(prepared.ok) != TYPE_BOOL or not prepared.error is Dictionary:
+	if typeof(prepared.ok) != TYPE_BOOL or typeof(prepared.compact) != TYPE_BOOL or typeof(prepared.fast) != TYPE_BOOL or not prepared.error is Dictionary:
 		return _commit_error(prepared, _error("$prepared", "prepared", "Invalid admission result"))
 	if v.u(prepared.sequence, 1) == null or prepared.sequence != _next_sequence or v.u(prepared.before_state_revision) == null or prepared.before_state_revision != _state_revision:
 		return _commit_error(prepared, _error("$prepared", "stale_commit", "Receipt sequence/revision is no longer current"))
@@ -191,7 +239,7 @@ func commit(prepared: Dictionary, outcome: Dictionary) -> Dictionary:
 			return _commit_error(prepared, _error("$prepared", "prepared", "Successful admission has invalid action, error or ID"))
 		if outcome.status != "rejected" and outcome.status != ("applied" if prepared.action == "state.apply" else "completed"):
 			return _commit_error(prepared, _error("$outcome/status", "false_success", "Outcome does not match admitted action"))
-	var normalized = _validate_state(prepared.candidate_state, _state.placements, _draw_sources)
+	var normalized = _validate_candidate(prepared.candidate_state)
 	if not normalized.ok: return _commit_error(prepared, normalized.error)
 	if (not prepared.ok or prepared.action != "state.apply") and normalized.state != _state:
 		return _commit_error(prepared, _error("$prepared/candidate_state", "prepared", "Non-apply or rejected admission must preserve actual state"))
@@ -220,6 +268,17 @@ func snapshot() -> Dictionary:
 		"consumed_requests": _next_sequence - 1,
 		"last_request": _configured and not _closed and _next_sequence == _limits.max_requests,
 		"request_limit_reached": _configured and _next_sequence > _limits.max_requests}
+
+
+func _validate_candidate(value: Variant) -> Dictionary:
+	# Immutable admitted placements and world products carry forward on camera-only
+	# and read-only requests. Edited or malformed placements still take the full path.
+	if value is Dictionary and value.size() == 2 and value.has("camera") and value.get("placements") == _state.placements:
+		var v = Validation.new()
+		var cam := _camera(v,value.camera)
+		if not v.error.is_empty(): return {"ok":false,"error":v.error}
+		return {"ok":true,"error":{},"state":{"camera":cam,"placements":_state.placements},"worlds":_draw_worlds}
+	return _validate_state(value, _state.placements, _draw_sources)
 
 
 func _validate_state(value: Variant, instance_ids: Dictionary, sources: Array) -> Dictionary:

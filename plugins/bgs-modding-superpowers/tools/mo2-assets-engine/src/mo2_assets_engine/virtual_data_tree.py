@@ -98,16 +98,7 @@ def build_virtual_data_tree(
     # for future re-expansion (member-level enumeration was previously here and
     # may return when the engine's BA2 reader covers Starfield v3+ etc.), but
     # no archive-source providers are produced today.
-    file_providers: dict[str, list[Provider]] = defaultdict(list)
-    for mod in profile.enabled_mods:
-        for relative_path in enumerate_projected_loose_paths(mod):
-            file_providers[relative_path].append(
-                Provider(
-                    source_mod=mod.name,
-                    source_type=SourceType.LOOSE,
-                    mod_priority=mod.priority,
-                )
-            )
+    file_providers = build_projected_loose_providers(profile)
 
     # `plugin_by_name` is no longer consumed in this function (was used by the
     # removed archive-member loop). Kept built above because future re-expansion
@@ -128,10 +119,25 @@ def build_virtual_data_tree(
         plugins=plugins,
         archives=archives,
         attachments=attachments,
-        file_providers=dict(file_providers),
+        file_providers=file_providers,
         unattached_archives=unattached,
         game=engine_game.value if engine_game is not None else "unmodeled",
     )
+
+
+def build_projected_loose_providers(profile: MO2Profile) -> dict[str, list[Provider]]:
+    """Index enabled mod files without reading archive INIs or archive members."""
+    providers: dict[str, list[Provider]] = defaultdict(list)
+    for mod in profile.enabled_mods:
+        for relative_path in enumerate_projected_loose_paths(mod):
+            providers[relative_path].append(
+                Provider(
+                    source_mod=mod.name,
+                    source_type=SourceType.LOOSE,
+                    mod_priority=mod.priority,
+                )
+            )
+    return dict(providers)
 
 
 def _build_plugin_pool(profile: MO2Profile) -> list[Plugin]:

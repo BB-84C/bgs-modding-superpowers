@@ -22,14 +22,16 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import os
 import shutil
 import tempfile
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .archive_ini import IniArchiveLists, read_archive_lists
 from .archive_order import Game, discover_archives_for_plugins
-from .bgs_archive import BgsArchiveReader, normalize_logical_path
+from .bgs_archive import BgsArchiveReader, archive_stamp, normalize_logical_path
 from .index_cache import CacheStats, load_index, rebuild_index, save_index
 from .instance import MO2Instance, read_instance
 from .mod_enumerator import enumerate_projected_loose_paths
@@ -114,6 +116,7 @@ class AssetResolution:
     winner: AssetWinner | None
     losers: list[dict[str, object]] = field(default_factory=list)
     materialized: str | None = None
+    kept_existing: bool = False
     error: str | None = None
     sha256: str | None = None
     bytes: int | None = None
@@ -154,6 +157,8 @@ class AssetResolution:
             payload["sha256"] = self.sha256
         if self.materialized is not None:
             payload["materialized"] = self.materialized
+        if self.kept_existing:
+            payload["kept_existing"] = True
         if self.frozen_root is not None:
             payload["frozen_root"] = self.frozen_root
         if self.error is not None:
@@ -249,6 +254,10 @@ class AssetResolver:
     frozen_root: Path | None = None
     scratch_dir: Path | None = None
     cache_stats: CacheStats = field(default_factory=CacheStats)
+    archive_probes: int = 0
+    # Only a managed read-only scene snapshot may share extracted member bytes.
+    member_store: Path | None = None
+    members_reused: int = 0
 
     def compare_frozen_root(self, resolutions: list[AssetResolution]) -> None:
         """Annotate each resolution with whether a frozen root also provides the path."""
@@ -281,14 +290,15 @@ class AssetResolver:
         reader: BgsArchiveReader | None = None,
         cache_dir: Path | None = None,
         use_cache: bool = True,
-    ) -> "AssetResolver":
+        compact_index: bool = False,
+    ) -> AssetResolver:
         instance = read_instance(Path(root))
         resolved_profile_dir = Path(profile_dir) if profile_dir else instance.profile_dir(profile)
         if not resolved_profile_dir.exists():
             raise AssetResolutionError(f"profile directory does not exist: {resolved_profile_dir}")
         profile_state = read_profile(profile_dir=resolved_profile_dir, mods_root=instance.mods_root)
         engine_game = game_for_instance(instance, game)
-        archive_sources = _rank_archives(
+        profile_state, archive_sources = _rank_archives(
             instance=instance,
             profile=profile_state,
             game=engine_game,
@@ -297,7 +307,7 @@ class AssetResolver:
             ),
         )
         archive_reader = reader or BgsArchiveReader()
-        reuse = load_index(cache_dir, instance.root, resolved_profile_dir) if use_cache else None
+        reuse = load_index(cache_dir, instance.root, resolved_profile_dir, compact=compact_index) if use_cache else None
         rebuilt = rebuild_index(
             root=instance.root,
             profile_dir=resolved_profile_dir,
@@ -311,7 +321,7 @@ class AssetResolver:
         )
         if cache_dir is not None and (not rebuilt.stats.hit or rebuilt.stats.mods_rescanned or rebuilt.stats.archives_relisted):
             rebuilt.stats.save_seconds = save_index(
-                cache_dir, instance.root, resolved_profile_dir, rebuilt.payload
+                cache_dir, instance.root, resolved_profile_dir, rebuilt.payload, compact=compact_index
             )
         resolver = cls(
             instance=instance,
@@ -367,11 +377,14 @@ class AssetResolver:
                     {"kind": "loose", "mod": other.mod, "priority": {"mod_priority": other.mod_priority}}
                     for other in loose[1:]
                 ]
-            else:
+            # A loose file wins independently of archive load order. A full
+            # conflict chain must still include the archive members behind it.
+            if not loose or collect_losers:
                 for source in ranked:
+                    self.archive_probes += 1
                     try:
                         members = self.archive_members(source)
-                    except Exception as error:  # noqa: BLE001 - report, do not abort the batch
+                    except Exception as error:
                         resolution.error = f"{source.name}: {error}"
                         continue
                     if logical not in members:
@@ -412,7 +425,7 @@ class AssetResolver:
         reader: BgsArchiveReader | None = None,
         cache_dir: Path | None = None,
         use_cache: bool = True,
-    ) -> "AssetResolver":
+    ) -> AssetResolver:
         """Resolve straight from a game `Data` directory, with no MO2 instance.
 
         This is the "stock session" path: the game's own Data is the whole virtual
@@ -486,45 +499,147 @@ class AssetResolver:
     ) -> list[AssetResolution]:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        temp_root = out_dir / ".extract-tmp"
+        # One extraction process per bounded group of winning members, not per
+        # file. Keep separate staging roots so a partial/malformed group cannot
+        # overwrite another provider. Custom readers retain their single-file API.
+        archives: dict[Path, list[AssetResolution]] = {}
         for resolution in resolutions:
             winner = resolution.winner
             if winner is None:
                 continue
             destination = out_dir / resolution.logical
+            resolution.kept_existing = False
+            resolution.materialized = None
+            resolution.sha256 = None
             if destination.exists() and not overwrite:
+                resolution.kept_existing = True
                 resolution.materialized = str(destination)
                 continue
             destination.parent.mkdir(parents=True, exist_ok=True)
             if winner.kind == "loose" and winner.loose_path is not None:
-                shutil.copy2(winner.loose_path, destination)
+                # Never open an existing destination for write: it may still
+                # share its inode with an earlier read-only archive snapshot.
+                with tempfile.TemporaryDirectory(dir=out_dir) as stage:
+                    private = Path(stage) / 'loose'
+                    shutil.copy2(winner.loose_path, private)
+                    os.replace(private, destination)
                 resolution.materialized = str(destination)
                 continue
             if winner.archive_path is None or winner.entry is None:
                 resolution.error = "archive winner without a source path"
                 continue
-            temp_dir = temp_root / resolution.logical.replace("/", "_")
-            try:
-                extracted = self.reader.extract_member(winner.archive_path, winner.entry, temp_dir)
-                shutil.move(str(extracted), destination)
-                resolution.materialized = str(destination)
-                winner_size = destination.stat().st_size
-                resolution.winner = AssetWinner(
-                    kind=winner.kind,
-                    mod=winner.mod,
-                    priority=winner.priority,
-                    size=winner_size,
-                    archive=winner.archive,
-                    archive_path=winner.archive_path,
-                    entry=winner.entry,
-                )
-            except Exception as error:  # noqa: BLE001 - keep going, report per path
-                resolution.error = f"extract failed: {error}"
-            finally:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-        shutil.rmtree(temp_root, ignore_errors=True)
+            archives.setdefault(winner.archive_path, []).append(resolution)
+
+        def publish(row: AssetResolution, path: Path) -> None:
+            destination = out_dir / row.logical
+            if overwrite or not destination.exists():
+                os.replace(path, destination)
+            row.materialized = str(destination)
+            assert row.winner is not None
+            row.winner = replace(row.winner, size=destination.stat().st_size)
+
+        def extract(archive: Path, group: list[AssetResolution]) -> None:
+            if len(group) > 1 and hasattr(self.reader, 'extract_members'):
+                try:
+                    with tempfile.TemporaryDirectory(dir=out_dir) as stage:
+                        files = self.reader.extract_members(archive, [r.logical for r in group], Path(stage))
+                        for row in group:
+                            publish(row, files[row.logical])
+                    return
+                except Exception:  # A bad group must not hide its healthy neighbours.
+                    pass
+            for row in group:
+                if row.materialized:
+                    continue
+                try:
+                    with tempfile.TemporaryDirectory(dir=out_dir) as stage:
+                        publish(row, self.reader.extract_member(archive, row.logical, Path(stage)))
+                except Exception as error:
+                    row.error = f'extract failed: {error}'
+
+        store = self.member_store if not overwrite else None
+        stored: dict[str, Path] = {}
+        if store is not None:
+            store.mkdir(parents=True, exist_ok=True)
+            # Each immutable leaf is <source revision and path hash>.<output SHA-256>.
+            # Do not trust old unpinned leaves or a file modified via an output link.
+            stored = {p.stem: p for p in store.iterdir() if len(p.stem) == 64 and len(p.suffix) == 65}
+
+        def freeze_archive(archive: Path, rows: list[AssetResolution]) -> int:
+            reused = 0
+            group: list[AssetResolution] = []
+            length = 0
+            entries: dict[str, str] = {}
+            if store is not None:
+                # Re-evaluate precedence first: a new loose winner must supersede
+                # this cache even when the underlying BA2 itself has not changed.
+                try:
+                    revision = f'{archive}\0{archive_stamp(archive)}\0'
+                except OSError:
+                    pass  # extraction below still reports errors by logical path
+                else:
+                    for row in rows:
+                        entries[row.logical] = hashlib.sha256((revision + row.logical).encode()).hexdigest()
+            for row in rows:
+                member = stored.get(entries.get(row.logical, ''))
+                if member is not None and member.is_file() and not member.is_symlink():
+                    try:
+                        if member.suffix[1:] == _sha256_of(member):
+                            os.link(member, out_dir / row.logical)
+                            row.materialized = str(out_dir / row.logical)
+                            assert row.winner is not None
+                            row.winner = replace(row.winner, size=member.stat().st_size)
+                            # Eviction ranks cache leaves by their last verified use.
+                            # Touch metadata only, never write through a hard link.
+                            try:
+                                os.utime(member, None)
+                            except OSError:
+                                pass  # keep the verified bytes even when timestamp refresh fails
+                            del entries[row.logical]
+                            reused += 1
+                            continue
+                    except OSError:
+                        pass  # A missing, damaged or cross-volume entry is a miss.
+                # Leave room for Windows argv escaping, archive and root paths.
+                cost = len(row.logical.encode('utf-16-le')) // 2 + 1
+                if group and (length + cost > 12000 or len(group) == 160):
+                    extract(archive, group)
+                    group, length = [], 0
+                group.append(row)
+                length += cost
+            if group:
+                extract(archive, group)
+            for row in rows:
+                row.finalize_hashes()
+                key = entries.get(row.logical)
+                if store is not None and key and row.materialized and row.sha256:
+                    member = store / f'{key}.{row.sha256}'
+                    try:
+                        if key in stored:
+                            # Repair the cache by replacing only its directory entry,
+                            # not by writing through any earlier consumer's link.
+                            with tempfile.TemporaryDirectory(dir=store) as stage:
+                                fresh = Path(stage) / 'member'
+                                os.link(row.materialized, fresh)
+                                os.replace(fresh, member)
+                        else:
+                            os.link(row.materialized, member)
+                    except OSError:
+                        pass  # cache is optional
+            return reused
+
+        if len(archives) > 1 and self.member_store is not None:
+            # The winners are disjoint. Avoid competing readers of one archive;
+            # process large groups first to overlap decompression with other I/O.
+            ordered = sorted(archives, key=lambda path: len(archives[path]), reverse=True)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                self.members_reused += sum(pool.map(freeze_archive, ordered, map(archives.__getitem__, ordered)))
+        else:
+            for archive, rows in archives.items():
+                self.members_reused += freeze_archive(archive, rows)
         for resolution in resolutions:
-            resolution.finalize_hashes()
+            if not resolution.sha256:
+                resolution.finalize_hashes()
         return resolutions
 
     def read_winner_bytes(self, resolution: AssetResolution) -> bytes | None:
@@ -547,7 +662,7 @@ class AssetResolver:
         with tempfile.TemporaryDirectory(prefix="read-", dir=scratch_root) as temp_dir:
             try:
                 extracted = self.reader.extract_member(winner.archive_path, winner.entry, Path(temp_dir))
-            except Exception:  # noqa: BLE001 - a failed read is reported as no bytes
+            except Exception:
                 return None
             try:
                 return extracted.read_bytes()
@@ -560,6 +675,7 @@ class AssetResolver:
         *,
         model_suffixes: tuple[str, ...] = (".nif", ".mesh"),
         material_suffixes: tuple[str, ...] = (".bgsm", ".bgem", ".mat"),
+        materialize: Path | None = None,
     ) -> dict[str, object]:
         """Assets referenced by the model/material files in this resolution batch.
 
@@ -571,6 +687,15 @@ class AssetResolver:
         """
         from .nif_textures import extract_asset_paths_from_bytes
 
+        # A freeze needs these bytes anyway. Read only files we just wrote, not
+        # pre-existing destinations which might belong to an older profile.
+        staged: dict[str, str] = {}
+        if materialize is not None:
+            fresh = [r for r in resolutions if r.winner and r.logical.endswith(model_suffixes + material_suffixes)
+                     and not (materialize / r.logical).exists()]
+            for row in self.materialize(fresh, materialize):
+                if row.materialized:
+                    staged[row.logical] = row.materialized
         per_file: dict[str, dict[str, list[str]]] = {}
         textures: dict[str, None] = {}
         materials: dict[str, None] = {}
@@ -584,7 +709,7 @@ class AssetResolver:
                 kind = "materials"
             else:
                 continue
-            data = self.read_winner_bytes(resolution)
+            data = Path(staged[logical]).read_bytes() if logical in staged else self.read_winner_bytes(resolution)
             if data is None:
                 continue
             found = extract_asset_paths_from_bytes(data)
@@ -753,28 +878,52 @@ def _build_loose_index(profile: MO2Profile) -> dict[str, list[LooseCandidate]]:
     return index
 
 
+def _with_implicit_plugins(instance: MO2Instance, profile: MO2Profile, game: Game,
+                           installed: dict[str, str]) -> MO2Profile:
+    """MO2 omits early loaders from plugins.txt. loadorder.txt also lists disabled mods."""
+    edition = (instance.game_name or '').casefold()
+    if game == Game.FALLOUT4 and edition in ('fallout 4', 'fallout4'):
+        early = ['Fallout4.esm', 'DLCRobot.esm', 'DLCworkshop01.esm', 'DLCCoast.esm',
+                 'DLCworkshop02.esm', 'DLCworkshop03.esm', 'DLCNukaWorld.esm', 'DLCUltraHighResolution.esm']
+        ccc = 'Fallout4.ccc'
+    elif game == Game.SKYRIM and edition in ('skyrim special edition', 'skyrim se', 'skyrim ae'):
+        early = ['Skyrim.esm', 'Update.esm', 'Dawnguard.esm', 'HearthFires.esm', 'Dragonborn.esm']
+        ccc = 'Skyrim.ccc'
+    else:
+        return profile
+    if instance.game_path and (instance.game_path / ccc).is_file():
+        early.extend(_read_plugins_file(instance.game_path / ccc))
+    # Order comes from the game and CCC, spelling and existence from the actual
+    # projected Data tree. An unattached archive alone never activates a plugin.
+    ordered = {key: installed[key] for name in early if (key := name.casefold()) in installed}
+    for name in profile.enabled_plugins:
+        ordered.setdefault(name.casefold(), name)
+    return replace(profile, enabled_plugins=list(ordered.values()))
+
+
 def _rank_archives(
     *,
     instance: MO2Instance,
     profile: MO2Profile,
     game: Game,
     ini_lists: IniArchiveLists,
-) -> list[ArchiveSource]:
+) -> tuple[MO2Profile, list[ArchiveSource]]:
     """Order every archive the instance would load, lowest rank first."""
     candidates: dict[str, tuple[Path, str, int]] = {}
-    data_dir = instance.game_path / "Data" if instance.game_path else None
-    if data_dir and data_dir.exists():
-        for path in sorted(data_dir.iterdir()):
-            if path.is_file() and path.suffix.lower() in _ARCHIVE_SUFFIXES:
-                candidates[path.name.lower()] = (path, _GAME_DATA_LABEL, -1)
-    # A mod shipping an archive of the same name wins as a file over the game's;
-    # go low-to-high priority so the highest-priority mod's path survives.
-    for mod in sorted(profile.enabled_mods, key=lambda item: item.priority):
-        if not mod.root.exists():
+    installed: dict[str, str] = {}
+    # One pass over the roots finds both plugin and archive winners. An enabled
+    # mod can replace a game's archive without shipping the associated plugin.
+    roots = _game_data_roots(instance) + [(m.name, m.priority, m.root) for m in profile.enabled_mods]
+    for mod_name, priority, root in sorted(roots, key=lambda item: item[1]):
+        if not root.is_dir():
             continue
-        for path in sorted(mod.root.iterdir()):
-            if path.is_file() and path.suffix.lower() in _ARCHIVE_SUFFIXES:
-                candidates[path.name.lower()] = (path, mod.name, mod.priority)
+        for path in root.iterdir():
+            suffix = path.suffix.lower()
+            if suffix in _ARCHIVE_SUFFIXES and path.is_file():
+                candidates[path.name.lower()] = (path, mod_name, priority)
+            elif suffix in ('.esp', '.esl', '.esm') and path.is_file():
+                installed[path.name.casefold()] = path.name
+    profile = _with_implicit_plugins(instance, profile, game, installed)
 
     ordered: list[ArchiveSource] = []
     ranked_names: dict[str, int] = {}
@@ -841,4 +990,4 @@ def _rank_archives(
                 rank=position,
                 origin=source.origin,
             )
-    return ordered
+    return profile, ordered

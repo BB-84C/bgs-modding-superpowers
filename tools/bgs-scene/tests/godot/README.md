@@ -268,6 +268,16 @@ fit双轴、48个1:1裁切及62张展示引用均已在隔离浏览器通过尺�
 和目录重定向不证明无窗口或完整文件系统隔离。
 本轮没有全游戏/PBR/性能、其它游戏、完整CELL/world或安装接受，`S4Complete=false`。
 
+To **execute** one or more staged headless tests (not a rendering test), pass
+an existing owned root and a fresh case name. The runner checks both output
+streams for script, shader and parse errors even when Godot prints `PASS` and
+exits zero. It also requires the individual suite's success receipt. The
+separate `prepare_tests.py` command remains staging-only.
+
+```text
+python -B tests/godot/run_headless.py --godot <ABS_GODOT_EXECUTABLE> --owned-root <ABS_OWNED_SCRATCH> --case-name smoke01 --suite emissive --suite alpha_reference
+```
+
 For the Python staging tests, provide an existing owned scratch directory
 outside shared/system temporary roots:
 

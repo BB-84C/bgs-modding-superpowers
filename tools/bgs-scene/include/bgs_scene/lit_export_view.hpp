@@ -2,6 +2,7 @@
 #include "bgs_scene/lit_scene.hpp"
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <set>
 #include <tuple>
 
@@ -27,6 +28,13 @@ struct LitExportLoadPolicy {
     uint64_t manifest_reserve_bytes;
     uint64_t decode_scratch_reserve_bytes;
     uint64_t max_source_file_bytes;
+    // Only package-only consumers may omit replay evidence. A caller that can
+    // inspect LitAsset JSON must continue receiving the complete audit tree.
+    bool package_only{};
+    std::map<std::string,Fo4FaceGen> facegen; // by logical FaceGeom path, per export
+    std::map<std::string,std::string> starfield_rigs; // logical part NIF -> RACE skeleton NIF
+    std::map<std::string,std::map<std::string,Mat4>> starfield_idle; // race NIF -> local AF deltas
+    bool oversize_model_lod{}; // isolated geometry-only retry, never enabled for ordinary batches
 };
 struct LitExportLoadStats {
     uint64_t max_object_input_bytes{}, max_object_geometry_bytes{};
@@ -98,6 +106,10 @@ struct LitExportBudgetState {
     // Set only on the native Starfield export path. Admission before the
     // draw roster is fixed lets a bad surface be removed transactionally.
     uint64_t (*admit_surface)(const Surface&,const LitSurfaceInputs&,const LitExportSurfaceRetention&,bool){};
+    // Same immutable CDB per export request. Only complete, qualified attributes
+    // may share a projection; actual mesh counts are validated for each surface.
+    using MaterialKey=std::tuple<std::string,bool,bool,bool>;
+    std::map<MaterialKey,StarfieldLitMaterial> wire_materials;
     void observe() {
         auto n=export_add(unique_input_bytes,export_product(4,export_add(committed_geometry_bytes,pending_geometry_bytes)));
         n=export_add(n,export_product(2,stats.max_source_file_bytes));
@@ -113,11 +125,11 @@ struct LitExportBudgetState {
     void source(const FileData& file) {
         if(file.source.size!=file.bytes.size())
             throw Error("malformed_input","Export source receipt size disagrees with actual bytes");
-        stats.max_source_file_bytes=std::max(stats.max_source_file_bytes,uint64_t(file.bytes.size()));
         if(file.bytes.size()>policy.max_source_file_bytes)
             throw Error("resource_limit","Export source file exceeds budget",
                 Json::Object{{"name","source_file_bytes"},{"limit",policy.max_source_file_bytes},
                     {"observed",file.bytes.size()},{"requested",file.bytes.size()}});
+        stats.max_source_file_bytes=std::max(stats.max_source_file_bytes,uint64_t(file.bytes.size()));
     }
     void pending(uint64_t bytes) {pending_geometry_bytes=bytes;observe();}
 };

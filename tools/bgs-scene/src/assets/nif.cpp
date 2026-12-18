@@ -2,6 +2,7 @@
 #include "bgs_scene/fo4_precombined.hpp"
 #include <functional>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <type_traits>
@@ -18,10 +19,36 @@ struct Object {
 };
 // How one vertex stream is laid out: shared by the shape's inline data and by a
 // skin partition's vertex buffer so the two decoders cannot drift apart.
+// BSVertexData appends the skin lanes after the vertex colour and before the eye
+// data (nif.xml): four hfloat weights then four byte bone indices, only when the
+// descriptor declares flag 0x40. Without them a skinned FO4 shape's stride ends up
+// twelve bytes past the standard attributes and the shape is only drawn where its
+// own part space put it.
 struct VertexLayout {
     uint32_t stride{},position_size{},uv_offset{},normal_offset{},tangent_offset{};
-    bool f32_position{},shading_frames{},has_uv{true};
+    uint32_t skin_weights_offset{},skin_indices_offset{};
+    bool f32_position{},shading_frames{},has_uv{true},skin_lanes{};
 };
+// Inverse of an affine transform (row-major, column vectors): the upper 3x3 inverted
+// by cofactors and the translation negated through it. NIF transforms are T*R*S with
+// a uniform scale, so the general affine form is all this ever sees; a singular matrix
+// is reported instead of producing infinities.
+bool invert_affine(const Mat4& in,Mat4& out) {
+    const double a=in.m[0],b=in.m[1],c=in.m[2],d=in.m[4],e=in.m[5],f=in.m[6],
+        g=in.m[8],h=in.m[9],i=in.m[10];
+    const double det=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
+    if(!std::isfinite(det)||std::abs(det)<1e-9)return false;
+    const double adj[9]={e*i-f*h,c*h-b*i,b*f-c*e,f*g-d*i,a*i-c*g,c*d-a*f,d*h-e*g,b*g-a*h,a*e-b*d};
+    const double tx=in.m[3],ty=in.m[7],tz=in.m[11];
+    for(int row=0;row<3;++row) {
+        for(int column=0;column<3;++column)out.m[row*4+column]=float(adj[row*3+column]/det);
+        const double x=out.m[row*4+0],y=out.m[row*4+1],z=out.m[row*4+2];
+        out.m[row*4+3]=float(-(x*tx+y*ty+z*tz));
+    }
+    out.m[12]=out.m[13]=out.m[14]=0;out.m[15]=1;
+    for(auto v:out.m)if(!std::isfinite(v))return false;
+    return true;
+}
 struct Parser {
     const FileData& file;Reader header;NifDialect dialect;NifProfile profile;
     std::vector<Block> blocks;std::vector<std::string> strings;
@@ -31,11 +58,33 @@ struct Parser {
     // whole block table is read because the skin block can follow its shape.
     std::map<uint32_t,std::array<uint32_t,3>> skin_instances;
     std::vector<uint32_t> pending_skinned_shapes;
+    // FO4 keeps skinning beside the shape instead of in an NiSkinInstance: the shape
+    // names a BSSkin::Instance, which names a BSSkin::BoneData and the bone nodes in
+    // that order. The bind pose is the projection this reader draws, so the lanes and
+    // the bone transforms are collected during the block walk and applied in one
+    // deferred pass, once every node's model-space transform is known.
+    struct SkinLanes {
+        std::vector<std::array<float,4>> weights;
+        std::vector<std::array<uint8_t,4>> bones;
+    };
+    std::map<uint32_t,std::vector<uint32_t>> fo4_skin_bones;   // BSSkin::Instance -> bone blocks
+    std::map<uint32_t,uint32_t> fo4_skin_data;                 // BSSkin::Instance -> BSSkin::BoneData
+    std::map<uint32_t,std::vector<Mat4>> fo4_bone_data;        // BSSkin::BoneData -> bone transforms
+    std::map<size_t,SkinLanes> fo4_skin_lanes;                 // shape index -> authored lanes
+    std::vector<size_t> pending_fo4_skinned_shapes;
+    // FaceGen keeps position and bitangent X in its own float4 buffer. UV,
+    // normal/tangent bytes and triangles still live in NiSkinPartition.
+    std::map<uint32_t,std::span<const uint8_t>> dynamic_positions;
+    std::map<uint32_t,std::vector<uint32_t>> skin_bones;
+    // Shapes whose object-LOD vertex descriptor carries the xLODGen colour lane.
+    std::vector<uint32_t> object_lod_ignored_vertex_colors;
+    bool lodgen_export{};
     // A classic NiTriShape holds a reference to its separate NiTriShapeData block,
     // which can follow it, so the geometry is resolved after the block table.
     std::map<size_t,uint32_t> classic_data_ref;
     std::vector<uint32_t> pending_classic_shapes;
-    struct TextureSet { Json slots,fields;std::string diffuse,normal; };
+    struct TextureSet { Json slots,fields;std::string diffuse,normal,glow,gradient; };
+    std::set<uint32_t> classic_glow_shaders,classic_own_emit_shaders;
     std::vector<std::optional<TextureSet>> texture_sets;
     std::vector<uint32_t> inline_texture_refs;
     std::vector<bool> texture_set_admitted;
@@ -96,7 +145,14 @@ struct Parser {
                 fail("unsupported_format","NIF BS version",header.offset()-4,"NIF stream does not match the explicitly selected dialect");
             }
         }
-        auto exports=Json::array();for(unsigned i=0;i<profile.export_strings;++i){auto length=header.u8();auto bytes=header.bytes(length);exports.push_back(hex(bytes));}
+        auto exports=Json::array();
+        for(unsigned i=0;i<profile.export_strings;++i) {
+            const auto length=header.u8();const auto bytes=header.bytes(length);
+            constexpr std::string_view generator="LODGen ";
+            if(i==0&&profile.bs_version==100&&bytes.size()>=generator.size())
+                lodgen_export=std::equal(generator.begin(),generator.end(),bytes.begin());
+            exports.push_back(hex(bytes));
+        }
         auto type_count=header.u16();count(header,type_count,4,"block types",65535);std::vector<std::string> types;
         for(unsigned i=0;i<type_count;++i)types.push_back(header.sized_string());
         count(header,n,6,"block indexes and sizes");std::vector<uint16_t> indexes;indexes.reserve(n);
@@ -119,21 +175,44 @@ struct Parser {
         if(header.remaining())fail("malformed_input","NIF EOF",header.offset(),"Trailing bytes after footer roots");
         if(roots.empty())fail("malformed_input","footer roots",footer,"No NIF footer roots");
         out.metadata=Json::Object{{"file_version","20.2.0.7"},{"user_version",12},{"bs_version",profile.bs_version},{"footer_source_offset",footer},{"export_raw_hex",std::move(exports)},{"groups",std::move(group_table)}};
-        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);out.refraction_shaders.resize(n);
+        objects.resize(n);out.material_names.resize(n);out.inline_materials.resize(n);out.refraction_shaders.resize(n);out.fire_refraction_shaders.resize(n);
         texture_sets.resize(n);inline_texture_refs.resize(n,no_ref);texture_set_admitted.resize(n,false);
     }
     // One vertex stream, decoded once for both a shape's inline data and a skin
     // partition's vertex buffer. Per-shape degradations are recorded by the caller's
     // type name, so a lane that is not a unit vector falls back to authored axes.
+    void decode_colors(std::span<const uint8_t> bytes,uint32_t stride,uint32_t offset,Shape& s) {
+        if(!stride||!offset||offset+4>stride||bytes.size()%stride) {
+            feature(out.unsupported,"vertex_layout_admitted_partial:color");
+            return;
+        }
+        s.rgba8.reserve(bytes.size()/stride);
+        for(size_t start=offset;start<bytes.size();start+=stride)
+            s.rgba8.push_back({bytes[start],bytes[start+1],bytes[start+2],bytes[start+3]});
+    }
     void decode_vertices(const uint8_t* raw,uint32_t count,const VertexLayout& layout,std::string_view type,
-        Shape& s,size_t source_offset) {
+        Shape& s,size_t source_offset,SkinLanes* skin=nullptr) {
         const auto byte_lane=[](uint8_t v){return float(v)*(2.0f/255.0f)-1.0f;};
+        if(skin&&layout.skin_lanes) {
+            skin->weights.reserve(count);
+            skin->bones.reserve(count);
+        }
         for(uint32_t i=0;i<count;++i) {
             Reader v(std::span<const uint8_t>(raw+size_t(i)*layout.stride,layout.stride),"vertex");Vertex value;
             if(layout.f32_position){value.position={v.f32(),v.f32(),v.f32()};}else{value.position={v.f16(),v.f16(),v.f16()};}
             if(layout.has_uv){v.seek(layout.uv_offset);value.uv={v.f16(),v.f16()};}
             for(auto x:{value.position.x,value.position.y,value.position.z,value.uv.x,value.uv.y})if(!std::isfinite(x))fail("malformed_input","vertex/UV",source_offset+size_t(i)*layout.stride,"Nonfinite position or UV");
             s.vertices.push_back(value);
+            if(skin&&layout.skin_lanes) {
+                const auto* lanes=raw+size_t(i)*layout.stride;
+                Reader w(std::span<const uint8_t>(lanes+layout.skin_weights_offset,8),"bone weights");
+                std::array<float,4> weights{w.f16(),w.f16(),w.f16(),w.f16()};
+                for(auto x:weights)if(!std::isfinite(x))fail("malformed_input","bone weights",source_offset+size_t(i)*layout.stride,"Nonfinite skin weight");
+                std::array<uint8_t,4> bones{};
+                for(unsigned k=0;k<4;++k)bones[k]=lanes[layout.skin_indices_offset+k];
+                skin->weights.push_back(weights);
+                skin->bones.push_back(bones);
+            }
             if(!layout.shading_frames)continue;
             const auto* lane=raw+size_t(i)*layout.stride;
             const auto* nl=lane+layout.normal_offset;const auto* tl=lane+layout.tangent_offset;
@@ -185,7 +264,8 @@ struct Parser {
     // fields in NiAlphaProperty::Sync). Bit 9 is the alpha-test enable. Only that bit
     // changes this projection: a blended surface is still drawn opaque with the
     // authored cutout mask, which is what the foliage needs.
-    bool alpha_test_property(uint32_t alpha_ref,Json& j,bool& blended) {
+    bool alpha_test_property(uint32_t alpha_ref,Json& j,bool& blended,bool* source_over=nullptr,
+        uint8_t* threshold_out=nullptr) {
         if(alpha_ref==no_ref||alpha_ref>=blocks.size()||blocks[alpha_ref].type!="NiAlphaProperty")return false;
         Reader ar(std::span(file.bytes).subspan(blocks[alpha_ref].offset,blocks[alpha_ref].size),"NiAlphaProperty");
         // The block starts with NiObjectNET — name ref, extra-data list, controller ref — so
@@ -197,19 +277,22 @@ struct Parser {
         ar.u32();
         const auto alpha_flags=ar.u16();const auto threshold8=ar.u8();
         const bool tested=(alpha_flags&512)!=0;blended=bool(alpha_flags&1);
+        if(threshold_out)*threshold_out=threshold8;
+        if(source_over)*source_over=blended&&((alpha_flags>>1)&15)==6&&((alpha_flags>>5)&15)==7;
         j["alpha_property"]=Json::Object{{"block_index",alpha_ref},{"flags",alpha_flags},
             {"alpha_test",tested},{"blend",bool(alpha_flags&1)},{"test_func",(alpha_flags>>10)&7},
             {"threshold_8bit",threshold8},{"evaluated",true}};
         return tested;
     }
-    void shape(Reader& r,const Block& b,Object& o,uint32_t index,Json j,bool terrain_land=false,bool object_lod=false,bool diagnostic_model=false) {
+    void shape(Reader& r,const Block& b,Object& o,uint32_t index,Json j,bool terrain_land=false,bool object_lod=false,bool diagnostic_model=false,bool skyrim_partial=false) {
         o.shape=true;o.shape_index=out.shapes.size();Shape s;s.block=index;s.name=o.name;s.local=o.local;
         auto bounds=Json::array();auto bounds_offset=b.offset+r.offset();for(unsigned k=0;k<4;++k)bounds.push_back(finite(r));
         auto skin=ref(r,b.offset,"skin"),shader=ref(r,b.offset,"shader"),alpha=ref(r,b.offset,"alpha");s.shader=shader;s.alpha=alpha;
         o.skin_ref=skin;
         if(skin!=no_ref)feature(out.unsupported,"NIF skin dependency on block "+std::to_string(index));
         if(alpha!=no_ref&&!object_lod)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
-        s.alpha_test=alpha_test_property(alpha,j,s.alpha_blend);
+        s.alpha_test=alpha_test_property(alpha,j,s.alpha_blend,&s.alpha_source_over,&s.alpha_test_ref);
+        s.alpha_test_ref_authored=s.alpha_test;
         if(shader!=no_ref&&shader<blocks.size()&&blocks[shader].type=="BSEffectShaderProperty")s.effect_shader=true;
         if(!diagnostic_model&&(shader==no_ref||blocks[shader].type!="BSLightingShaderProperty"))feature(out.unsupported,"shader_property_missing_admitted_as_default"); // default opaque material
         auto descriptor_offset=b.offset+r.offset();auto desc=r.u64();auto flags=desc>>44;uint32_t stride=uint32_t(desc&15)*4;
@@ -220,15 +303,32 @@ struct Parser {
                      "Expected BS130 half XYZ, opaque half word and half UV in a 12-byte record":
                      "Expected BS100 f32 XYZ, opaque fourth word and half UV in a 20-byte record");
         }
-        if(object_lod&&desc!=0x0001b00000430205ULL)
-            fail("unsupported_feature","BTO object descriptor",descriptor_offset,"Expected qualified BS130 half XYZ/UV plus packed normal/tangent lanes");
+        if(object_lod&&desc!=0x0001b00000430205ULL&&desc!=0x0003b00005430206ULL)
+            fail("unsupported_feature","BTO object descriptor",descriptor_offset,"Expected qualified BS130 half XYZ/UV plus packed normal/tangent lanes, optionally with one authored vertex-colour lane");
         constexpr uint64_t allowed_low=0xfULL|0xf00ULL|0xf0000ULL|0xf00000ULL|0xf000000ULL;
-        constexpr uint64_t allowed_flags=1|2|8|16|32|1024;
+        // 64 is the BSVertexData Skinned bit: four hfloat weights plus four byte bone
+        // indices appended after the vertex colour. It is consumed here, so it is no
+        // longer part of the "layout admitted partial" degradation.
+        constexpr uint64_t allowed_flags=1|2|8|16|32|64|1024;
         // A position is the one attribute every draw needs. FO4 road skirts are authored
         // without a UV channel (vertex position + packed shading frame only, the landscape
         // material texturing them by world position), so a missing UV channel is admitted
         // and recorded rather than refused; the caller derives a planar UV from the model.
         const bool has_uv=(flags&2)!=0;
+        if(profile.bs_version==100&&b.type=="BSDynamicTriShape") {
+            const auto tris=r.u16(),vertices=r.u16();const auto data_size=r.u32();
+            if(skin==no_ref||!vertices||tris||data_size||(flags&1)||!(flags&64)||!has_uv)
+                fail("unsupported_feature","dynamic descriptor",descriptor_offset,"Expected BS100 partition-backed dynamic vertices");
+            const auto particles=r.u32(),bytes=r.u32();
+            if(particles||bytes!=size_t(vertices)*16||r.remaining()!=bytes)
+                fail("malformed_input","dynamic vertices",b.offset+r.offset(),"Dynamic XYZ/bitangent count or extent mismatch");
+            j["skin_ref"]=skin;j["shader_ref"]=shader;j["alpha_ref"]=alpha;j["block_index"]=index;
+            j["geometry_origin"]="BSDynamicTriShape float4 + NiSkinPartition";
+            j["dynamic_vertex_offset"]=b.offset+r.offset();j["dynamic_vertex_count"]=vertices;
+            dynamic_positions.emplace(index,r.bytes(bytes));
+            s.metadata=std::move(j);out.shapes.push_back(std::move(s));pending_skinned_shapes.push_back(out.shapes.size()-1);
+            return;
+        }
         if(!(flags&1))
             fail("unsupported_feature","vertex descriptor",descriptor_offset,"Descriptor declares no vertex position");
         if((flags&~allowed_flags)||(desc&((uint64_t(1)<<44)-1)&~allowed_low))
@@ -250,9 +350,29 @@ struct Parser {
                 if(flag==8u)normal_offset=off;else if(flag==16u)tangent_offset=off;end+=4;}
             else if(attr_offset(attr))fail("unsupported_feature","absent attribute offset",descriptor_offset,"Offset declared for an absent attribute");
         }
+        // A descriptor that declares the skin lanes sizes them exactly like every other
+        // attribute: weights then indices, 12 bytes. FO4 is the only dialect that
+        // authors them; the offsets are only meaningful when the shape really names a
+        // BSSkin::Instance, which is checked in the deferred pass.
+        const bool skin_lanes=profile.bs_version==130&&(flags&64)!=0;
+        uint32_t skin_weights_offset=0,skin_indices_offset=0;
+        if(skin_lanes) {
+            skin_weights_offset=attr_offset(6);skin_indices_offset=skin_weights_offset+8;
+            // Older exporters omit the offset; their stream is tightly packed.
+            if(!skin_weights_offset){skin_weights_offset=end;skin_indices_offset=end+8;}
+            if(skin_weights_offset<end||skin_indices_offset+4>stride)
+                fail("malformed_input","skin lanes",descriptor_offset,"Skin attributes exceed the declared vertex stride");
+            end=skin_indices_offset+4;attrs["bone_weights"]=skin_weights_offset;attrs["bone_indices"]=skin_indices_offset;
+        }
         if(stride!=end)
             feature(out.unsupported,"vertex_layout_admitted_partial:stride");
-        if(flags&32)feature(out.unsupported,"NIF vertex colors on block "+std::to_string(index));
+        if(flags&32) {
+            // Object LOD advertises an authored colour lane in xLODGen output; the
+            // LOD projection publishes XYZ/UV only, so the lane is dropped and the
+            // shape is recorded instead of the tile being refused.
+            if(object_lod)object_lod_ignored_vertex_colors.push_back(index);
+            else feature(out.unsupported,"NIF vertex colors on block "+std::to_string(index));
+        }
         // BSVertexData shading frames (nif.xml: "Byte fields for normal, tangent
         // and bitangent map [0, 255] to [-1, 1]"). Each 4-byte lane is a 3-byte
         // vector plus the Y/Z component of the bitangent:
@@ -266,7 +386,7 @@ struct Parser {
         // The strict FO4 object-LOD adapter publishes XYZ/UV/indices, not
         // tangent space. Its exact descriptor still validates the lane layout;
         // don't turn unconsumed bitangent bytes into a draw-admission failure.
-        const bool shading_frames=!object_lod&&(flags&8)&&(flags&16);
+        const bool shading_frames=!object_lod&&!skyrim_partial&&(flags&8)&&(flags&16);
         auto count_offset=b.offset+r.offset();uint32_t tris=profile.narrow_triangles?r.u16():r.u32();uint16_t vertices=r.u16();uint32_t size=r.u32();
         // A skinned SSE shape keeps its vertex buffer and triangles in the
         // NiSkinPartition its NiSkinInstance names, and leaves the inline Data Size at
@@ -294,11 +414,21 @@ struct Parser {
         VertexLayout layout;layout.stride=stride;layout.position_size=position_size;layout.uv_offset=uv_offset;
         layout.normal_offset=normal_offset;layout.tangent_offset=tangent_offset;layout.f32_position=f32_position;
         layout.shading_frames=shading_frames;layout.has_uv=has_uv;
+        layout.skin_lanes=skin_lanes;layout.skin_weights_offset=skin_weights_offset;layout.skin_indices_offset=skin_indices_offset;
         s.uv_absent=!has_uv;
         if(!has_uv)j["uv_channel"]="absent; caller derives a planar UV from the model position";
-        decode_vertices(raw.data(),vertices,layout,b.type,s,vertex_offset);
+        const auto this_shape=out.shapes.size();
+        SkinLanes* lanes=skin_lanes?&fo4_skin_lanes[this_shape]:nullptr;
+        decode_vertices(raw.data(),vertices,layout,b.type,s,vertex_offset,lanes);
+        if((flags&32)&&!object_lod&&!terrain_land)decode_colors(raw,stride,attr_offset(5),s);
+        if(skin_lanes) {
+            j["skin_lanes"]=Json::Object{{"weights_offset",skin_weights_offset},{"indices_offset",skin_indices_offset},
+                {"decode","BSVertexData hfloat[4] bone weights + byte[4] bone indices, applied at bind pose by the deferred skin pass"}};
+            if(skin!=no_ref)pending_fo4_skinned_shapes.push_back(this_shape);
+            else feature(out.unsupported,"skin_lanes_without_skin_instance:block "+std::to_string(index));
+        }
         const auto index_offset=b.offset+r.offset();s.indices.reserve(size_t(tris)*3);
-        for(size_t i=0;i<size_t(tris)*3;++i){auto v=r.u16();if(v>=vertices)fail("malformed_input","triangle index",b.offset+r.offset()-2,"Triangle index exceeds vertex count");s.indices.push_back(v);}
+        for(size_t i=0;i<size_t(tris)*3;++i){auto v=r.u16();if(!skyrim_partial&&v>=vertices)fail("malformed_input","triangle index",b.offset+r.offset()-2,"Triangle index exceeds vertex count");s.indices.push_back(v);}
         std::ostringstream descriptor_hex;descriptor_hex<<"0x"<<std::hex<<std::setfill('0')<<std::setw(16)<<desc;
         j["block_index"]=index;j["source_bounds"]=std::move(bounds);j["bounds_source_offset"]=bounds_offset;
         j["skin_ref"]=skin;j["shader_ref"]=shader;j["alpha_ref"]=alpha;
@@ -332,7 +462,8 @@ struct Parser {
     // The partition carries the whole vertex buffer plus one entry per submesh; only
     // positions, UVs, frames and triangles are read, so the shape projects at its
     // authored bind pose and the decision is recorded per shape.
-    void resolve_skinned_shapes() {
+    std::map<uint32_t,SkinLanes> classic_skin_lanes;
+    void resolve_skinned_shapes(bool posed=false) {
         for(const auto shape_index:pending_skinned_shapes) {
             auto& s=out.shapes[shape_index];
             const auto& o=objects[s.block];
@@ -364,8 +495,28 @@ struct Parser {
             const auto vertex_count=data_size/vertex_size;
             const auto vertex_offset=size_t(pb.offset)+r.offset();
             auto raw=r.bytes(data_size);
+            if(flags&32)decode_colors(raw,vertex_size,attr_offset(5),s);
             s.vertices.reserve(vertex_count);
-            decode_vertices(raw.data(),vertex_count,layout,"NiSkinPartition",s,vertex_offset);
+            // Use each partition's f32 weights with its *own* bone palette and
+            // vertex remap. The compact VB repeats this information at f16.
+            SkinLanes* lanes=posed&&profile.bs_version==100?&classic_skin_lanes[s.block]:nullptr;
+            if(lanes){lanes->weights.resize(vertex_count);lanes->bones.resize(vertex_count);}
+            if(const auto positions=dynamic_positions.find(s.block);positions!=dynamic_positions.end()) {
+                if(positions->second.size()!=size_t(vertex_count)*16||(flags&1)||!(flags&2)||vertex_size>60||
+                    layout.uv_offset+4>vertex_size||(layout.shading_frames&&
+                    (layout.normal_offset+4>vertex_size||layout.tangent_offset+4>vertex_size)))
+                    fail("malformed_input","dynamic skin partition",pb.offset,"FaceGen streams disagree with the position owner");
+                // Present a checked interleaved view to the same vertex decoder.
+                layout.stride+=16;layout.position_size=16;layout.f32_position=true;
+                layout.uv_offset+=16;layout.normal_offset+=16;layout.tangent_offset+=16;
+                std::vector<uint8_t> combined(checked_multiply(vertex_count,layout.stride,"FaceGen vertices"));
+                for(size_t i=0;i<vertex_count;++i) {
+                    auto* dst=combined.data()+i*layout.stride;
+                    std::copy_n(positions->second.data()+i*16,16,dst);
+                    std::copy_n(raw.data()+i*vertex_size,vertex_size,dst+16);
+                }
+                decode_vertices(combined.data(),vertex_count,layout,"BSDynamicTriShape",s,vertex_offset);
+            } else decode_vertices(raw.data(),vertex_count,layout,"NiSkinPartition",s,vertex_offset);
             s.indices.clear();
             // Field order mirrored from nifly NiSkinPartition::Sync (src/Skin.cpp) for
             // user version 12 / stream 100, which is what both Skyrim lines use. The
@@ -389,12 +540,11 @@ struct Parser {
             // partition after the first one in the earlier attempt.
             for(uint32_t p=0;p<partition_count;++p) {
                 const auto vertices=r.u16(),triangles=r.u16(),bones=r.u16(),strips=r.u16(),weights=r.u16();
-                (void)weights;
-                r.skip(size_t(bones)*2);
+                const auto palette=r.bytes(size_t(bones)*2);
                 const auto has_map=r.u8();
-                if(has_map)r.skip(size_t(vertices)*2);
+                const auto remap=r.bytes(has_map?size_t(vertices)*2:0);
                 const auto has_weights=r.u8();
-                if(has_weights)r.skip(size_t(vertices)*16);
+                const auto influences=r.bytes(has_weights?size_t(vertices)*16:0);
                 std::vector<uint16_t> strip_lengths;
                 strip_lengths.reserve(strips);
                 for(uint16_t k=0;k<strips;++k)strip_lengths.push_back(r.u16());
@@ -427,7 +577,25 @@ struct Parser {
                     for(size_t k=0;k<size_t(triangles)*3;++k)strip_indices.push_back(r.u16());
                 }
                 const auto has_bone_indices=r.u8();
-                if(has_bone_indices)r.skip(size_t(vertices)*4);
+                const auto bone_map=r.bytes(has_bone_indices?size_t(vertices)*4:0);
+                if(lanes&&has_weights&&has_bone_indices&&weights<=4) {
+                    Reader vertex_ids(remap,"skin vertex IDs"),values(influences,"skin weights"),ids(palette,"skin palette");
+                    for(size_t j=0;j<vertices;++j) {
+                        const size_t v=has_map?vertex_ids.u16():j;
+                        std::array<float,4> w{};std::array<uint8_t,4> b{};
+                        bool valid=v<vertex_count;
+                        for(size_t k=0;k<4;++k) {
+                            w[k]=values.f32();
+                            if(w[k]==0)continue;
+                            const auto index=bone_map[4*j+k];
+                            if(index>=bones||!std::isfinite(w[k])||w[k]<0||w[k]>1.001f){valid=false;continue;}
+                            ids.seek(2*index);const auto slot=ids.u16();
+                            if(slot>=skin_bones[o.skin_ref].size()||slot>255){valid=false;continue;}
+                            b[k]=static_cast<uint8_t>(slot);
+                        }
+                        if(valid){lanes->weights[v]=w;lanes->bones[v]=b;}
+                    }
+                }
                 r.u8();              // per-partition LOD level
                 r.u8();              // global vertex buffer flag
                 r.u64();             // the partition's own vertex descriptor
@@ -445,6 +613,197 @@ struct Parser {
                 }
             }
             feature(out.unsupported,"skinned_geometry_admitted_bind_pose:block "+std::to_string(s.block));
+            if(profile.bs_version==100)feature(out.unsupported,"skinned_bind_pose_approx:block "+std::to_string(s.block));
+        }
+    }
+    // Model-space transform of every block reachable from a footer root, composed the
+    // same way graph() composes it (parent * local). Only nodes contribute a transform;
+    // a non-AV child inherits its parent's.
+    std::map<uint32_t,Mat4> model_space_nodes() {
+        std::map<uint32_t,Mat4> world;
+        std::function<void(uint32_t,const Mat4&,size_t)> visit=[&](uint32_t i,const Mat4& parent,size_t depth) {
+            if(i==no_ref||i>=objects.size()||depth>512)return;
+            if(world.contains(i))return;
+            const auto& o=objects[i];
+            const Mat4 here=o.av?multiply(parent,o.local):parent;
+            world.emplace(i,here);
+            for(auto child:o.children)visit(child,here,depth+1);
+        };
+        for(auto root:roots)visit(root,identity_matrix(),0);
+        return world;
+    }
+    // FaceGen's flat bone nodes are translation-only placeholders. Their rotations
+    // must come from the race skeleton, not from the FaceGeom file. Its BoneData
+    // maps shape -> bone; the result is converted back to the shape's local space
+    // because graph() will apply the shape's world transform exactly once.
+    void resolve_fo4_skinned_shapes(const FileData* skeleton,const Fo4IdlePose* idle) {
+        const auto world=model_space_nodes();
+        std::map<std::string,Mat4> rig;
+        const bool face=file.source.logical_path.starts_with("meshes/actors/character/facegendata/facegeom/");
+        if(idle&&!skeleton)feature(out.unconsumed,"actor_idle_pose_partial:missing_rig");
+        if(skeleton) {
+            try {
+                Parser p(*skeleton,NifDialect::Fo4Bs130);
+                p.read_table();p.read_blocks();p.graph();
+                // Animation tracks name driver nodes (Spine1, Head), while
+                // BSSkin also weights helper children (SPINE1, Head_skin).
+                // Inherit the nearest driven ancestor's world-space delta;
+                // never multiply already accumulated animation deltas again.
+                const auto rest=p.model_space_nodes();
+                std::set<uint32_t> visited;
+                std::function<void(uint32_t,const Mat4*,size_t)> visit=[&](uint32_t block,const Mat4* delta,size_t depth){
+                    if(depth>512||!rest.contains(block)||!visited.insert(block).second)return;
+                    const auto& bone=p.objects[block];
+                    if(bone.node&&!bone.name.empty()) {
+                        if(idle) {
+                            auto key=bone.name;
+                            for(auto& c:key)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+                            const auto found=idle->find(key);
+                            if(found!=idle->end())delta=&found->second;
+                        }
+                        const auto& matrix=rest.at(block);
+                        rig.emplace(bone.name,delta?multiply(*delta,matrix):matrix);
+                    }
+                    for(auto child:bone.children)visit(child,delta,depth+1);
+                };
+                for(auto root:p.roots)visit(root,nullptr,0);
+            } catch(const Error& e) {
+                if(idle)feature(out.unconsumed,"actor_idle_pose_partial:invalid_rig");
+                feature(out.unconsumed,"facegen_skeleton_unavailable:"+e.code());
+            }
+        }
+        for(const auto shape_index:pending_fo4_skinned_shapes) {
+            auto& s=out.shapes[shape_index];
+            const auto& o=objects[s.block];
+            const auto bones=fo4_skin_bones.find(o.skin_ref);
+            const auto data=fo4_skin_data.find(o.skin_ref);
+            const auto lanes=fo4_skin_lanes.find(shape_index);
+            if(bones==fo4_skin_bones.end()||data==fo4_skin_data.end()||lanes==fo4_skin_lanes.end()||bones->second.empty()) {
+                feature(out.unsupported,"skin_lanes_without_skin_instance:block "+std::to_string(s.block));
+                continue;
+            }
+            const auto rows=fo4_bone_data.find(data->second);
+            if(rows==fo4_bone_data.end()||rows->second.size()!=bones->second.size()) {
+                feature(out.unsupported,"skin_bone_order_mismatch:block "+std::to_string(s.block));
+                continue;
+            }
+            Mat4 to_local;
+            const auto shape_world=world.find(s.block);
+            if(shape_world==world.end()||!invert_affine(shape_world->second,to_local)) {
+                feature(out.unsupported,"skin_shape_world_not_invertible:block "+std::to_string(s.block));
+                continue;
+            }
+            std::vector<Mat4> bind;bind.reserve(bones->second.size());bool reachable=true;
+            std::optional<Mat4> head;
+            std::vector<size_t> unmatched;
+            for(size_t k=0;k<bones->second.size();++k) {
+                const auto id=bones->second[k];
+                const auto bone_world=world.find(id);
+                if(bone_world==world.end()) { reachable=false;break; }
+                const auto& name=objects[id].name;
+                const auto match=rig.find(name);
+                const auto& node=match==rig.end()?bone_world->second:match->second;
+                bind.push_back(multiply(multiply(to_local,node),rows->second[k]));
+                if(match==rig.end())unmatched.push_back(k);
+                else if(name=="HEAD"||name=="Head_skin")head=bind.back();
+            }
+            // Hair cloth bones have no static equivalent on the race skeleton.
+            // Attach those weights to the same shape's resolved head bind instead
+            // of mixing in FaceGen's identity rotations or a guessed world offset.
+            if(idle&&!unmatched.empty())feature(out.unconsumed,"actor_idle_pose_partial:unmapped_bone:block "+std::to_string(s.block));
+            if(head&&!unmatched.empty()&&(face||!idle)) {
+                for(auto k:unmatched)bind[k]=*head;
+                feature(out.unconsumed,"facegen_unmatched_bones_follow_head:block "+std::to_string(s.block));
+            }
+            if(!reachable) {
+                feature(out.unsupported,"skin_bone_unreachable:block "+std::to_string(s.block));
+                continue;
+            }
+            auto& weights=lanes->second.weights;const auto& indices=lanes->second.bones;
+            if(weights.size()!=s.vertices.size()||indices.size()!=s.vertices.size()) {
+                feature(out.unsupported,"skin_lane_count_mismatch:block "+std::to_string(s.block));
+                continue;
+            }
+            // At rest, corresponding shape-to-model matrices should agree to
+            // rounding error. Large spread can reveal a missing skeletal basis.
+            float spread=0;
+            for(const auto& m:bind)for(int i=0;i<12;++i)spread=std::max(spread,std::abs(m.m[i]-bind.front().m[i]));
+            const auto [blended,unanimated]=blend_skin(s,bind,lanes->second);
+            if(unanimated)feature(out.unsupported,"skin_vertex_without_bone:block "+std::to_string(s.block));
+            s.metadata["skin"]=Json::Object{{"instance_block",o.skin_ref},{"bone_data_block",data->second},
+                {"skeleton_matches",bind.size()-unmatched.size()},
+                {"bone_count",bind.size()},{"blended_vertices",blended},
+                {"bind_policy","BSSkin::BoneData transform composed with the bone node's model-space bind, blended by the authored per-vertex weights, then expressed in the shape's local space"},
+                {"bind_spread",spread},{"bind_matrix_row_major",matrix_json(bind.front())}};
+        }
+    }
+    static std::pair<size_t,size_t> blend_skin(Shape& s,const std::vector<Mat4>& bind,const SkinLanes& lanes) {
+            const auto& weights=lanes.weights;const auto& indices=lanes.bones;
+            size_t blended=0,unanimated=0;
+            for(size_t v=0;v<s.vertices.size();++v) {
+                const auto& w=weights[v];const auto& b4=indices[v];
+                double px=0,py=0,pz=0,applied=0;
+                double nx=0,ny=0,nz=0,tx=0,ty=0,tz=0;
+                for(unsigned k=0;k<4;++k) {
+                    if(!(w[k]>0))continue;
+                    if(b4[k]>=bind.size()){++unanimated;continue;}
+                    const auto& m=bind[b4[k]].m;
+                    const auto& p=s.vertices[v].position;
+                    px+=w[k]*(double(m[0])*p.x+double(m[1])*p.y+double(m[2])*p.z+m[3]);
+                    py+=w[k]*(double(m[4])*p.x+double(m[5])*p.y+double(m[6])*p.z+m[7]);
+                    pz+=w[k]*(double(m[8])*p.x+double(m[9])*p.y+double(m[10])*p.z+m[11]);
+                    applied+=w[k];
+                    if(v<s.frames.size()) {
+                        const auto& f=s.frames[v];
+                        nx+=w[k]*(double(m[0])*f.normal.x+double(m[1])*f.normal.y+double(m[2])*f.normal.z);
+                        ny+=w[k]*(double(m[4])*f.normal.x+double(m[5])*f.normal.y+double(m[6])*f.normal.z);
+                        nz+=w[k]*(double(m[8])*f.normal.x+double(m[9])*f.normal.y+double(m[10])*f.normal.z);
+                        tx+=w[k]*(double(m[0])*f.tangent.x+double(m[1])*f.tangent.y+double(m[2])*f.tangent.z);
+                        ty+=w[k]*(double(m[4])*f.tangent.x+double(m[5])*f.tangent.y+double(m[6])*f.tangent.z);
+                        tz+=w[k]*(double(m[8])*f.tangent.x+double(m[9])*f.tangent.y+double(m[10])*f.tangent.z);
+                    }
+                }
+                if(applied<=1e-6) { ++unanimated;continue; }
+                s.vertices[v].position={float(px/applied),float(py/applied),float(pz/applied)};
+                if(v<s.frames.size()) {
+                    // The bind transform is rigid, so normalising the blended frame keeps
+                    // it a frame; a degenerate blend keeps the authored one.
+                    const auto length=[](double x,double y,double z){return std::sqrt(x*x+y*y+z*z);};
+                    const double nl=length(nx,ny,nz),tl=length(tx,ty,tz);
+                    if(nl>1e-6&&tl>1e-6) {
+                        s.frames[v].normal={float(nx/nl),float(ny/nl),float(nz/nl)};
+                        s.frames[v].tangent={float(tx/tl),float(ty/tl),float(tz/tl)};
+                    }
+                }
+                ++blended;
+            }
+            return {blended,unanimated};
+    }
+    void pose_skyrim(const Fo4IdlePose& pose) {
+        // BS100 vertices here are already in the accepted rest pose. graph()
+        // has resolved the special FaceGen head-space attachment, so conjugate
+        // each world delta by the actual shape transform before blending.
+        for(const auto& inst:out.instances) {
+            auto& s=out.shapes[inst.shape];
+            const auto found=classic_skin_lanes.find(s.block);
+            if(found==classic_skin_lanes.end())continue;
+            const auto skin=objects[s.block].skin_ref;
+            Mat4 local;
+            if(!invert_affine(inst.world,local)) {
+                feature(out.unconsumed,"actor_idle_pose_partial:singular_shape");continue;
+            }
+            std::vector<Mat4> deltas;
+            bool partial=false;
+            for(auto id:skin_bones[skin]) {
+                std::string name=id<objects.size()?objects[id].name:"";
+                for(auto& c:name)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+                const auto match=pose.find(name);
+                if(match==pose.end()) {deltas.push_back(identity_matrix());partial=true;}
+                else deltas.push_back(multiply(multiply(local,match->second),inst.world));
+            }
+            const auto [count,unmapped]=blend_skin(s,deltas,found->second);
+            if(partial||unmapped)feature(out.unconsumed,"actor_idle_pose_partial:partition:block "+std::to_string(s.block));
+            s.metadata["idle_blended_vertices"]=count;
         }
     }
     // A classic shape (BSVER 83) keeps only its identity here: the geometry lives in
@@ -470,7 +829,8 @@ struct Parser {
             shader=no_ref;
         }
         if(alpha!=no_ref)feature(out.unsupported,"NIF AlphaProperty dependency on block "+std::to_string(index));
-        s.alpha_test=alpha_test_property(alpha,j,s.alpha_blend);
+        s.alpha_test=alpha_test_property(alpha,j,s.alpha_blend,&s.alpha_source_over,&s.alpha_test_ref);
+        s.alpha_test_ref_authored=s.alpha_test;
         // A LOD shape appends its three level sizes, which a static draw does not use.
         if(b.type=="BSLODTriShape")r.skip(12);
         if(r.remaining())fail("malformed_input","classic shape extent",b.offset+r.offset(),"Unexpected NiTriShape tail");
@@ -575,24 +935,26 @@ struct Parser {
                 s.vertices.push_back(value);
             }
             s.frames.reserve(vertices);
-            if(tangents.empty()) {
-                feature(out.unsupported,"shading_frame_admitted_as_default:NiTriShapeData");
-                for(uint16_t i=0;i<vertices;++i) {
-                    ShadingFrame frame;
-                    if(!normals.empty())frame.normal=normals[i];
-                    s.frames.push_back(frame);
+            bool defaulted=false;
+            for(uint16_t i=0;i<vertices;++i) {
+                if(!tangents.empty()) {
+                    const auto n=normals[i],t=tangents[i],b=bitangents[i];
+                    const double nx=double(n.y)*t.z-double(n.z)*t.y;
+                    const double ny=double(n.z)*t.x-double(n.x)*t.z;
+                    const double nz=double(n.x)*t.y-double(n.y)*t.x;
+                    const double projection=nx*b.x+ny*b.y+nz*b.z;
+                    if(std::isfinite(projection)&&std::abs(projection)>1e-6) {
+                        s.frames.push_back({n,t,projection>0?1.0f:-1.0f});
+                        continue;
+                    }
                 }
-            } else {
-                for(uint16_t i=0;i<vertices;++i) {
-                    ShadingFrame frame;frame.normal=normals[i];frame.tangent=tangents[i];
-                    const double nx=double(normals[i].y)*tangents[i].z-double(normals[i].z)*tangents[i].y;
-                    const double ny=double(normals[i].z)*tangents[i].x-double(normals[i].x)*tangents[i].z;
-                    const double nz=double(normals[i].x)*tangents[i].y-double(normals[i].y)*tangents[i].x;
-                    const double projection=nx*bitangents[i].x+ny*bitangents[i].y+nz*bitangents[i].z;
-                    frame.handedness=projection>=0?1.0f:-1.0f;
-                    s.frames.push_back(frame);
-                }
+                // Unlike a missing frame array, a zero-filled individual frame
+                // bypasses geometry derivation and invalidates the whole export.
+                // Match the packed BSTriShape fallback only on affected vertices.
+                s.frames.push_back({{0,0,1},{1,0,0},1});
+                defaulted=true;
             }
+            if(defaulted)feature(out.unsupported,"shading_frame_admitted_as_default:NiTriShapeData");
             s.metadata["vertex_count"]=vertices;s.metadata["triangle_count"]=triangles;
             s.metadata["bs_data_flags"]=flags;s.metadata["uv_sets"]=uv_sets;
             s.metadata["tangents"]= !tangents.empty();
@@ -610,6 +972,7 @@ struct Parser {
         auto type=r.u32();auto j=net(r,b.offset,o,index);auto fields=Json::array();
         auto number=[&](std::string key){auto at=b.offset+r.offset();auto bits=r.u32();float v=std::bit_cast<float>(bits);if(!std::isfinite(v))fail("malformed_input",key,at,"Nonfinite shader float");fields.push_back(Json::Object{{"name",key},{"source_offset",at},{"raw_bits",bits},{"value",v}});return v;};
         auto f1=r.u32(),f2=r.u32();
+        out.lighting_vertex_flags[index]={bool(f2&32),bool(f1&8)};
         for(auto key:{"uv_offset_u","uv_offset_v","uv_scale_u","uv_scale_v"})number(key);
         auto textures=ref(r,b.offset,"texture set");
         for(auto key:{"emissive_r","emissive_g","emissive_b","emissive_multiple"})number(key);
@@ -625,6 +988,7 @@ struct Parser {
             // FO4 LOD terrain tiles bind a texture set instead of a local BGSM. Degrade the
             // material to slot0 diffuse + slot1 normal and keep the tile drawable.
             out.inline_materials[index]=LocalMaterial{};
+            out.inline_materials[index]->alpha=alpha;
             inline_texture_refs[index]=textures;
             texture_set_admitted[index]=true;
             j["material_mode"]="texture_set_material_admitted_as_default";
@@ -660,11 +1024,28 @@ struct Parser {
     if(type!=0)feature(out.unsupported,"lighting_subtype_admitted_as_default:"+std::to_string(type));
         LocalMaterial m;m.source=file.source;
         const auto f1=integer("shaderFlags1"),f2=integer("shaderFlags2");
+        out.lighting_vertex_flags[index]={bool(f2&32),bool(f1&8)};
+        constexpr uint32_t decal_flags=(1u<<26)|(1u<<27);
+        m.tes5_transmissive_candidate=type==1&&!(f1&decal_flags);
+        m.tes5_dynamic_decal=(f1&decal_flags)==decal_flags;
         const auto uv_offset=floats("uvOffset",2),uv_scale=floats("uvScale",2);
         m.uv_offset={uv_offset[0],uv_offset[1]};m.uv_scale={uv_scale[0],uv_scale[1]};
         auto texture_offset=b.offset+r.offset();auto texture_set=ref(r,b.offset,"classic texture set");
         fields.push_back(Json::Object{{"name","textureSetRef"},{"source_offset",texture_offset},{"width",4},{"type","u32"},{"value",texture_set}});
-        floats("emissiveColor",3);floats("emissiveMultiple",1);
+        const auto ec=floats("emissiveColor",3);const auto mult=floats("emissiveMultiple",1)[0];
+        // SLSF2_Glow_Map selects the authored slot; SLSF1_Own_Emit admits
+        // the explicitly serialized shader color even without a glow page.
+        const bool glow=(f2&(1u<<6))!=0,own=(f1&(1u<<22))!=0;
+        if(glow||own) {
+            LocalEmission e{{ec[0],ec[1],ec[2]},mult,{}};
+            if(glow&&!own&&e.color.x==0&&e.color.y==0&&e.color.z==0)e.color={1,1,1};
+            if(valid_emission(e)) {
+                m.emissive=std::move(e);
+                if(glow)classic_glow_shaders.insert(index);
+                if(own)classic_own_emit_shaders.insert(index);
+            }
+            else feature(out.unconsumed,"emissive_values_unqualified:block "+std::to_string(index));
+        }
         const auto clamp=integer("textureClampMode");
         if(clamp>3)fail("unsupported_feature","textureClampMode",b.offset+r.offset()-4,"Unknown classic texture clamp mode");
         // Classic shader clamp enum: S wrap is bit 1, T wrap is bit 0.
@@ -677,6 +1058,7 @@ struct Parser {
         // The authored nonzero strength also identifies a refraction layer.
         constexpr uint32_t refraction_mask=(1u<<15)|(1u<<16);
         out.refraction_shaders[index]=(f1&refraction_mask)!=0||refraction!=0.f;
+        out.fire_refraction_shaders[index]=(f1&(1u<<16))!=0;
         const auto specular_color=floats("specularColor",3);
         const auto specular_strength=floats("specularStrength",1)[0];
         m.tes5_specular=Tes5Specular{index,specular_at,glossiness,
@@ -718,7 +1100,10 @@ struct Parser {
                 {"path",value},{"source_offset",payload_at},{"length_source_offset",length_at},{"wire_length",length},{"payload_hex",hex(bytes)},{"consumed",k==0}});
             if(authored)(*authored)[k]=value;
             if(k==0)set.diffuse=value;
-            else if(!value.empty())feature(out.unconsumed,"classic lighting texture slot "+std::to_string(k)+": "+value);
+            else {
+                if(k==2)set.glow=value;
+                if(!value.empty())feature(out.unconsumed,"classic lighting texture slot "+std::to_string(k)+": "+value);
+            }
         }
         entry["fields"]=set.fields;entry["texture_slots"]=set.slots;texture_sets[index]=std::move(set);
     }
@@ -730,6 +1115,15 @@ struct Parser {
             auto& material=*out.inline_materials[index];const auto& set=*texture_sets[ref];
             if(set.diffuse.empty())fail("missing_asset","local diffuse slot0",blocks[ref].offset,"No diffuse in texture set; no white fallback");
             material.diffuse_logical=texture_path(set.diffuse);
+            if(!set.gradient.empty())out.hair_gradients.emplace(index,set.gradient);
+            if(material.emissive) {
+                const auto id=uint32_t(index);
+                const bool own=classic_own_emit_shaders.contains(id),glow=classic_glow_shaders.contains(id);
+                const auto path=set.glow.empty()?std::string{}:normalize_logical_path(texture_path(set.glow));
+                if(!path.empty()&&((glow&&path.ends_with(".dds"))||(own&&path.ends_with("_g.dds"))))
+                    material.emissive->logical_texture=path;
+                else if(!own)material.emissive.reset();
+            }
             material.metadata["texture_slots"]=set.slots;material.metadata["texture_set_fields"]=set.fields;
             if(texture_set_admitted[index]) {
                 material.metadata["material_mode"]="texture_set_material_admitted_as_default";
@@ -756,26 +1150,86 @@ struct Parser {
             if(sum!=triangles)fail("malformed_input","lod triangle counts",at,"The three LOD triangle counts must sum to the stored triangle count");
             record["lod_triangle_counts"]=std::move(counts);
         } else {
-            const auto primes=r.u32();const auto segments=r.u32();const auto total=r.u32();
-            count(r,segments,16,"LOD sub-index segments",64);
-            if(total!=segments)fail("malformed_input","LOD sub-index segment count",at,"Declared total segments must equal the segment count");
-            size_t covered=0;Json rows=Json::array();
-            for(uint32_t k=0;k<segments;++k) {
-                const auto row_at=b.offset+r.offset();
-                const auto start=r.u32();const auto primitives=r.u32();const auto parent=r.i32();const auto subs=r.u32();
-                const auto span=checked_multiply(primitives,3,"LOD sub-index segment span");
-                if(start!=covered||span>s.indices.size()-covered)
-                    fail("malformed_input","LOD sub-index segment span",row_at,"Segments must cover the stored index stream once, in order");
-                if(subs)fail("unsupported_feature","LOD sub-index subsegments",row_at,"Nested sub-index segments are not covered");
-                covered+=span;
-                rows.push_back(Json::Object{{"start_index",start},{"primitive_count",primitives},{"parent_array_index",parent},{"subsegment_count",subs}});
-            }
-            if(covered!=s.indices.size())fail("malformed_input","LOD sub-index coverage",at,"Segments do not cover the stored index stream");
-            record["prime_counter"]=primes;record["segments"]=std::move(rows);
-            if(primes!=2*triangles)record["prime_counter_status"]="recorded_unchecked";
+            // A skinned BS130 shape keeps a tail this reader does not interpret yet.
+            // Measured on Fallout 4 MaleBody/MaleHands: the bytes after the index stream
+            // carry authored strings and no qualified 16-byte row table, so the
+            // LOD-terrain layout below does not describe them. Only a shape that names a
+            // skin block may record its tail as unparsed; every other shape keeps the
+            // strict checks byte-for-byte, and the geometry itself is unaffected.
+            subindex_tail(r,s.indices.size(),triangles,o.skin_ref!=no_ref,record);
         }
         s.metadata["lod_trishape"]=std::move(record);
         feature(out.unconsumed,"lod_trishape_admitted_full_detail");
+    }
+    // Parse the qualified BSSubIndexTriShape tail (prime counter + flat segment table).
+    // Returns false only for a skinned shape whose tail does not match that layout: the
+    // reader rolls back and leaves the tail recorded but not interpreted.
+    bool subindex_tail(Reader& r,size_t index_count,size_t triangles,bool allow_unparsed,Json& record) {
+        const auto start=r.offset();
+        try {
+            const auto primes=r.u32();const auto segments=r.u32();const auto total=r.u32();
+            count(r,segments,16,"LOD sub-index segments",64);
+            if(total!=segments)fail("malformed_input","LOD sub-index segment count",start,"Declared total segments must equal the segment count");
+            size_t covered=0;Json rows=Json::array();
+            for(uint32_t k=0;k<segments;++k) {
+                const auto row_at=r.offset();
+                const auto start_index=r.u32();const auto primitives=r.u32();const auto parent=r.i32();const auto subs=r.u32();
+                const auto span=checked_multiply(primitives,3,"LOD sub-index segment span");
+                if(start_index!=covered||span>index_count-covered)
+                    fail("malformed_input","LOD sub-index segment span",row_at,"Segments must cover the stored index stream once, in order");
+                if(subs)fail("unsupported_feature","LOD sub-index subsegments",row_at,"Nested sub-index segments are not covered");
+                covered+=span;
+                rows.push_back(Json::Object{{"start_index",start_index},{"primitive_count",primitives},{"parent_array_index",parent},{"subsegment_count",subs}});
+            }
+            if(covered!=index_count)fail("malformed_input","LOD sub-index coverage",start,"Segments do not cover the stored index stream");
+            record["prime_counter"]=primes;record["segments"]=std::move(rows);
+            if(primes!=2*triangles)record["prime_counter_status"]="recorded_unchecked";
+            return true;
+        } catch(const Error&) {
+            if(!allow_unparsed)throw;
+        }
+        r.seek(start);
+        record["tail_status"]="skinned_shape_tail_unparsed";
+        record["tail_bytes"]=r.remaining();
+        feature(out.unconsumed,"skinned_shape_tail_unparsed:"+std::to_string(r.remaining())+" bytes");
+        r.skip(r.remaining());
+        return false;
+    }
+    // BSSkin::Instance names the bone order and the block holding their bind transforms;
+    // BSSkin::BoneData holds one NiTransform per bone in that order (nif.xml
+    // BSSkinBoneTrans = NiBound, Matrix33, Vector3, float: 16+36+12+4 = 68 bytes).
+    void fo4_skin_block(Reader& r,const Block& b,uint32_t index,Json& entry) {
+        if(b.type=="BSSkin::Instance") {
+            auto skeleton=ref(r,b.offset,"BSSkin skeleton root");auto data=ref(r,b.offset,"BSSkin bone data");
+            auto n=r.u32();count(r,n,4,"BSSkin bones",4096);
+            std::vector<uint32_t> bones;bones.reserve(n);auto list=Json::array();
+            for(uint32_t k=0;k<n;++k){auto bone=ref(r,b.offset,"BSSkin bone");bones.push_back(bone);list.push_back(bone);}
+            auto scales=r.u32();count(r,scales,12,"BSSkin bone scales",4096);
+            auto scale_values=Json::array();
+            for(uint32_t k=0;k<scales;++k)scale_values.push_back(vector_json(Vec3{finite(r),finite(r),finite(r)}));
+            if(data==no_ref)fail("malformed_input","BSSkin bone data",b.offset,"A skin instance must name its bone transform block");
+            fo4_skin_bones[index]=std::move(bones);fo4_skin_data[index]=data;
+            entry["status"]="BSSkin instance: bone order plus the bone transform block it names";
+            entry["skeleton_root"]=skeleton;entry["bone_data"]=data;entry["bones"]=std::move(list);
+            entry["bone_scales"]=std::move(scale_values);
+        } else {
+            auto n=r.u32();count(r,n,68,"BSSkin bone transforms",4096);
+            std::vector<Mat4> rows;rows.reserve(n);auto bounds=Json::array();
+            for(uint32_t k=0;k<n;++k) {
+                const auto at=b.offset+r.offset();
+                Vec3 center{finite(r),finite(r),finite(r)};auto radius=finite(r);
+                std::array<float,9> rotation{};for(auto& v:rotation)v=finite(r);
+                Vec3 translation{finite(r),finite(r),finite(r)};auto scale=finite(r);
+                rows.push_back(make_nif_transform(translation,rotation,scale));
+                bounds.push_back(Json::Object{{"source_offset",at},{"center",vector_json(center)},{"radius",radius}});
+            }
+            fo4_bone_data[index]=std::move(rows);
+            entry["status"]="BSSkin bone transforms: NiBound 16, Matrix33 36, Vector3 12, float scale 4 (68 bytes per bone)";
+            entry["bone_bounds"]=std::move(bounds);
+        }
+        // The bind pose is what this reader draws: the transforms are evaluated per
+        // shape in resolve_fo4_skinned_shapes, not refused here.
+        feature(out.unconsumed,"skinned_geometry_admitted_bind_pose:"+b.type+" at block "+std::to_string(index));
     }
     void read_blocks() {
         for(uint32_t index=0;index<blocks.size();++index) {
@@ -788,8 +1242,10 @@ struct Parser {
                 // the multi-bound ref) are named as a block tail by the generic check
                 // below instead of being interpreted.
                 if(b.type=="NiNode"||b.type=="BSFadeNode"||b.type=="BSOrderedNode"||b.type=="NiSwitchNode"||
-                    b.type=="BSTreeNode"||b.type=="BSMultiBoundNode"||b.type=="NiBillboardNode") {
+                    b.type=="BSTreeNode"||b.type=="BSMultiBoundNode"||b.type=="NiBillboardNode"||
+                    b.type=="BSLeafAnimNode"||b.type=="BSBlastNode") {
                     o.node=true;auto j=av(r,b,o,index);auto n=r.u32();count(r,n,4,"node children");auto children=Json::array();
+                    if(b.type=="BSLeafAnimNode")feature(out.unsupported,"static_leaf_node:block "+std::to_string(index));
                     for(uint32_t k=0;k<n;++k){auto child=ref(r,b.offset,"node child");o.children.push_back(child);children.push_back(child);}
                     if(profile.node_effects) {
                         auto at=b.offset+r.offset();auto effects=r.u32();count(r,effects,4,"node effect refs");auto refs=Json::array();
@@ -797,8 +1253,12 @@ struct Parser {
                         j["effect_refs_source_offset"]=at;j["effect_refs"]=std::move(refs);
                         if(effects)fail("unsupported_feature","node effect refs",at,"Active node effects are not static base-color draws");
                     }
+                    if(b.type=="BSBlastNode") {
+                        if(r.remaining()!=3)fail("unsupported_feature","blast node metadata",b.offset+r.offset(),"Unexpected blast node extent");
+                        r.skip(3);feature(out.unsupported,"static_blast_node:block "+std::to_string(index));
+                    }
                     j["block_index"]=index;j["children"]=std::move(children);node_table.push_back(std::move(j));
-                } else if(b.type=="BSTriShape")shape(r,b,o,index,av(r,b,o,index));
+                } else if(b.type=="BSTriShape"||(profile.bs_version==100&&b.type=="BSDynamicTriShape"))shape(r,b,o,index,av(r,b,o,index));
                 else if(b.type=="BSMeshLODTriShape"||b.type=="BSSubIndexTriShape")lod_trishape(r,b,o,index);
                 else if(b.type=="NiTriShape"||b.type=="NiTriStrips"||b.type=="BSLODTriShape")classic_shape(r,b,o,index,av(r,b,o,index));
                 else if(b.type=="NiTriShapeData"||b.type=="NiTriStripsData") {
@@ -806,25 +1266,46 @@ struct Parser {
                     feature(out.unconsumed,"opaque "+b.type+" block "+std::to_string(index));
                     r.skip(r.remaining());
                 }
-                else if(b.type=="NiSkinInstance") {
+                else if(b.type=="NiSkinInstance"||(profile.bs_version==100&&b.type=="BSDismemberSkinInstance")) {
                     // Data, partition and skin-transform refs plus the bone list; only
                     // the partition binding is needed for a bind-pose projection.
                     auto data=ref(r,b.offset,"skin data");auto partition=ref(r,b.offset,"skin partition");
                     auto transform=ref(r,b.offset,"skin transform");auto bones=r.u32();
                     skin_instances.emplace(index,std::array<uint32_t,3>{data,partition,transform});
-                    r.skip(r.remaining());(void)bones;
-                }
-                else if(b.type.starts_with("BSSkin::")) {
-                    // FO4 keeps a skinned mesh's geometry inline in the shape and puts the
-                    // bone transforms beside it in BSSkin::Instance / BSSkin::BoneData.
-                    // A static projection draws the authored bind pose, so the block is
-                    // inventoried and named instead of refusing the whole object.
-                    feature(out.unconsumed,std::string("skinned_geometry_admitted_bind_pose:")+b.type+
-                        " at block "+std::to_string(index));
+                    count(r,bones,4,"skin bone references");
+                    for(uint32_t bone=0;bone<bones;++bone)skin_bones[index].push_back(ref(r,b.offset,"skin bone"));
+                    if(b.type=="BSDismemberSkinInstance") {
+                        const auto n=r.u32();count(r,n,4,"dismember body parts");
+                        if(r.remaining()!=size_t(n)*4)fail("malformed_input","dismember parts",b.offset+r.offset(),"Unexpected body-part list extent");
+                        entry["body_part_count"]=n;
+                    }
                     r.skip(r.remaining());
+                }
+                else if(b.type=="BSSkin::Instance"||b.type=="BSSkin::BoneData") {
+                    // FO4 keeps a skinned mesh's geometry inline in the shape and puts the
+                    // bone transforms beside it in BSSkin::Instance / BSSkin::BoneData. The
+                    // bind pose is the static projection, so both blocks are read here and
+                    // composed per shape once the node hierarchy is known.
+                    fo4_skin_block(r,b,index,entry);
                 }
                 else if(b.type=="BSLightingShaderProperty") {
                     if(profile.embedded_material)classic_shader(r,b,o,index);else shader(r,b,o,index);
+                } else if(b.type=="BSEffectShaderProperty"&&!profile.embedded_material) {
+                    const auto authored=name(r,b.offset);auto key=authored;
+                    for(char& c:key)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+                    if(key.ends_with(".bgem"))out.material_names[index]=normalize_authored_material_path(authored);
+                    else feature(out.unsupported,"NIF block type "+b.type+" at "+std::to_string(index));
+                    r.skip(r.remaining());
+                } else if(b.type=="BSLightingShaderPropertyColorController"&&profile.embedded_material) {
+                    // A color animation does not change static membership.
+                    feature(out.unconsumed,"controller_ignored:BSLightingShaderPropertyColorController:block "+std::to_string(index));
+                    r.skip(r.remaining());
+                }
+                // The pivot for animated eye tracking is not a drawable mesh. The
+                // static FaceGen preview still uses the eye's authored geometry.
+                else if(b.type=="BSEyeCenterExtraData"&&profile.bs_version==130) {
+                    feature(out.unconsumed,"eye_tracking_not_evaluated:block "+std::to_string(index));
+                    r.skip(r.remaining());
                 }
                 else if(b.type=="NiSkinData"||b.type=="NiSkinPartition"||b.type=="BSBehaviorGraphExtraData"||
                     b.type=="BSMultiBound"||b.type=="BSMultiBoundOBB"||b.type=="BSMultiBoundAABB"||
@@ -848,6 +1329,7 @@ struct Parser {
                             set.slots.push_back(Json::Object{{"ordinal",k},{"declared_role",role},{"path",value},{"consumed",k<=1}});
                             if(k==0)set.diffuse=value;
                             else if(k==1)set.normal=value;
+                            else if(k==3)set.gradient=value;
                         }
                         entry["paths"]=std::move(paths);
                         entry["status"]="texture-set slots; slot0 diffuse and slot1 normal admitted for tile materials";
@@ -868,7 +1350,7 @@ struct Parser {
             table.push_back(std::move(entry));
         }
     }
-    template<class Land, bool ng_land_spelling=false>
+    template<class Land, bool alternate_land_spelling=false>
     Land terrain(std::optional<Fo4TerrainWaterShape>* water_output=nullptr,
                  SkyrimTerrainWater* bs100_water_output=nullptr) {
         constexpr bool fo4=std::is_same_v<Land,Fo4TerrainLand>;
@@ -905,7 +1387,12 @@ struct Parser {
             for(uint32_t k=0;k<n;++k)children.push_back(ref(r,blocks[i].offset,"BTR child"));
             if(profile.node_effects&&r.u32())fail("unsupported_feature","BTR node effects",blocks[i].offset+r.offset()-4,"Active node effects are not part of the terrain slice");
             const auto bound=ref(r,blocks[i].offset,"BTR multi-bound");
-            if(r.u32()!=1)fail("unsupported_feature","BTR bound mode",blocks[i].offset+r.offset()-4,"Unqualified terrain bound mode");
+            // Bethesda writes bound mode 1; LODGen-authored terrain (xLODGen) writes 0. Both carry
+            // the same BSMultiBound -> BSMultiBoundAABB chain that is validated below, and any
+            // other value still fails closed instead of being guessed.
+            const auto bound_mode=r.u32();
+            if(bound_mode!=1&&bound_mode!=0)
+                fail("unsupported_feature","BTR bound mode",blocks[i].offset+r.offset()-4,"Unqualified terrain bound mode");
             end(r,i);
             auto br=claim(bound,"BSMultiBound");const auto aabb=ref(br,blocks[bound].offset,"BTR AABB");end(br,bound);
             auto box=claim(aabb,"BSMultiBoundAABB");
@@ -918,16 +1405,27 @@ struct Parser {
         };
         if(roots.size()!=1)fail("unsupported_feature","BTR roots",0,"A BTR terrain slice requires exactly one footer root");
         Land result;
-        result.root_block=roots.front();auto [children,bound]=node(result.root_block,"chunk",2);
+        result.root_block=roots.front();auto [children,bound]=node(result.root_block,"chunk",fo4?64:2);
         result.bound_block=bound;
         uint32_t land=no_ref;
         for(auto i:children) {
             if(i==no_ref)fail("malformed_input","BTR child",blocks[result.root_block].offset,"Missing BTR chunk child reference");
             if(blocks[i].type=="BSTriShape"&&land==no_ref){land=i;continue;}
-            if(blocks[i].type!="BSMultiBoundNode"||result.has_water)
+            if(blocks[i].type!="BSMultiBoundNode"||result.has_water) {
+                // A generator may add chunk children the stock binding does not have. They are not
+                // interpreted; the tile keeps its authored land and its one WATER branch.
+                if constexpr(fo4) {result.ignored_children.push_back(blocks[i].type);continue;}
                 fail("unsupported_feature","BTR chunk children",blocks[i].offset,"Only one land and one optional authored WATER sibling are covered");
+            }
             result.has_water=true;result.water_root=i;
-            auto [water_children,water_bound]=node(i,"WATER",fo4?1:64);(void)water_bound;
+            // Only a caller that asked for water geometry gates on the authored payload. A land
+            // read still records the branch, but an unknown WATER layout (xLODGen writes one) is
+            // dropped and reported instead of failing the whole LOD tile. `malformed_input` still
+            // aborts: a broken file is not a layout difference.
+            auto read_water=[&]{
+            // A generator may split the WATER branch into several children; the payload gate below
+            // is what decides whether they are decoded or dropped, not the child count.
+            auto [water_children,water_bound]=node(i,"WATER",64);(void)water_bound;
             for(auto w:water_children) {
                 if(w==no_ref)fail("malformed_input","BTR water child",blocks[i].offset,"Missing WATER child reference");
                 if constexpr(fo4) {
@@ -1073,13 +1571,25 @@ struct Parser {
                 // Classified water never contributes vertices, indices or materials to land.
                 result.water_shapes.push_back(w);
             }
+            };
+            const bool decode_water=water_output!=nullptr||bs100_water_output!=nullptr;
+            if(decode_water) read_water();
+            else {
+                try { read_water(); }
+                catch(const Error& e) {
+                    if(std::string(e.code())!="unsupported_feature") throw;
+                    result.water_ignored=e.what();
+                    result.water_shapes.clear();
+                    if constexpr(fo4) result.water_effects.clear();
+                }
+            }
         }
         if(land==no_ref)fail("unsupported_feature","BTR land",blocks[result.root_block].offset,"Missing land BSTriShape under chunk");
         auto geometry=claim(land,"BSTriShape");auto av_json=terrain_av(geometry,land);
-        // Some stock NG BS100 tiles spell this direct chunk child "Land".
-        // Admit only that spelling, without relaxing the shader/WATER checks.
+        // Stock BS100 tiles in both editions spell this direct chunk child "Land" or "land".
+        // Admit only those exact spellings, without relaxing geometry or WATER checks.
         const auto& authored_land_name=objects[land].name;
-        if(authored_land_name!=(fo4?"Land":"land")&&!(ng_land_spelling&&authored_land_name=="Land"))
+        if(authored_land_name!=(fo4?"Land":"land")&&!(alternate_land_spelling&&authored_land_name=="Land"))
             fail("unsupported_feature","BTR land name",blocks[land].offset,"Selected shape is not authored land");
         shape(geometry,blocks[land],objects[land],land,std::move(av_json),true);end(geometry,land);
         if(!out.unsupported.empty())fail("unsupported_feature","BTR land dependencies",blocks[land].offset,"Land has unsupported active geometry dependencies");
@@ -1098,8 +1608,16 @@ struct Parser {
         if(sh.remaining()!=(fo4?96:56))fail("unsupported_feature","BTR shader tail",blocks[s].offset+sh.offset(),"Unqualified subtype-18 tail length");
         auto ts=claim(tex,"BSShaderTextureSet");
         if constexpr(fo4) {
-            if(ts.u32()!=result.texture_slots.size())fail("unsupported_feature","BTR FO4 texture slots",blocks[tex].offset,"Expected ten authored BS130 texture slots");
-            for(auto& slot:result.texture_slots) {
+            // Bethesda writes ten BS130 texture slots; LODGen-authored terrain writes two (diffuse
+            // and normal). The slot ORDER is what the material reads, not the table size, so any
+            // authored count up to the table is admitted and the unused tail stays empty. Zero
+            // slots is still refused, and the primary-slot gate below still demands slots 0 and 1.
+            const auto authored_slots=ts.u32();
+            if(authored_slots<1||authored_slots>result.texture_slots.size())
+                fail("unsupported_feature","BTR FO4 texture slots",blocks[tex].offset,"Expected a BS130 texture slot count inside the authored table");
+            for(size_t k=0;k<result.texture_slots.size();++k) {
+                if(k>=authored_slots)continue;
+                auto& slot=result.texture_slots[k];
                 slot=ts.sized_string();
                 if(slot.find('\0')!=std::string::npos)fail("unsupported_feature","BTR FO4 texture encoding",blocks[tex].offset,"Embedded NUL in authored texture path");
             }
@@ -1118,8 +1636,14 @@ struct Parser {
                 fail("unsupported_feature","BTR texture key",blocks[tex].offset,"Requires an authored textures/...dds logical key");
             result.texture_keys[k]=std::move(key);
         }
-        if(std::find(seen.begin(),seen.end(),false)!=seen.end())
+        // A generator may carry blocks outside the stock land/WATER binding (xLODGen appends
+        // helper blocks). They are recorded by type and not interpreted; an unknown block can no
+        // longer cost the whole LOD tile. Skyrim keeps the strict closure gate.
+        for(size_t index=0;index<seen.size();++index) {
+            if(seen[index])continue;
+            if constexpr(fo4) {result.ignored_blocks.push_back(blocks[index].type);continue;}
             fail("unsupported_feature","BTR block closure",0,"Unqualified blocks outside the land and WATER binding");
+        }
         result.land_block=land;result.shader_block=s;result.texture_set_block=tex;
         result.source_world=multiply(objects[result.root_block].local,selected.local);
         result.vertices=std::move(selected.vertices);result.indices=std::move(selected.indices);
@@ -1269,7 +1793,282 @@ struct Parser {
             const auto& b=blocks[i];result.blocks.push_back(Json::Object{{"block_index",i},{"type",b.type},{"source_offset",b.offset},{"bytes",b.size},
                 {"status",status[roles[i]]},{"reason",why[roles[i]]}});
         }
+        result.ignored_vertex_colors=std::move(object_lod_ignored_vertex_colors);
         return result;
+    }
+    Json skyrim_object_lod_partial(std::string_view game) {
+        if(file.bytes.size()>16u*1024*1024)fail("resource_limit","Skyrim BTO",0,"Skyrim object input exceeds 16 MiB");
+        read_table();
+        // Generated tiles use bound groups with per-shape atlases. Preserve the
+        // stock path's authored normals and triangle filtering for unmarked BTOs.
+        if(lodgen_export)return skyrim_object_lod_degraded(game);
+        if(file.bytes.size()>8*1024*1024)fail("resource_limit","Skyrim BTO",0,"Preview input exceeds 8 MiB");
+        if(roots.size()!=1||blocks.size()>512)fail("unsupported_feature","Skyrim BTO table",0,"Preview requires one root and at most 512 blocks");
+        Json::Array parts, omitted, bindings;
+        std::vector<bool> visited(blocks.size());
+        std::map<uint32_t,std::string> keys;
+        size_t triangle_total=0;
+        auto reader=[&](uint32_t i,std::string_view type) {
+            if(i>=blocks.size()||blocks[i].type!=type)fail("unsupported_feature","Skyrim BTO binding",0,"Unexpected object LOD binding type");
+            const auto& b=blocks[i];return Reader(std::span(file.bytes).subspan(b.offset,b.size),b.type);
+        };
+        std::function<void(uint32_t,const Mat4&,unsigned)> visit=[&](uint32_t i,const Mat4& parent,unsigned depth) {
+          if(i==no_ref)return;
+          if(i>=blocks.size()||depth>12||visited[i])fail("malformed_input","Skyrim BTO graph",0,"Invalid, cyclic or aliased AV hierarchy");
+          visited[i]=true;
+          const auto& b=blocks[i];auto r=reader(i,b.type);std::vector<uint32_t> children;
+          const auto before=out.shapes.size();
+          try {
+            if(b.type!="NiNode"&&b.type!="BSMultiBoundNode"&&b.type!="BSOrderedNode"&&b.type!="BSSubIndexTriShape")
+                fail("unsupported_feature","Skyrim BTO branch",b.offset,"Unknown static AV block type");
+            auto j=av(r,b,objects[i],i);
+            if(j["controller"]!=Json(no_ref))fail("unsupported_feature","Skyrim BTO controller",b.offset,"Active transform controller");
+            if(objects[i].hidden){omitted.push_back(Json::Object{{"block_index",i},{"code","authored_hidden"}});return;}
+            const auto m=multiply(parent,objects[i].local);
+            for(float v:m.m)if(!std::isfinite(v))fail("malformed_input","Skyrim BTO transform",b.offset,"Nonfinite composed transform");
+            if(b.type!="BSSubIndexTriShape") {
+                const auto n=r.u32();count(r,n,4,"Skyrim BTO preview children",128);
+                for(uint32_t k=0;k<n;++k)children.push_back(ref(r,b.offset,"Skyrim BTO child"));
+                for(auto child:children)visit(child,m,depth+1);
+                return;
+            }
+            auto probe=r;probe.skip(16);
+            if(probe.u32()!=no_ref)fail("unsupported_feature","Skyrim BTO skin",b.offset,"Skinned LOD is not projected");
+            probe.skip(8);const auto desc=probe.u64();
+            if(desc!=0x0001b00000650407ULL&&desc!=0x0003b00007650408ULL)
+                fail("unsupported_feature","Skyrim BTO descriptor",b.offset,"Expected authored BS100 28/32-byte atlas shape");
+            shape(r,b,objects[i],i,std::move(j),false,false,false,true);
+            const auto& s=out.shapes.back();
+            auto sh=reader(s.shader,"BSLightingShaderProperty");
+            const auto subtype=sh.u32();
+            if(subtype!=0)fail("unsupported_feature","Skyrim BTO shader subtype",b.offset,"Only embedded diffuse preview is supported");
+            Object so;auto sj=net(sh,blocks[s.shader].offset,so,s.shader);
+            if(sj["controller"]!=Json(no_ref)||!so.name.empty())fail("unsupported_feature","Skyrim BTO shader binding",b.offset,"Dynamic or external material");
+            sh.skip(8);const Vec2 uv_off{finite(sh),finite(sh)},uv_scale{finite(sh),finite(sh)};
+            const auto tx=ref(sh,blocks[s.shader].offset,"Skyrim BTO texture set");
+            if(!keys.contains(tx)) {
+                auto tr=reader(tx,"BSShaderTextureSet");auto scratch=Json::object();std::array<std::string,9> slots;
+                classic_texture_set(tr,blocks[tx],tx,scratch,&slots);
+                auto key=normalize_logical_path(slots[0]);if(key.starts_with("data/"))key.erase(0,5);
+                if(!key.starts_with("textures/")||!key.ends_with(".dds"))fail("unsupported_feature","Skyrim BTO slot 0",b.offset,"Missing authored diffuse DDS");
+                keys.emplace(tx,key);
+                bindings.push_back(Json::Object{{"texture_set_block",tx},{"texture_keys",Json::Array{key}}});
+            }
+            Json::Array pos,uv,ix,normals;
+            size_t dropped=0;
+            for(size_t k=0;k<s.indices.size();k+=3) {
+                const auto a=s.indices[k], c=s.indices[k+1], d=s.indices[k+2];
+                if(a>=s.vertices.size()||c>=s.vertices.size()||d>=s.vertices.size()||a==c||a==d||c==d) {++dropped;continue;}
+                const auto& p=s.vertices[a].position;const auto& q=s.vertices[c].position;const auto& t=s.vertices[d].position;
+                const double x=q.x-p.x,y=q.y-p.y,z=q.z-p.z, u=t.x-p.x,v=t.y-p.y,w=t.z-p.z;
+                if(y*w-z*v==0&&z*u-x*w==0&&x*v-y*u==0) {++dropped;continue;}
+                ix.push_back(a);ix.push_back(c);ix.push_back(d);
+            }
+            if(ix.empty())fail("malformed_input","Skyrim BTO triangles",b.offset,"No valid triangles remain");
+            if(parts.size()>=96||triangle_total+ix.size()/3>150000)fail("resource_limit","Skyrim BTO preview geometry",b.offset,"Tile publication budget exceeded");
+            triangle_total+=ix.size()/3;
+            for(const auto& v:s.vertices){pos.push_back(vector_json(v.position));uv.push_back(uv_json({v.uv.x*uv_scale.x+uv_off.x,v.uv.y*uv_scale.y+uv_off.y}));}
+            // Both admitted BS100 descriptors store normal.xyz as three bytes at
+            // offset 20. Tangents are not needed for this diffuse projection.
+            const auto stride=unsigned(desc&15)*4;
+            const auto vertex_at=b.offset+probe.offset()+8;
+            for(size_t k=0;k<s.vertices.size();++k){
+                const auto* n=file.bytes.data()+vertex_at+k*stride+20;
+                const auto lane=[](uint8_t v){return float(v)*(2.f/255.f)-1.f;};
+                Vec3 normal{lane(n[0]),lane(n[1]),lane(n[2])};
+                const auto length=normal.x*normal.x+normal.y*normal.y+normal.z*normal.z;
+                if(length<.5f||length>1.5f){normals.clear();break;}
+                normals.push_back(vector_json(normal));
+            }
+            parts.push_back(Json::Object{{"block_index",i},{"name",s.name},{"texture_set_block",tx},
+                {"source_local_matrix_row_major",matrix_json(s.local)},{"source_world_matrix_row_major",matrix_json(m)},
+                {"positions",std::move(pos)},{"uvs",std::move(uv)},{"normals",std::move(normals)},{"vertex_count",s.vertices.size()},{"triangle_count",ix.size()/3},
+                {"indices",std::move(ix)},{"dropped_triangles",dropped}});
+          }catch(const Error& e){omitted.push_back(Json::Object{{"block_index",i},{"code",e.code()},{"detail",e.what()}});}
+          out.shapes.resize(before);
+        };
+        visit(roots.front(),identity_matrix(),0);
+        return Json::Object{{"schema","bgs-scene-skyrim-object-lod-partial/v1"},{"game",game},{"bs_version",100},
+            {"scope","Static authored atlas and geometry preview; collision, effects, DOLRED, shader variants and segment draw rules not evaluated"},
+            {"parts",std::move(parts)},{"texture_sets",std::move(bindings)},{"omitted_parts",std::move(omitted)}};
+    }
+    Json skyrim_object_lod_degraded(std::string_view game) {
+        // Structural reading of one object-LOD tile for generator output (the DynDOLOD /
+        // xLODGen "LODGen" family). The published projection is still XYZ/UV geometry with
+        // one authored diffuse/normal binding per shape, so the hierarchy is walked shape by
+        // shape instead of pinning the stock tile contract: extra vertex lanes, shader
+        // variants, effect shaders, passthru shapes and unreferenced blocks become recorded
+        // degradations rather than a refusal for the whole tile.
+        // The partial entry has already validated the input budget and read the table.
+        if(roots.size()!=1)fail("unsupported_feature","Skyrim BTO table",0,"Expected one ungrouped root");
+        if(blocks.size()>512)fail("resource_limit","Skyrim BTO table",0,"Object LOD block list exceeds 512 blocks");
+        auto degradations=Json::array();
+        size_t degradation_count=0;
+        auto degrade=[&](std::string_view kind,uint32_t block,std::string_view detail) {
+            ++degradation_count;
+            degradations.push_back(Json::Object{{"kind",std::string(kind)},{"block_index",block},
+                {"source_offset",block<blocks.size()?blocks[block].offset:0},{"detail",std::string(detail)}});
+        };
+        auto hex64=[](uint64_t v) {std::ostringstream s;s<<std::hex<<std::setw(16)<<std::setfill('0')<<v;return s.str();};
+        std::vector<bool> seen(blocks.size());
+        std::map<uint32_t,std::array<std::string,9>> texture_slots;
+        auto claim=[&](uint32_t i,std::string_view kind) {
+            if(i==no_ref||i>=blocks.size())fail("malformed_input","Skyrim BTO reference",0,"Missing object LOD reference");
+            if(blocks[i].type!=kind)fail("unsupported_feature","Skyrim BTO block type",blocks[i].offset,"Unexpected object LOD binding type");
+            if(seen[i])fail("malformed_input","Skyrim BTO reference",blocks[i].offset,"Duplicate or cyclic ownership link");
+            seen[i]=true;
+            return Reader(std::span(file.bytes).subspan(blocks[i].offset,blocks[i].size),blocks[i].type);
+        };
+        auto plain_av=[&](Reader& r,uint32_t i) {
+            auto j=av(r,blocks[i],objects[i],i);
+            if(j["flags"]!=Json(14u)||j["extra_data_refs"]!=Json::array()||j["controller"]!=Json(no_ref)||j["collision"]!=Json(no_ref))
+                degrade("av_dependencies",i,"Node carries flags, extra data, a controller or collision this projection does not interpret");
+            return j;
+        };
+        const auto root=roots.front();
+        if(blocks[root].type!="NiNode")fail("unsupported_feature","Skyrim BTO root",blocks[root].offset,"Object LOD root is not a NiNode");
+        auto rr=claim(root,"NiNode");const auto root_av=plain_av(rr,root);
+        const auto n=rr.u32();
+        if(n>64)fail("resource_limit","Skyrim BTO children",blocks[root].offset+rr.offset()-4,"Object LOD root carries more than 64 bound groups");
+        std::vector<uint32_t> parents;for(uint32_t i=0;i<n;++i)parents.push_back(ref(rr,blocks[root].offset,"Skyrim BTO child"));
+        if(rr.remaining()>=4&&rr.u32())degrade("root_effects",root,"Root data carries an active effect reference");
+        if(rr.remaining())degrade("root_tail_bytes",root,"Uninterpreted bytes after the root children list");
+        auto parts=Json::array();
+        for(auto parent:parents){
+            auto p=claim(parent,"BSMultiBoundNode");
+            {auto pr=p;if(pr.u32()!=no_ref)degrade("bound_name",parent,"Bound node carries a name");}
+            plain_av(p,parent);
+            const auto shapes=p.u32();
+            if(!shapes){degrade("empty_bound",parent,"Bound node carries no shape");continue;}
+            if(shapes>8)degrade("bound_shape_count",parent,"Bound node carries more than eight shapes; only the first is published");
+            std::vector<uint32_t> shape_refs;for(uint32_t k=0;k<shapes;++k)shape_refs.push_back(ref(p,blocks[parent].offset,"Skyrim BTO mesh"));
+            if(p.remaining()>=4&&p.u32())degrade("bound_effects",parent,"Bound node carries an active effect reference");
+            const auto bound=ref(p,blocks[parent].offset,"Skyrim BTO bound");
+            if(p.remaining()>=4&&p.u32()!=1)degrade("bound_mode",parent,"Bound mode is not the stock per-shape mode");
+            if(p.remaining())degrade("bound_tail_bytes",parent,"Uninterpreted bytes after the bound node header");
+            for(size_t extra=1;extra<shape_refs.size();++extra){
+                const auto skipped=shape_refs[extra];
+                if(skipped<blocks.size())seen[skipped]=true;
+                degrade("bound_extra_shape",skipped,"Bound node carries more than one shape; only the first is published");
+            }
+            if(bound!=no_ref&&bound<blocks.size()&&blocks[bound].type=="BSMultiBound"){
+                auto br=claim(bound,"BSMultiBound");
+                const auto box_id=ref(br,blocks[bound].offset,"Skyrim BTO AABB");
+                if(br.remaining())degrade("bound_extent_tail",bound,"Uninterpreted bytes after the bound extent");
+                if(box_id!=no_ref&&box_id<blocks.size()&&blocks[box_id].type=="BSMultiBoundAABB"){
+                    auto box=claim(box_id,"BSMultiBoundAABB");auto aabb=Json::array();
+                    for(unsigned k=0;k<6&&box.remaining()>=4;++k)aabb.push_back(finite(box));
+                    if(box.remaining())degrade("aabb_tail_bytes",box_id,"Uninterpreted bytes after the six extent floats");
+                }else degrade("bound_extent_missing",bound,"Bound node does not carry the expected AABB extent");
+            }else degrade("bound_extent_missing",parent,"Bound node does not carry a bound extent");
+            const auto i=shape_refs.front();
+            auto mesh=claim(i,"BSSubIndexTriShape");
+            auto av_j=plain_av(mesh,i);const std::string name=objects[i].name;
+            uint64_t desc=0;uint32_t stride=0;
+            {auto probe=mesh;probe.skip(16);const auto skin=probe.u32();const auto shader_ref=probe.u32();const auto alpha=probe.u32();
+             if(skin!=no_ref)degrade("skin_dependency",i,"Shape is skinned");
+             if(alpha!=no_ref)degrade("alpha_property",i,"Shape carries an alpha property");
+             desc=probe.u64();stride=uint32_t(desc&15)*4;
+             if(!((desc>>44)&1))fail("unsupported_feature","Skyrim BTO descriptor",blocks[i].offset+probe.offset()-8,"Shape declares no vertex position");
+             if(!((desc>>44)&2))degrade("vertex_lane:uv",i,"Shape declares no UV channel; published UVs stay zero");
+             if((desc>>44)&~(uint64_t)(1|2|8|16|32|1024))degrade("vertex_lane_flags",i,"Descriptor declares unqualified attribute flags");
+             if(stride!=28&&stride!=32)degrade("vertex_stride",i,"Descriptor stride is neither the authored 28-byte nor 32-byte layout");
+             if((desc>>44)&32)degrade("vertex_lane:colour",i,"Authored colour lane is dropped");
+             if(((desc>>44)&~32ULL&1024ULL)==0&&((desc>>44)&(8|16))==(8|16))degrade("packed_shading_frame",i,"Packed normal/tangent lanes are dropped; only XYZ/UV is published");
+             (void)shader_ref;}
+            if(name.find("passthru")!=std::string::npos){
+                degrade("passthru_shape",i,"Tree/object passthru shape is not published");
+                continue;
+            }
+            shape(mesh,blocks[i],objects[i],i,std::move(av_j));auto& s=out.shapes;
+            Shape& shp=s.back();
+            auto pos=Json::array(),uv=Json::array(),ix=Json::array();
+            for(const auto& v:shp.vertices){pos.push_back(vector_json(v.position));uv.push_back(uv_json(v.uv));}
+            for(auto k:shp.indices)ix.push_back(k);
+            const size_t triangles=shp.indices.size()/3;
+            auto segments=Json::array();
+            if(mesh.remaining()<4)degrade("segments_missing",i,"Shape carries no segment table");
+            else{
+                const auto rows=mesh.u32();
+                if(rows>16)degrade("segment_rows",i,"Segment table carries more rows than the authored large-reference layout");
+                if(mesh.remaining()!=size_t(rows)*9)degrade("segments_extent",i,"Segment table size does not match its row count");
+                else{
+                    size_t covered=0;
+                    for(uint32_t k=0;k<rows;++k){
+                        const auto row_at=blocks[i].offset+mesh.offset();
+                        const auto flag=mesh.u8();const auto start=mesh.u32();const auto count_tri=mesh.u32();
+                        if(flag)degrade("segment_flags",i,"Segment row declares non-stock flags");
+                        if(count_tri&&start!=3*covered)degrade("segment_coverage",i,"Segment rows are not contiguous over the stored triangles");
+                        if(count_tri>triangles-covered){degrade("segment_overflow",i,"Segment row exceeds the stored triangles");break;}
+                        covered+=count_tri;
+                        segments.push_back(Json::Object{{"flags",uint32_t(flag)},{"start_index",start},{"triangle_count",count_tri},{"source_offset",row_at}});
+                    }
+                    if(covered!=triangles)degrade("segment_coverage",i,"Segment rows do not cover all stored triangles");
+                }
+            }
+            if(shp.shader==no_ref||shp.shader>=blocks.size()||blocks[shp.shader].type!="BSLightingShaderProperty"){
+                degrade("effect_shader",i,"Shape material is not a lighting shader; geometry is not published");
+                s.pop_back();
+                continue;
+            }
+            auto sh=claim(shp.shader,"BSLightingShaderProperty");
+            const auto subtype=sh.u32();
+            {auto pr=sh;if(pr.u32()!=no_ref)degrade("material_name",shp.shader,"Lighting shader carries a name");}
+            Object so;auto dep=net(sh,blocks[shp.shader].offset,so,shp.shader);
+            if(dep["extra_data_refs"]!=Json::array()||dep["controller"]!=Json(no_ref))degrade("shader_dependencies",shp.shader,"Shader carries extra data or a controller");
+            const auto f1=sh.u32(),f2=sh.u32();
+            const Vec2 uv_off{finite(sh),finite(sh)},uv_scale{finite(sh),finite(sh)};
+            const auto texture_set=ref(sh,blocks[shp.shader].offset,"Skyrim BTO atlas");
+            if(subtype!=0)degrade("shader_subtype",shp.shader,"Lighting shader subtype is not the stock opaque subtype");
+            if(uv_off.x!=0||uv_off.y!=0||uv_scale.x!=1||uv_scale.y!=1)degrade("shader_uv_transform",shp.shader,"Authored UV transform is not applied");
+            if(sh.remaining())degrade("shader_tail_bytes",shp.shader,"Uninterpreted shader tail bytes (material execution is not evaluated)");
+            Json keys=Json::array();
+            std::array<std::string,9> slots{};
+            if(texture_set!=no_ref&&texture_set<blocks.size()&&blocks[texture_set].type=="BSShaderTextureSet"){
+                const auto cached=texture_slots.find(texture_set);
+                if(cached!=texture_slots.end()) slots=cached->second;
+                else{
+                    auto ts=claim(texture_set,"BSShaderTextureSet");
+                    auto entry=Json::object();
+                    classic_texture_set(ts,blocks[texture_set],texture_set,entry,&slots);
+                    if(ts.remaining())degrade("texture_set_tail_bytes",texture_set,"Uninterpreted bytes after the nine texture slots");
+                    texture_slots.emplace(texture_set,slots);
+                }
+            }else degrade("atlas_missing",shp.shader,"Lighting shader does not carry a texture set");
+            for(size_t k=0;k<slots.size();++k){
+                if(slots[k].empty()){
+                    if(k==0)degrade("atlas_key",texture_set,"Diffuse slot is empty");
+                    keys.push_back(nullptr);
+                    continue;
+                }
+                auto key=normalize_logical_path(slots[k]);if(key.starts_with("data/"))key.erase(0,5);
+                if(k<2){
+                    if(!key.ends_with(".dds")||key.find("textures/")!=0)
+                        degrade("atlas_key",texture_set,"Authored slot is not a Data-relative .dds key");
+                    keys.push_back(Json(key));
+                }else{
+                    if(!slots[k].empty())degrade("atlas_extra_slot:"+std::to_string(k),texture_set,"Author texture slot beyond diffuse/normal is not published");
+                    keys.push_back(nullptr);
+                }
+            }
+            parts.push_back(Json::Object{{"block_index",i},{"name",name},{"ancestors",Json::Array{root,parent}},
+                {"shape_type","BSSubIndexTriShape"},{"source_local_matrix_row_major",matrix_json(shp.local)},
+                {"source_world_matrix_row_major",matrix_json(multiply(multiply(objects[root].local,objects[parent].local),shp.local))},
+                {"positions",std::move(pos)},{"uvs",std::move(uv)},{"indices",std::move(ix)},
+                {"vertex_count",shp.vertices.size()},{"triangle_count",triangles},
+                {"vertex_descriptor",hex64(desc)},{"vertex_stride",stride},
+                {"shader_subtype",subtype},{"shader_block",shp.shader},{"texture_set_block",texture_set},
+                {"shader_flags",Json::Array{f1,f2}},{"texture_keys",std::move(keys)},{"segments",std::move(segments)}});
+            s.pop_back();
+        }
+        auto ignored=Json::array();
+        for(size_t i=0;i<blocks.size();++i)if(!seen[i])
+            ignored.push_back(Json::Object{{"block_index",i},{"type",blocks[i].type},{"source_offset",blocks[i].offset},{"bytes",blocks[i].size}});
+        const bool complete=degradation_count==0;
+        return Json::Object{{"schema","bgs-scene-skyrim-object-lod-degraded/v1"},{"game",std::string(game)},{"bs_version",100},
+            {"root_block",root},{"parts",std::move(parts)},{"ignored_blocks",std::move(ignored)},{"degradations",std::move(degradations)},
+            {"complete",complete},
+            {"scope","Structural object LOD projection for generator output: published shapes are authored XYZ/UV geometry with their own diffuse/normal keys at the compiled source placement; dropped vertex lanes, material variants, effect shaders, passthru shapes and unreferenced blocks are listed under degradations. No shader execution, atlas content, visibility or REFR claim"}};
     }
     Json skyrim_object_lod(std::string_view game,bool diagnostic_geometry=false) {
         constexpr uint32_t diagnostic_flags=0x2080000Eu, ordinary_flags=14u;
@@ -1473,6 +2272,7 @@ struct Parser {
         std::vector<uint32_t> parents(blocks.size());for(const auto& o:objects)for(auto c:o.children)if(c!=no_ref&&++parents[c]>1)
             fail("unsupported_feature","node DAG",blocks[c].offset,"Multiple parents/duplicate child links require explicit instancing support");
         std::vector<bool> visited(blocks.size());
+        std::map<uint32_t,Mat4> bone_world;
         std::function<void(uint32_t,const Mat4&,size_t)> visit=[&](uint32_t i,const Mat4& parent,size_t depth) {
             if(i==no_ref)return;
             // validate() memoizes by block ID, not by footer-root depth. Bound
@@ -1485,9 +2285,28 @@ struct Parser {
             // and the decision is recorded by block.
             if(o.hidden) {feature(out.unsupported,"hidden_av_object_not_drawn:block "+std::to_string(i));return;}
             auto world=multiply(parent,o.local);if(o.shape)out.instances.push_back({o.shape_index,world});
+            if(!dynamic_positions.empty()&&o.node&&o.name=="NPC Head [Head]")bone_world.emplace(i,world);
             for(auto child:o.children)visit(child,world,depth+1);
         };
         for(auto root:roots)visit(root,identity_matrix(),0);
+        // FaceGen's main head already carries its bind translation. Other
+        // head-local parts often have an identity placement; attach only via
+        // the referenced and reachable head bone, never a guessed height.
+        for(auto& inst:out.instances) {
+            auto& s=out.shapes.at(inst.shape);
+            if(!dynamic_positions.contains(s.block))continue;
+            const auto skin=objects[s.block].skin_ref;
+            const auto root=skin_instances.at(skin)[2];
+            const auto& local=objects[s.block].local;
+            if(root==no_ref||objects[root].name!="BSFaceGenNiNodeSkinned"||
+               local.m[3]!=0 || local.m[7]!=0 || local.m[11]!=0)continue;
+            const auto it=skin_bones.find(skin);if(it==skin_bones.end())continue;
+            for(const auto bone:it->second)if(const auto found=bone_world.find(bone);found!=bone_world.end()) {
+                inst.world=multiply(found->second,local);
+                s.metadata["facegen_bind_bone"]=bone;
+                break;
+            }
+        }
         for(const auto& s:out.shapes)if(!visited[s.block])feature(out.unsupported,"Unreachable BSTriShape "+std::to_string(s.block));
         auto root_json=Json::array();for(auto r:roots)root_json.push_back(r);
         out.metadata["roots"]=std::move(root_json);out.metadata["blocks"]=std::move(table);out.metadata["strings"]=std::move(string_table);
@@ -1497,12 +2316,15 @@ struct Parser {
     }
 };
 }
-Nif read_nif(const FileData& file,NifDialect dialect) {
+Nif read_nif(const FileData& file,NifDialect dialect,const FileData* skeleton,const Fo4IdlePose* idle) {
     Parser p(file,dialect);p.read_table();p.read_blocks();
-    if(!p.pending_skinned_shapes.empty())p.resolve_skinned_shapes();
+    if(!p.pending_skinned_shapes.empty())p.resolve_skinned_shapes(idle!=nullptr);
+    if(!p.pending_fo4_skinned_shapes.empty())p.resolve_fo4_skinned_shapes(skeleton,idle);
     if(!p.pending_classic_shapes.empty())p.resolve_classic_shapes();
     p.resolve_inline_materials();
-    p.graph();return std::move(p.out);
+    p.graph();
+    if(idle&&p.profile.bs_version==100)p.pose_skyrim(*idle);
+    return std::move(p.out);
 }
 NifTextureDependencies read_nif_texture_dependencies(const FileData& file,NifDialect dialect) {
     Parser p(file,dialect);p.read_table();
@@ -1932,7 +2754,8 @@ SkyrimTerrainLand load_skyrim_terrain_land(ResourceProvider& provider,std::strin
     if(!file)throw Error("missing_asset","Resource provider returned no BTR",Json::Object{{"logical_path",logical}});
     try {
         assets::Parser parser(*file,assets::NifDialect::SkyrimSeClassicBs100);
-        auto land=game=="skyrim-ng"?parser.terrain<SkyrimTerrainLand,true>():parser.terrain<SkyrimTerrainLand>();
+        // Both editions ship the direct LAND child as either `land` or `Land`.
+        auto land=parser.terrain<SkyrimTerrainLand,true>();
         land.source=file->source;land.game=game;land.provider_scope=provider.scope();return land;
     }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"logical_path",logical},{"detail",e.context()}});}
 }
@@ -1959,6 +2782,7 @@ template<class Land> Json terrain_land_json(const Land& land) {
         auto shapes=Json::array();for(auto w:land.water_shapes)shapes.push_back(w);
         water=Json::Object{{"root_block",land.water_root},{"shape_blocks",std::move(shapes)},{"status","unsupported_not_decoded"}};
         if constexpr(fo4) {auto effects=Json::array();for(auto e:land.water_effects)effects.push_back(e);water["effect_blocks"]=std::move(effects);}
+        if(!land.water_ignored.empty())water["reason"]=land.water_ignored;
     }
     Json data=Json::Object{{"schema",fo4?"bgs-scene-fo4-terrain-land/v1":"bgs-scene-skyrim-terrain-land/v1"},{"game",land.game},{"provider_scope",land.provider_scope},{"source",assets::source_json(land.source)},
         {"root_block",land.root_block},{"land_block",land.land_block},{"bound_block",land.bound_block},{"shader_block",land.shader_block},{"texture_set_block",land.texture_set_block},
@@ -1969,6 +2793,16 @@ template<class Land> Json terrain_land_json(const Land& land) {
         {"unknown_vertex_word",Json::Object{{"byte_offset",fo4?6:12},{"byte_width",fo4?2:4},{"status","not_interpreted_or_exported"}}},
         {"scope","Object-space XYZ, stored half UV widened without remapping and triangle order unchanged; matrix is source parent*local, not CELL or absolute tile placement; shader tail, texture decoding and rendering are not evaluated"}};
     if constexpr(fo4)data["bs_version"]=130;
+    if constexpr(fo4) {
+        if(!land.ignored_blocks.empty()||!land.ignored_children.empty()) {
+            auto ignored=Json::object();
+            auto blocks_out=Json::array();for(const auto& type:land.ignored_blocks)blocks_out.push_back(type);
+            auto children_out=Json::array();for(const auto& type:land.ignored_children)children_out.push_back(type);
+            ignored["blocks"]=std::move(blocks_out);
+            ignored["children"]=std::move(children_out);
+            data["ignored_authored"]=std::move(ignored);
+        }
+    }
     return data;
 }
 }
@@ -2023,8 +2857,7 @@ SkyrimTerrainWater load_skyrim_terrain_water(ResourceProvider& provider,std::str
         assets::Parser parser(*file,assets::NifDialect::SkyrimSeClassicBs100);
         SkyrimTerrainWater result;
         // Finish land and block-closure validation before publishing any water.
-        if(game=="skyrim-ng")parser.terrain<SkyrimTerrainLand,true>(nullptr,&result);
-        else parser.terrain<SkyrimTerrainLand>(nullptr,&result);
+        parser.terrain<SkyrimTerrainLand,true>(nullptr,&result);
         result.source=file->source;result.game=game;result.provider_scope=provider.scope();return result;
     }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"logical_path",logical},{"detail",e.context()}});}
 }
@@ -2096,11 +2929,14 @@ Json object_lod_json(const Fo4ObjectLod& source,bool partial) {
             {"segment_table",Json::Object{{"raw_first_counter",p.raw_segment_counter},{"segment_count",p.segments.size()},{"total_segments",p.segments.size()},
                 {"entries",std::move(segments)}}},{"alpha",std::move(alpha)}});
     }
+    auto ignored_colors=Json::array();
+    for(auto b:source.ignored_vertex_colors)ignored_colors.push_back(b);
     Json data=Json::Object{{"schema",partial?"bgs-scene-fo4-object-lod-partial/v1":"bgs-scene-fo4-object-lod/v1"},{"game","fallout4"},{"bs_version",130},
         {"source",assets::source_json(source.source)},{"provider_scope",source.provider_scope},{"root_block",source.root_block},{"parts",std::move(parts)},{"blocks",source.blocks},
+        {"ignored_vertex_colors",std::move(ignored_colors)},
         {"denominator",Json::Object{{"all_blocks",source.block_count},{"classified_blocks",source.block_count},{"all_shapes",source.parts.size()+source.omitted_parts.size()},
             {"supported_mesh_streams",source.parts.size()},{"skipped_mesh_streams",source.omitted_parts.size()}}},
-        {"scope","Compiled object LOD streams only; not individual REFRs. Source XYZ/UV and winding are unchanged; no new placement, atlas load or alpha evaluation"}};
+        {"scope","Compiled object LOD streams only; not individual REFRs. Source XYZ/UV and winding are unchanged; no new placement, atlas load or alpha evaluation; authored vertex-colour lanes are dropped and listed per shape"}};
     if(partial) {
         auto omitted=Json::array();
         for(const auto& o:source.omitted_parts) {
@@ -2118,7 +2954,7 @@ Json object_lod_json(const Fo4ObjectLod& source,bool partial) {
 Fo4ObjectLod load_fo4_object_lod(ResourceProvider& p,std::string_view key) {return load_object_lod(p,key,false);}
 Fo4ObjectLod load_fo4_object_lod_partial(ResourceProvider& p,std::string_view key) {return load_object_lod(p,key,true);}
 namespace {
-Json inspect_bs100_objects(ResourceProvider& provider,std::string_view game,std::string_view logical_bto,bool diagnostic_geometry) {
+Json inspect_bs100_objects(ResourceProvider& provider,std::string_view game,std::string_view logical_bto,bool diagnostic_geometry,bool partial=false) {
     if(game!="skyrim-se-classic"&&game!="skyrim-ng")throw Error("unsupported_game","BS100 object LOD requires an explicit Skyrim SE classic or NG input line");
     const auto logical=normalize_logical_path(logical_bto);
     if(!logical.starts_with("meshes/terrain/")||logical.find("/objects/")==std::string::npos||!logical.ends_with(".bto"))
@@ -2126,13 +2962,16 @@ Json inspect_bs100_objects(ResourceProvider& provider,std::string_view game,std:
     const auto file=provider.read(logical);
     if(!file)throw Error("missing_asset","Resource provider returned no BTO",Json::Object{{"logical_path",logical}});
     try {
-        assets::Parser parser(*file,assets::NifDialect::SkyrimSeClassicBs100);auto data=parser.skyrim_object_lod(game,diagnostic_geometry);
+        assets::Parser parser(*file,assets::NifDialect::SkyrimSeClassicBs100);auto data=partial?parser.skyrim_object_lod_partial(game):parser.skyrim_object_lod(game,diagnostic_geometry);
         data["source"]=assets::source_json(file->source);data["provider_scope"]=provider.scope();return data;
     }catch(const Error& e){throw Error(e.code(),e.what(),Json::Object{{"logical_path",logical},{"detail",e.context()}});}
 }
 }
 Json inspect_skyrim_object_lod(ResourceProvider& provider,std::string_view game,std::string_view key) {
     return inspect_bs100_objects(provider,game,key,false);
+}
+Json inspect_skyrim_object_lod_partial(ResourceProvider& provider,std::string_view game,std::string_view key) {
+    return inspect_bs100_objects(provider,game,key,false,true);
 }
 Json inspect_skyrim_classic_object_geometry(ResourceProvider& provider,std::string_view key) {
     return inspect_bs100_objects(provider,"skyrim-se-classic",key,true);

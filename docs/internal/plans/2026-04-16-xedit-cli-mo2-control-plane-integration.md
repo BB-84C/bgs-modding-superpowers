@@ -161,7 +161,7 @@ git commit -m "feat: pass xedit hook env through mo2 vfs launcher"
 
 Create `tests/xedit-cli/mo2-sandbox-launch-real.test.ps1` to validate against:
 
-- `D:\awesome-bgs-mod-master\.artifacts\mo2`
+- `<REPO_ROOT>\.artifacts\mo2`
 - profile `Default`
 
 It should verify that a real xEdit launch through control plane + VFS launcher:
@@ -207,7 +207,7 @@ git commit -m "feat: wire xedit launch through mo2 sandbox"
 
 Use the project-local MO2 sandbox only:
 
-- root: `D:\awesome-bgs-mod-master\.artifacts\mo2`
+- root: `<REPO_ROOT>\.artifacts\mo2`
 - profile: `Default`
 
 Expected:

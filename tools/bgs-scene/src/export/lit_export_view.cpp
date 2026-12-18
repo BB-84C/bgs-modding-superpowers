@@ -1,5 +1,6 @@
 #include "bgs_scene/lit_export_view.hpp"
 #include "../assets/lit_assembly_internal.hpp"
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
@@ -130,6 +131,17 @@ uint64_t validate_surface(const Surface& s,const LitSurfaceInputs& in,const LitE
                 export_channels(layer.projection.bindings,layer.textures);
             }
         }
+        if(const auto& third=two.third_layer) {
+            admit(explicit_cdb,"Third-layer preview requires Starfield sources");
+            const auto& b=third->blender;
+            if(b.use_vertex_mask)admit(r.color_count==n,"Third-layer mask requires authored RGBA");
+            unit(b.position);unit(b.effective_contrast_uniform);unit(b.mask_intensity);
+            admit(uint32_t(b.vertex_channel)<=3&&uint32_t(b.normal_mode)<=1,"Unknown third-layer blender control");
+            uv_owner(third->mask.projection.uv,s,r);export_mask(third->mask,ScalarMaskPurpose::blender);
+            const auto& layer=third->layer;
+            uv_owner(layer.projection.uv,s,r);unit(layer.projection.normal_strength);
+            export_transform(layer.projection.color_transform);export_channels(layer.projection.bindings,layer.textures);
+        }
         // Disabled owners still carry declared source semantics.
         uv_owner(two.blender_mask.projection.uv,s,r);uv_owner(two.detail_mask.projection.uv,s,r);
         if(explicit_cdb) {
@@ -143,12 +155,29 @@ uint64_t validate_surface(const Surface& s,const LitSurfaceInputs& in,const LitE
         if(explicit_cdb) {
             unit(in.material.normal_strength);export_transform(in.material.color_transform);
             export_channels(in.material.bindings,in.textures);
+            if(const auto& decal=in.material.decal) {
+                admit(s.material.preview_alpha_blend&&s.material.alpha==decal->overall_alpha&&
+                      (decal->normal_only()||(decal->write_mask&7u)==7u),"Invalid decal raster or mask");
+                if(!decal->opacity_path.empty()) {
+                    ScalarMaskInputs mask;
+                    mask.projection.purpose=ScalarMaskPurpose::decal_opacity;
+                    mask.projection.kind=ScalarMaskKind::texture;
+                    mask.projection.logical_path=decal->opacity_path;
+                    mask.texture=in.decal_opacity;
+                    export_mask(mask,ScalarMaskPurpose::decal_opacity);
+                }
+            }
+            admit(!in.decal_opacity||(in.material.decal&&!in.material.decal->opacity_path.empty()),
+                  "Unbound decal opacity texture");
             admit(same_source(in.material.base.source,s.material.source),"Export single-layer material source mismatch");
         }
     }
     if(explicit_cdb) {
         finite(s.material.alpha);
-        admit(s.material.z_test&&s.material.z_write&&!s.material.tes5_specular,"Starfield raster outside export domain");
+        const auto& m=s.material;
+        admit(m.z_test&&!m.tes5_specular&&(m.preview_alpha_blend?
+            !in.two_layer&&m.alpha_blend&&!m.alpha_test&&!m.z_write&&m.alpha>=0&&m.alpha<=1:m.z_write),
+            "Starfield raster outside export domain");
     }
     auto bytes=detail::export_add(detail::export_product(n,20),detail::export_product(in.frames.size(),28));
     bytes=detail::export_add(bytes,detail::export_product(s.indices.size(),4));
@@ -237,7 +266,12 @@ LitExportView make_lit_export_view(const LitExportScene& owner) {
                 // file is part of this asset's own required sources, so it stays a local
                 // origin and never becomes a foreign/CDB material.
                 if(owner.explicit_cdb)
-                    admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
+                    if(r.logical_material==starfield_unnamed_preview_material) {
+                        admit(same_source(s.material.source,asset.base.nif)&&!in.two_layer&&
+                            in.material.bindings[0].kind==LitBindingKind::authored_constant&&
+                            std::none_of(in.textures.begin(),in.textures.end(),[](const auto& t){return bool(t);}),
+                            "Unnamed material preview must be fileless and originate in its own NIF");
+                    } else admit(same_source(s.material.source,owner.cdb_source),"Export surface material source is not its explicit CDB");
                 else
                     admit(same_source(r.mesh_source,asset.base.nif)&&
                         (same_source(s.material.source,asset.base.nif)||

@@ -1,8 +1,72 @@
 import { expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { resolveViewCdb } from "../../src/zero-config.js";
+import { pruneFrozenCache, resolveViewCdb } from "../../src/zero-config.js";
+
+function scene() {
+  const workRoot = mkdtempSync(join(tmpdir(), "scene-cdb-"));
+  const dataPath = join(workRoot, "Data");
+  mkdirSync(dataPath);
+  writeFileSync(join(dataPath, "Starfield - Materials.ba2"), "archive");
+  const extract = async (_exe: string, _input: string, out: string) => {
+    mkdirSync(join(out, "materials"));
+    writeFileSync(join(out, "materials", "materialsbeta.cdb"), "BETH0000");
+  };
+  return { workRoot, dataPath, game: "starfield", extract, archiveTool: "unused" };
+}
+
+it("keeps a cold CDB alive during periodic eviction until the view releases it", async () => {
+  const options = scene();
+  let release = () => {};
+  try {
+    const cdb = await resolveViewCdb({ ...options, retain: (done: () => void) => { release = done; } });
+    const sweep = () => pruneFrozenCache(options.workRoot, new Set(), { maxBytes: 0 });
+    expect(sweep()).toEqual([]);
+    expect(existsSync(cdb!.path)).toBe(true);
+    release();
+    expect(sweep()).toHaveLength(1);
+  } finally { release(); rmSync(options.workRoot, {recursive:true, force:true}); }
+});
+
+it("isolates a concurrent view rather than reusing an unleased CDB path", async () => {
+  const options = scene();
+  const privateRoot = join(options.workRoot, "parallel-view");
+  mkdirSync(privateRoot);
+  let release = () => {};
+  try {
+    const shared = await resolveViewCdb({ ...options, retain: done => { release = done; } });
+    const other = await resolveViewCdb({ ...options, privateRoot });
+    expect(other?.path).toContain(privateRoot);
+    expect(other?.sha256).toBe(shared?.sha256);
+    release();
+    pruneFrozenCache(options.workRoot, new Set(), { maxBytes: 0 });
+    expect(existsSync(shared!.path)).toBe(false);
+    expect(existsSync(other!.path)).toBe(true);
+  } finally { release(); rmSync(options.workRoot, {recursive:true, force:true}); }
+});
+
+it("retries a transient Windows publish denial and names a persistent one", async () => {
+  const options = scene();
+  const denied = () => { throw Object.assign(new Error("sharing violation"), { code: "EPERM" }); };
+  try {
+    const publish = vi.fn(denied as (from: string, to: string) => void).mockImplementationOnce(denied).mockImplementationOnce(renameSync);
+    const cdb = await resolveViewCdb({ ...options, publish });
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(existsSync(cdb!.path)).toBe(true);
+    writeFileSync(join(options.dataPath, "Starfield - Materials.ba2"), "changed");
+    await expect(resolveViewCdb({ ...options, publish: denied })).rejects.toThrow(/CDB.*EPERM.*cdb-/);
+  } finally { rmSync(options.workRoot, {recursive:true, force:true}); }
+});
+
+it("identifies an already-present incomplete target instead of masking it as a lock", async () => {
+  const options = scene();
+  try {
+    const first = await resolveViewCdb(options);
+    rmSync(first!.path);
+    await expect(resolveViewCdb(options)).rejects.toThrow(/incomplete.*cdb-/i);
+  } finally { rmSync(options.workRoot, {recursive:true, force:true}); }
+});
 
 it("uses explicit CDB unchanged and only auto-resolves Starfield sessions", async () => {
   const extract = vi.fn();

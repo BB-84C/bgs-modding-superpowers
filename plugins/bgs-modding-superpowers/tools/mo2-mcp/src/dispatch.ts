@@ -1,8 +1,9 @@
 /** Central MCP tool-call dispatch: lookup -> schema validation -> rules -> handler. */
 import { getTool } from "./tool-registry.js";
+import { OBSERVER_TOOL } from "./observer-lane.js";
 import { hashArgs } from "./audit.js";
 import { runRules, hasBlocking } from "./pipeline/rules.js";
-import { BindingRequiredError, bindingSnapshot } from "./binding.js";
+import { BindingManager, BindingRequiredError, bindingSnapshot } from "./binding.js";
 import { BrokerEnrichedError } from "./broker-error.js";
 import { CrossProfileMutationError } from "./profile-guard.js";
 import { FomodChoicesRequiredError } from "./fomod-required-error.js";
@@ -105,10 +106,11 @@ export async function dispatchToolCall({
   // bound view when a bind is imminent, and mo2_session's own bind/unbind
   // operations are serialized by BindingManager.bindQueue so chaining one
   // after an in-flight bind is safe (it just appends to the queue).
-  if (ctx.binding && bindingSnapshot(ctx).state === "binding") {
+  const observer = tool.name === OBSERVER_TOOL && tool.tier === "T1";
+  if (!observer && ctx.binding && bindingSnapshot(ctx).state === "binding") {
     await ctx.binding.awaitSettled();
   }
-  if (!isBindingExemptTool(tool.name) && bindingSnapshot(ctx).state !== "bound") {
+  if (!observer && !isBindingExemptTool(tool.name) && bindingSnapshot(ctx).state !== "bound") {
     const env = notBoundEnvelope(ctx);
     await ctx.audit.log({
       ts: new Date().toISOString(),
@@ -123,7 +125,10 @@ export async function dispatchToolCall({
     return { content: [jsonText(env)] };
   }
 
-  const findings = await runRules(rules, tool.name, ctx, validatedArgs);
+  // Opaque target IDs must not be interpreted against the unrelated bound instance.
+  // Preserve the normal schema, remaining rules and audit; the host governs observer target rights.
+  const callCtx = observer ? { ...ctx, binding: new BindingManager() } : ctx;
+  const findings = await runRules(rules, tool.name, callCtx, validatedArgs);
   if (hasBlocking(findings)) {
     const blocking = findings.find((f) => f.decision === "block")!;
     await ctx.audit.log({
@@ -142,7 +147,7 @@ export async function dispatchToolCall({
   }
 
   try {
-    const result = await tool.handler(validatedArgs, ctx);
+    const result = await tool.handler(validatedArgs, callCtx);
     const mode = validatedArgs.mode as "plan" | "apply" | undefined;
     const resultObj = result as
       | { ok?: boolean; result?: { plan_id?: string; snapshot_id?: string } }

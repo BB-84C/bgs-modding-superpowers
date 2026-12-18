@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Copy Creation Club files from an MO2 overwrite/source directory into one MO2 mod folder per detected CC prefix.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
-  python scripts/install-cc-as-mods.py --mo2-root "D:/Starfield MO2" --game starfield --dry-run
+  python scripts/install-cc-as-mods.py --mo2-root "<MO2_ROOT>" --game starfield --dry-run
   python scripts/install-cc-as-mods.py --mo2-root "D:/MO2-Skyrim" --game skyrimse --suffix "-creation"
   python scripts/install-cc-as-mods.py --mo2-root "D:/MO2-FO4" --game fallout4 --source-dir "D:/MO2-FO4/overwrite" --target-dir "D:/MO2-FO4/mods"
 

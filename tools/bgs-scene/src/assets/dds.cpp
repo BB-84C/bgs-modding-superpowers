@@ -36,7 +36,8 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
     const bool unknown_caps=(!cube_or_volume&&(caps2||caps3||caps4||reserved))!=0;
     auto t=std::make_shared<DdsTexture>();t->file=std::move(file);t->width=width;t->height=height;t->srgb_tagged=false;
     t->cube_or_volume=cube_or_volume;t->unknown_caps=unknown_caps;
-    uint32_t block_bytes=0;
+    uint32_t block_bytes=0, pixel_bytes=4;
+    bool unsupported_auxiliary=false;
     // Byte lane of each output channel and whether the payload must be repacked: an
     // explicit-channel 32-bit header may place R,G,B,A in any byte order.
     std::array<int,4> swizzle{0,1,2,3};
@@ -47,6 +48,7 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
         else if(fourcc==0x35545844)t->format=TextureFormat::Bc3,block_bytes=16;
         else if(lit&&fourcc==0x55344342)t->format=TextureFormat::Bc4Unorm,block_bytes=8;
         else if(lit&&fourcc==0x53354342)t->format=TextureFormat::Bc5Snorm,block_bytes=16;
+        else if(fourcc==0x55354342)t->format=TextureFormat::Bc5Unorm,block_bytes=16; // legacy BC5U
         else if(fourcc==0x32495441)t->format=TextureFormat::Bc5Snorm,block_bytes=16;
         else if(fourcc==0x30315844) {
             // Read the entire extension before classifying support. A short DX10
@@ -57,6 +59,7 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
             // BC1/2/3/4/5/6H/7, UNORM and SRGB: the payload is the authored slice,
             // so the pair only differs in the sRGB tag.
             switch(format) {
+                case 28: case 29: t->format=TextureFormat::Rgba8;break;
                 case 71: case 72: t->format=TextureFormat::Bc1;block_bytes=8;break;
                 case 74: case 75: t->format=TextureFormat::Bc2;block_bytes=16;break;
                 case 77: case 78: t->format=TextureFormat::Bc3;block_bytes=16;break;
@@ -66,7 +69,7 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
                 case 98: case 99: t->format=TextureFormat::Bc7;block_bytes=16;break;
                 default: fail("unsupported_format","DDS DXGI format",128,"Unclassified DXGI format");
             }
-            t->srgb_tagged=(format==72||format==75||format==78||format==99);
+            t->srgb_tagged=(format==29||format==72||format==75||format==78||format==99);
             if(dimension!=3)fail("unsupported_format","DDS resource dimension",132,"Only DX10 TEXTURE2D (3) is covered");
             if(misc)fail("unsupported_format","DDS misc flags",136,"DX10 cubes and unknown resource misc flags are not covered");
             if(array_size!=1)fail("unsupported_format","DDS array size",140,"Only one DX10 2D resource is covered");
@@ -80,6 +83,14 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
         }
         else fail("unsupported_format","DDS fourCC",84,"Unclassified legacy compressed fourCC");
         if(pf&~5u)fail("unsupported_format","DDS pixel flags",80,"Unknown compressed pixel-format flags");
+    } else if(lit&&!fourcc&&red==0xff&&
+              ((pf==0x80000&&bits==32&&green==0xff00&&blue==0xff0000&&alpha==0xff000000)||
+               (pf==0x20000&&bits==8&&!green&&!blue&&!alpha))) {
+        // Character chargen uses legacy BUMPDUDV and LUMINANCE pages. Neither
+        // is BC5/BC4: validate every byte, then let the exporter's existing
+        // channel-role fallback unbind it without losing the real color page.
+        pixel_bytes=bits/8;
+        unsupported_auxiliary=true;
     } else {
         if(pf!=0x41||bits!=32)
             fail("unsupported_format","DDS channel layout",80,"Only 32-bit explicit-channel DDS is covered");
@@ -100,18 +111,22 @@ std::shared_ptr<const DdsTexture> parse_dds(std::shared_ptr<const FileData> file
         const bool identity=lr==0&&lg==1&&lb==2&&la==3;
         if(fourcc)fail("malformed_input","DDS fourCC",84,"Explicit-channel layout has nonzero fourCC");
         t->format=TextureFormat::Rgba8;
-        if((flags&8)&&pitch!=checked_multiply(width,4,"RGBA row pitch"))fail("unsupported_format","DDS row pitch",20,"Padded RGBA rows not covered");
         swizzle={lr,lg,lb,la};
         repack=!identity;
     }
-    size_t end=t->header_bytes;uint32_t w=width,h=height;    for(uint32_t level=0;level<mip_count;++level) {
-        const size_t row=block_bytes?checked_multiply((w+3)/4,block_bytes,"DDS block row"):checked_multiply(w,4,"DDS RGBA row");
+    if(!block_bytes&&(flags&8)&&pitch!=checked_multiply(width,pixel_bytes,"DDS row pitch"))
+        fail("unsupported_format","DDS row pitch",20,"Padded uncompressed rows not covered");
+    size_t end=t->header_bytes;uint32_t w=width,h=height;
+    for(uint32_t level=0;level<mip_count;++level) {
+        const size_t row=block_bytes?checked_multiply((w+3)/4,block_bytes,"DDS block row"):checked_multiply(w,pixel_bytes,"DDS pixel row");
         const size_t size=checked_multiply(row,block_bytes?(h+3)/4:h,"DDS mip bytes");
         if(level==0&&block_bytes&&(flags&0x80000)&&pitch!=size)fail("malformed_input","DDS linear size",20,"Top mip linear size disagrees with payload layout");
         r.require(size);t->mips.push_back({w,h,uint32_t(row),end,size});r.skip(size);end+=size;
         w=std::max(1u,w/2);h=std::max(1u,h/2);
     }
     if(r.remaining())fail("malformed_input","DDS EOF",end,"Bytes remain after the declared mip chain");
+    if(unsupported_auxiliary)throw Error("unsupported_format","DDS format does not match the lit channel role",
+        Json::Object{{"pixel_flags",pf},{"bits",bits}});
     if(repack) {
         // The package ships the authored bytes with their own source identity, so the
         // byte order is a decode-time property rather than a rewrite.
@@ -225,7 +240,7 @@ Json sample_probe(const DdsTexture& t,Vec2 uv,const LocalMaterial& m) {
 namespace bgs::scene {
 namespace {
 void validate_mask_purpose(ScalarMaskPurpose purpose) {
-    if(purpose!=ScalarMaskPurpose::blender&&purpose!=ScalarMaskPurpose::global_detail)
+    if(purpose!=ScalarMaskPurpose::blender&&purpose!=ScalarMaskPurpose::global_detail&&purpose!=ScalarMaskPurpose::decal_opacity)
         throw Error("invalid_arguments","Unknown scalar mask purpose");
 }
 }
@@ -262,7 +277,8 @@ DdsTexture read_lit_dds(const FileData& file,LitRole role) {
 }
 
 std::array<float,4> probe_lit_texel(const DdsTexture& t,LitRole role,uint32_t level,uint32_t x,uint32_t y) {
-    assets::require_role(t.format,role);
+    const bool unorm_normal=role==LitRole::normal&&t.format==TextureFormat::Bc5Unorm;
+    if(!unorm_normal)assets::require_role(t.format,role);
     if(level>=t.mips.size())throw Error("invalid_arguments","Lit DDS mip index out of range");
     const auto& mip=t.mips[level];
     if(x>=mip.width||y>=mip.height)throw Error("invalid_arguments","Lit DDS texel coordinate out of range");
@@ -282,8 +298,12 @@ std::array<float,4> probe_lit_texel(const DdsTexture& t,LitRole role,uint32_t le
     const auto block=std::span<const uint8_t>(t.file->bytes).subspan(offset,block_bytes);
     const uint32_t pixel=(y%4)*4+x%4;
     const bool normal=role==LitRole::normal;
-    const float red=assets::rgtc_texel(block.first(8),pixel,normal);
-    const float green=normal?assets::rgtc_texel(block.subspan(8,8),pixel,true):0.0f;
+    const float red=assets::rgtc_texel(block.first(8),pixel,normal&&!unorm_normal);
+    const float green=normal?assets::rgtc_texel(block.subspan(8,8),pixel,!unorm_normal):0.0f;
+    if(unorm_normal) {
+        const float x=red*2-1,y=green*2-1;
+        return {x,y,std::sqrt(std::max(0.f,1-x*x-y*y)),1};
+    }
     return {red,green,0,1};
 }
 } // namespace bgs::scene

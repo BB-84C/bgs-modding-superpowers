@@ -4,6 +4,53 @@ import { deflateSync } from "node:zlib";
 import * as smoke from "../../scripts/release-smoke.mjs";
 const { checkPng, checkReceipt } = smoke;
 
+test("release transport preserves the entire deployment row and rejects wrong entrypoints", () => {
+  const base = process.cwd();
+  const env = { TEMP: base, TMP: base, TMPDIR: base, BGS_SCENE_WORK_ROOT: base,
+    BGS_XEDIT_SESSION_REGISTRY: base, BGS_SCENE_VIEW_CACHE: "on", EMPTY: "", CUSTOM: "exact" };
+  const config = { transport: "stdio", command: process.execPath, args: [process.execPath], cwd: base,
+    env, startupTimeoutMs: 60000, toolCallTimeoutMs: 600000 };
+  const options = smoke.deployedTransport(config, process.execPath);
+  assert.deepEqual(options.env, env);
+  assert.equal(options.env.TEMP, options.env.BGS_SCENE_WORK_ROOT);
+  assert.equal(options.cwd, base);
+  const host = smoke.hostTransport(options, () => ({ Path: 'retained', EMPTY: 'parent', TEMP: 'parent' }));
+  assert.deepEqual(host.env, { Path: 'retained', ...env });
+  assert.deepEqual(options.env, env, 'host variables must not enter the deployment receipt');
+  assert.equal(host.command, config.command);
+  assert.deepEqual(options.args, config.args);
+  assert.throws(() => smoke.deployedTransport(config, base), /entrypoint/);
+  assert.throws(() => smoke.deployedTransport({ ...config, env: { ...env, tmp: "different" } }, process.execPath), /ambiguous/);
+});
+
+test("repeat trial starts literally, then move the captured rig by one native cell", () => {
+  const session = "xs_fixture";
+  assert.deepEqual(smoke.trialStart("starfield-eleos-stream", session), { session,
+    worldspace: "Starfield.esm:0017910E", grid: [0, 0, 0, 0], stream: true, windowSize: 1, width: 320, height: 180 });
+  assert.deepEqual(smoke.trialStart("tes5-ng-default-stream", session), {
+    session, worldspace: "0000003C", grid: [4, -12, 6, -10], stream: true });
+  assert.deepEqual(smoke.trialStart("fo4-mo2-esl-edit", session), { session, cell: "00001E53", width: 1280, height: 720 });
+  const camera = { eye: [22528,-92,43008], look_at: [23328,-120,43008], up: [0,1,0], fov: 68 };
+  assert.deepEqual(smoke.crossCamera(camera, 4096), { ...camera, eye: [26624,-92,43008], look_at: [27424,-120,43008] });
+  assert.equal(smoke.crossCamera(camera, 100).eye[0], 22628);
+});
+
+test("a delayed start is polled by its own id and recovers its original receipt without relaunching", async () => {
+  const sessionId = "sc_abcd";
+  const first = { sessionId, data: { status: "starting", phase: "roster", elapsedSeconds: 12 } };
+  const calls = [];
+  const rpc = async (name, args) => {
+    calls.push([name, args]);
+    return name === "scene_status" ? { sessionId, data: { session: { status: "ready" } } } :
+      { sessionId, data: { cell: { asset_source: "mo2:fixture:profile" }, worker: { start: { pid: 123 } } } };
+  };
+  const result = await smoke.readyStart(first, rpc);
+  assert.equal(result.data.cell.asset_source, "mo2:fixture:profile");
+  assert.deepEqual(calls, [["scene_status", { session: sessionId }], ["scene_start", { session: sessionId }]]);
+  await assert.rejects(smoke.readyStart(first, async () => ({ sessionId: "sc_abce", data: { status: "ready" } })), /session/);
+  await assert.rejects(smoke.readyStart(first, async () => ({ sessionId, data: { status: "failed" } })), /failed/);
+});
+
 function chunk(name, data) {
   const header = Buffer.alloc(8);
   header.writeUInt32BE(data.length);

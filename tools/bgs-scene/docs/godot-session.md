@@ -45,7 +45,7 @@ Starfield 两条明确选中、STAT base 的 REFR，经完整来源、CPU 包、
 原始资源、游戏安装、存档、临时目录和云盘都不能成为会话输出。保护目录由调用方显式
 提供；路径守卫不认证所有权，也不是 OS sandbox 或对恶意同机写者的 no-follow 事务。
 
-当前 worker 产品闭包为以下九份文件，保持 `res://` 相对位置：
+常驻 worker 的 shader 和其 include 都属于产品闭包，保持 `res://` 相对位置：
 
 ```text
 project.godot
@@ -56,7 +56,11 @@ scene_runtime.gd
 scene_capture_config.gd
 scene_package_validation.gd
 scene_json_admission.gd
+scene_residency_capture.gd
+scene_residency_package.gd
+scene_cell_residency.gd
 bgs_preview.gdshader
+position_contrast.gdshaderinc
 ```
 
 有限入口另用 `scene_import.gd`，其当前产品闭包共七份，详见
@@ -65,6 +69,35 @@ bgs_preview.gdshader
 `prepare_tests.py` 根据所选 suite 根、字面资源引用与已声明依赖生成闭包和
 `test-plan.json`；默认选择不等于全测试选择。以当次 manifest 的实际名单和 pins 为准。
 不从源码 checkout 启动引擎，不继承旧 `.godot` 缓存。
+
+### Starfield 室内分层材质
+
+`fixed-opaque-two-layer-v1` 保持一个 PositionContrast 阶段；`fixed-opaque-n-layer-v1`
+接收恰好三层和两个有序阶段。后一个阶段以第一个阶段的复合结果为输入。两者共享
+[`position_contrast.gdshaderinc`](../godot/position_contrast.gdshaderinc) 与
+[数值向量](position-contrast-v1-vectors.json)。每层和每张 mask 均验证实际 UV 流；
+各阶段独立选择 RGBA 通道和作用的材质分量，禁用的 vertex/detail 因子取 1。
+
+三层使用独立的 Forward+ 不透明变体：15 个材质纹理槽、2 个 blender mask 和
+1 个 global detail mask，无额外 emissive 槽。纹理描述符和采样器状态不是同一预算。
+Ready 的 `setup.layered_materials` 给出实际选用的表面数、RendererDevice 的限制读回
+以及变体状态；不能接入时仍用该材质自身的 Layer0（保留其 UV、色彩和纹理），不会
+丢掉表面。报告的负 per-stage limit 代表驱动没有给出该限制，不是物理纹理数。
+
+### 批量机位抓图
+
+`scene_capture` 的 `poses` 接收 1–8 个绝对 `{eye,look_at,fov?}`。一个常驻包 IPC
+`capture` 传 `poses`（同时要求 `compact:true` 和 `fast:true`），消耗一个 request
+sequence、按张计 capture budget。整批在第一张之前过输入、数量和累计输出预算；按
+数组顺序逐帧渲染、校验 RGBA8 pin、无损编码，然后返回 `data.frames`。真实 GPU
+或输出故障不会以成功的部分列表返回。用完恢复采用的 eye、look_at、span、up
+及透视 FOV，不增状态 revision；可选 FOV 只对这一帧生效。不要在已经启动的旧版
+worker 上假定支持，ready `setup.max_capture_poses` 是能力信号。
+
+批量输出是文件，不含 inline PNG；`out` 的每张复制结果单独标注，未复制的原路径
+随 `scene_close` 清理。单张不传 `poses` 时保留原行为。`scene_camera` 的 `ipc`
+与 `phase_us` 分别记录传输和 worker 相机应用核验耗时；worker 数据是 IPC wait 的
+组成部分，不加到总耗时第二次。
 
 ## 2. 启动配置与父控边界
 
@@ -197,13 +230,15 @@ scene 三字段必须与已载包完全对应。每次明确填写实际下一�
 | op | payload 精确形状 | 采用与绘制 |
 |---|---|---|
 | `state.get` | `{}` | 返回当前采用值和实际 runtime members，不修改或绘制 |
-| `state.apply` | `expected_state_revision`，以及 `camera`、`placements` 至少一个 | 先验证完整候选，再应用绝对状态；成功 revision+1，不自动截图 |
-| `capture` | 只有 `expected_state_revision` | 捕获当前实际状态，不修改相机/实例、不重新上传 |
+| `state.apply` | `expected_state_revision`，以及 `camera`、`placements` 至少一个；可选 `compact` 布尔 | 验证后应用绝对状态；只移动相机时复用已验证的 placement；成功 revision+1，不自动截图 |
+| `capture` | `expected_state_revision`；可选 `compact` 布尔 | 捕获当前实际状态，不修改相机/实例、不重新上传 |
 | `session.close` | `{}` | 发布响应及 closed，随后请求正常退出 |
 
 camera 必须完整包含 `eye/look_at/up` 三分量数组及正 `span`。它是 source preview
 坐标中的绝对正交相机，span 是垂直范围，水平范围由画幅比决定；eye 与 look_at 不重合，
 up 非零且不平行视线。placements 是已知 `instance_id` 到 16 分量矩阵数组的非空对象。
+新 worker 在 ready 的 `setup.compact_interaction_receipts` 声明支持精简回执。交互式镜头及截图用此能力：仅返回相机、状态版本、画质、校验的 draw 数和截图钉，不重复序列化整份网格/实例列表。`state.get`、默认协议以及记录更新仍可读完整状态。底层 `capture` 默认保留诊断/彩色双绘制和 PNG 解码逐字节核对。新版 MCP 的 `scene_capture` 默认请求单次彩色绘制，Python 校验实际 RGBA8 的尺寸与 SHA-256 后用 zlib level 1 输出无损 PNG。`diagnostic: true` 可明确请求原来的审计；不纂造 `covered` 或 `invalid` 数字。`delivery: "file"` 只返回 host-local 路径和钉；需要跨机器查看时仍可默认 inline；文件要跨 `scene_close` 保存就另给 `out`。`phase_us` 分列 worker 诊断、编码/解码、Python 校验/编码和 worker 请求往返；MCP 另报文件复制/发布及 inline base64。截图回执的 `render_performance` 记录 viewport CPU/GPU 渲染时间、draw calls 和 Godot 进程显存；手动绘制模式下 `engine_fps` 是引擎循环计数，**不是画面帧率**，也不等同于 MCP 往返耗时。
+
 矩阵为 row-major、column-vector、有限 f32、仿射末行 `[0,0,0,1]`、正行列式。
 平移位于索引 3/7/11，不是 Euler 或增量命令。
 
