@@ -142,6 +142,26 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(order[:3], [center, (3,-2), (4,-2)])
         self.assertLess(order.index((3,-3)), order.index((1,-3)))
 
+    def test_starfield_prepares_whole_next_strip_even_at_startup(self):
+        from exterior_stream import starfield_lookahead, starfield_priority
+        center = (-2, -2)
+        near = window(center, 3)
+        forward = starfield_lookahead(center, 3, (0,1), True)
+        order = sorted(near | set(forward), key=lambda p:starfield_priority(p, center, (0,1), True))
+        self.assertLess(order.index((-2,0)), order.index((-3,-3)))
+        for step in ((1, 0), (0, -1), (-1, -1)):
+            following = tuple(a+b for a, b in zip(center, step))
+            want = window(following, 3) - window(center, 3)
+            self.assertEqual(set(starfield_lookahead(center, 3, step, True)), want)
+
+    def test_predicts_first_crossed_boundary_inside_current_cell(self):
+        from exterior_stream import starfield_next_step
+        # Same heading, different location relative to a corner.
+        self.assertEqual(starfield_next_step([-149, 107, 162], [-124, 87, 119]), (0, 1))
+        self.assertEqual(starfield_next_step([-109, 105, 99], [-84, 85, 56]), (1, 0))
+        self.assertEqual(starfield_next_step([-2, 90, 5], [-2, 60, 5]), (0, 0))
+        self.assertEqual(starfield_next_step([241, 100, -245], [182, 100, -310]), (-1, 0))
+
     def test_turn_preempts_old_exports_and_runs_center_before_the_frontier(self):
         from concurrent.futures import CancelledError
         started, arrived = threading.Event(), threading.Event()

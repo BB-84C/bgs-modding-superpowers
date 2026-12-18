@@ -2108,7 +2108,7 @@ func _prepare_package_texture(row: Dictionary, files: Dictionary, package_dir: S
 		level_zero = bytes.size()
 	var payload := bytes if level_zero == bytes.size() else bytes.slice(0, level_zero)
 	var view_key := ""
-	if _stream_directory.is_empty() and _terrain_source == "btd_surface":
+	if _terrain_source == "btd_surface":
 		# Hash the actual bytes, not untrusted metadata. Identical bytes can still
 		# require a different upload (e.g. punch-through vs opaque BC1).
 		view_key = JSON.stringify([_sha(payload), int(row.width), int(row.height), format,
@@ -2339,6 +2339,7 @@ func _resident_actor_parts() -> Dictionary:
 var _stream_cell_seen: Dictionary = {}
 var _stream_cell_normal_rids: Dictionary = {}
 var _stream_mounted_sha := ""
+var _stream_cost := {}
 var _stream_reused: Array = []
 
 
@@ -2391,7 +2392,12 @@ func _stream_mount_btd(key: String, spec: Dictionary) -> void:
 		_surface_cache.clear()
 		_material_cache.clear()
 		_package_images.clear()
+		var before := _reused_texture_views
+		var total_us := Time.get_ticks_usec()
+		_stream_cost = {"decode":0, "upload":0, "mount":0}
 		_load_objects(pin, _stream_cell_seen[key], _stream_cell_roots[key], key)
+		_stream_cost["total"] = Time.get_ticks_usec() - total_us
+		_stream_cost["reused_textures"] = _reused_texture_views - before
 		if _fail_code != 0:
 			return
 		_stream_cell_normal_rids[key].append_array(_owned_normal_rids)
@@ -2434,6 +2440,7 @@ func _stream_apply(message: Dictionary) -> void:
 	if message.has("btd_update"):
 		_stability.dirty = true
 	_stream_mounted_sha = ""
+	_stream_cost = {}
 	_stream_reused = []
 	for key in message.get("drop", []):
 		if _stream_cell_roots.has(key):
@@ -2454,6 +2461,10 @@ func _stream_apply(message: Dictionary) -> void:
 	var entries: Dictionary = message.get("mount", {})
 	if _terrain_source == "btd_surface":
 		if message.has("btd_update"):
+			# Weak texture views live only while a mounted cell still owns them.
+			for view_key in _finite_texture_views.keys():
+				if _finite_texture_views[view_key].get_ref() == null:
+					_finite_texture_views.erase(view_key)
 			var update: Dictionary = message.btd_update
 			if _btd_node == null or update.get("center", []) != message.center:
 				_fail("btd_center", 65)
@@ -2775,7 +2786,7 @@ func _stream_process() -> void:
 			"camera": _applied_camera, "ground": _pose_ground, "resident_keys": _stream_cell_roots.keys(),
 			"btd_sha256": _btd_sha, "btd_center": _btd_center,
 			"reused_references": _stream_reused,
-			"mounted_sha256": _stream_mounted_sha, "grass_cells": _stream_grass_frame})
+			"mounted_sha256": _stream_mounted_sha, "package_us": _stream_cost, "grass_cells": _stream_grass_frame})
 
 
 func _begin_pose() -> void:
@@ -3348,6 +3359,11 @@ func _pinned(pin: Dictionary, code: String) -> PackedByteArray:
 
 
 func _tick(stage: String, started_us: int) -> void:
+	# Wall time on the consumer's critical path. Independent worker tasks
+	# overlap; never sum their CPU times or double-count pkg_build children.
+	if not _stream_cost.is_empty() and stage.begins_with("pkg_"):
+		var phase := "upload" if stage == "pkg_textures" else ("mount" if stage == "pkg_build" else "decode")
+		_stream_cost[phase] += Time.get_ticks_usec() - started_us
 	if not _profile_on:
 		return
 	_prof[stage] = int(_prof.get(stage, 0)) + (Time.get_ticks_usec() - started_us)

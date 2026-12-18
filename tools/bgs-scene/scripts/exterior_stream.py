@@ -38,27 +38,32 @@ def starfield_frontier(center, size, step):
     return sorted(front, key=lambda cell: starfield_priority(cell, center, step))
 
 
+def starfield_next_step(eye, look):
+    """Which grid line does this ray meet first? Includes turns inside a cell."""
+    crossing = []
+    for p, v in ((eye[0], look[0]-eye[0]), (-eye[2], eye[2]-look[2])):
+        edge = (math.floor(p/100) + int(v > 0))*100
+        crossing.append(((edge-p)/v if v else math.inf, int(v>0)-int(v<0)))
+    first = min(t for t,_ in crossing)
+    return tuple(sign if t == first else 0 for t,sign in crossing)
+
+
 def starfield_lookahead(center, size, step, bootstrap):
-    """Warm the next edge plus a narrow forward lane, never a second full square."""
-    ahead = starfield_frontier(center, size, step)
-    if not bootstrap and size >= 3 and step != (0, 0):
-        # Cover two successive near-window radii. In the default 3×3 window
-        # this costs at most two extra cells, not two more rows of neighbours.
-        for i in range(size//2 + 2, 5):
-            ahead.append((center[0]+i*step[0], center[1]+i*step[1]))
-    return ahead
+    # A complete next strip is more useful than speculative work up to four
+    # cells away. Mount it hidden; only the normal window promotion shows it.
+    return starfield_frontier(center, size, step)
 
 
 def starfield_priority(cell, center, step, bootstrap=False):
     dx, dy = cell[0]-center[0], cell[1]-center[1]
     if not (dx or dy):
         return (0,)
-    # A look direction is not velocity. On entry warm the closest forward
-    # neighbours before committing a worker to a distant speculative cell.
-    if not bootstrap and step != (0, 0):
-        for i in range(1, 5):
-            if (dx, dy) == (i*step[0], i*step[1]):
-                return (1, i)
+    # Warm the route itself before rear corners, including on startup.
+    if step != (0, 0):
+        if (dx,dy) == step:
+            return (1, 1)
+        if (dx,dy) == (2*step[0],2*step[1]):
+            return (1, 2)
     # Prefer the forward half at equal distance, with stable turn behaviour.
     return (3, dx*dx + dy*dy, -(dx*step[0]+dy*step[1]), abs(dy), cell)
 
@@ -825,10 +830,15 @@ class StarfieldWindow:
         def checkpoint():
             if cancel.is_set():
                 raise CancelledError()
+        freeze_s = 0.0
+        renderer_us = dict(decode=0, upload=0, mount=0, total=0, reused_textures=0)
         def freeze(paths):
+            nonlocal freeze_s
+            before = time.monotonic()
             with self.sources_lock:
                 checkpoint()
                 self.freeze(paths)
+            freeze_s += time.monotonic() - before
         args = SimpleNamespace(**vars(self.args), cell_cancel=cancel)
         with self.lock:
             if cell not in self.wanted:
@@ -855,6 +865,7 @@ class StarfieldWindow:
                 water,water_refs=starfield_water_sources(pipe,self.args.file,self.args.worldspace,(*cell,*cell),water_rows,
                                                         self.args.water_file_for_id,include_planes=False)
         models, instances, _, _ = W.build_cell_scene(rows, full_form_ids=True, water_deferred=[])
+        roster_s = time.monotonic() - started
         requested = {row['refr'].lower() for row in instances}
         reused = set()
         with self.lock:
@@ -891,6 +902,8 @@ class StarfieldWindow:
                     ack = self.request(op='update', mount={self.key(cell): {'packages':[pin], 'hidden':True}})
                     if ack.get('mounted_sha256') != pin['sha256']:
                         raise RuntimeError('renderer did not confirm the package SHA')
+                    for k in renderer_us:
+                        renderer_us[k] += ack['package_us'][k]
                     self.roots.add(cell)
                 else:
                     # This export finished after a direction change; it was never offered to Godot.
@@ -930,7 +943,14 @@ class StarfieldWindow:
                 'placements':len(reused)+sum((q.get('counts') or {}).get('instances',0) for q in parts),
                 'packages':len(parts),'water':water['water_projected_approx'],'export_s':round(sum(q['elapsed_s'] for q in parts),3),
                 'ready_s':round(time.monotonic()-started,3)}
-            return {**stats, "timings": {k:stats[k] for k in ("eligible", "placements", "packages", "export_s", "ready_s")}}
+            timings = {k:stats[k] for k in ('eligible', 'placements', 'packages', 'export_s', 'ready_s', 'reused_references')}
+            # export_s includes discovery + materialization. native_s only counts
+            # native final export, not freeze_s or the optional discovery scans.
+            timings.update(roster_s=round(roster_s, 3), freeze_s=round(freeze_s, 3),
+                           native_s=round(sum(q.get('native_export_s', 0) for q in parts), 3),
+                           reused_textures=renderer_us['reused_textures'],
+                           **{k+'_s':round(renderer_us[k]/1_000_000, 4) for k in ('decode','upload','mount','total')})
+            return {**stats, 'timings':timings}
         except CancelledError:
             raise
         except BaseException:
@@ -964,14 +984,9 @@ class StarfieldWindow:
         center = camera_cell(pose['camera']['eye'], 100)
         with self.lock:
             previous = self.previous
-            direction = None
-            if previous is None:
-                look,eye=pose['camera']['look_at'],pose['camera']['eye']
-                dx,dy=look[0]-eye[0],eye[2]-look[2]
-                if self.size > 1 and min(abs(dx),abs(dy)) >= 0.5*max(abs(dx),abs(dy)):
-                    direction=(dx,dy)
-                else:
-                    direction=(dx,0) if abs(dx)>=abs(dy) else (0,dy)
+            eye, look = pose['camera']['eye'], pose['camera']['look_at']
+            direction = starfield_next_step(eye, look)
+            prior_step = self.cache.step
             self.pose,self.previous=pose,center
             move=self.cache.move(center,self.size,direction=direction)
             state=self.cache.snapshot()
@@ -984,6 +999,10 @@ class StarfieldWindow:
             if center != previous:
                 next_mesh, mesh_hit = self.rings.select(center, self.cache.step, self.contains,
                                                        initial=previous is None)
+            elif direction != prior_step and any(direction):
+                ahead = tuple(a+b for a,b in zip(center, direction))
+                if self.contains(ahead):
+                    self.rings.prepare(ahead)
             reply,_=self.sync(force=True)
         if center not in self.mounted:
             if not self.cache.wait_for(center, 460):
