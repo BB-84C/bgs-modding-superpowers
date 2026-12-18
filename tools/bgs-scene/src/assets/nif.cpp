@@ -2259,6 +2259,32 @@ struct Parser {
             {"parts",std::move(parts)},{"blocks",std::move(full)},{"atlas",Json::Object{{"texture_set_block",atlas_ref},{"texture_slots",std::move(atlas_slots)},{"texture_keys",std::move(atlas_keys)}}},
             {"scope",segmented_large_ref?"Compiled geometry with embedded source placement; do not add a tile offset. DOLRED is shape metadata, not a FormID or visibility decision. Packed vertex channels and material execution are not evaluated":"Compiled geometry with embedded source placement; do not add a tile offset. Original f32 XYZ, widened f16 UV and original u16 triangle order. Packed normal/tangent channels, atlas content, shader behavior and runtime REFRs are not evaluated"}};
     }
+    // BS100 FaceGeom can mix bone-local and model-space dynamic positions.
+    // NiSkinData rows follow the NiSkinInstance bone list, not block order.
+    // Only the head's inverse bind is needed by the static head projection.
+    std::optional<Mat4> facegen_head_bind(uint32_t data,size_t bone_count,size_t head) const {
+        if(data==no_ref||blocks[data].type!="NiSkinData")return std::nullopt;
+        const auto& b=blocks[data];
+        Reader r(std::span(file.bytes).subspan(b.offset,b.size),"FaceGen NiSkinData");
+        r.skip(52); // global-to-skin, not a per-bone inverse bind
+        if(r.u32()!=bone_count)return std::nullopt;
+        const auto weighted=r.u8();if(weighted>1)return std::nullopt;
+        count(r,bone_count,70,"FaceGen skin bones");
+        std::optional<Mat4> result;
+        for(size_t k=0;k<bone_count;++k) {
+            if(k==head) {
+                std::array<float,9> rotation{};for(auto& v:rotation)v=finite(r);
+                const Vec3 translation{finite(r),finite(r),finite(r)};
+                const float scale=finite(r);if(scale<=0)return std::nullopt;
+                result=make_nif_transform(translation,rotation,scale);
+                Mat4 inverse;if(!invert_affine(*result,inverse))return std::nullopt;
+            } else r.skip(52);
+            r.skip(16); // bone-local bounding sphere
+            const auto vertices=r.u16();
+            if(weighted)r.skip(size_t(vertices)*6); // uint16 index, float weight
+        }
+        return r.remaining()?std::nullopt:result;
+    }
     void graph() {
         std::vector<uint8_t> color(blocks.size());
         std::function<void(uint32_t,size_t)> validate=[&](uint32_t i,size_t depth) {
@@ -2301,9 +2327,22 @@ struct Parser {
             if(root==no_ref||objects[root].name!="BSFaceGenNiNodeSkinned"||
                local.m[3]!=0 || local.m[7]!=0 || local.m[11]!=0)continue;
             const auto it=skin_bones.find(skin);if(it==skin_bones.end())continue;
-            for(const auto bone:it->second)if(const auto found=bone_world.find(bone);found!=bone_world.end()) {
+            for(size_t k=0;k<it->second.size();++k) {
+                const auto bone=it->second[k];const auto found=bone_world.find(bone);
+                if(found==bone_world.end())continue;
                 inst.world=multiply(found->second,local);
                 s.metadata["facegen_bind_bone"]=bone;
+                try {
+                    const auto bind=facegen_head_bind(skin_instances.at(skin)[0],it->second.size(),k);
+                    if(bind) {
+                        inst.world=multiply(multiply(found->second,*bind),local);
+                        s.metadata["facegen_skin_to_head"]=matrix_json(*bind);
+                        break;
+                    }
+                } catch(const Error&) {
+                    // A missing or malformed optional bind must not drop the actor.
+                }
+                feature(out.unconsumed,"facegen_head_bind_unavailable:block "+std::to_string(s.block));
                 break;
             }
         }

@@ -59,7 +59,7 @@ Wire dds() {
 }
 struct Fixture {
     std::vector<Wire> blocks;std::vector<uint16_t> types{0,1,2,3};std::vector<size_t> offsets;Wire nif;
-    std::vector<std::string> extra_types;uint32_t root=0;
+    std::vector<std::string> extra_types,extra_names;uint32_t root=0;
     Fixture(){blocks={node(1,true),shape(2),shader(3),textures()};rebuild();}
     // A blended decal: NiAlphaProperty with blend on and the alpha-test bit clear.
     void add_alpha(uint16_t flags,uint8_t threshold=128) {
@@ -76,7 +76,8 @@ struct Fixture {
         for(auto s:{"BSFadeNode","BSTriShape","BSLightingShaderProperty","BSShaderTextureSet"})w.text(s);
         for(const auto& t:extra_types)w.text(t);
         for(auto t:types)w.u16(t);for(const auto& b:blocks)w.u32(uint32_t(b.b.size()));
-        w.u32(3);w.u32(32);for(auto s:{"root","shape","not-an-external-material"})w.text(s);w.u32(0);
+        w.u32(uint32_t(3+extra_names.size()));w.u32(32);for(auto s:{"root","shape","not-an-external-material"})w.text(s);
+        for(const auto& s:extra_names)w.text(s);w.u32(0);
         offsets.clear();for(const auto& b:blocks){offsets.push_back(w.b.size());w.b.insert(w.b.end(),b.b.begin(),b.b.end());}
         w.mark("footer");w.u32(1);w.u32(root);nif=std::move(w);
     }
@@ -310,6 +311,38 @@ void actor_partition_tests() {
     }
     check(std::any_of(moving.unconsumed_features.begin(),moving.unconsumed_features.end(),
         [](auto& note){return note.starts_with("actor_idle_pose_partial:");}),"untouched vertices must report partial pose");
+    // Mixed FaceGeom: two meshes may have the same identity node and head
+    // reference but positions in different frames. Never infer this by height.
+    auto facial=[&](float bind_z,bool truncate=false) {
+        auto g=f;g.extra_types.push_back("NiSkinData");
+        g.extra_names={"BSFaceGenNiNodeSkinned","NPC Head [Head]"};
+        Wire parent;av(parent,3);parent.patch(parent.at["transform"],0);
+        parent.u32(3);parent.u32(1);parent.u32(7);parent.u32(8);parent.u32(0);
+        g.blocks[0]=parent;g.blocks[1].patch(g.blocks[1].at["transform"],0);
+        Wire bones;bones.u32(6);bones.u32(5);bones.u32(0);bones.u32(2);bones.u32(8);bones.u32(7);
+        bones.u32(1);bones.u16(0x101);bones.u16(32);g.blocks[4]=bones;
+        Wire data;auto transform=[&](float z) {
+            for(int i=0;i<9;++i)data.f(i%4==0?1.f:0.f);
+            data.f(0);data.f(0);data.f(z);data.f(1);
+        };
+        transform(0);data.u32(2);data.u8(1);
+        for(const float z:{-40.f,bind_z}) {
+            transform(z);for(int k=0;k<4;++k)data.f(0);
+            data.u16(1);data.u16(0);data.f(1);
+        }
+        if(truncate)data.b.pop_back();
+        Wire head;av(head,4);head.patch(head.at["transform"],0);
+        head.patch(head.at["transform"]+8,std::bit_cast<uint32_t>(100.f));head.u32(0);head.u32(0);
+        Wire other;av(other,1);other.u32(0);other.u32(0);
+        g.blocks.insert(g.blocks.end(),{data,head,other});g.types.insert(g.types.end(),{7,0,0});g.rebuild();
+        Memory bytes(g);return load_skyrim_se_classic_asset(bytes,"meshes/classic.nif");
+    };
+    check(facial(0).surfaces.at(0).world.m[11]==100.f,"head-local face attaches at referenced head");
+    check(facial(-100).surfaces.at(0).world.m[11]==0.f,"model-space face must not receive the head offset twice");
+    check(facial(-75).surfaces.at(0).world.m[11]==25.f,"preserve partial authored inverse bind");
+    const auto degraded=facial(-100,true);
+    check(degraded.surfaces.at(0).world.m[11]==100.f&&std::any_of(degraded.unconsumed_features.begin(),degraded.unconsumed_features.end(),
+        [](auto& note){return note.starts_with("facegen_head_bind_unavailable:");}),"bad optional bind keeps the previous projection with evidence");
     auto wrong=f;wrong.blocks[1].patch(wrong.blocks[1].at["dynamic_size"],32);wrong.rebuild();Memory bad_size(wrong);
     rejects("malformed_input",[&]{load_skyrim_ng_asset(bad_size,"meshes/classic.nif");});
     auto bad_skin=f;bad_skin.blocks[4].b.pop_back();bad_skin.rebuild();Memory bad_extent(bad_skin);
