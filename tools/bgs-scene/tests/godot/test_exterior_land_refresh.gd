@@ -76,8 +76,23 @@ func _initialize() -> void:
 	prop.set_meta("land_contact", [2048.,2048.,800.,808.,true])
 	v.call("_stream_refresh_land", {"0,0":v.tile(0,-1,1.0)})
 	ok = ok and prop.position.z == 800.0
-	v.call("_stream_refresh_land", {"0,0":v.tile(0,10,0.0)})
-	ok = ok and prop.position.z == 808.0
+	# A real 400 BU hill exceeds the contact tolerance: eligible objects must
+	# follow the deformation; originally buried or hanging parts stay put.
+	var hanging := Node3D.new()
+	hanging.position.z = 1200.0
+	hanging.set_meta("land_contact", [2048.,2048.,1192.,1200.,true])
+	center.add_child(hanging)
+	v._stream_base_draws["0,0"]["refr-3"] = [hanging]
+	for fo4 in [true,false]:
+		prop.set_meta("land_contact", [2048.,2048.,800.,808.,fo4])
+		ack = v.call("_stream_refresh_land", {"0,0":v.tile(0,50,0.0)})
+		if prop.position.z != 1208.0 or companion.position.z != 650.0 or hanging.position.z != 1200.0:
+			printerr("400 BU hill: contact, foundation, hanging = ", [prop.position.z,companion.position.z,hanging.position.z])
+			ok = false
+		v.call("_stream_refresh_land", {"0,0":v.tile(0,55,0.0)})
+		ok = ok and prop.position.z == 1248.0
+		v.call("_stream_refresh_land", {"0,0":v.tile(0,0,0.0)})
+		ok = ok and prop.position.z == 808.0 and companion.position.z == 650.0
 	v._world.free()
 	v.free()
 	if not ok:

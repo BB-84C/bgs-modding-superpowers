@@ -46,8 +46,11 @@ worldspace and unloaded selections fail before publication. No save is needed.
 `data.land.applied` contains refreshed grid keys. `edges` identifies the facing
 quadrants of mounted neighbours whose shared edge changed. Neighbour LAND data
 is never edited. `regrounded` and `moved` count base placements sampled and
-moved under the usual contact tolerance, starting from authored placement on
-every update. Explicit REFR overlays keep their authored edit. A later mount
+moved. The 72 BU contact tolerance is tested against the original ground, not
+against the size of the edit. A tree resting on a hill can therefore follow a
+400 BU rise without pulling a buried foundation or hanging prop along with it.
+Skyrim still only lifts; Fallout 4 also follows a lowering. Each edit starts
+from the authored placement. Explicit REFR overlays keep their edit. A later mount
 uses the acknowledged revision without re-exporting its object packages. Check
 `data.pid` against the pre-edit capture; the camera is still ground-relative,
 so put the eye outside the edited patch for a fixed-eye comparison. This does

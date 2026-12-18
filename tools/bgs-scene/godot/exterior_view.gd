@@ -229,6 +229,9 @@ var _facegen_shaders: Dictionary = {}
 # Base draw membership belongs to a mounted/prefetched cell; record edits
 # remain session-local and take precedence over stale package completion.
 var _stream_base_draws: Dictionary = {}
+# Keep just the pre-edit height grids, including across drop and re-entry. A
+# repeated edit must use the same ground-contact test as the original mount.
+var _stream_original_heights: Dictionary = {}
 var _stream_edits: Dictionary = {}
 var _stream_edit_revision := 0
 var _stream_pending: Dictionary = {}
@@ -1490,9 +1493,11 @@ func _load_objects(package_cfg: Dictionary, seen_instances: Dictionary, parent: 
 				tolerance = STARFIELD_BTD_CONTACT_TOLERANCE_M
 			else:
 				ground = LodRingLayer.sample_near_height(float(values[1]), -float(values[2]), heights)
-			if _terrain_source == "land_layers" and str(scene.get("game", "")) == "fallout4":
-				tolerance = FO4_LAND_CONTACT_TOLERANCE_BU
-			var offset := _ground_contact_offset(float(values[0]), ground, tolerance) if is_finite(tolerance) else _skyrim_ground_lift(float(values[0]), ground)
+			var offset := NAN
+			if _terrain_source == "land_layers":
+				offset = _land_offset(values[1], values[2], values[0], ground, str(scene.get("game", "")) == "fallout4")
+			else:
+				offset = _ground_contact_offset(float(values[0]), ground, tolerance) if is_finite(tolerance) else _skyrim_ground_lift(float(values[0]), ground)
 			if not is_finite(offset):
 				continue
 			offsets[instance] = offset
@@ -2522,6 +2527,18 @@ func _stream_rebuild_skirts() -> void:
 		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 
+## Tolerance limits the authored contact error, not a deliberate LAND deformation.
+## Otherwise a tall hill buries grounded trees and snaps overhanging props to it.
+func _land_offset(x: float, y: float, lowest: float, ground: float, fo4: bool) -> float:
+	var original := ground
+	if not _stream_original_heights.is_empty() and _stream_original_heights.has("%d,%d" % [floori(x / 4096.),floori(y / 4096.)]):
+		original = LodRingLayer.sample_near_height(x, -y, _stream_original_heights)
+	var contact := _ground_contact_offset(lowest, original, FO4_LAND_CONTACT_TOLERANCE_BU)
+	if not is_finite(contact) or (not fo4 and (contact < 0.0 or ground <= lowest)):
+		return NAN
+	return ground - lowest
+
+
 ## Re-evaluate contacts using the sampled cell, not the anchor CELL of the REFR.
 ## Edited REFR overlays and actor parts retain their explicit world transforms.
 func _stream_reground(heights: Dictionary) -> Dictionary:
@@ -2541,8 +2558,7 @@ func _stream_reground(heights: Dictionary) -> Dictionary:
 				continue
 			sampled += 1
 			var ground := LodRingLayer.sample_near_height(x,-y,heights)
-			var lift := _ground_contact_offset(contact[2],ground,FO4_LAND_CONTACT_TOLERANCE_BU) \
-				if contact[4] else _skyrim_ground_lift(contact[2],ground)
+			var lift := _land_offset(x, y, contact[2], ground, contact[4])
 			if not is_finite(lift): lift = 0.0
 			var changed_z := false
 			for node in nodes:
@@ -2611,7 +2627,13 @@ func _stream_refresh_land(terrain: Dictionary) -> Dictionary:
 			stage.remove_child(replacement)
 			holder.add_child(replacement)
 	stage.free()
+	for key in changed_heights:
+		if not _stream_original_heights.has(key):
+			_stream_original_heights[key] = _terrain_cells[key].heights
+		elif _stream_original_heights[key] == changed_heights[key]:
+			_stream_original_heights.erase(key)
 	_terrain_cells.merge(changed, true)
+	_stability.dirty = true
 	_ground_meshes.clear()
 	if rim_changed: _stream_rebuild_skirts()
 	var result := _stream_reground(changed_heights)
