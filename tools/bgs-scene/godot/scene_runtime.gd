@@ -39,6 +39,7 @@ var _decal_shaders: Dictionary = {}
 var _bc1_alpha_textures: Dictionary = {}
 var _bc1_cutout_shader: Shader
 var _facegen_shaders: Dictionary = {}
+var _environment_shaders: Dictionary = {}
 const TextureUpload = preload("res://scene_texture_upload.gd")
 var _rd: RenderingDevice
 var _capture_effective: Dictionary = {}
@@ -448,8 +449,14 @@ func _upload() -> bool:
 		var alpha := _bc1_alpha_source(surface.material)
 		if not alpha.is_empty(): _bc1_alpha_textures[alpha] = true
 	if not _rd.has_method("texture_get_data"): return _v.fail("$device","texture_readback_api","RenderingDevice.texture_get_data unavailable; no upload-data fallback")
+	# A cube is six logical texture IDs but only one sampled GPU resource.
+	for surface in _scene.surfaces:
+		if not surface.material.has("tes5_environment"): continue
+		var faces: Array = surface.material.tes5_environment.faces
+		if not _textures.has(faces[0]) and not _upload_environment(faces): return false
 	var verified := {}
 	for t in _scene.textures:
+		if _textures.has(t.texture_id): continue
 		if _bc_image_formats.has(t.image_format):
 			# Each physical page has passed the file and complete mip checks.
 			# Reuse a GPU readback only for the identical sampler contract in
@@ -486,6 +493,45 @@ func _upload() -> bool:
 		_textures[t.texture_id] = texture
 		_uploads.append({"texture_id":t.texture_id,"file_id":t.file_id,"qualifier":t.qualifier,"image_format_enum":image_format,
 		"declared_mips":int(t.mip_count),"rd_format_enum":actual.format,"mips":actual.mipmaps,"bytes":data.size(),"rd_readback_sha256":_v.sha(uploaded_bytes)})
+		_v.buffers.erase(t.file_id)
+	return true
+
+
+# DXT5 faces arrive in DDS order +X,-X,+Y,-Y,+Z,-Z, also the order
+# expected by Godot. Verify the actual six-layer resource we bind, not six
+# independent 2D proxies. A truncated authored chain uses its level zero.
+func _upload_environment(faces: Array) -> bool:
+	var page: Dictionary = _tables.textures[faces[0]]
+	var side := int(page.width)
+	var declared := int(page.mip_count)
+	var levels := declared if (side >> (declared-1)) == 1 else 1
+	var images: Array[Image] = []
+	for id in faces:
+		var t: Dictionary = _tables.textures[id]
+		var bytes: PackedByteArray = _v.buffers[t.file_id]
+		if levels < declared: bytes = bytes.slice(0, int(t.mips[0].bytes))
+		var image := Image.create_from_data(side,side,levels>1,Image.FORMAT_DXT5,bytes)
+		if image == null or image.is_empty() or image.get_data()!=bytes:
+			return _v.fail(id,"cube_image","Environment face does not match the DXT5 slice")
+		images.append(image)
+	var cube := Cubemap.new()
+	if cube.create_from_images(images)!=OK: return _v.fail(faces[0],"cube_image","Cubemap upload failed")
+	var rid := RenderingServer.texture_get_rd_texture(cube.get_rid())
+	if not rid.is_valid() or not _rd.texture_is_valid(rid): return _v.fail(faces[0],"cube_image","Missing cubemap RD texture")
+	var fmt := _rd.texture_get_format(rid)
+	if fmt.array_layers!=6 or fmt.width!=side or fmt.height!=side or fmt.mipmaps!=levels or fmt.format!=RenderingDevice.DATA_FORMAT_BC3_UNORM_BLOCK:
+		return _v.fail(faces[0],"cube_format","Unexpected cubemap RD dimensions, layers or format")
+	for i in 6:
+		var id: String = faces[i]
+		var t: Dictionary = _tables.textures[id]
+		var raw: PackedByteArray = _rd.texture_get_data(rid,i)
+		if raw!=images[i].get_data(): return _v.fail(id,"texture_data_readback","Cube face readback mismatch")
+		_textures[id] = cube
+		_uploaded_mips[id] = levels
+		_uploads.append({"texture_id":id,"file_id":t.file_id,"qualifier":t.qualifier,"cube_face":i,
+			"image_format_enum":Image.FORMAT_DXT5,"rd_format_enum":fmt.format,"source_format":t.source_format,
+			"mips":levels,"declared_mips":declared,"bytes":raw.size(),"rd_readback_sha256":_v.sha(raw),
+			"mip_source":"bc-source-chain" if levels==declared else "level0-only-truncated-source"})
 		_v.buffers.erase(t.file_id)
 	return true
 
@@ -760,6 +806,20 @@ func _material(s: Dictionary) -> ShaderMaterial:
 			variant.code = material_shader.code.replace("shader_type spatial;", "shader_type spatial;\n#define BGS_FACEGEN")
 			_facegen_shaders[material_shader] = variant
 		mat.shader = _facegen_shaders[material_shader]
+	if src.has("tes5_environment"):
+		var base: Shader = mat.shader
+		if not _environment_shaders.has(base):
+			var variant := Shader.new()
+			variant.code = base.code.replace("shader_type spatial;", "shader_type spatial;\n#define BGS_TES5_ENVIRONMENT")
+			_environment_shaders[base] = variant
+		mat.shader = _environment_shaders[base]
+		var e: Dictionary = src.tes5_environment
+		var h: Dictionary = src.tes5_specular
+		mat.set_shader_parameter("tes5_cube", _textures[e.faces[0]])
+		mat.set_shader_parameter("tes5_env_scale", float(e.scale))
+		mat.set_shader_parameter("tes5_gloss", maxf(float(h.glossiness),0.0))
+		var spec := _vec(h.specularColor).max(Vector3.ZERO) * maxf(float(h.specularStrength),0.0)
+		mat.set_shader_parameter("tes5_specular", spec if e.specular_enabled else Vector3.ZERO)
 	# Bind uniforms only after selecting the final shader variant.
 	if src.kind == "single-layer-v1" and _scene.game != "starfield":
 		mat.set_shader_parameter("use_vertex_rgb",src.vertex_color_affects_material)

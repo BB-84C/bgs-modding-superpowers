@@ -209,6 +209,27 @@ void vertex() {
 }
 #endif
 
+#ifdef BGS_TES5_ENVIRONMENT
+// Slot 4 uses a colour cubemap, not the base page's alpha or the vertex tint.
+uniform samplerCube tes5_cube : filter_linear_mipmap, repeat_disable;
+uniform float tes5_env_scale;
+uniform float tes5_gloss;
+uniform vec3 tes5_specular;
+
+// Skyrim's authored highlight is coloured and uses a shininess exponent;
+// Godot's scalar SPECULAR alone cannot represent the three colour channels.
+void light() {
+    float nl = max(dot(NORMAL, LIGHT), 0.0);
+    vec3 lit = LIGHT_COLOR * ATTENUATION / PI;
+    DIFFUSE_LIGHT += lit * nl;
+    vec3 halfway = LIGHT + VIEW;
+    if (!diagnostic_normals && !sampled_normal_debug && nl > 0.0 && dot(halfway, halfway) > 0.000001) {
+        float nh = clamp(dot(NORMAL, normalize(halfway)), 0.0, 1.0);
+        SPECULAR_LIGHT += lit * tes5_specular * pow(nh, max(tes5_gloss, 0.0001));
+    }
+}
+#endif
+
 #ifdef BGS_FACEGEN
 // An extra sampler only on FaceGen variants, not the general/layered programs.
 uniform sampler2D facegen_page : filter_nearest, repeat_disable;
@@ -371,7 +392,28 @@ void fragment() {
     ROUGHNESS = roughness;
     METALLIC = metalness;
     AO = occlusion;
-#ifdef BGS_ROOM_RETURN
+#ifdef BGS_TES5_ENVIRONMENT
+    // Static slot 4 is already a reflected environment. Compose it once,
+    // independently of the lit base and of the lamp highlight above. Use the
+    // additive output for this view-dependent lobe, not an extra light.
+    if (valid && !diagnostic_normals && !sampled_normal_debug) {
+#ifdef BGS_DECAL
+        // The tint on legacy mapped sheets is authored in display space.
+        if (use_vertex_rgb) {
+            vec3 tint = mix(COLOR.rgb / 12.92, pow((COLOR.rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(COLOR.rgb, vec3(0.04045)));
+            ALBEDO = albedo * tint;
+        }
+#endif
+        // Transform the reflection back from view space to BGS's Z-up frame.
+        vec3 ray = mat3(INV_VIEW_MATRIX) * reflect(-VIEW, NORMAL);
+        vec3 rgb = texture(tes5_cube, vec3(ray.x, -ray.z, ray.y)).rgb;
+        vec3 reflected = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(rgb, vec3(0.04045)));
+        float grazing = 1.0 - clamp(dot(VIEW, NORMAL), 0.0, 1.0);
+        float fresnel = 0.04 + 0.96 * pow(grazing, 5.0);
+        EMISSION = reflected * (tes5_env_scale * fresnel);
+        SPECULAR = 0.0; // No second, room-sky specular lobe.
+    }
+#elif defined(BGS_ROOM_RETURN)
     // Keep the authored BRDF, AO, and lighting. Where a fitting covers a
     // placement, tint only its metallic environment response, never albedo.
     vec3 world_point = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -422,7 +464,11 @@ void fragment() {
             // Package color block upload is UNORM. Decode its RGB exactly once.
             glow = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(rgb, vec3(0.04045)));
         }
+#ifdef BGS_TES5_ENVIRONMENT
+        EMISSION += emissive_factor * glow;
+#else
         EMISSION = emissive_factor * glow;
+#endif
     }
 #endif
 }
