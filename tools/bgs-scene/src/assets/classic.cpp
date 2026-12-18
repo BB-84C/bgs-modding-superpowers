@@ -177,6 +177,25 @@ LoadedAsset load_bs100_asset(ResourceProvider& provider,std::string_view logical
                 feature(result.unconsumed_features,"environment_unavailable:"+e.code()+":"+key);
             }
         }
+        if(surface.environment_cube&&!material.tes5_environment->mask_path.empty()) {
+            const auto& key=material.tes5_environment->mask_path;
+            try {
+                const bool fresh=!textures.contains(key);
+                std::shared_ptr<const DdsTexture> page;
+                if(fresh) {
+                    auto file=provider.read(key);
+                    if(!file)throw Error("missing_asset","Missing TES5 environment mask");
+                    page=read_dds(file);
+                } else page=textures.at(key);
+                if(page->cube_or_volume||page->unknown_caps||page->format!=TextureFormat::Bc3||page->header_bytes!=128)
+                    throw Error("unsupported_format","TES5 environment masks require a 2D DXT5 page");
+                if(fresh) {textures.emplace(key,page);result.required_files.push_back(page->file->source);}
+                surface.environment_mask=page;
+            } catch(const Error& e) {
+                if(e.code()!="missing_asset"&&e.code()!="unsupported_format"&&e.code()!="malformed_input")throw;
+                feature(result.unconsumed_features,"environment_mask_unavailable:"+e.code()+":"+key);
+            }
+        }
         if(!material.diffuse_logical.empty())surface.diffuse=textures.at(material.diffuse_logical);
         auto probes=Json::array();
         for(const auto& v:surface.vertices) {

@@ -6,14 +6,19 @@
 
 namespace {
 const std::string env_path="textures/synthetic/test.dds";
-LitExportScene environment(Fixture f,const Wire* cube,uint32_t flags,uint32_t type=1) {
+LitExportScene environment(Fixture f,const Wire* cube,uint32_t flags,uint32_t type=1,
+                           const Wire* normal=nullptr,bool declares_mask=false,const Wire* mask=nullptr) {
     f.blocks[2].patch(f.blocks[2].at["subtype"],type);
     f.blocks[2].patch(f.blocks[2].at["flags1"],flags|0x80000000u);
     if(type==1)f.blocks[2].f(0.625f);
     Wire slots;slots.u32(9);
-    for(unsigned i=0;i<9;i++)slots.text(i==0?"textures/synthetic/classic.dds":i==4?env_path:"");
+    const std::string slot1="textures/synthetic/normal.dds",slot5="textures/synthetic/mask.dds";
+    for(unsigned i=0;i<9;i++)slots.text(i==0?"textures/synthetic/classic.dds":i==4?env_path:
+        i==1&&normal?slot1:i==5&&declares_mask?slot5:"");
     f.blocks[3]=slots;f.rebuild();Memory provider(f);
     if(cube)provider.put(env_path,*cube);
+    if(normal)provider.put(slot1,*normal);
+    if(mask)provider.put(slot5,*mask);
     for(auto& [path,file]:provider.files)file->source.physical_path=path_from_utf8(path);
     const LitModelSpec model{"env","meshes/classic.nif",0};const LitInstanceSpec place{"i","env",{}};
     return load_non_starfield_lit_scene_for_export(provider,"skyrim-ng",std::span(&model,1),std::span(&place,1),{},
@@ -44,7 +49,24 @@ void environment_controls(const Fixture& f) {
     };
     degraded(nullptr);auto invalid=cube;invalid.patch(112,0xfa00);degraded(&invalid);
     invalid=cube;invalid.b.pop_back();degraded(&invalid);invalid=cube;invalid.u8(0);degraded(&invalid);
-    check(environment(f,&cube,1).scene.provider_reads==2,"a populated slot alone cannot enable an environment map");
+    Wire page=cube;page.patch(112,0);page.b.resize(160);
+    const auto alpha=environment(f,&cube,0x81,1,&page);
+    check(alpha.scene.required_files.size()==4&&alpha.scene.required_files.back().logical_path=="textures/synthetic/normal.dds",
+          "absent slot 5 uses the real slot 1 DXT5 alpha page");
+    const auto red=environment(f,&cube,0x81,1,&page,true,&page);
+    check(red.scene.required_files.size()==4&&red.scene.required_files.back().logical_path=="textures/synthetic/mask.dds",
+          "a declared slot 5 takes precedence without loading the normal");
+    check(alpha.scene.models.front().asset->base.surfaces.front().material.tes5_environment->mask_slot==1&&
+          red.scene.models.front().asset->base.surfaces.front().material.tes5_environment->mask_slot==5,
+          "the selected mask slot survives assembly");
+    const auto bad_mask=environment(f,&cube,0x81,1,&cube);
+    const auto& fallback=bad_mask.scene.models.front().asset->base;
+    check(bad_mask.scene.required_files.size()==4&&fallback.required_files.size()==3&&
+          fallback.surfaces.front().environment_cube&&!fallback.surfaces.front().environment_mask,
+          "a cube read as a mask is charged as input but cannot be used as the optional 2D mask");
+    check(environment(f,&cube,0x81,1,&page,true).scene.required_files.size()==3,
+          "missing declared slot 5 cannot silently change mask channels");
+    check(environment(f,&cube,1,1,&page,true,&page).scene.provider_reads==2,"a populated slot alone cannot enable an environment map");
     check(environment(f,&cube,0x81,0).scene.provider_reads==2,"a default subtype has no authored environment scale");
 }
 }

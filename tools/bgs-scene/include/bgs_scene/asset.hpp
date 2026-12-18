@@ -58,6 +58,8 @@ struct Tes5Environment {
     float scale{};
     bool specular_enabled{};
     std::string logical_texture;
+    std::string mask_path;
+    uint32_t mask_slot{}; // 5: explicit reflectance R; 1: normal alpha only when slot 5 was empty
 };
 struct LocalEmission {
     Vec3 color{1,1,1};
@@ -119,6 +121,7 @@ struct Surface {
     bool uv_absent{};
     std::shared_ptr<const DdsTexture> emissive_texture;
     std::shared_ptr<const Tes5Cube> environment_cube;
+    std::shared_ptr<const DdsTexture> environment_mask;
     std::shared_ptr<const DdsTexture> fo4_palette_texture;
     std::optional<Fo4ColorLayer> facegen;
     std::optional<std::array<float,3>> hair_rgb;

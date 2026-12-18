@@ -501,7 +501,15 @@ public:
                 }
                 result["tes5_environment"]=Json::Object{{"faces",std::move(faces)},{"scale",env->scale},
                     {"specular_enabled",env->specular_enabled}};
-            } else require(!s.surface->environment_cube,"Unexpected TES5 environment texture","invalid_lit_binding");
+                if(const auto& page=s.surface->environment_mask) {
+                    require((env->mask_slot==1||env->mask_slot==5)&&!page->cube_or_volume&&!page->unknown_caps&&
+                            page->header_bytes==128&&page->format==TextureFormat::Bc3,
+                            "Unqualified TES5 environment mask","invalid_lit_binding");
+                    result["tes5_environment"]["mask"]=Json::Object{{"texture",texture(page,env->mask_path,false,0)},
+                        {"slot",env->mask_slot},{"channel",env->mask_slot==5?"r":"a"}};
+                }
+            } else require(!s.surface->environment_cube&&!s.surface->environment_mask,
+                           "Unexpected TES5 environment texture","invalid_lit_binding");
             if(const auto& h=m.tes5_specular) {
                 require(context.game=="skyrim-se-classic"||context.game=="skyrim-ng",
                         "TES5 specular source on non-TES5 material","invalid_lit_binding");

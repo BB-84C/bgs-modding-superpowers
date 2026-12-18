@@ -83,7 +83,7 @@ struct Parser {
     // which can follow it, so the geometry is resolved after the block table.
     std::map<size_t,uint32_t> classic_data_ref;
     std::vector<uint32_t> pending_classic_shapes;
-    struct TextureSet { Json slots,fields;std::string diffuse,normal,glow,gradient,environment; };
+    struct TextureSet { Json slots,fields;std::string diffuse,normal,glow,gradient,environment,environment_mask; };
     std::set<uint32_t> classic_glow_shaders,classic_own_emit_shaders;
     std::vector<std::optional<TextureSet>> texture_sets;
     std::vector<uint32_t> inline_texture_refs;
@@ -1108,8 +1108,10 @@ struct Parser {
             if(authored)(*authored)[k]=value;
             if(k==0)set.diffuse=value;
             else {
+                if(k==1)set.normal=value;
                 if(k==2)set.glow=value;
                 if(k==4)set.environment=value;
+                if(k==5)set.environment_mask=value;
                 if(!value.empty())feature(out.unconsumed,"classic lighting texture slot "+std::to_string(k)+": "+value);
             }
         }
@@ -1129,6 +1131,18 @@ struct Parser {
                 catch(const Error& e) {
                     material.tes5_environment.reset();
                     feature(out.unconsumed,"environment_slot_unqualified:"+e.code()+":block "+std::to_string(index));
+                }
+                // Only absence selects the normal's alpha, not a failed lookup
+                // of the author's explicit environment mask.
+                const bool explicit_mask=!set.environment_mask.empty();
+                const auto& mask=explicit_mask?set.environment_mask:set.normal;
+                if(material.tes5_environment&&!mask.empty()) {
+                    try {
+                        material.tes5_environment->mask_path=texture_path(mask);
+                        material.tes5_environment->mask_slot=explicit_mask?5:1;
+                    } catch(const Error& e) {
+                        feature(out.unconsumed,"environment_mask_unqualified:"+e.code()+":block "+std::to_string(index));
+                    }
                 }
             }
             if(!set.gradient.empty())out.hair_gradients.emplace(index,set.gradient);
