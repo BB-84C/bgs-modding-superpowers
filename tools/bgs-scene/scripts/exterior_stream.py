@@ -529,7 +529,7 @@ class StockBuilder:
 
 class Renderer:
     def __init__(self, args, layout, lod, product, *, terrain=None, water_planes=None,
-                 object_lod=None, tree_lod=None, weather=None):
+                 object_lod=None, tree_lod=None, weather=None, window_size=None):
         import bgs_scene_worker as W
         self.W, self.layout, self.seq = W, layout, 0
         self.root = layout['session_dir']
@@ -542,6 +542,8 @@ class Renderer:
                    device_name=args.device_name, lod_ring=lod, frames_per_pose=3, ground_objects=True)
         if terrain is not None:
             job["terrain"] = terrain
+            if object_lod and window_size:
+                job['near_window_size'] = window_size
         if water_planes is not None:
             job["water_planes"] = water_planes
         if object_lod:
@@ -1094,7 +1096,7 @@ def run_starfield(W, args, job, poses, size, layout):
         composite_pin = starfield_object_lod.build(work/'assets', staging, terrain_stats['logical'], near,
                                                     composite_names, freeze, diagnostic, stream=True)
     renderer = Renderer(args,layout,{},args.product_root,terrain=terrain,water_planes=water_pin,
-                        object_lod=composite_pin,weather=weather)
+                        object_lod=composite_pin,weather=weather,window_size=size)
     renderer.object_lod = dict(requested=getattr(args, 'object_lod', None), enabled=bool(composite_pin),
                                **renderer.ready.get('object_lod',{}))
     result = dict(schema='bgs-scene-exterior-stream-result/v1',window_size=size,pid=renderer.process.pid,

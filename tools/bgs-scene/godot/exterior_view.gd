@@ -435,7 +435,10 @@ func _load_composite_lod() -> void:
 	var data := _pinned(_config.object_lod,"object_lod")
 	if _fail_code != 0:
 		return
-	var report := CompositeLOD.attach(_world,data,_stream_object_lod)
+	var size := int(_config.get("near_window_size", 0)) if not _stream_directory.is_empty() else 0
+	var report := CompositeLOD.attach(_world, data, _stream_object_lod, size)
+	if int(report.get("surfaces", 0)) > 0 and size >= 3:
+		report["handoff"] = {"mode":"camera-fragment", "outer_m":100*(size >> 1), "blend_m":32}
 	if not report.ok:
 		_fail_detail = report
 		_fail("starfield_object_lod",65)
@@ -1837,12 +1840,19 @@ func _commit_surface_mesh(decode: Dictionary) -> ArrayMesh:
 
 ## One shader and one material per (texture, alpha-cut) pair, shared by every instance: a
 ## 15k-draw exterior exhausts the renderer's RID pool when each draw owns its own mesh/shader.
+func _near_handoff(code: String) -> String:
+	if _terrain_source == "btd_surface" and not _stream_object_lod.get("nodes", []).is_empty():
+		return CompositeLOD.handoff(code, int(_stream_object_lod.get("window_size", 0)), false)
+	return code
+
+
 func _object_material(material_row: Dictionary, has_frames: bool = false, has_uv2: bool = false) -> ShaderMaterial:
 	var kind: String = material_row.get("kind", "")
 	if (kind == "fixed-opaque-two-layer-v1" and material_row.get("layers", []).size() == 2) \
 			or (kind == "fixed-opaque-n-layer-v1" and material_row.get("layers", []).size() == 3 and material_row.get("blends", []).size() == 2):
 		if _two_layer_shader == null:
 			_two_layer_shader = ExteriorTwoLayer.shader_variant()
+			_two_layer_shader.code = _near_handoff(_two_layer_shader.code)
 		var enabled := bool(_config.get("object_two_layer", true))
 		var normals_ok := _enable_starfield_normals and has_frames
 		var layer_key := "two|" + JSON.stringify([material_row, normals_ok, enabled])
@@ -1915,7 +1925,7 @@ func _object_material(material_row: Dictionary, has_frames: bool = false, has_uv
 		return _material_cache[key]
 	if _object_shader == null:
 		_object_shader = Shader.new()
-		_object_shader.code = OBJECT_SHADER
+		_object_shader.code = _near_handoff(OBJECT_SHADER)
 	var material := ShaderMaterial.new()
 	if blended:
 		# ALPHA in any branch would put every near object into the transparent pass.
@@ -1923,7 +1933,7 @@ func _object_material(material_row: Dictionary, has_frames: bool = false, has_uv
 		if not _object_blend_shaders.has(two_sided):
 			var shader := Shader.new()
 			var raster := "render_mode blend_mix, depth_draw_never, " + ("cull_disabled;" if two_sided else "cull_back;")
-			shader.code = OBJECT_SHADER.replace("render_mode cull_disabled;", raster + "\nuniform float authored_opacity = 1.0;") \
+			shader.code = _near_handoff(OBJECT_SHADER).replace("render_mode cull_disabled;", raster + "\nuniform float authored_opacity = 1.0;") \
 				.replace("// SOURCE_OVER_COVERAGE", "ALPHA = authored_opacity * coverage;")
 			_object_blend_shaders[two_sided] = shader
 		material.shader = _object_blend_shaders[two_sided]

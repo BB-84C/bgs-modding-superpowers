@@ -17,7 +17,33 @@ void fragment() {
 }
 """
 
-static func attach(root: Node3D, bytes: PackedByteArray, state: Dictionary) -> Dictionary:
+# Both sides of the transition use the same screen-door threshold and the
+# main camera, including the directional shadow pass. A 3x3 window guarantees
+# a 100 m half-span in both horizontal axes, even on a CELL boundary.
+const HANDOFF := """
+	vec3 sf_world = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec2 sf_range = abs(sf_world.xz - MAIN_CAM_INV_VIEW_MATRIX[3].xz);
+	float sf_dist = max(sf_range.x, sf_range.y);
+	float sf_noise = fract(52.982 * fract(dot(floor(FRAGCOORD.xy), vec2(0.06711056, 0.00583715))));
+	float sf_mix = smoothstep(SF_RADIUS - 32.0, SF_RADIUS, sf_dist);
+"""
+const DISTANT := """
+	vec2 sf_cell = floor(vec2(sf_world.x, -sf_world.z) / 100.0) - sf_origin;
+	vec2 sf_size = vec2(textureSize(sf_mounted, 0));
+	if (all(greaterThanEqual(sf_cell, vec2(0.0))) && all(lessThan(sf_cell, sf_size)) &&
+		textureLod(sf_mounted, (sf_cell + vec2(0.5)) / sf_size, 0.0).r > 0.5 && sf_noise >= sf_mix) discard;
+"""
+
+static func handoff(source: String, size: int, distant: bool) -> String:
+	if size < 3:
+		return source
+	var vars := "uniform sampler2D sf_mounted : filter_nearest, repeat_disable;\nuniform vec2 sf_origin;\n" if distant else ""
+	var test := DISTANT if distant else "\n\tif (sf_noise < sf_mix) discard;\n"
+	var body := HANDOFF.replace("SF_RADIUS", "%.1f" % (100.0 * (size >> 1))) + test
+	return source.replace("void fragment() {", vars + "void fragment() {" + body)
+
+
+static func attach(root: Node3D, bytes: PackedByteArray, state: Dictionary, size: int = 0) -> Dictionary:
 	var parsed := Admit.new().admit(bytes,2097152)
 	if not parsed.ok or not parsed.value is Dictionary or parsed.value.get("schema") != SCHEMA:
 		return {"ok":false,"code":"starfield_composite_manifest"}
@@ -29,7 +55,10 @@ static func attach(root: Node3D, bytes: PackedByteArray, state: Dictionary) -> D
 		blob = Objects._pin(layer.geometry,12582912)
 		if blob.is_empty(): return {"ok":false,"code":"starfield_composite_geometry_pin"}
 	var shader := Shader.new()
-	shader.code = LOD_SHADER
+	shader.code = handoff(LOD_SHADER, size, true)
+	if size >= 3:
+		state["window_size"] = size
+		state["mask"] = ImageTexture.create_from_image(Image.create_empty(size,size,false,Image.FORMAT_R8))
 	var textures := {}
 	var page_budget := 0
 	for name in layer.pages:
@@ -189,6 +218,31 @@ static func attach_map(root: Node3D, bytes: PackedByteArray, seen: Dictionary) -
 
 
 static func update_resident(state: Dictionary, visible_cells: Array) -> int:
+	var size := int(state.get("window_size", 0))
+	if size >= 3:
+		# Mask only fully mounted cells. A pending neighbor keeps its composite,
+		# including the portion of a single triangle crossing the cell edge.
+		var mask := Image.create_empty(size, size, false, Image.FORMAT_R8)
+		var origin := Vector2i(2147483647, 2147483647)
+		var coords: Array[Vector2i] = []
+		for key in visible_cells:
+			var pair := str(key).split(",")
+			var cell := Vector2i(int(pair[0]), int(pair[1]))
+			origin = origin.min(cell)
+			coords.append(cell)
+		if coords.is_empty(): origin = Vector2i.ZERO
+		for cell in coords:
+			var local := cell - origin
+			if local.x < size and local.y < size:
+				mask.set_pixel(local.x, local.y, Color.WHITE)
+		if state.has("mask"):
+			state.mask.update(mask)
+		else:
+			state.mask = ImageTexture.create_from_image(mask)
+		for node in state.nodes:
+			node.material_override.set_shader_parameter("sf_mounted", state.mask)
+			node.material_override.set_shader_parameter("sf_origin", Vector2(origin))
+		return state.nodes.size()
 	var visible := 0
 	for node in state.get("nodes",[]):
 		var bounds: AABB = node.get_aabb()
