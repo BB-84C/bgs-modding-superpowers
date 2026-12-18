@@ -665,7 +665,9 @@ func _index_environment_faces() -> bool:
 		var e = m.tes5_environment
 		if scene.game not in ["skyrim-se-classic","skyrim-ng"] or m.get("kind") != "single-layer-v1" or not m.has("tes5_specular"):
 			return fail(p,"tes5_environment","Expected a TES5 single layer with specular metadata")
-		if not keys(e,["faces","scale","specular_enabled"],p) or not f(e.scale) or e.scale < 0 or not e.specular_enabled is bool or not e.faces is Array or e.faces.size()!=6:
+		var fields := ["faces","scale","specular_enabled"]
+		if e is Dictionary and e.has("mask"): fields.append("mask")
+		if not keys(e,fields,p) or not f(e.scale) or e.scale < 0 or not e.specular_enabled is bool or not e.faces is Array or e.faces.size()!=6:
 			return fail(p,"tes5_environment","Expected scale, specular flag and six ordered texture IDs")
 		var first: Dictionary = {}
 		for i in 6:
@@ -932,7 +934,17 @@ func _materials() -> bool:
 					return fail(q,"facegen","Expected a CLFM lookup coordinate in [0,1]")
 			if not keys(layer,face_fields,q) or not logical(layer.logical_path,q) or not _texture_reference(layer.texture,"lit-role","color",layer.logical_path,q):
 				return false
-		if m.has("tes5_environment"): fields.append("tes5_environment") # Checked before mip admission.
+		if m.has("tes5_environment"):
+			fields.append("tes5_environment") # Cube faces checked before mip admission.
+			if m.tes5_environment.has("mask"):
+				var mask = m.tes5_environment.mask
+				var mp: String = p+"/tes5_environment/mask"
+				if not keys(mask,["texture","slot","channel"],mp) or not mask.texture is String or not tables.textures.has(mask.texture) or _cube_faces.has(mask.texture):
+					return fail(mp,"environment_mask","Expected packaged 2D texture")
+				var t: Dictionary = tables.textures[mask.texture]
+				if t.qualifier.kind!="lit-role" or t.qualifier.value!="color" or t.image_format!="DXT5" or not ((u(mask.slot)==1 and mask.channel=="a") or (u(mask.slot)==5 and mask.channel=="r")):
+					return fail(mp,"environment_mask","Expected DXT5 slot 1 alpha or slot 5 red")
+				_texture_uses[mask.texture] = true
 		if m.has("tes5_specular"):
 			if not single or scene.game not in ["skyrim-se-classic","skyrim-ng"]:
 				return fail(p,"tes5_specular","Specular evidence requires a TES5 single layer")

@@ -213,6 +213,9 @@ void vertex() {
 // Slot 4 uses a colour cubemap, not the base page's alpha or the vertex tint.
 uniform samplerCube tes5_cube : filter_linear_mipmap, repeat_disable;
 uniform float tes5_env_scale;
+uniform sampler2D tes5_mask : filter_nearest, repeat_disable;
+uniform int tes5_mask_mips = 0;
+uniform bool tes5_mask_alpha = false;
 uniform float tes5_gloss;
 uniform vec3 tes5_specular;
 
@@ -410,7 +413,12 @@ void fragment() {
         vec3 reflected = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(rgb, vec3(0.04045)));
         float grazing = 1.0 - clamp(dot(VIEW, NORMAL), 0.0, 1.0);
         float fresnel = 0.04 + 0.96 * pow(grazing, 5.0);
-        EMISSION = reflected * (tes5_env_scale * fresnel);
+        float mask = 1.0;
+        if (tes5_mask_mips > 0) {
+            vec4 texel = sample_float(tes5_mask, tes5_mask_mips, u0, uv_modes[0].yz);
+            mask = tes5_mask_alpha ? texel.a : texel.r;
+        }
+        EMISSION = reflected * (tes5_env_scale * fresnel * mask);
         SPECULAR = 0.0; // No second, room-sky specular lobe.
     }
 #elif defined(BGS_ROOM_RETURN)

@@ -62,6 +62,14 @@ func _test_environment(fixture: RefCounted) -> void:
 	check(v.validate_memory(fixture.encode(bundle),bundle.payloads),"six-face original DDS "+JSON.stringify(v.error))
 	var part: Dictionary = v._set_namespace(m,"p2-")
 	check(part.tes5_environment.faces[5]=="p2-cube5", "multipart cube references")
+	for pair in [[1,"a"],[5,"r"]]:
+		m.tes5_environment.mask = {"texture":"t0","slot":pair[0],"channel":pair[1]}
+		check(v.validate_memory(fixture.encode(bundle),bundle.payloads),"real 2D environment mask "+JSON.stringify(v.error))
+		m.tes5_environment.mask.channel = "r" if pair[0]==1 else "a"
+		reject(bundle,fixture,"wrong mask channel")
+	m.tes5_environment.mask = {"texture":"cube5","slot":5,"channel":"r"}
+	reject(bundle,fixture,"cube face used as a 2D mask")
+	m.tes5_environment.erase("mask")
 	for key in ["short","misordered","alias","wrong_game","untyped","negative","size","offset","missing_specular","as_colour"]:
 		var bad := bundle.duplicate(true)
 		var mat: Dictionary = bad.scene.surfaces[0].material

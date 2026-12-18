@@ -817,6 +817,11 @@ func _material(s: Dictionary) -> ShaderMaterial:
 		var h: Dictionary = src.tes5_specular
 		mat.set_shader_parameter("tes5_cube", _textures[e.faces[0]])
 		mat.set_shader_parameter("tes5_env_scale", float(e.scale))
+		if e.has("mask"):
+			var page: String = e.mask.texture
+			mat.set_shader_parameter("tes5_mask",_textures[page])
+			mat.set_shader_parameter("tes5_mask_mips",_uploaded_mips[page])
+			mat.set_shader_parameter("tes5_mask_alpha",e.mask.channel=="a")
 		mat.set_shader_parameter("tes5_gloss", maxf(float(h.glossiness),0.0))
 		var spec := _vec(h.specularColor).max(Vector3.ZERO) * maxf(float(h.specularStrength),0.0)
 		mat.set_shader_parameter("tes5_specular", spec if e.specular_enabled else Vector3.ZERO)
